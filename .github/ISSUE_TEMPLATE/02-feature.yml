@@ -1,0 +1,31 @@
+name: 功能建议
+description: 提出新功能或改进已有操作
+title: "【建议】"
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请描述希望完成的事情。举例时用虚构的作品和服务名称，避免在标题、正文或截图中透露私人信息。
+  - type: textarea
+    id: need
+    attributes:
+      label: 你想做什么
+      description: 在哪种设备、哪个页面使用？现在遇到了什么不便？
+      placeholder: 例如在平板上听长音轨时，我想快速回到上一次暂停的位置。
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: 期待的使用体验
+      description: 描述希望如何操作、看到什么结果。也可以说明现在的做法。
+    validations:
+      required: true
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: 提交前检查
+      options:
+        - label: 我已检查标题、正文和附件，没有包含私人内容、账号、服务地址、文件路径或凭据。
+          required: true

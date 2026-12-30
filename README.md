@@ -2,7 +2,7 @@
 
 Kuma Player 是一款跨平台音声播放器，支持 macOS、Windows、iOS、iPadOS 和 Android。你可以播放本地文件，连接自建的 Kikoeru 音声库，或直接浏览 ASMR.ONE。
 
-[安装与个人签名](web/guide/articles/install.md) · [快速开始](docs/getting-started.md) · [播放与字幕](web/guide/articles/playback.md) · [常见问题](web/guide/articles/faq.md)
+[安装与个人签名](web/guide/articles/install.md) · [快速开始](docs/getting-started.md) · [播放与字幕](web/guide/articles/playback.md) · [常见问题](web/guide/articles/faq.md) · [反馈与建议](https://github.com/0lvl0/Kuma-Player/issues/new/choose)
 
 ## 开始听
 

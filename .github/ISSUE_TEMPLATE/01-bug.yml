@@ -1,0 +1,77 @@
+name: 故障反馈
+description: 报告安装、播放、字幕、资料库或下载异常
+title: "【故障】"
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请用一句话概括问题，标题中也请避开个人信息。可以用「作品 A」「音轨 1」代替真实名称。
+        **请勿粘贴完整日志、配置文件、签名文件或数据库。** 截图只保留出错区域，遮住封面、地址、账号、密钥和路径。
+  - type: dropdown
+    id: platform
+    attributes:
+      label: 出现问题的平台
+      multiple: true
+      options:
+        - macOS
+        - Windows
+        - iOS
+        - iPadOS
+        - Android
+        - NAS 下载服务
+        - 音声漫画服务或网页端
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: 系统版本与应用版本
+      description: 在「设置」底部查看版本和 Build。无法启动时，请填安装包上的版本。服务端问题请填服务版本。
+      placeholder: 例如 iPadOS 26.1，Kuma Player 0.2.9 Build 21
+    validations:
+      required: true
+  - type: dropdown
+    id: source
+    attributes:
+      label: 涉及的来源
+      multiple: true
+      options:
+        - 本地文件或导入
+        - ASMR.ONE
+        - Kikoeru
+        - 离线下载
+        - NAS 下载
+        - 音声漫画
+        - 无关或不确定
+  - type: textarea
+    id: steps
+    attributes:
+      label: 怎样复现
+      description: 写出操作顺序和出现频率。可补充文件格式或网络类型，无需提供文件和服务器地址。
+      placeholder: |
+        1. 从「最近播放」打开作品 A，播放第一条 MP3。
+        2. 切换到下一条音轨，再切回来。
+        每次都能复现。
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: 预期结果和实际表现
+      placeholder: 例如希望继续显示同步字幕，实际只有声音，字幕区为空。
+    validations:
+      required: true
+  - type: input
+    id: diagnostics
+    attributes:
+      label: 诊断事件和状态码（可选）
+      description: 在「设置 → 播放诊断」中只摘录相关事件名称和状态码。
+      placeholder: 例如 媒体请求失败，HTTP 503
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: 提交前检查
+      options:
+        - label: 我已检查标题、正文和附件，没有包含私人内容、账号、服务地址、文件路径或凭据。
+          required: true

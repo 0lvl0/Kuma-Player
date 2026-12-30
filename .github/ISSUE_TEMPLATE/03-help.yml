@@ -1,0 +1,42 @@
+name: 使用与文档
+description: 咨询使用方法，反馈操作说明遗漏、错误或链接失效
+title: "【使用与文档】"
+labels: ["question"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请以页面标题或小节名称定位问题。如果涉及自建服务，只需说明服务类型和网络环境。
+        请勿上传完整终端输出、配置、日志、二维码或签名资料。
+  - type: dropdown
+    id: topic
+    attributes:
+      label: 问题类型
+      options:
+        - 安装与个人签名
+        - 播放、字幕或队列
+        - 连接资料库或网络服务
+        - 下载或部署
+        - 文档错误、遗漏或失效链接
+        - 其他
+    validations:
+      required: true
+  - type: input
+    id: context
+    attributes:
+      label: 相关设备或文档章节
+      placeholder: 例如 iPhone，安装指南中的「iPhone 和 iPad」
+  - type: textarea
+    id: question
+    attributes:
+      label: 想了解或修正什么
+      description: 请说明进行到哪一步、实际看到什么，或希望补充哪部分说明。
+    validations:
+      required: true
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: 提交前检查
+      options:
+        - label: 我已检查标题、正文和附件，没有包含私人内容、账号、服务地址、文件路径或凭据。
+          required: true

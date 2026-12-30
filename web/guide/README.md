@@ -26,6 +26,15 @@ npm --prefix web/guide run build
 
 新增文章时在 `layout.mjs` 的 `groups` 中登记。将经过检查的界面截图存入 `assets` 并在 `build.mjs` 中明确加入清单。截图使用播放器的界面组件和虚构数据，保留操作名称，不展示真实地址、账号、私有文件路径或令牌。仅使用可信维护者编写的 Markdown 进行构建。
 
+## 部署到 GitHub Pages
+
+[文档工作流](../../.github/workflows/pages.yml)只接受手动触发。构建和部署均限公开仓库的 `main` 分支。推送代码不会发布文档。
+
+1. 仓库公开后，在 **Settings → Pages → Build and deployment → Source** 选择 **GitHub Actions**。
+2. 在 **Settings → Environments** 中将 `github-pages` 的部署分支限制为 `main`。
+3. 打开 **Actions → Publish user guide → Run workflow**，选择 `main`。只上传构建生成的 `web/guide/dist/`。
+4. 打开部署任务输出的地址，检查文档目录、站内搜索和反馈入口。更新文档后重复第 3 步。
+
 ## 发布检查
 
 - 同步更新[安装指南](articles/install.md)和[常见问题](articles/faq.md)。核实系统要求、支持的架构、签名、下载地址与 SHA-256。
