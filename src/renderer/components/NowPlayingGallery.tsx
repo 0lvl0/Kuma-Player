@@ -4,6 +4,8 @@ import { memo, useEffect, useRef, useState, type KeyboardEvent, type PointerEven
 import { swipeThreshold, useWorkGallery } from "../hooks/useWorkGallery";
 import { ContextMenu, menuPoint, type MenuPoint } from "./ContextMenu";
 import { ArtworkReel } from "./ArtworkReel";
+import { WorkImage } from "./WorkImageTile";
+import { sharedImage } from "../hooks/workImages";
 import { cardPreview, localCardPreview, PlayerCover } from "./CardArtwork";
 import { audioTrackName } from "./PlaybackControls";
 import type { WorkSummary } from "./types";
@@ -13,7 +15,7 @@ import "./now-playing-gallery.css";
 // browser defer offscreen photos without starting a cover retry timer.
 const GalleryThumbnail = memo(function GalleryThumbnail({ url }: { url: string }) {
   const [ready, setReady] = useState(false);
-  return <img src={url} alt="" loading="lazy" decoding="async" fetchPriority="low" draggable={false}
+  return <WorkImage src={url} preview alt="" loading="lazy" decoding="async" fetchPriority="low" draggable={false}
     data-artwork={ready ? "ready" : "loading"} onLoad={async ({ currentTarget }) => {
       try { await currentTarget.decode?.(); }
       catch { if (!currentTarget.naturalWidth) return; }
@@ -231,7 +233,8 @@ export const NowPlayingGallery = memo(function NowPlayingGallery({ work, trackNa
               ref={imageIndex === index ? selectedThumbnailRef : undefined}
               onClick={() => setSelectedUrl(image.url)}
             >
-              {tauri && image.cover
+              {sharedImage(image.url) ? <GalleryThumbnail url={image.url} />
+                : tauri && image.cover
                 ? <PlayerCover url={localCardPreview(cardPreview(image.url))} lazy />
                 : <GalleryThumbnail url={tauri ? localCardPreview(cardPreview(image.url)) : image.url} />}
             </button>

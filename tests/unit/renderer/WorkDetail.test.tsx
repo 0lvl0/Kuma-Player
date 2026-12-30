@@ -1,8 +1,11 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { Profiler } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { channels } from "../../../src/main/ipc/channels";
 import { DesktopContextMenus } from "../../../src/renderer/components/DesktopContextMenus";
 import { WorkDetail } from "../../../src/renderer/components/WorkDetail";
+import { detailTurn } from "../../../src/renderer/hooks/useDetailPager";
+import { clearWorkImages } from "../../../src/renderer/hooks/workImages";
 import { useMobileBack } from "../../../src/renderer/mobile/useMobileBack";
 import { AsmrPlaylistEditor } from "../../../src/renderer/components/AsmrPlaylistEditor";
 import type { WorkSummary } from "../../../src/renderer/components/types";
@@ -302,7 +305,7 @@ describe("WorkDetail", () => {
     expect(cover()).toHaveAttribute("src", pictures[0].url);
   });
 
-  it("详情预载相邻图片，快速连翻时保留原图和页码，过期解码不会抢回画面", async () => {
+  it("详情预载相邻图片，快速连翻立即移动并更新页码，过期解码不会抢回画面", async () => {
     vi.useFakeTimers();
     const pictures = Array.from({ length: 8 }, (_, i) => ({
       ...work.mediaFiles[2], relativePath: `${i}.jpg`, path: `/${i}.jpg`, url: `file:///${i}.jpg`,
@@ -326,25 +329,83 @@ describe("WorkDetail", () => {
     slow.decode = () => new Promise(resolve => { decode = resolve; });
     fireEvent.load(slow);
     turn(100);
-    expect(visible()).toBe(original);
-    expect(slow).toHaveAttribute("data-waiting");
+    expect(visible()).toBe(slow);
+    expect(slow).not.toHaveAttribute("data-ready");
+    expect(slow).toHaveAttribute("data-slide", "next");
+    expect(frame).toHaveTextContent("2 / 8");
     expect(original).not.toHaveAttribute("hidden");
+    act(() => vi.advanceTimersByTime(64));
     turn(200);
-    expect(visible()).toBe(original);
-    expect(frame).toHaveTextContent("1 / 8");
     const latest = picture(2);
+    expect(visible()).toBe(latest);
+    expect(frame).toHaveTextContent("3 / 8");
+    expect(latest).toHaveAttribute("data-slide", "next");
+    expect(slow).toHaveAttribute("data-outgoing");
+    act(() => vi.advanceTimersByTime(320));
+    expect(latest).not.toHaveAttribute("data-slide");
+    expect(latest).not.toHaveAttribute("data-ready");
     fireEvent.load(latest);
     await act(async () => decode());
     expect(visible()).toBe(latest);
-    expect(latest).toHaveAttribute("data-slide", "next");
-    expect(original).toHaveAttribute("data-outgoing");
-    act(() => vi.advanceTimersByTime(320));
+    expect(latest).toHaveAttribute("data-ready");
+    expect(latest).not.toHaveAttribute("data-slide");
+    expect(frame.querySelector("[data-moving]")).toBeNull();
     expect(frame).toHaveTextContent("3 / 8");
     expect(frame.querySelectorAll("img")).toHaveLength(3);
     turn(300, -80);
     expect(visible()).toBe(slow);
     expect(slow).toHaveAttribute("data-slide", "previous");
     expect(frame).toHaveTextContent("2 / 8");
+  });
+
+  it.each([false, true])("12 张详情原图只按需请求，桌面回看不重载，移动端保持相邻窗口 (mobile=%s)", isMobile => {
+    vi.useFakeTimers();
+    vi.stubGlobal("dlsitePlayer", { isTauri: true, isMobile, platform: isMobile ? "ios" : "darwin" });
+    vi.spyOn(HTMLImageElement.prototype, "naturalWidth", "get").mockReturnValue(1920);
+    vi.spyOn(HTMLImageElement.prototype, "naturalHeight", "get").mockReturnValue(1440);
+    const pictures = Array.from({ length: 12 }, (_, i) => ({
+      ...work.mediaFiles[2], relativePath: `${i}.jpg`, path: `/${i}.jpg`, url: `https://example.test/${i}.jpg?sig=a`,
+    }));
+    const props = { onBack: vi.fn(), onSelectMedia: vi.fn(), onSelectSubtitle: vi.fn() };
+    const item = { ...work, mediaFiles: pictures };
+    const { container, rerender } = render(<WorkDetail {...props} work={item} />);
+    const reel = container.querySelector(".gallery-reel")!;
+    const current = () => reel.querySelector<HTMLImageElement>("img.work-detail-cover")!;
+    const turn = () => {
+      fireEvent.wheel(reel, { deltaX: 1, deltaMode: 2 });
+      act(() => vi.advanceTimersByTime(320));
+    };
+    const seen: HTMLImageElement[] = [];
+    expect(reel.querySelectorAll("img")).toHaveLength(3);
+    for (const picture of pictures) {
+      const node = current();
+      expect(node).toHaveAttribute("src", picture.url);
+      fireEvent.load(node);
+      seen.push(node);
+      expect(reel.querySelectorAll("img:not([hidden])")).toHaveLength(1);
+      turn();
+    }
+    if (isMobile) {
+      expect(reel.querySelectorAll("img")).toHaveLength(3);
+      expect(current()).not.toBe(seen[0]);
+      return;
+    }
+    expect(reel.querySelectorAll("img")).toHaveLength(12);
+    for (const node of seen) {
+      expect(current()).toBe(node);
+      expect(node).toHaveAttribute("data-ready");
+      turn();
+    }
+    // A changed signature invalidates only that original. Don't request
+    // the replacement until it actually reaches the active window.
+    const revised = pictures.map((picture, i) => i === 4 ? { ...picture, url: picture.url.replace("sig=a", "sig=b") } : picture);
+    rerender(<WorkDetail {...props} work={{ ...item, mediaFiles: revised }} />);
+    expect(seen[4]).not.toBeInTheDocument();
+    expect(reel.querySelectorAll("img")).toHaveLength(11);
+    expect(current()).toBe(seen[0]);
+    rerender(<WorkDetail {...props} work={{ ...item, id: "another-work" }} />);
+    expect(reel).not.toBeInTheDocument();
+    expect(container.querySelectorAll(".gallery-reel img")).toHaveLength(3);
   });
 
   it("全屏复用详情封面，拖动只翻页，单击任意位置或按 Esc 退出并保留选图", () => {
@@ -480,6 +541,114 @@ describe("WorkDetail", () => {
     expect(back).not.toHaveBeenCalled();
     drag(190, container.querySelector<HTMLElement>(".gallery-reel")!, 160);
     expect(back).toHaveBeenCalledOnce();
+  });
+
+  it("桌面小作品首帧只建音轨，分批准备后预览和取消不重绘，翻页不重复取图", async () => {
+    const readWorkImage = vi.fn(async () => new Uint8Array([255]).buffer);
+    vi.stubGlobal("dlsitePlayer", { isTauri: true, isMobile: false, platform: "darwin", readWorkImage });
+    let blobs = 0;
+    vi.stubGlobal("URL", class extends URL {
+      static createObjectURL() { return `blob:http://localhost/${++blobs}`; }
+      static revokeObjectURL() {}
+    });
+    const photo = (i: number) => `http://127.0.0.1:3000/kuma/${"a".repeat(32)}/image${String(i).padStart(64, "0")}/file.jpg`;
+    vi.useFakeTimers();
+    vi.stubGlobal("requestIdleCallback", (run: () => void) => window.setTimeout(run, 2));
+    vi.stubGlobal("cancelIdleCallback", window.clearTimeout);
+    const batch = () => act(() => { vi.advanceTimersByTime(30); });
+    const tracks = Array.from({ length: 8 }, (_, i) => ({
+      ...work.mediaFiles[0], path: `/${i}.wav`, relativePath: `音频/${i}.wav`,
+    }));
+    const images = Array.from({ length: 7 }, (_, i) => ({
+      ...work.mediaFiles[2], path: `/${i}.jpg`, relativePath: `${i}.jpg`, url: photo(i + 1),
+    }));
+    const subtitleFiles = Array.from({ length: 24 }, (_, i) => ({
+      ...work.subtitleFiles[0], path: `/${i}.srt`, relativePath: `${i}.srt`,
+    }));
+    const album = { ...work, coverPath: photo(0), mediaFiles: [...tracks, ...images], subtitleFiles };
+    const paint = vi.fn(), select = vi.fn(), refresh = vi.fn();
+    const view = (onSelectSubtitle: () => void) => <Profiler id="detail" onRender={paint}>
+      <div className="detail-stack"><WorkDetail work={album} onBack={vi.fn()} onSelectMedia={select}
+        onRefreshFiles={refresh} onSelectSubtitle={onSelectSubtitle} /></div>
+    </Profiler>;
+    const { container, rerender, unmount } = render(view(select));
+    const library = container.querySelector<HTMLElement>(".work-detail-library")!;
+    const advance = () => {
+      const turn = detailTurn(library, 400, -1);
+      if (typeof turn === "string") throw new Error("相邻分类不可用");
+      act(() => turn.preview(true));
+      return (commit: boolean) => act(() => {
+        turn.preview(false);
+        if (commit) turn.select();
+      });
+    };
+    const original = screen.getByRole("tabpanel");
+    const track = original.querySelector<HTMLElement>(".work-detail-track-row")!;
+    expect(library.querySelector(".work-detail-image-grid, .work-detail-subtitle-list, .work-detail-file-tree")).toBeNull();
+    await act(async () => {});
+    expect(readWorkImage).toHaveBeenCalledTimes(8);
+    batch();
+    const tile = library.querySelector<HTMLElement>(".work-detail-image-card")!;
+    expect(tile).not.toBeVisible();
+    expect(tile.querySelector("img")).toHaveAttribute("src", expect.stringMatching(/^blob:/));
+    expect(library.querySelector(".work-detail-subtitle-list, .work-detail-file-tree")).toBeNull();
+    batch();
+    const subtitle = library.querySelector<HTMLElement>(".work-detail-subtitle-row")!;
+    expect(library.querySelectorAll(".work-detail-subtitle-row")).toHaveLength(24);
+    expect(library.querySelector(".work-detail-file-tree")).toBeNull();
+    batch();
+    const tree = library.querySelector<HTMLElement>(".work-detail-file-tree")!;
+    expect(tree).not.toBeVisible();
+    expect(library.querySelectorAll('[role="tabpanel"]')).toHaveLength(1);
+    paint.mockClear();
+    const cancel = advance();
+    expect(tile).toBeVisible();
+    expect(tile.closest("[inert]")).toHaveAttribute("aria-hidden", "true");
+    expect(screen.getByRole("tabpanel")).toBe(original);
+    cancel(false);
+    expect(tile).not.toBeVisible();
+    expect(paint).not.toHaveBeenCalled();
+    advance()(true);
+    expect(screen.getByRole("tabpanel")).toContainElement(tile);
+    advance()(true);
+    expect(screen.getByRole("tabpanel")).toContainElement(subtitle);
+    advance()(true);
+    expect(screen.getByRole("tabpanel")).toContainElement(tree);
+    expect(select).not.toHaveBeenCalled();
+    expect(refresh).not.toHaveBeenCalled();
+    const current = vi.fn();
+    rerender(view(current));
+    fireEvent.click(screen.getByRole("tab", { name: "字幕 24" }));
+    fireEvent.click(subtitle);
+    expect(current).toHaveBeenCalledWith(subtitleFiles[0]);
+    fireEvent.click(screen.getByRole("tab", { name: "音轨 8" }));
+    expect(screen.getByRole("tabpanel")).toContainElement(track);
+    expect(library.querySelector(".work-detail-image-card")).toBe(tile);
+    await act(async () => {});
+    expect(readWorkImage).toHaveBeenCalledTimes(8);
+    unmount();
+    clearWorkImages();
+  });
+
+  it.each(["desktop", "mobile", "large"])("首帧抢先预览后仅桌面小作品保留相邻页 (%s)", mode => {
+    const mobile = mode === "mobile";
+    vi.stubGlobal("dlsitePlayer", { isTauri: true, isMobile: mobile, platform: mobile ? "ios" : "darwin" });
+    vi.useFakeTimers();
+    const subtitles = Array.from({ length: mode === "large" ? 120 : 1 }, (_, i) => ({
+      ...work.subtitleFiles[0], path: `/${i}.srt`, relativePath: `${i}.srt`,
+    }));
+    const { container } = render(<WorkDetail onBack={vi.fn()} onSelectMedia={vi.fn()} onSelectSubtitle={vi.fn()}
+      work={{ ...work, mediaFiles: [work.mediaFiles[0]], subtitleFiles: subtitles }} />);
+    const library = container.querySelector<HTMLElement>(".work-detail-library")!;
+    const turn = detailTurn(library, 400, -1);
+    if (typeof turn === "string") throw new Error("字幕预览不可用");
+    act(() => turn.preview(true));
+    const row = library.querySelector(".work-detail-subtitle-row")!;
+    expect(row).toBeVisible();
+    act(() => turn.preview(false));
+    act(() => { vi.advanceTimersByTime(1000); });
+    expect(library.querySelector(".work-detail-subtitle-row")).toBe(mode === "desktop" ? row : null);
+    expect(screen.getByRole("tabpanel")).toHaveAccessibleName("音轨 1");
   });
 
   it("skips empty categories in keyboard navigation and falls back when a refresh removes a tab", () => {

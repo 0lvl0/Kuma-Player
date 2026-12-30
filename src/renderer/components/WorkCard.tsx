@@ -17,6 +17,7 @@ interface WorkCardProps {
   matchedAudio?: string;
   showProgress?: boolean;
   eagerCover?: boolean;
+  keepCover?: boolean;
   onSelect: (work: WorkSummary) => void;
   onMetadataFilter?: (query: string) => void;
   collections?: CollectionSummary[];
@@ -43,6 +44,7 @@ export const WorkCard = memo(function WorkCard({
   matchedAudio,
   showProgress = false,
   eagerCover = false,
+  keepCover = false,
   onSelect,
   onMetadataFilter,
   collections = [],
@@ -67,7 +69,8 @@ export const WorkCard = memo(function WorkCard({
   const visibleGenres = window.dlsitePlayer?.isMobile ? [] : metadata.genres.slice(0, 6);
   // Desktop tags wrap to different heights. Keep the rows in flow and
   // release only the offscreen artwork, including comics in local lists.
-  const recycle = window.dlsitePlayer?.isTauri && window.dlsitePlayer.platform === "darwin";
+  const mac = window.dlsitePlayer?.isTauri && window.dlsitePlayer.platform === "darwin";
+  const recycle = mac && !keepCover;
   // Keep the current page lightweight even with hundreds of saved lists.
   const availableCollections = anchor ? collections.filter(c => !collectionIds.includes(c.id)) : [];
   const hasCollections = collections.length > 0;
@@ -106,7 +109,7 @@ export const WorkCard = memo(function WorkCard({
 
   return (
     <article
-      style={recycle ? { contain: "layout style" } : undefined}
+      style={mac ? { contain: "layout style" } : undefined}
       className="work-card" data-context-menu="作品操作" data-context-copy={title} data-context-copy-label="复制标题"
       onClick={(event) => {
         if (event.target instanceof Element && !event.target.closest("button, select, [popover]")) {

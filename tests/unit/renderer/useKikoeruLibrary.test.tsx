@@ -119,6 +119,7 @@ function setupFeed(load: (params: FeedRequest) => Promise<KikoeruWorksPage>, ini
   const list = vi.fn(load);
   vi.spyOn(api, "invoke").mockImplementation(async (channel, payload) => {
     if (channel === channels.kikoeruListWorks) return await list(payload as FeedRequest) as never;
+    if (channel === channels.kikoeruConnect) return { root: initialProps.root } as never;
     return [] as never;
   });
   const client = new QueryClient({ defaultOptions: { queries: { retryDelay: 0 } } });
@@ -130,6 +131,81 @@ function setupFeed(load: (params: FeedRequest) => Promise<KikoeruWorksPage>, ini
 }
 
 describe("Kikoeru 和 ASMR.ONE 作品滚动加载", () => {
+  it.each([root, asmrRoot])("短时切换筛选再返回复用已读批次，继续从未读页追加 %o", async source => {
+    const initial = { ...feedOptions, root: source };
+    const { result, list, rerender } = setupFeed(async ({ page, tagId }) =>
+      serverPage(page, 40, tagId ? 2 : 120), initial);
+    await waitFor(() => expect(result.current.pageData?.items).toHaveLength(40));
+    act(() => { result.current.scrollFeed!.loadMore(); });
+    await waitFor(() => expect(result.current.pageData?.items).toHaveLength(80));
+    rerender({ ...initial, activeTags: [{ id: 5, name: "海边" }] });
+    await waitFor(() => expect(result.current.pageData?.items).toHaveLength(2));
+    rerender(initial);
+    expect(result.current.pageData?.items).toHaveLength(80);
+    act(() => { result.current.scrollFeed!.loadMore(); });
+    await waitFor(() => expect(result.current.pageData?.items).toHaveLength(120));
+    expect(list.mock.calls.map(([p]) => p.page)).toEqual([1, 2, 1, 3]);
+    await act(async () => { await result.current.listQuery.refetch(); });
+    await waitFor(() => expect(result.current.pageData?.items).toHaveLength(40));
+    expect(list).toHaveBeenCalledTimes(5);
+  });
+
+  it("只保留最近两种闲置筛选，切换来源后不复用旧结果", async () => {
+    const { result, list, rerender } = setupFeed(async ({ tagId }) => serverPage(1, 40, tagId ?? 1));
+    const visit = async (id: number, source = root) => {
+      rerender({ ...feedOptions, root: source, activeTags: [{ id, name: String(id) }] });
+      await waitFor(() => expect(result.current.pageData?.items).toHaveLength(id));
+    };
+    await waitFor(() => expect(result.current.pageData?.items).toHaveLength(1));
+    for (const id of [2, 3, 4, 2, 5, 2, 3]) await visit(id);
+    expect(list.mock.calls.map(([p]) => p.tagId)).toEqual([undefined, 2, 3, 4, 5, 3]);
+    await visit(3, asmrRoot);
+    await visit(3);
+    expect(list).toHaveBeenCalledTimes(8);
+  });
+
+  it("卸下大目录时不给历史筛选保留全部作品", async () => {
+    const { result, list, rerender } = setupFeed(async ({ tagId }) => serverPage(1, 300, tagId ? 1 : 300));
+    await waitFor(() => expect(result.current.pageData?.items).toHaveLength(40));
+    rerender({ ...feedOptions, activeTags: [{ id: 1, name: "标签" }] });
+    await waitFor(() => expect(result.current.pageData?.items).toHaveLength(1));
+    rerender(feedOptions);
+    await waitFor(() => expect(result.current.pageData?.items).toHaveLength(40));
+    expect(list).toHaveBeenCalledTimes(3);
+  });
+
+  it("同一来源重连后不显示其他账号之前缓存的筛选结果", async () => {
+    const { result, list, rerender } = setupFeed(async ({ tagId }) => serverPage(1, 40, tagId ? 2 : 1));
+    await waitFor(() => expect(result.current.pageData?.items).toHaveLength(1));
+    rerender({ ...feedOptions, activeTags: [{ id: 7, name: "标签" }] });
+    await waitFor(() => expect(result.current.pageData?.items).toHaveLength(2));
+    await act(async () => { await result.current.connect({ serverUrl: root.path, username: "Other" }); });
+    rerender(feedOptions);
+    expect(result.current.pageData).toBeUndefined();
+    await waitFor(() => expect(result.current.pageData?.items).toHaveLength(1));
+    expect(list.mock.calls.map(([p]) => p.tagId)).toEqual([undefined, 7, 7, undefined]);
+  });
+
+  it("移动端收到内存警告后保留当前页面，释放闲置筛选", async () => {
+    vi.stubGlobal("dlsitePlayer", { isMobile: true });
+    try {
+      const { result, list, rerender } = setupFeed(async ({ tagId }) => serverPage(1, 40, tagId ? 2 : 1));
+      await waitFor(() => expect(result.current.pageData?.items).toHaveLength(1));
+      const tagged = { ...feedOptions, activeTags: [{ id: 1, name: "标签" }] };
+      rerender(tagged);
+      await waitFor(() => expect(result.current.pageData?.items).toHaveLength(2));
+      rerender(feedOptions);
+      expect(result.current.pageData?.items).toHaveLength(1);
+      window.dispatchEvent(new CustomEvent("kuma:audio-session", { detail: "memory-warning" }));
+      expect(result.current.pageData?.items).toHaveLength(1);
+      rerender(tagged);
+      await waitFor(() => expect(result.current.pageData?.items).toHaveLength(2));
+      expect(list.mock.calls.map(([p]) => p.tagId)).toEqual([undefined, 1, 1]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it.each([root, asmrRoot])("提前准备的后页先返回时仍按顺序追加，不重复请求 %o", async source => {
     let finish!: (page: KikoeruWorksPage) => void;
     const { result, list } = setupFeed(async ({ page }) => page === 2

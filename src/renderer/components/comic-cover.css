@@ -25,7 +25,7 @@ img[data-artwork=loading] { opacity: 0; }
   .artwork-placeholder:not([data-failed]) > svg, .comic-cover-placeholder[aria-hidden=true] > svg {
     animation: artwork-breathe 1.5s ease-in-out .18s infinite;
   }
-  img[data-artwork=ready], .comic-cover-image[data-ready=true] {
+  img[data-artwork=ready]:not([data-reused]), .comic-cover-image[data-ready=true]:not([data-reused]) {
     animation: artwork-reveal 160ms ease-out;
   }
   @keyframes artwork-breathe { 50% { opacity: .24; } }

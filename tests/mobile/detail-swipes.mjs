@@ -1,4 +1,4 @@
-// node tests/mobile/detail-swipes.mjs — real touch events, no media service.
+// node tests/mobile/detail-swipes.mjs — real touch events and AppKit pan samples, no media service.
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
@@ -18,6 +18,7 @@ const bundle = await build({
     import { MobileMini } from "./src/renderer/mobile/MobileMini";
     import { DesktopPages, MobilePages } from "./src/renderer/mobile/MobilePages";
     import { useMobileBack } from "./src/renderer/mobile/useMobileBack";
+    import { gallerySwipeRouter } from "./src/renderer/hooks/reelGesture";
     import cover from "./build/icon-source.png";
     import illustration from "./build/icon-dark.png";
     import "./src/renderer/mobile/player.css";
@@ -27,8 +28,10 @@ const bundle = await build({
     import "./src/renderer/tauri/mobile.css";
 
     const mobile = document.documentElement.classList.contains("mobile-app");
+    const mac = location.pathname.endsWith("/mac");
     window.dlsitePlayer = { isTauri: true, isMobile: mobile,
-      platform: !mobile ? "win32" : location.pathname.endsWith("/android") ? "android" : "ios" };
+      platform: mac ? "darwin" : !mobile ? "win32" : location.pathname.endsWith("/android") ? "android" : "ios" };
+    if (mac) window.routeSwipe = gallerySwipeRouter();
     const file = (path, type, url = path) => ({ type, path, relativePath: path, url });
     const tracks = ["清晨的站台", "穿过松林", "海边的小路", "渔船归港", "屋檐下的雨声", "灯塔亮起时",
       "傍晚的集市", "栈桥上的晚风", "星空下的海湾", "末班渡轮", "潮声渐远", "回家"]
@@ -64,9 +67,66 @@ const bundle = await build({
   ` },
 });
 
+async function trackpad(page, check, panel) {
+  assert.equal(await page.evaluate(() => navigator.maxTouchPoints), 0);
+  const point = async selector => {
+    const { x, y, width, height } = await page.locator(selector).boundingBox();
+    return [x + width / 2, y + (selector === panel ? 35 : height / 2)];
+  };
+  const content = await point(panel);
+  const cover = await point(".gallery-reel");
+  const bar = await point(".player-bar");
+  const pan = (...events) => page.evaluate(events => {
+    for (const [[x, y], distance, phase] of events) window.routeSwipe([x, innerHeight - y, distance, phase]);
+  }, events);
+  const stroke = (start, dx, at = start) => [[start, Math.sign(dx) * 12, "start"], [at, dx, "move"], [at, dx, "end"]];
+  await pan(...stroke(bar, -180, content));
+  await check("音轨");
+
+  const strip = page.locator(".work-detail-strip");
+  const marker = page.locator(".work-detail-tab-marker");
+  const initial = await strip.boundingBox();
+  const left = (await marker.boundingBox()).x;
+  const step = await page.getByRole("tab").evaluateAll(tabs =>
+    tabs[1].getBoundingClientRect().left - tabs[0].getBoundingClientRect().left);
+  // AppKit reports cumulative displacement. Crossing the cover must not change the owner.
+  await pan([content, 36, "start"]);
+  assert.ok(Math.abs((await strip.boundingBox()).x - initial.x + 36) < 1);
+  await pan([cover, 270, "move"]);
+  assert.ok(Math.abs((await strip.boundingBox()).x - initial.x + 270) < 1);
+  assert.ok(Math.abs((await marker.boundingBox()).x - left - step * 270 / initial.width) < 1);
+  assert.ok((await page.locator(".work-detail-image-grid").boundingBox()).x < page.viewportSize().width);
+  assert.equal(await page.locator(".gallery-reel[data-moving], [data-departing]").count(), 0);
+  await pan([cover, 270, "cancel"]);
+  await check("音轨");
+  assert.equal((await strip.boundingBox()).x, initial.x);
+  assert.equal((await marker.boundingBox()).x, left);
+
+  await pan(...stroke(content, 180, cover));
+  await check("图片");
+  assert.match(await page.locator(".work-detail-cover").getAttribute("alt"), /封面$/);
+  await pan(...stroke(cover, 180, content));
+  await page.getByAltText(/图片 2$/).waitFor();
+  await check("图片");
+  await pan(...stroke(content, 180), ...stroke(content, 180));
+  await check("文件");
+  await pan(...stroke(content, -180));
+  await check("字幕");
+
+  // A drag above the tabs always goes back. Below them it does so on the first tab only.
+  for (const origin of [await point(".work-detail-stage-title h1"), content]) {
+    await pan([origin, -12, "start"], [origin, -180, "move"]);
+    assert.ok(await page.locator("[data-revealed]").getByText("查看作品").isVisible());
+    await pan([origin, -180, "end"]);
+    await check(null);
+    await page.getByText("查看作品").click();
+    await check("音轨");
+  }
+}
+
 async function exercise(browser, name, width, height) {
-  const mobile = name !== "desktop";
-  const page = await browser.newPage({ viewport: { width, height }, isMobile: mobile, hasTouch: true, colorScheme: "dark" });
+  const mobile = name !== "desktop" && name !== "mac";
+  const page = await browser.newPage({ viewport: { width, height }, isMobile: mobile, hasTouch: name !== "mac", colorScheme: "dark" });
   page.setDefaultTimeout(4000);
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
@@ -98,9 +158,17 @@ async function exercise(browser, name, width, height) {
     assert.deepEqual(selected.map(text => text.replace(/[\d\s]+$/, "")), label ? [label] : [], name);
     if (!label) assert.ok(await page.getByText("查看作品").isVisible(), name + " failed to return");
   };
+  const panel = '[role="tabpanel"]:visible';
+  await page.locator(".work-detail-cover[data-ready]").waitFor();
+  await check("音轨");
+  if (name === "mac") {
+    await trackpad(page, check, panel);
+    await page.close();
+    console.log("Passed detail swipes on mac");
+    return;
+  }
   const session = await page.context().newCDPSession(page);
   const send = (type, ...touchPoints) => session.send("Input.dispatchTouchEvent", { type, touchPoints });
-  const panel = '[role="tabpanel"]:visible';
   const swipe = async (selector, dx, dy = 0, turn = false) => {
     const box = await page.locator(selector).first().boundingBox();
     assert.ok(box, name + " hidden " + selector);
@@ -114,8 +182,6 @@ async function exercise(browser, name, width, height) {
     }
     await send("touchEnd");
   };
-  await page.locator(".work-detail-cover[data-ready]").waitFor();
-  await check("音轨");
   if (process.env.DETAIL_SHOT_DIR) await page.screenshot({ path: process.env.DETAIL_SHOT_DIR + "/" + name + "-tracks.png" });
   for (const selector of mobile ? [".mobile-mini", ".mobile-tabs"] : [".player-bar"]) {
     await swipe(selector, 170);
@@ -204,6 +270,7 @@ const browser = await chromium.launch({ headless: true, executablePath: process.
 try {
   await exercise(browser, "ipad", 1024, 768);
   await exercise(browser, "desktop", 1280, 860);
+  await exercise(browser, "mac", 1280, 860);
   await exercise(browser, "phone", 393, 852);
   await exercise(browser, "android", 412, 915);
 } finally {

@@ -1,6 +1,9 @@
 import { listen } from "@tauri-apps/api/event";
+import { invoke } from "@tauri-apps/api/core";
 import { isIpcEventChannel, isIpcInvokeChannel } from "../../main/ipc/channels";
 import type { RendererApi } from "../../shared/rendererApi";
+import { gallerySwipeRouter, type GallerySwipe } from "../hooks/reelGesture";
+import { imageChanged } from "../hooks/coverPool";
 import { markTransientFailure, watchGateway } from "./mediaRecovery";
 import { nativeTransport, queueHistoryTransport, request, subscribe } from "./transport";
 
@@ -37,6 +40,7 @@ const bridge: RendererApi = {
   planPlayback: snapshot => request("playback:plan", snapshot),
   shuffleQueue: input => request("playback:shuffle", input),
   prefetchAudio: media => request("mediaCache:prefetchAudio", media),
+  readWorkImage: mobile ? undefined : url => invoke<ArrayBuffer>("work_image", { url }),
   diagnostics: {
     resources: () => request("diagnostics:resources"),
     record: event => request("diagnostics:record", event),
@@ -66,6 +70,7 @@ if (mobile) {
 const gateway = watchGateway();
 const unlistenResume = mobile ? subscribe("kuma:resumed", gateway.resume) : undefined;
 const unlistenMedia = subscribe("mediaCache:transientFailure", markTransientFailure);
+const unlistenImages = subscribe("mediaCache:imageChanged", imageChanged);
 const unlistenSession = mobile === "ios"
   ? subscribe("kuma:ios-playback", gateway.deviceEvent) : undefined;
 if (import.meta.hot) import.meta.hot.dispose(() => {
@@ -73,18 +78,14 @@ if (import.meta.hot) import.meta.hot.dispose(() => {
   gateway.dispose();
   unlistenResume?.();
   unlistenMedia();
+  unlistenImages();
   unlistenSession?.();
 });
 async function connectGallerySwipes() {
   if (!await request<boolean>("window:gallerySwipes")) return;
-  // AppKit measures points from the bottom left of the window's content area.
-  // Route only to artwork, preserving the reel's existing drag guard.
-  await listen<[number, number, number, number]>("gallery:swipe", ({ payload: [x, y, deltaX, deltaMode] }) => {
-    const target = document.elementFromPoint(x, window.innerHeight - y);
-    if (target?.closest(".work-detail-cover-frame, .now-playing-gallery-stage")) {
-      target.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaX, deltaMode }));
-    }
-  });
+  const route = gallerySwipeRouter();
+  const unlisten = await listen<GallerySwipe>("gallery:swipe", ({ payload }) => route(payload));
+  if (import.meta.hot) import.meta.hot.dispose(unlisten);
   bridge.nativeGallerySwipes = true;
 }
 if (platform === "darwin") void connectGallerySwipes().catch(() => { /* Use DOM wheel events. */ });

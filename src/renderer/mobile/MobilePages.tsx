@@ -1,4 +1,5 @@
 import { createContext, memo, useLayoutEffect, useRef, type ReactNode } from "react";
+import { macTrackpad } from "../hooks/reelGesture";
 import "./pages.css";
 
 export const DismissPane = createContext<(close: () => void) => void>(close => close());
@@ -17,10 +18,21 @@ export const MobilePage = memo(function MobilePage({ name, covered, children, vi
   name: string; covered: boolean; children: ReactNode; viewport?: boolean;
 }) {
   const content = usePageContent(children, covered);
+  const openedFrom = useRef<HTMLElement | null>(null);
+  useLayoutEffect(() => {
+    if (covered) return;
+    const card = openedFrom.current;
+    openedFrom.current = null;
+    if (card?.isConnected && !card.closest("[inert]")) card.focus({ preventScroll: true });
+  }, [covered]);
   // Preserve only the empty iOS scroll surface between visits. A dormant
   // surface is not part of the back stack and retains no detail component.
   const dormant = viewport && !content;
   return <div className={dormant ? undefined : viewport ? "mobile-page detail-stack" : "mobile-page"}
+    onClickCapture={macTrackpad() ? event => {
+      openedFrom.current = event.target instanceof Element
+        ? event.target.closest<HTMLElement>('[data-context-action="details"], .asmr-playlist-card') : null;
+    } : undefined}
     data-detail-viewport={viewport || undefined} data-page={dormant ? undefined : name}
     aria-hidden={covered || dormant || undefined} inert={covered || dormant}>
     {content}
@@ -54,12 +66,16 @@ export function DetailPages({ detail, playerOpen, stacked = false, mobile }: Det
   </>;
 }
 
-// Touchscreens need the previous page during a drag. Mouse-only desktops
-// can continue unmounting the catalog and restoring its scroll snapshot.
+// A swipe can reveal the actual catalog at any point, including on Macs
+// whose trackpads report zero DOM touch points.
+export function keepDesktopCatalog() {
+  return navigator.maxTouchPoints > 0 || macTrackpad();
+}
+
 export function DesktopPages({ catalog, ...props }: DetailProps & { catalog: ReactNode }) {
   const covered = !!props.detail || props.playerOpen;
   return <>
-    {navigator.maxTouchPoints > 0
+    {keepDesktopCatalog()
       ? <MobilePage name="index" covered={covered}>{catalog}</MobilePage>
       : !covered && catalog}
     {props.detail && <DetailPages {...props} />}

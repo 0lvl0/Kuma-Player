@@ -1536,6 +1536,24 @@ describe("App library scanning", () => {
     expect(play).not.toHaveBeenCalled();
   });
 
+  it("桌面端重新打开 Kikoeru 详情时沿用文件清单，手动刷新仍然请求新清单", async () => {
+    const work = createKikoeruWork("桌面文件清单复用");
+    const { invoke } = installKikoeruBridge({ work });
+    Object.assign(window.dlsitePlayer, { isTauri: true, platform: "darwin", readWorkImage: vi.fn() });
+    const requests = () => invoke.mock.calls.filter(([channel]) => channel === channels.kikoeruGetTracks).length;
+    renderLibrary("Kikoeru");
+    await openKikoeruWorkDetails(work.title!);
+    await screen.findByRole("button", { name: "播放音轨 track.mp3" });
+    expect(requests()).toBe(1);
+    fireEvent.click(screen.getByRole("button", { name: "返回作品库" }));
+    await openKikoeruWorkDetails(work.title!);
+    await screen.findByRole("button", { name: "播放音轨 track.mp3" });
+    expect(requests()).toBe(1);
+    fireEvent.click(screen.getByRole("button", { name: "刷新文件" }));
+    await waitFor(() => expect(requests()).toBe(2));
+    await waitFor(() => expect(screen.getByRole("button", { name: "刷新文件" })).toBeEnabled());
+  });
+
   it("bypasses cached Kikoeru tracks when reopening details and when opening a recent work", async () => {
     const baseWork = createKikoeruWork("重复打开与最近播放刷新验收");
     const oldTracks = createKikoeruTracks({ subtitleFiles: [], hasSubtitles: false });

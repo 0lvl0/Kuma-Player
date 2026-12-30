@@ -627,6 +627,64 @@ async fn remote_history_is_source_scoped_and_route_changes_preserve_progress() {
 }
 
 #[test]
+fn remote_replay_updates_history_without_reindexing_unchanged_files() {
+    let (_tmp, core, _) = fixture();
+    let db = core.db.lock().unwrap();
+    let base = "https://example.org";
+    upsert_remote(&db, base, "site", false).unwrap();
+    let work = "kikoeru:root-1:42";
+    let path = format!("{base}/a.mp3");
+    let mut input = json!({"rootId":1,"queueOnly":true,"work":{
+        "id":work,"sourceType":"kikoeru","language":"ja","workKind":"folder",
+        "progress":0,"metadataJson":{"provider":"kikoeru"},
+        "mediaFiles":[{"type":"audio","path":path,"url":path,"relativePath":"A.mp3"},
+                      {"type":"image","path":format!("{base}/b"),"url":format!("{base}/b"),"relativePath":"B.jpg"}],
+        "subtitleFiles":[{"path":format!("{base}/c"),"url":format!("{base}/c"),"relativePath":"C.lrc"}]
+    }});
+    let remember =
+        |input: &Value| playback::request(&core, &db, "playback:rememberWork", input).unwrap();
+    assert!(remember(&input)["lastPlayedAt"].is_null());
+    playback::request(
+        &core,
+        &db,
+        "playback:saveState",
+        &json!({"workId":work,"filePath":path,"relativePath":"A.mp3","positionMs":50,"durationMs":100}),
+    )
+    .unwrap();
+    db.execute("UPDATE works SET last_played_at='old'", [])
+        .unwrap();
+    input["queueOnly"] = json!(false);
+    input["work"]["title"] = json!("Updated");
+    let before = db.total_changes();
+    let started = remember(&input);
+    assert_eq!(db.total_changes() - before, 1);
+    assert_ne!(started["lastPlayedAt"], "old");
+    let cards = files::recent(&core, &db).unwrap();
+    assert_eq!(cards[0]["title"], "Updated");
+    assert_eq!(cards[0]["progress"], 0.5);
+    assert_eq!(cards[0]["lastPlayedRelativePath"], "A.mp3");
+    assert_eq!(
+        files::detail(&core, &db, work).unwrap()["mediaFiles"][0]["durationMs"],
+        100
+    );
+
+    input["queueOnly"] = json!(true);
+    input["work"]["mediaFiles"][0]["streamUrl"] = json!(format!("{base}/a?signature=2"));
+    assert_eq!(remember(&input)["lastPlayedAt"], started["lastPlayedAt"]);
+    let changed = files::detail(&core, &db, work).unwrap();
+    assert_eq!(
+        changed["mediaFiles"][0]["streamUrl"],
+        format!("{base}/a?signature=2")
+    );
+    input["work"]["subtitleFiles"] = json!([]);
+    remember(&input);
+    assert_eq!(
+        files::detail(&core, &db, work).unwrap()["subtitleFiles"],
+        json!([])
+    );
+}
+
+#[test]
 fn signed_stream_rotation_carries_progress_only_for_the_same_track() {
     let (_tmp, core, _) = fixture();
     let db = core.db.lock().unwrap();

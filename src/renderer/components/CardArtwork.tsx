@@ -42,10 +42,10 @@ export function PlayerCover({ url, fallback = appIcon, className, lazy }: {
 }
 
 function Artwork({url, alt, className, eager = false, recycle}: ArtworkProps) {
-  const { container, image, attempt, ready, failed, decode, fail, shouldRequest, near } =
-    useComicCoverImage(url, eager, { card: true, recycle });
+  const { container, image, attempt, ready, failed, decode, fail, shouldRequest, near, slot } =
+    useComicCoverImage(url, eager, { card: true, recycle, style: { alt, className } });
   return <span ref={container} className="card-artwork">
-    {shouldRequest && <img key={attempt} ref={image} alt={alt} src={url} className={className}
+    {slot ? <span ref={slot} style={{ display: "contents" }} /> : shouldRequest && <img key={attempt} ref={image} alt={alt} src={url} className={className}
       loading={eager || window.dlsitePlayer?.isMobile ? "eager" : "lazy"} decoding="async" data-artwork={ready ? "ready" : "loading"}
       onError={event => fail(event.currentTarget)} onLoad={event => void decode(event.currentTarget)} />}
     {!ready && near && <span className="artwork-placeholder" data-failed={failed || undefined}

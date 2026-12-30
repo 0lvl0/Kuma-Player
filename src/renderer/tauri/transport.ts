@@ -1,5 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { clearCoverPool } from "../hooks/coverPool";
+import { clearRemoteSubtitles } from "../hooks/remoteSubtitles";
 import type { NativeAudio, NativeAudioState } from "../../shared/nativeAudio";
 import type { MediaCacheAudioStatusPayload, ResolveMediaCachePayload } from "../../shared/mediaCache";
 
@@ -20,6 +22,12 @@ export async function request<T>(channel: string, payload?: unknown) {
       }
     }
     const result = await invoke<T>("player", { channel, payload: payload ?? null });
+    if (channel === "mediaCache:clear" || channel === "kikoeru:connect" || channel === "voiceComic:setup"
+      || channel === "library:clearRootIndex" || channel === "library:scan" || channel === "library:refreshMetadata"
+      || (channel === "library:offline" && (payload as { op?: string })?.op === "remove")) {
+      clearCoverPool();
+      clearRemoteSubtitles();
+    }
     if (channel === "kikoeru:listTags" && Array.isArray(result)) {
       result.sort((a,b) => (b.count ?? 0) - (a.count ?? 0) || a.name.localeCompare(b.name, "zh-CN"));
     }

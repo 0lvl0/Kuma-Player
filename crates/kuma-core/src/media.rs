@@ -14,6 +14,7 @@ mod native;
 pub(crate) mod offline;
 mod prefetch;
 mod preview;
+mod refresh;
 mod stream;
 mod thumbnail;
 #[cfg(any(target_os = "ios", test))]
@@ -195,6 +196,7 @@ pub struct Gateway {
     slots: Box<indexed::Hints>,
     cache: Cache,
     thumbnails: thumbnail::Thumbnails,
+    updates: OnceLock<refresh::Updates>,
     downloads: download::Downloads,
     prefetch: prefetch::Slot,
     #[cfg(target_os = "macos")]
@@ -238,6 +240,9 @@ impl Core {
         self.cancel_prefetch();
         self.media.downloads.reclaim_idle();
         self.media.thumbnails.clear();
+        if let Some(updates) = self.media.updates.get() {
+            updates.release();
+        }
         self.media.web.clear();
         #[cfg(any(target_os = "ios", test))]
         for source in self
@@ -308,6 +313,7 @@ impl Gateway {
             slots: Box::new(std::array::from_fn(|_| Default::default())),
             cache: Cache::new(dir),
             thumbnails: Default::default(),
+            updates: Default::default(),
             downloads: Default::default(),
             prefetch: Default::default(),
             #[cfg(target_os = "macos")]
@@ -540,6 +546,9 @@ impl Gateway {
                         self.cache.shrink(0).await?;
                         self.thumbnails.clear();
                         services::covers::clear(core).await?;
+                        if let Some(updates) = self.updates.get() {
+                            updates.release();
+                        }
                         if v["includeRecovery"] == true {
                             self.cache.clear_recovery().await?;
                         }
@@ -567,6 +576,84 @@ impl Gateway {
                 self.cache.stats(limit(core)).await
             }
             _ => Err("不支持的缓存操作。".into()),
+        }
+    }
+}
+
+impl Core {
+    /// Only interactive hosts that handle replacement events should use
+    /// cached pictures as a temporary display while validation is pending.
+    pub fn enable_image_updates(&self) {
+        self.media.updates.get_or_init(Default::default);
+    }
+
+    /// The desktop renderer shares one immutable image between views. Resolve
+    /// only an existing image handle, never a caller-supplied path or origin.
+    pub async fn read_work_image(self: &Arc<Self>, url: &str) -> Result<Vec<u8>, String> {
+        use futures_util::StreamExt;
+        const DENIED: &str = "无效的作品图片。";
+        const LIMIT: usize = 24 << 20;
+        const STREAM: &str = "work-image-stream";
+        if url.len() > web::MAX_LINK {
+            return Err(DENIED.into());
+        }
+        let handle = match self.media.lookup(url) {
+            Some(source @ (Source::Cover(_) | Source::Remote(_))) => source,
+            _ => return Err(DENIED.into()),
+        };
+        let source = handle.remote(self).await.ok_or(DENIED)?;
+        if preview::image_limit(&source).is_none() || !source.active(self).await {
+            return Err(DENIED.into());
+        }
+        let epoch = services::covers::generation(self);
+        let reply = preview::serve(self.clone(), source.clone(), false)
+            .await
+            .map_err(|_| DENIED)?;
+        if reply.status() != StatusCode::OK || reply.headers().contains_key(header::CONTENT_RANGE) {
+            return Err(DENIED.into());
+        }
+        let size = reply
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok()?.parse::<usize>().ok());
+        let forward = |response| {
+            refresh::Updates::forward(self, &source, response, epoch);
+            Err(STREAM.into())
+        };
+        if size.is_some_and(|n| n > LIMIT) {
+            return forward(reply);
+        }
+        let (parts, body) = reply.into_parts();
+        let mut body = body.into_data_stream();
+        let mut bytes = Vec::with_capacity(size.unwrap_or_default());
+        while let Some(chunk) = body.next().await {
+            let chunk = chunk.map_err(|_| DENIED)?;
+            if chunk.len() > LIMIT - bytes.len() {
+                let start = futures_util::stream::iter([Ok(bytes.into()), Ok(chunk)]);
+                return forward(Response::from_parts(
+                    parts,
+                    Body::from_stream(start.chain(body)),
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if size.is_some_and(|n| n != bytes.len()) || !source.active(self).await {
+            return Err(DENIED.into());
+        }
+        match image::guess_format(&bytes) {
+            Ok(
+                format @ (image::ImageFormat::Jpeg
+                | image::ImageFormat::Png
+                | image::ImageFormat::WebP
+                | image::ImageFormat::Gif),
+            ) => {
+                if services::covers::complete(&bytes, format) {
+                    Ok(bytes)
+                } else {
+                    Err(DENIED.into())
+                }
+            }
+            _ => forward(Response::from_parts(parts, Body::from(bytes))),
         }
     }
 }
@@ -663,7 +750,7 @@ async fn serve(
                 Some(resource)
                     if !resource.cache
                         && resource.scope.starts_with("kikoeru:")
-                        && (file == "preview.jpg" || preview::is_cover(&resource))
+                        && (file == "preview.jpg" || preview::image_limit(&resource).is_some())
                         && range.is_none()
                         && method == Method::GET =>
                 {

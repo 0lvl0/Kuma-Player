@@ -75,7 +75,7 @@
 /* Keep the pointer inside when crossing the gap to a retry action. */
 .notice-detail::after { content: ""; position: absolute; inset: 0 -9px 0 100%; }
 .notice-detail .notice-message span { max-height: 38vh; overflow-y: auto; }
-.workspace > :is(.app-notice, .notice-reminder) ~ .fs-library-view :is(.fs-catalog-popup, .notice-reminder) {
+.workspace > :is(.app-notice, .notice-reminder) ~ :is(.mobile-page, .fs-library-view) :is(.fs-catalog-popup, .notice-reminder) {
   display: none;
 }
 @media (prefers-reduced-motion: no-preference) {

@@ -39,7 +39,7 @@ import { loadPlayback, resumeTarget } from "../playbackHistory";
 import { useDetailPager } from "../hooks/useDetailPager";
 import { useCachedAudio } from "../hooks/useCachedAudio";
 import { useWorkGallery } from "../hooks/useWorkGallery";
-import { CardArtwork } from "./CardArtwork";
+import { WorkImageTile } from "./WorkImageTile";
 import { ArtworkReel } from "./ArtworkReel";
 import "./work-detail-stage.css";
 import "./work-track-groups.css";
@@ -151,11 +151,12 @@ function buildTree(
   mediaFiles.forEach((media) => insertFile(media.relativePath, media));
   subtitleFiles.forEach((subtitle) => insertFile(subtitle.relativePath, subtitle));
 
+  const names = new Intl.Collator("zh-CN", { numeric: true });
   function sortNodes(nodes: TreeNode[]): TreeNode[] {
     return [...nodes]
       .sort((a, b) => {
         if (a.type !== b.type) return a.type === "directory" ? -1 : 1;
-        return a.name.localeCompare(b.name, "zh-CN", { numeric: true });
+        return names.compare(a.name, b.name);
       })
       .map((node) => ({
         ...node,
@@ -279,7 +280,7 @@ interface TreeViewProps {
   onSelectSubtitle: (subtitle: LibrarySubtitleItem) => void;
 }
 
-function TreeView({ nodes, level = 0, cachedAudio, onSelectMedia, onSelectSubtitle, revealPath, current }: TreeViewProps) {
+const TreeView = memo(function TreeView({ nodes, level = 0, cachedAudio, onSelectMedia, onSelectSubtitle, revealPath, current }: TreeViewProps) {
   // New top-level directories arrive expanded. Only keep explicit overrides.
   const [toggled, setToggled] = useState(() => new Set<string>());
 
@@ -371,7 +372,7 @@ function TreeView({ nodes, level = 0, cachedAudio, onSelectMedia, onSelectSubtit
       })}
     </ul>
   );
-}
+});
 
 function DetailTitle({ title }: { title: string }) {
   const id = useId();
@@ -528,15 +529,22 @@ function WorkDetailContent({
   const hiddenTagCount = metadata.genres.length - tagLimit;
   const selectedVideo = activeVideo !== undefined ? activeVideo : internalActiveVideo;
 
+  // App playback updates can replace both callbacks. Keep prepared panes
+  // subscribed to the current actions without redrawing all their rows.
+  const select = useRef({ onSelectMedia, onSelectSubtitle });
+  useLayoutEffect(() => {
+    select.current = { onSelectMedia, onSelectSubtitle };
+  }, [onSelectMedia, onSelectSubtitle]);
+  const handleSelectSubtitle = useCallback((subtitle: LibrarySubtitleItem) => select.current.onSelectSubtitle(subtitle), []);
   const handleSelectMedia = useCallback<WorkDetailProps["onSelectMedia"]>((media, selection) => {
     if (media.type === "video") {
       setInternalActiveVideo(media);
       setActiveTab("videos");
       libraryRef.current?.scrollIntoView?.({ block: "start" });
     }
-    if (selection) onSelectMedia(media, selection);
-    else onSelectMedia(media);
-  }, [onSelectMedia]);
+    if (selection) select.current.onSelectMedia(media, selection);
+    else select.current.onSelectMedia(media);
+  }, []);
 
   const handleSaveTitle = useCallback(() => {
     if (onUpdateWork && titleValue !== (work.title ?? "")) {
@@ -582,8 +590,10 @@ function WorkDetailContent({
     }
   };
 
-  const preview = useDetailPager(libraryRef, tabs, activeTab, switchTab);
-  const needsTree = !window.dlsitePlayer?.isMobile || activeTab === "files" || preview?.id === "files";
+  const retain = tauri && !window.dlsitePlayer?.isMobile && imageFiles.length <= 16
+    && work.mediaFiles.length + work.subtitleFiles.length <= 64;
+  const { preview, prepared } = useDetailPager(libraryRef, tabs, activeTab, switchTab, retain);
+  const needsTree = activeTab === "files" || preview?.id === "files" || prepared.includes("files");
   const tree = useMemo(
     () => needsTree ? buildTree(work.mediaFiles, work.subtitleFiles) : [],
     [needsTree, work.mediaFiles, work.subtitleFiles],
@@ -669,14 +679,17 @@ function WorkDetailContent({
     </div>
   );
 
-  // Keep the track disclosures when changing tabs. Only the active pane and
-  // the single neighbour under the finger need to render their contents.
+  // The tracks shell owns folder disclosures even when a large list is
+  // unloaded. Prepared desktop panes also retain their rows and image slots.
   const renderPanel = (tab: DetailTab | undefined) => {
     const current = tab === activeTab;
     const neighbour = preview && tab === preview.id && !current ? preview : undefined;
     const visible = current || !!neighbour;
+    const mounted = visible || (!!tab && prepared.includes(tab));
+    if (!mounted && tab !== "tracks") return null;
     return (
-      <div key={tab ?? "empty"} className={visible ? "work-detail-tab-panel" : undefined}
+      <div key={tab ?? "empty"} className={mounted ? "work-detail-tab-panel" : undefined}
+        data-detail-pane={retain && mounted ? tab : undefined}
         hidden={!visible} inert={!current} aria-hidden={!current || undefined}
         style={neighbour && { position: "absolute", insetInline: 0, top: neighbour.top, translate: `${neighbour.step * 100}% 0` }}
         aria-labelledby={current && tab ? `${tabId(tab)}-tab` : undefined}
@@ -689,7 +702,7 @@ function WorkDetailContent({
           </div>
           : <EmptyContent icon={<File aria-hidden="true" size={28} />}
             message={isRefreshingFiles ? "正在读取文件…" : fileRefreshError ? "未能读取文件目录。" : "未发现媒体文件。"} />)}
-        {tab === "tracks" && <TrackBrowser visible={visible} activeAudio={activeAudio} reveal={current ? target : undefined}
+        {tab === "tracks" && <TrackBrowser visible={mounted} activeAudio={activeAudio} reveal={current ? target : undefined}
           cachedAudio={cachedAudio} groups={trackGroups} onSelectMedia={handleSelectMedia} />}
         {tab === "videos" ? (
           <VideoBrowser
@@ -702,7 +715,7 @@ function WorkDetailContent({
           <ImageGallery workId={work.id} images={imageFiles} onSelectMedia={handleSelectMedia} title={title} />
         ) : null}
         {tab === "subtitles" ? (
-          <SubtitleList subtitles={work.subtitleFiles} onSelectSubtitle={onSelectSubtitle} />
+          <SubtitleList subtitles={work.subtitleFiles} onSelectSubtitle={handleSelectSubtitle} />
         ) : null}
         {tab === "files" ? (
           <div className="file-tree-container work-detail-file-tree">
@@ -712,7 +725,7 @@ function WorkDetailContent({
               cachedAudio={cachedAudio}
               nodes={tree}
               onSelectMedia={handleSelectMedia}
-              onSelectSubtitle={onSelectSubtitle}
+              onSelectSubtitle={handleSelectSubtitle}
             />
           </div>
         ) : null}
@@ -934,8 +947,8 @@ function WorkDetailContent({
           <div className="work-detail-viewport" style={preview && { minHeight: preview.height }}>
             <div className="work-detail-strip">
               {renderPanel("tracks")}
-              {activeTab !== "tracks" && renderPanel(activeTab)}
-              {preview && preview.id !== "tracks" && preview.id !== activeTab && renderPanel(preview.id)}
+              {tabs.map(tab => tab.id !== "tracks" && renderPanel(tab.id))}
+              {!activeTab && renderPanel(undefined)}
             </div>
           </div>
         </section>
@@ -951,11 +964,11 @@ interface TrackPlaybackProps {
   onSelectMedia: (media: LibraryMediaItem) => void;
 }
 
-function TrackBrowser({ visible, groups, ...playback }: TrackPlaybackProps & {
+const TrackBrowser = memo(function TrackBrowser({ visible, groups, ...playback }: TrackPlaybackProps & {
   visible: boolean;
   groups: TrackGroup[];
 }) {
-  // Retain only the disclosure state across tabs. A different work remounts this component.
+  // A large or mobile list keeps just its disclosure state between visits.
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
   const container = useRef<HTMLDivElement>(null);
   const toggle = useCallback((key: string) => {
@@ -997,7 +1010,7 @@ function TrackBrowser({ visible, groups, ...playback }: TrackPlaybackProps & {
         ))}
     </div>
   );
-}
+});
 
 function WindowedTracks({ groups, collapsed, ...playback }: TrackPlaybackProps & {
   groups: TrackGroup[];
@@ -1124,7 +1137,7 @@ const TrackRow = memo(function TrackRow({
   );
 });
 
-function VideoBrowser({
+const VideoBrowser = memo(function VideoBrowser({
   videos,
   activeVideo,
   onSelectVideo,
@@ -1181,9 +1194,9 @@ function VideoBrowser({
       </section>
     </div>
   );
-}
+});
 
-function WorkDetailCover({ work, title }: { work: WorkSummary; title: string }) {
+const WorkDetailCover = memo(function WorkDetailCover({ work, title }: { work: WorkSummary; title: string }) {
   const gallery = useWorkGallery(work);
   return (
     <div className="work-detail-cover-frame" onWheel={gallery.handleWheel}>
@@ -1192,9 +1205,9 @@ function WorkDetailCover({ work, title }: { work: WorkSummary; title: string }) 
         : <img className="work-detail-cover" src={fallbackCover} alt={`${title} 封面`} />}
     </div>
   );
-}
+});
 
-function ImageGallery({
+const ImageGallery = memo(function ImageGallery({
   workId,
   images,
   onSelectMedia,
@@ -1224,7 +1237,8 @@ function ImageGallery({
             type="button"
           >
             <span className="work-detail-image-preview">
-              <CardArtwork alt={`${title} 图片 ${index + 1}：${fileName}`} url={kikoeruImageUrl(workId, image.url)} />
+              <WorkImageTile eager={images.length <= 12} alt={`${title} 图片 ${index + 1}：${fileName}`}
+                url={kikoeruImageUrl(workId, image.url)} />
               <span className="work-detail-image-overlay"><Images aria-hidden="true" size={19} />预览</span>
             </span>
             <span className="work-detail-image-caption">
@@ -1236,9 +1250,9 @@ function ImageGallery({
       })}
     </div>
   );
-}
+});
 
-function SubtitleList({
+const SubtitleList = memo(function SubtitleList({
   subtitles,
   onSelectSubtitle,
 }: {
@@ -1275,7 +1289,7 @@ function SubtitleList({
       })}
     </ul>
   );
-}
+});
 
 function EmptyContent({ icon, message }: { icon: React.ReactNode; message: string }) {
   return (

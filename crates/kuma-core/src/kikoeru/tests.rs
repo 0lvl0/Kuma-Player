@@ -15,6 +15,7 @@ pub(super) struct Call {
     pub token: String,
     pub body: Value,
     pub range: String,
+    pub if_none_match: String,
 }
 
 pub(super) struct Site {
@@ -55,6 +56,7 @@ impl Site {
                         path: uri.to_string(),
                         token: read(header::AUTHORIZATION),
                         range: read(header::RANGE),
+                        if_none_match: read(header::IF_NONE_MATCH),
                         body: serde_json::from_slice(&body).unwrap_or_default(),
                     };
                     log.lock().unwrap().push(call.clone());
@@ -1051,6 +1053,334 @@ async fn covers_survive_restart_share_original_and_preview_and_respect_clear() {
 }
 
 #[tokio::test]
+async fn covers_revalidate_weak_etags_across_preview_restart_replacement_and_clear() {
+    const FIRST: &str = r#"W/"42-v1""#;
+    const SECOND: &str = r#"W/"42-v2""#;
+    const REVALIDATE: &str = "public, max-age=0";
+    let jpeg = |level: u8| {
+        let mut encoded = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_pixel(1200, 96, image::Rgb([level; 3]))
+            .write_to(&mut encoded, image::ImageFormat::Jpeg)
+            .unwrap();
+        Bytes::from(encoded.into_inner())
+    };
+    let first = jpeg(32);
+    let second = jpeg(224);
+    let redirected = first.clone();
+    let behavior = Arc::new(AtomicUsize::new(0));
+    let response_mode = behavior.clone();
+    let version = Arc::new(Mutex::new(Some((FIRST, REVALIDATE, first.clone()))));
+    let server = version.clone();
+    let site = Site::new(move |req| match req.path.as_str() {
+        "/api/health" => "OK".into_response(),
+        "/api/version" => Json("1.0").into_response(),
+        path if path.starts_with("/api/works") => {
+            Json(json!({"works":[{"id":42,"title":"测试"}]})).into_response()
+        }
+        "/api/cover/42" if response_mode.load(Ordering::Relaxed) == 1 => {
+            (StatusCode::NOT_MODIFIED, [(header::ETAG, FIRST)]).into_response()
+        }
+        "/api/cover/42" if response_mode.load(Ordering::Relaxed) == 2 => {
+            (StatusCode::FOUND, [(header::LOCATION, "/other.jpg")]).into_response()
+        }
+        "/other.jpg" => (
+            [
+                (header::ETAG, FIRST),
+                (header::CACHE_CONTROL, REVALIDATE),
+                (header::CONTENT_TYPE, "image/jpeg"),
+            ],
+            redirected.clone(),
+        )
+            .into_response(),
+        "/api/cover/42" => {
+            let Some((etag, policy, bytes)) = server.lock().unwrap().clone() else {
+                return StatusCode::BAD_GATEWAY.into_response();
+            };
+            let headers = [(header::ETAG, etag), (header::CACHE_CONTROL, policy)];
+            if req.if_none_match == etag {
+                (StatusCode::NOT_MODIFIED, headers).into_response()
+            } else {
+                (headers, [(header::CONTENT_TYPE, "image/jpeg")], bytes).into_response()
+            }
+        }
+        _ => StatusCode::NOT_FOUND.into_response(),
+    })
+    .await;
+    let temp = tempdir().unwrap();
+    let core = Core::open(temp.path().into()).unwrap();
+    core.start_media().await.unwrap();
+    let root = core
+        .dispatch("kikoeru:connect", json!({"serverUrl":site.base}))
+        .await
+        .unwrap();
+    let paths = async |core: &Arc<Core>| {
+        let list = core
+            .dispatch("kikoeru:listWorks", json!({"rootId":root["root"]["id"]}))
+            .await
+            .unwrap();
+        let url = list["items"][0]["coverPath"].as_str().unwrap();
+        (
+            url.to_owned(),
+            format!("{}/preview.jpg", url.rsplit_once('/').unwrap().0),
+        )
+    };
+    let get = async |core: &Core, url: &str, validator: &str| {
+        let start = site.calls().len();
+        let reply = core.http.get(url).send().await.unwrap();
+        assert_eq!(reply.status(), StatusCode::OK);
+        let body = reply.bytes().await.unwrap();
+        let calls = site.calls();
+        let tags: Vec<_> = calls[start..]
+            .iter()
+            .filter(|c| c.path == "/api/cover/42")
+            .map(|c| c.if_none_match.as_str())
+            .collect();
+        assert_eq!(tags, [validator]);
+        body
+    };
+
+    // A preview can populate the cache, but a 304 must return the full source
+    // for the detail view and must never make max-age=0 fresh on its own.
+    let (url, preview) = paths(&core).await;
+    let small = get(&core, &preview, "").await;
+    assert_eq!(image::load_from_memory(&small).unwrap().width(), 600);
+    assert_eq!(get(&core, &url, FIRST).await, first);
+    assert_eq!(get(&core, &preview, FIRST).await, small);
+    drop(core);
+
+    let core = Core::open(temp.path().into()).unwrap();
+    core.start_media().await.unwrap();
+    let (original, preview) = paths(&core).await;
+    assert_ne!(url, original);
+    assert_eq!(get(&core, &original, FIRST).await, first);
+    *version.lock().unwrap() = Some((SECOND, REVALIDATE, second.clone()));
+    assert_eq!(get(&core, &original, FIRST).await, second);
+    let updated = get(&core, &preview, SECOND).await;
+    assert_ne!(small, updated);
+    assert_eq!(image::load_from_memory(&updated).unwrap().width(), 600);
+    assert_eq!(get(&core, &original, SECOND).await, second);
+
+    // A no-store replacement invalidates the prior validator as well.
+    *version.lock().unwrap() = Some((FIRST, "no-store", first.clone()));
+    assert_eq!(get(&core, &original, SECOND).await, first);
+    assert_eq!(get(&core, &preview, "").await, small);
+    *version.lock().unwrap() = Some((SECOND, REVALIDATE, second.clone()));
+    assert_eq!(get(&core, &original, "").await, second);
+    assert_eq!(get(&core, &preview, SECOND).await, updated);
+    core.dispatch("mediaCache:clear", Value::Null)
+        .await
+        .unwrap();
+    assert_eq!(get(&core, &original, "").await, second);
+    *version.lock().unwrap() = None;
+    assert_eq!(
+        core.http.get(&preview).send().await.unwrap().status(),
+        StatusCode::BAD_GATEWAY
+    );
+    // A conflicting 304 must not display the previous version. Redirects
+    // receive no validator and must not populate an unusable conditional row.
+    behavior.store(1, Ordering::Relaxed);
+    assert_eq!(
+        core.http.get(&original).send().await.unwrap().status(),
+        StatusCode::BAD_GATEWAY
+    );
+    behavior.store(2, Ordering::Relaxed);
+    assert_eq!(get(&core, &original, SECOND).await, first);
+    assert_eq!(site.calls().last().unwrap().if_none_match, "");
+    let db = Connection::open(temp.path().join("voice-comic-covers.sqlite")).unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM cover_validators", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn gallery_attachments_share_originals_across_previews_and_playback_restore() {
+    const JPG: &str = "/api/media/stream/42?signature=a";
+    const PNG: &str = "/api/media/stream/42?signature=b";
+    const PRIVATE: &str = "/other/42";
+    const TAG: &str = r#"W/"image-2""#;
+    let encode = |format| {
+        let mut buffer = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(1200, 72)
+            .write_to(&mut buffer, format)
+            .unwrap();
+        Bytes::from(buffer.into_inner())
+    };
+    let original = encode(image::ImageFormat::Jpeg);
+    let second = encode(image::ImageFormat::Png);
+    let jpg = original.clone();
+    let png = second.clone();
+    let site = Site::new(move |req| match req.path.as_str() {
+        "/api/health" => "OK".into_response(),
+        "/api/version" => Json("1.0").into_response(),
+        path if path.starts_with("/api/works") => {
+            Json(json!({"works":[{"id":42, "title":"测试"}]})).into_response()
+        }
+        "/api/tracks/42" => Json(json!([
+            {"type":"image","title":"one.jpg","hash":"1","mediaStreamUrl":JPG},
+            {"type":"image","title":"two.png","hash":"2","mediaStreamUrl":PNG},
+            {"type":"image","title":"three.jpg","hash":"3","mediaDownloadUrl":PRIVATE},
+            {"type":"audio","title":"track.mp3","hash":"4","mediaStreamUrl":"/api/audio/4"},
+            {"type":"image","title":"four.svg","hash":"5","mediaStreamUrl":"/api/media/svg"}
+        ]))
+        .into_response(),
+        JPG if !req.range.is_empty() => StatusCode::PARTIAL_CONTENT.into_response(),
+        JPG => ([(header::CONTENT_TYPE, "image/jpeg")], jpg.clone()).into_response(),
+        "/api/media/svg" => ([(header::CONTENT_TYPE, "image/svg+xml")], "<svg/>").into_response(),
+        PNG if req.if_none_match == TAG => {
+            (StatusCode::NOT_MODIFIED, [(header::ETAG, TAG)]).into_response()
+        }
+        PNG => (
+            [
+                (header::CONTENT_TYPE, "image/png"),
+                (header::CACHE_CONTROL, "max-age=0"),
+                (header::ETAG, TAG),
+            ],
+            png.clone(),
+        )
+            .into_response(),
+        PRIVATE => (
+            [
+                (header::CONTENT_TYPE, "image/jpeg"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            jpg.clone(),
+        )
+            .into_response(),
+        _ => StatusCode::NOT_FOUND.into_response(),
+    })
+    .await;
+    let requests = |path: &str| {
+        site.calls()
+            .into_iter()
+            .filter(|call| call.path == path)
+            .map(|call| call.if_none_match)
+            .collect::<Vec<_>>()
+    };
+    let temp = tempdir().unwrap();
+    let core = Core::open(temp.path().into()).unwrap();
+    core.start_media().await.unwrap();
+    let connected = core
+        .dispatch("kikoeru:connect", json!({"serverUrl":site.base}))
+        .await
+        .unwrap();
+    let root = &connected["root"]["id"];
+    let list = core
+        .dispatch("kikoeru:listWorks", json!({"rootId":root}))
+        .await
+        .unwrap();
+    let mut work = list["items"][0].clone();
+    let tracks = core
+        .dispatch("kikoeru:getTracks", json!({"rootId":root, "workId":42}))
+        .await
+        .unwrap();
+    for (k, v) in tracks.as_object().unwrap() {
+        work[k] = v.clone();
+    }
+    core.dispatch("playback:rememberWork", json!({"rootId":root,"work":work}))
+        .await
+        .unwrap();
+    let url = |files: &Value, i: usize| files["mediaFiles"][i]["url"].as_str().unwrap().to_owned();
+    let preview = |url: &str| format!("{}/preview.jpg", url.rsplit_once('/').unwrap().0);
+    let get = async |core: &Core, url: &str| {
+        core.http
+            .get(url)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap()
+    };
+    // A server URL or an audio capability is not a renderer image handle.
+    let audio = core
+        .dispatch(
+            "mediaCache:resolve",
+            json!({
+                "url":url(&tracks,3), "workId":work["id"]
+            }),
+        )
+        .await
+        .unwrap();
+    let audio = audio.as_str().unwrap();
+    assert!(core
+        .read_work_image(&format!("{}{JPG}", site.base))
+        .await
+        .is_err());
+    assert!(core.read_work_image(audio).await.is_err());
+    assert!(core.read_work_image(&preview(audio)).await.is_err());
+    assert!(requests("/api/audio/4").is_empty() && requests(JPG).is_empty());
+    let unsupported = url(&tracks, 4);
+    assert!(core.read_work_image(&unsupported).await.is_err());
+    assert_eq!(get(&core, &unsupported).await, "<svg/>");
+
+    let first = url(&tracks, 0);
+    let thumb = preview(&first);
+    let (small, full) = tokio::join!(get(&core, &thumb), get(&core, &first));
+    assert_eq!(image::load_from_memory(&small).unwrap().width(), 600);
+    assert_eq!(full, original);
+    assert_eq!(core.read_work_image(&first).await.unwrap(), original);
+    assert_eq!(requests(JPG), [""]);
+    assert_eq!(get(&core, &preview(&url(&tracks, 1))).await, second);
+    assert_eq!(requests(PNG), [""]);
+    let private = url(&tracks, 2);
+    assert_eq!(get(&core, &private).await, original);
+    assert_eq!(get(&core, &preview(&private)).await, small);
+    assert_eq!(requests(PRIVATE), ["", ""]);
+    drop(core);
+
+    // The WebView port and envelope change, but the exact signed URL survives.
+    let core = Core::open(temp.path().into()).unwrap();
+    core.start_media().await.unwrap();
+    let restored = core
+        .dispatch("library:workFiles", work["id"].clone())
+        .await
+        .unwrap();
+    let fresh = url(&restored, 0);
+    assert_ne!(fresh, first);
+    assert_eq!(get(&core, &fresh).await, original);
+    assert_eq!(get(&core, &preview(&fresh)).await, small);
+    assert_eq!(requests(JPG), [""]);
+    assert_eq!(
+        core.read_work_image(&url(&restored, 1)).await.unwrap(),
+        second
+    );
+    assert_eq!(requests(PNG), ["", TAG]);
+    assert_eq!(
+        core.http
+            .get(&fresh)
+            .header(header::RANGE, "bytes=0-1")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::PARTIAL_CONTENT
+    );
+    core.dispatch("mediaCache:clear", Value::Null)
+        .await
+        .unwrap();
+    assert_eq!(get(&core, &preview(&fresh)).await, small);
+    assert_eq!(get(&core, &fresh).await, original);
+    assert_eq!(requests(JPG), ["", "", ""]);
+    database(&core)
+        .unwrap()
+        .execute("UPDATE library_roots SET status='removed'", [])
+        .unwrap();
+    assert!(core.read_work_image(&fresh).await.is_err());
+    for denied in [&fresh, &preview(&fresh)] {
+        assert_eq!(
+            core.http.get(denied).send().await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    assert_eq!(requests(JPG).len(), 3);
+}
+
+#[tokio::test]
 async fn dual_routes_prioritize_lan_use_independent_logins_and_keep_one_canonical_grant() {
     let online = Arc::new(AtomicBool::new(true));
     let up = online.clone();
@@ -1234,4 +1564,6 @@ async fn dual_routes_prioritize_lan_use_independent_logins_and_keep_one_canonica
     assert_eq!(check().await.unwrap()["active"], other);
 }
 
+mod display_cache;
+mod image_payload;
 mod offline;

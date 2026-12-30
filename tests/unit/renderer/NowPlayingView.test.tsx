@@ -881,21 +881,40 @@ describe("Tauri 移动播放页", () => {
     expect(props.onSubtitleFontScaleChange).toHaveBeenCalledWith("large");
   });
 
+  it("手机预热下一句双语台词，触碰预热不跳转也不收起字幕页", () => {
+    const props = mobile(true);
+    const timing = { delayMs: 0, hideFuture: true, saved: true, setDelayMs: vi.fn(), setHideFuture: vi.fn() };
+    render(<NowPlayingView {...props} subtitleTiming={timing} currentTimeSeconds={0.2} />);
+    fireEvent.click(screen.getByLabelText("展开同步字幕"));
+    const pane = screen.getByLabelText("同步字幕");
+    const preview = pane.querySelector(".subtitle-preview")!;
+    expect(preview).toHaveAttribute("aria-hidden", "true");
+    expect(preview.querySelectorAll("canvas")).toHaveLength(2);
+    expect(pane.innerHTML).not.toMatch(/第二句|Second line/);
+    fireEvent.click(preview);
+    expect(props.onSeekTo).not.toHaveBeenCalled();
+    expect(pane).toBeInTheDocument();
+  });
+
   it("平板防剧透使用原生播放时钟和校准时间，回退时收起后文，点句能跳转", () => {
     const props = mobile(false);
     const clock = audioClock(vi.fn());
     const timing = { delayMs: 500, hideFuture: true, saved: true, setDelayMs: vi.fn(), setHideFuture: vi.fn() };
     render(<NowPlayingView {...props} subtitleTiming={timing} currentTimeSeconds={4} currentSubtitlePath="a.lrc"
       nativeClock={clock} />);
+    const preview = () => screen.getByLabelText("同步字幕").querySelector(".subtitle-preview");
+    expect(preview()).toBeInTheDocument();
     expect(screen.queryByText("第一句")).toBeNull();
     expect(screen.queryByText("第二句")).toBeNull();
     act(() => clock.update(0.5));
     expect(screen.getByText("第一句").closest("button")).toHaveAttribute("aria-current", "true");
     expect(screen.queryByText("第二句")).toBeNull();
     act(() => clock.update(1.5));
+    expect(preview()).toBeNull();
     fireEvent.click(screen.getByText("第二句"));
     expect(props.onSeekTo).toHaveBeenCalledWith(1.5);
     act(() => clock.update(0.6));
+    expect(preview()).toBeInTheDocument();
     expect(screen.queryByText("第二句")).toBeNull();
     fireEvent.click(screen.getByLabelText("播放设置"));
     fireEvent.click(screen.getByLabelText("重置字幕校准"));

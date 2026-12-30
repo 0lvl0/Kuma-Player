@@ -29,6 +29,38 @@ const CACHE_LIMIT: u64 = 256 * 1024 * 1024;
 pub(crate) const TTL_MS: i64 = 24 * 60 * 60 * 1000;
 const IDLE: Duration = Duration::from_secs(30);
 
+#[derive(Clone)]
+pub(crate) struct Validator {
+    pub target: [u8; 32],
+    pub etag: String,
+}
+
+// A single opaque entity tag only. Never turn a list or a wildcard from
+// a server (or a damaged cache) into a conditional request.
+pub(crate) fn valid_etag(value: &str) -> bool {
+    let tag = value.strip_prefix("W/").unwrap_or(value);
+    value.len() <= 512
+        && tag
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .is_some_and(|s| s.bytes().all(|b| matches!(b, b'!' | b'#'..=b'~')))
+}
+
+impl Validator {
+    // Bind the image and tag to the same scoped key and destination. Legacy
+    // readers checking only the image digest must never treat this as fresh.
+    fn digest(&self, key: &[u8; 32], image: &[u8]) -> [u8; 32] {
+        Sha256::new()
+            .chain_update(key)
+            .chain_update(self.target)
+            .chain_update(self.etag.as_bytes())
+            .chain_update([0])
+            .chain_update(image)
+            .finalize()
+            .into()
+    }
+}
+
 pub(super) struct Cache {
     entries: Arc<Mutex<Option<Connection>>>,
     generation: Arc<AtomicU64>,
@@ -47,7 +79,7 @@ impl Default for Cache {
     }
 }
 
-// All covers share one byte budget. Only scoped digests reach SQLite.
+// All covers share one byte budget. URLs and account identities stay out of SQLite.
 pub(crate) fn generation(core: &Core) -> u64 {
     core.services.covers.generation.load(Ordering::Acquire)
 }
@@ -75,6 +107,11 @@ async fn with_store<T: Send + 'static>(
                      id BLOB PRIMARY KEY, created INTEGER NOT NULL, image BLOB NOT NULL, digest BLOB NOT NULL
                  );
                  CREATE INDEX IF NOT EXISTS covers_age ON covers(created);
+                 CREATE TABLE IF NOT EXISTS cover_validators (
+                     id BLOB PRIMARY KEY, target BLOB NOT NULL, etag TEXT NOT NULL
+                 );
+                 CREATE TRIGGER IF NOT EXISTS cover_validator_remove AFTER DELETE ON covers BEGIN
+                     DELETE FROM cover_validators WHERE id=old.id; END;
                  CREATE TEMP TABLE cover_usage AS SELECT coalesce(sum(length(image)),0) AS bytes FROM covers;
                  CREATE TEMP TRIGGER cover_add AFTER INSERT ON main.covers BEGIN
                      UPDATE cover_usage SET bytes=bytes+length(new.image); END;
@@ -109,7 +146,79 @@ pub(crate) async fn read(core: &Core, key: [u8; 32]) -> Option<(Vec<u8>, i64)> {
     }).await
 }
 
-pub(crate) async fn save(core: &Core, key: [u8; 32], bytes: Bytes, ttl: i64, epoch: u64) {
+pub(crate) async fn save(core: &Core, key: [u8; 32], bytes: Bytes, ttl: i64, epoch: u64) -> bool {
+    save_entry(core, key, bytes, ttl, epoch, None).await
+}
+
+pub(crate) async fn discard(core: &Core, key: [u8; 32], epoch: u64) {
+    with_store(core, move |db, current| {
+        if current.load(Ordering::Acquire) != epoch {
+            return None;
+        }
+        db.execute("DELETE FROM covers WHERE id=?", [key.as_slice()])
+            .ok()
+    })
+    .await;
+}
+
+// Never treat a provisional display copy as a fresh HTTP response. When
+// there is no ETag, the next check must compare a complete new response.
+pub(crate) async fn read_conditional(
+    core: &Core,
+    key: [u8; 32],
+) -> Option<(Vec<u8>, Option<Validator>)> {
+    with_store(core, move |db, _| {
+        let now = Utc::now().timestamp_millis();
+        let (bytes, digest, validator): (Vec<u8>, [u8; 32], Option<Validator>) = db
+            .query_row(
+                "SELECT image,digest,target,etag FROM covers LEFT JOIN cover_validators USING(id)
+                 WHERE id=? AND created>? AND created<=? AND length(image)<=?
+                   AND (target IS NULL OR (length(target)=32 AND length(CAST(etag AS BLOB))<=512))",
+                params![key.as_slice(), now - TTL_MS, now + 60_000, IMAGE_LIMIT],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        match r.get(2)? {
+                            Some(target) => Some(Validator {
+                                target,
+                                etag: r.get(3)?,
+                            }),
+                            None => None,
+                        },
+                    ))
+                },
+            )
+            .ok()?;
+        let valid = match &validator {
+            Some(tag) => valid_etag(&tag.etag) && tag.digest(&key, &bytes) == digest,
+            None => Sha256::digest(&bytes).as_slice() == digest,
+        };
+        (valid && complete(&bytes, image::guess_format(&bytes).ok()?)).then_some((bytes, validator))
+    })
+    .await
+}
+
+pub(crate) async fn save_conditional(
+    core: &Core,
+    key: [u8; 32],
+    bytes: Bytes,
+    validator: Validator,
+    epoch: u64,
+) -> bool {
+    valid_etag(&validator.etag)
+        && bytes.len() <= IMAGE_LIMIT
+        && save_entry(core, key, bytes, TTL_MS, epoch, Some(validator)).await
+}
+
+async fn save_entry(
+    core: &Core,
+    key: [u8; 32],
+    bytes: Bytes,
+    ttl: i64,
+    epoch: u64,
+    validator: Option<Validator>,
+) -> bool {
     with_store(core, move |db, current| {
         if current.load(Ordering::Acquire) != epoch || ttl <= 0 {
             return None;
@@ -128,14 +237,20 @@ pub(crate) async fn save(core: &Core, key: [u8; 32], bytes: Bytes, ttl: i64, epo
         // counter in the same transaction as replacement and eviction.
         tx.execute("DELETE FROM covers WHERE id=?", [key.as_slice()])
             .ok()?;
+        let digest = match validator {
+            Some(v) => {
+                tx.execute(
+                    "INSERT INTO cover_validators (id,target,etag) VALUES (?,?,?)",
+                    params![key.as_slice(), v.target.as_slice(), &v.etag],
+                )
+                .ok()?;
+                v.digest(&key, &bytes)
+            }
+            None => Sha256::digest(&bytes).into(),
+        };
         tx.execute(
             "INSERT INTO covers VALUES (?,?,?,?)",
-            params![
-                key.as_slice(),
-                created,
-                bytes.as_ref(),
-                Sha256::digest(&bytes).as_slice()
-            ],
+            params![key.as_slice(), created, bytes.as_ref(), digest.as_slice()],
         )
         .ok()?;
         let mut size: u64 = tx
@@ -154,7 +269,8 @@ pub(crate) async fn save(core: &Core, key: [u8; 32], bytes: Bytes, ttl: i64, epo
         }
         tx.commit().ok()
     })
-    .await;
+    .await
+    .is_some()
 }
 
 pub(crate) fn complete(data: &[u8], format: ImageFormat) -> bool {
@@ -354,6 +470,64 @@ pub async fn cover(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_single_entity_tags_can_be_replayed() {
+        assert!(valid_etag("\"v1\""));
+        assert!(valid_etag("W/\"v1,2\""));
+        for tag in ["*", "unquoted", "\"a\", \"b\"", "\"a\r\nb\"", "W/*"] {
+            assert!(!valid_etag(tag));
+        }
+        assert!(!valid_etag(&format!("\"{}\"", "a".repeat(511))));
+    }
+
+    #[tokio::test]
+    async fn conditional_images_are_never_fresh_and_share_eviction_with_legacy_clients() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::open(dir.path().into()).unwrap();
+        let key = [17; 32];
+        let mut buffer = Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(10, 10)
+            .write_to(&mut buffer, image::ImageFormat::Jpeg)
+            .unwrap();
+        let image = Bytes::from(buffer.into_inner());
+        let tag = Validator {
+            target: [22; 32],
+            etag: "W/\"v1\"".into(),
+        };
+        let epoch = generation(&core);
+        let save_copy = || save_conditional(&core, key, image.clone(), tag.clone(), epoch);
+        save_copy().await;
+        assert!(read(&core, key).await.is_none());
+        let (bytes, stored) = read_conditional(&core, key).await.unwrap();
+        let stored = stored.unwrap();
+        assert_eq!(bytes.as_slice(), image.as_ref());
+        assert_eq!(stored.etag, tag.etag);
+        assert_eq!(stored.target, tag.target);
+        let legacy = Connection::open(dir.path().join("voice-comic-covers.sqlite")).unwrap();
+        legacy
+            .execute("UPDATE cover_validators SET target=zeroblob(32)", [])
+            .unwrap();
+        assert!(read_conditional(&core, key).await.is_none());
+        legacy.execute("DELETE FROM covers", []).unwrap();
+        let count = || {
+            legacy
+                .query_row("SELECT count(*) FROM cover_validators", [], |r| {
+                    r.get::<_, u64>(0)
+                })
+                .unwrap()
+        };
+        assert_eq!(count(), 0);
+        save_copy().await;
+        assert_eq!(count(), 1);
+        discard(&core, key, epoch).await;
+        assert_eq!(count(), 0);
+        save_copy().await;
+        assert_eq!(count(), 1);
+        clear(&core).await.unwrap();
+        save_copy().await;
+        assert_eq!(count(), 0);
+    }
+
     #[test]
     fn compressed_length_is_not_the_decode_budget() {
         let mut png = Cursor::new(Vec::new());

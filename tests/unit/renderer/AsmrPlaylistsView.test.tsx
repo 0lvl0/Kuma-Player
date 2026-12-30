@@ -1,9 +1,14 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { channels } from "../../../src/main/ipc/channels";
 import { AsmrPlaylistsView, type AsmrPlaylistsViewProps } from "../../../src/renderer/components/AsmrPlaylistsView";
 import { AsmrPlaylistEditor } from "../../../src/renderer/components/AsmrPlaylistEditor";
+import { KikoeruLibraryView } from "../../../src/renderer/components/KikoeruLibraryView";
+import { gallerySwipeRouter } from "../../../src/renderer/hooks/reelGesture";
+import { DesktopPages, MobilePage } from "../../../src/renderer/mobile/MobilePages";
+import { useMobileBack } from "../../../src/renderer/mobile/useMobileBack";
 import type { AsmrMembershipChange, AsmrPlaylistsSnapshot } from "../../../src/shared/asmrPlaylists";
 import type { KikoeruWorksPage } from "../../../src/shared/kikoeru";
 import type { LibraryRootSummary, LibraryWorkSummary } from "../../../src/shared/types";
@@ -290,6 +295,76 @@ describe("AsmrPlaylistsView", () => {
     fireEvent.click(screen.getByRole("button", { name: "全部播放列表" }));
     expect(screen.getByRole("searchbox", { name: "搜索播放列表" })).toHaveValue(" 雨声 ");
     expect(screen.getByRole("button", { name: "我收藏的" })).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("Mac 触控板从详情逐层右滑回歌单、目录和作品库，只有可见层响应 ⌘K", async () => {
+    const requests = tauriWorks(false, () => playlistPage(1, 12, 1));
+    window.dlsitePlayer.platform = "darwin";
+    expect(navigator.maxTouchPoints ?? 0).toBe(0);
+    function Workspace() {
+      const [playlists, showPlaylists] = useState(false);
+      const [detail, showDetail] = useState(false);
+      useMobileBack(false, () => {
+        if (detail) showDetail(false);
+        else showPlaylists(false);
+        return true;
+      });
+      return <section className="workspace">
+        <DesktopPages playerOpen={false} detail={detail && <h1>作品详情</h1>} catalog={<>
+          <MobilePage name="index" covered={playlists}>
+            <KikoeruLibraryView root={root} works={[]} sourceScope="asmr" searchQuery="" onSearchQueryChange={vi.fn()}
+              onOpenDetails={vi.fn()} onOpenAsmrPlaylists={() => showPlaylists(true)} />
+          </MobilePage>
+          {playlists && <MobilePage name="asmr-playlists" covered={false}>
+            <AsmrPlaylistsView root={root} username="alice" onBack={() => showPlaylists(false)}
+              onLogin={vi.fn()} onConnectAsmr={vi.fn()} libraryProps={{ onOpenDetails: () => showDetail(true) }} />
+          </MobilePage>}
+        </>} />
+      </section>;
+    }
+
+    const route = gallerySwipeRouter();
+    const back = (origin: HTMLElement, under: HTMLElement) => {
+      const panel = origin.closest<HTMLElement>('.detail-stack, [data-page="playlist"], [data-page="asmr-playlists"]')!;
+      // jsdom has no layout. A full-width pan needs no remaining animation.
+      Object.defineProperty(panel, "offsetWidth", { value: 400 });
+      panel.animate = vi.fn();
+      const hit = document.elementFromPoint;
+      document.elementFromPoint = () => origin;
+      try {
+        act(() => route([150, 200, -10, "start"]));
+        act(() => route([150, 200, -180, "move"]));
+        expect(under.closest("[data-revealed][inert]")).not.toBeNull();
+        act(() => route([150, 200, -400, "end"]));
+        expect(under.closest("[data-revealed], [inert]")).toBeNull();
+      } finally {
+        document.elementFromPoint = hit;
+      }
+    };
+    const shortcut = () => fireEvent.keyDown(document, { key: "k", metaKey: true });
+    render(<QueryClientProvider client={new QueryClient()}><Workspace /></QueryClientProvider>);
+    const catalog = screen.getByRole("searchbox");
+    fireEvent.click(screen.getByRole("button", { name: "ASMR.ONE 列表" }));
+    const playlist = await screen.findByRole("button", { name: /雨声合集/ });
+    const directory = screen.getByRole("searchbox", { name: "搜索播放列表" });
+    shortcut();
+    expect(directory).toHaveFocus();
+    fireEvent.change(directory, { target: { value: "雨声" } });
+    fireEvent.click(playlist);
+    const card = await screen.findByRole("button", { name: "选择作品 作品 1" });
+    expect(shortcut()).toBe(true);
+    fireEvent.click(card);
+    back(screen.getByRole("heading", { name: "作品详情" }), card);
+    expect(card).toHaveFocus();
+    expect(requests()).toHaveLength(1);
+    back(card, playlist);
+    expect(playlist).toHaveFocus();
+    shortcut();
+    expect(directory).toHaveFocus();
+    expect(directory).toHaveValue("雨声");
+    back(playlist, catalog);
+    shortcut();
+    expect(catalog).toHaveFocus();
   });
 
   it("retains cached lists and exposes re-login when synchronization is rejected", async () => {

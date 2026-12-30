@@ -6,6 +6,7 @@ import type { LibraryScanPayload, LibraryScanResponse } from "../main/ipc/librar
 import { api } from "./api/client";
 import connectionArt from "./assets/kuma-dusk.jpg";
 import { useImageLightbox } from "./hooks/useImageLightbox";
+import { clearRemoteSubtitles } from "./hooks/remoteSubtitles";
 import { useCachedMediaUrl } from "./hooks/useCachedMediaUrl";
 import { usePlaybackPlan } from "./hooks/usePlaybackPlan";
 import { useLibraryPageSize } from "./hooks/useLibraryPageSize";
@@ -59,7 +60,8 @@ import { SleepTimerContext, useSleepTimer } from "./hooks/useSleepTimer";
 import { isWorkFromKikoeruRoot, refreshKikoeruAccounts, useKikoeruLibrary } from "./hooks/useKikoeruLibrary";
 import { readPlaybackSeekIntervals } from "./playbackPreferences";
 import { voiceComicEnabledSettingKey } from "../shared/voiceComics";
-import { DismissPane, MobilePages, DesktopPages } from "./mobile/MobilePages";
+import { DismissPane, MobilePages, DesktopPages, keepDesktopCatalog, MobilePage } from "./mobile/MobilePages";
+import { macTrackpad } from "./hooks/reelGesture";
 import { pauseStream, retryFailedStream } from "./tauri/mediaRecovery";
 import { useNativeAudio } from "./mobile/useNativeAudio";
 import { MobileMini } from "./mobile/MobileMini";
@@ -1420,14 +1422,15 @@ function AppContent() {
       if (origin.loadingFiles) void handleRefreshKikoeruFiles(origin.work, false);
       return;
     }
-    if (mobile || navigator.maxTouchPoints > 0) catalogReturn.current = null;
+    if (mobile || keepDesktopCatalog()) catalogReturn.current = null;
     setOfflineManager("");
     setSelectedWork(null);
     setActiveMedia(null);
     setNowPlayingVisible(false);
   };
   const dismissPage = useMobileBack(Boolean(mobile), () => {
-    if (nowPlayingOpen) handleCloseNowPlaying();
+    if (nowPlayingOpen && macTrackpad()) setNowPlayingVisible(false);
+    else if (nowPlayingOpen) handleCloseNowPlaying();
     else if (selectedWork || downloads.album) closeWork();
     else if (activeView === "asmr-playlists") handleNavigate("asmr");
     else if (activeView !== "recent") handleNavigate("recent");
@@ -1861,6 +1864,7 @@ function AppContent() {
     setFileRefresh({ workId: work.id, loading: true, error: null });
     try {
       const tracks = await ensureWorkTracks(work, { force });
+      if (force) clearRemoteSubtitles(work.id);
       if (requestId !== fileRefreshRequestRef.current) return;
       setSelectedWork((current) => current?.id === work.id ? mergeKikoeruTracks(current, tracks) : current);
       // Resolve the selection at commit time. A user may have changed
@@ -1876,7 +1880,9 @@ function AppContent() {
 
   const handleOpenKikoeruDetails = useCallback(async (work: WorkSummary) => {
     setSelectedWork(work);
-    await handleRefreshKikoeruFiles(work);
+    // Tauri hosts can reuse the current manifest and its image handles.
+    // The explicit Refresh Files action still fetches the latest directory.
+    await handleRefreshKikoeruFiles(work, !window.dlsitePlayer?.isTauri);
   }, [handleRefreshKikoeruFiles]);
 
   const listPaused = remote.listQuery.isPaused;
@@ -2385,7 +2391,12 @@ function AppContent() {
         <MobilePages view={activeView} catalog={catalog} asmr={remoteLibrary} detail={detail}
           stacked={!!origin} playerOpen={playerOpen} preview={preview} />
       </DismissPane.Provider> : <DesktopPages detail={detail} stacked={!!origin} playerOpen={playerOpen}
-        catalog={<CatalogSnapshot.Provider value={navigator.maxTouchPoints > 0 ? null : catalogSnapshot}>{catalog}</CatalogSnapshot.Provider>} />}
+        catalog={<CatalogSnapshot.Provider value={keepDesktopCatalog() ? null : catalogSnapshot}>
+          {macTrackpad() && isAsmrView ? <>
+            <MobilePage name="index" covered={activeView === "asmr-playlists"}>{remoteLibrary}</MobilePage>
+            {activeView === "asmr-playlists" && <MobilePage name="asmr-playlists" covered={false}>{catalog}</MobilePage>}
+          </> : catalog}
+        </CatalogSnapshot.Provider>} />}
       {player}
     </AppShell>
   );

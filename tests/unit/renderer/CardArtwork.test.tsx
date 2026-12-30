@@ -1,10 +1,65 @@
 import { act, fireEvent, render } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { CardArtwork, cardPreview } from "../../../src/renderer/components/CardArtwork";
+import { clearCoverPool, coverGeneration, peekCover, retainCover, takeCover } from "../../../src/renderer/hooks/coverPool";
 
 afterEach(() => {
+  clearCoverPool();
   vi.unstubAllGlobals();
   vi.useRealTimers();
+});
+
+const address = "http://127.0.0.1:4455/kuma/" + "b".repeat(32) + "/image" + "a".repeat(96) + "/file.jpg";
+function decoded(image: HTMLImageElement, size = 480) {
+  Object.defineProperties(image, {
+    complete: { value: true }, naturalWidth: { value: size }, naturalHeight: { value: size },
+  });
+  return image;
+}
+
+it("桌面卡片重新挂载时直接复用原图节点，清缓存后不接收旧节点", async () => {
+  vi.stubGlobal("dlsitePlayer", { isTauri: true, platform: "darwin", recoverGateway: vi.fn() });
+  const { container, rerender } = render(<CardArtwork url={address} alt="原题" eager />);
+  const img = decoded(container.querySelector("img")!);
+  img.decode = vi.fn().mockResolvedValue(undefined);
+  await act(async () => { fireEvent.load(img); });
+  rerender(<div />);
+  expect(peekCover(cardPreview(address))).toBe(img);
+  expect(img.onload).toBeNull();
+  expect(img.onerror).toBeNull();
+  const other = address.replace("b".repeat(32), "c".repeat(32));
+  rerender(<CardArtwork url={other} alt="另一来源" eager />);
+  expect(container.querySelector("img")).not.toBe(img);
+  rerender(<CardArtwork url={address} alt="新标题" className="fs-work-cover" eager />);
+  expect(container.querySelector("img")).toBe(img);
+  expect(img).toHaveAttribute("alt", "新标题");
+  expect(img).toHaveClass("fs-work-cover");
+  expect(img).toHaveAttribute("data-reused");
+  expect(img).toHaveAttribute("data-artwork", "ready");
+  expect(container.querySelector(".artwork-placeholder")).toBeNull();
+  expect(img.decode).toHaveBeenCalledOnce();
+  clearCoverPool();
+  rerender(<div />);
+  expect(peekCover(cardPreview(address))).toBeUndefined();
+});
+
+it("按解码大小和最近使用顺序回收离屏封面，过期节点不再复用", () => {
+  vi.useFakeTimers();
+  const hold = (key: string) => {
+    const image = decoded(new Image(), 3072);
+    image.src = key;
+    retainCover(key, image, coverGeneration());
+    return image;
+  };
+  const first = hold("one");
+  hold("two");
+  expect(takeCover("one")).toBe(first);
+  retainCover("one", first, coverGeneration());
+  hold("three");
+  expect(peekCover("two")).toBeUndefined();
+  expect(peekCover("one")).toBe(first);
+  vi.advanceTimersByTime(10 * 60_000);
+  expect(takeCover("one")).toBeUndefined();
 });
 
 it("只改写本机网关的远程图片路由", () => {

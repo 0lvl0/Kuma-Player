@@ -78,7 +78,7 @@ export function useArtworkZoom(surface: RefObject<HTMLDivElement | null>, crop: 
     const reel = surface.current;
     const viewer = reel?.parentElement;
     const slot = viewer?.parentElement;
-    const image = reel?.querySelector<HTMLImageElement>("img:not([hidden]):not([data-waiting])");
+    const image = reel?.querySelector<HTMLImageElement>("img[data-ready]:not([aria-hidden])");
     if (!reel?.animate || !viewer || !slot || !image?.naturalWidth || !image.naturalHeight
       || window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return setFullscreen(open);
 

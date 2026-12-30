@@ -1,12 +1,12 @@
 import { useReelCoverRetry } from "../hooks/useCoverRetry";
 import { gatewayReady } from "../tauri/mediaRecovery";
-import { useLayoutEffect, useReducer, useRef, useState, type PointerEvent } from "react";
-import { MusicNotes } from "@phosphor-icons/react";
+import { Fragment, useEffectEvent, useLayoutEffect, useMemo, useReducer, useRef, useState, type PointerEvent } from "react";
 import { flushSync } from "react-dom";
 import fallbackCover from "../../../build/icon-source.png";
-import { reelAxis } from "../hooks/reelGesture";
+import { galleryPan, reelAxis, type GalleryPan } from "../hooks/reelGesture";
 import { useArtworkZoom } from "../hooks/useArtworkZoom";
 import { ArtworkPreview } from "./ArtworkPreview";
+import { WorkImage } from "./WorkImageTile";
 import { swipeThreshold, type useWorkGallery } from "../hooks/useWorkGallery";
 import "./now-playing-gallery.css";
 
@@ -34,15 +34,22 @@ type DetailTouch = {
   velocity: number;
 };
 
-type Drag = {
+type Pan = { origin: number; width: number; time: number; reduced: boolean };
+type Drag = Pan & {
   touch: DetailTouch | null;
-  id: number; x: number; y: number; time: number; origin: number; width: number;
-  canPage: boolean; reduced: boolean; moved: boolean; waiting: HTMLImageElement[];
+  id: number; x: number; y: number; canPage: boolean; moved: boolean;
 };
+const flicked = (distance: number, elapsed: number) => distance >= 32 && distance > elapsed * .45;
 const outerPage = (n: number) => Math.sign(n) * Math.ceil(Math.abs(n));
 const reducedMotion = () => window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true;
 
-/** Position is measured in pages relative to the last loaded selection.
+// Only already decoded originals can stay beyond the active pages. Keep the
+// actual keyed img, so returning to a photo needs no new request or reveal.
+type DecodedPhoto = { url: string; bytes: number; viewed: boolean };
+const extraBytes = 144 * 1024 * 1024;
+const extraPhotos = 16;
+
+/** Position is measured in pages relative to the selection, even while it loads.
  * Only the two pages straddling the viewport move, including across the wrap. */
 export function ArtworkReel({ images, index, offset: step, move, detailTitle, failed, onError, onRetry, onReady }: Props) {
   const detail = detailTitle !== undefined;
@@ -51,15 +58,19 @@ export function ArtworkReel({ images, index, offset: step, move, detailTitle, fa
   const surface = useRef<HTMLDivElement>(null);
   const current = useRef<HTMLImageElement>(null);
   const drag = useRef<Drag | null>(null);
+  const trackpad = useRef<Pan | null>(null);
   const position = useRef(0);
   const animation = useRef(0);
   const inertia = useRef(0);
-  const [shown, setShown] = useState<string | null>(null);
+  const selected = images[index]!;
+  const [anchor, setAnchor] = useState(selected.url);
+  const [preview, setPreview] = useState(true);
   const [ready, signalReady] = useReducer(value => value + 1, 0);
   const [band, setBand] = useState(0);
-  const [outgoing, setOutgoing] = useState<{ url: string; page: number } | null>(null);
-  const selected = images[index]!;
+  const [outgoing, setOutgoing] = useState<Map<number, string> | null>(null);
   const count = images.length;
+  const urls = useMemo(() => new Set(images.map(image => image.url)), [images]);
+  const [decoded, setDecoded] = useState<DecodedPhoto[]>([]);
   const [missingCover, setMissingCover] = useState<string | null>(null);
   const cover = selected.cover ? selected.url : null;
   useReelCoverRetry(surface, cover, !!cover && (detail ? missingCover === cover : !!failed?.has(cover)), () => {
@@ -70,11 +81,8 @@ export function ArtworkReel({ images, index, offset: step, move, detailTitle, fa
       if (current.current?.dataset.fallbackApplied === cover) retryOriginal(current.current, cover);
     }
   });
-  const from = images.findIndex(image => image.url === shown);
-  const visible = from < 0 ? index : from;
-  const { fullscreen, zoom } = useArtworkZoom(surface, detail && visible === 0);
-  const pending = shown !== selected.url;
-  const slide = outgoing && !pending ? (step < 0 ? "previous" : "next") : undefined;
+  const { fullscreen, zoom } = useArtworkZoom(surface, detail && index === 0);
+  const slide = outgoing ? (step < 0 ? "previous" : "next") : undefined;
 
   // Change the rendered pair only when crossing a page boundary. Pointer moves
   // and easing frames inside the same pair never render the thumbnail list.
@@ -82,7 +90,7 @@ export function ArtworkReel({ images, index, offset: step, move, detailTitle, fa
     const page = outerPage(value);
     if (page !== outerPage(position.current)) {
       // Pointer and animation frames must mount the next pair before shifting
-      // the existing pixels. A reveal already runs inside a layout effect.
+      // the existing pixels. Selection changes already run in a layout effect.
       if (syncPair) flushSync(() => setBand(page));
       else setBand(page);
     }
@@ -116,37 +124,52 @@ export function ArtworkReel({ images, index, offset: step, move, detailTitle, fa
     animation.current = requestAnimationFrame(tick);
   }
 
-  function reveal() {
-    if (!pending) return;
-    if (current.current) onReady?.(current.current);
-    setShown(selected.url);
-    if (fullscreen && from >= 0 && step !== 0) setShowPosition(true);
-    const animate = from >= 0 && step !== 0 && !failed?.has(selected.url) && !reducedMotion();
-    if (animate) {
-      // Rebase without moving the pixels under the pointer. A thumbnail jump
-      // can have a different neighbour than the natural order of the reel.
-      setOutgoing({ url: shown!, page: -step });
-      place(position.current - step);
-    } else {
-      place(0);
+  // Move the page immediately. An image load must never start, stop or replay a slide.
+  useLayoutEffect(() => {
+    if (anchor === selected.url) return;
+    trackpad.current = null;
+    if (current.current?.dataset.ready) remember(current.current, selected.url);
+    setAnchor(selected.url);
+    setPreview(false);
+    if (fullscreen && step) setShowPosition(true);
+    // A thumbnail jump can break the natural order. Keep both visible pages
+    // in their exact positions if the next gesture interrupts that jump.
+    if (step) {
+      const leaving = new Map([[-step, anchor]]);
+      for (const [url, page] of pages) {
+        if (page !== null && page !== step && url !== selected.url) leaving.set(page - step, url);
+      }
+      setOutgoing(leaving);
     }
+    place(step ? position.current - step : 0);
     settle();
-  }
+  }, [selected.url]);
 
   useLayoutEffect(() => {
-    if (!pending) {
-      if (!drag.current && position.current && !animation.current) settle();
-      return;
-    }
     const image = current.current;
-    // A preview or an interrupted slide can become current without a new load.
-    if (failed?.has(selected.url) || image?.dataset.ready) reveal();
-  }, [selected.url, pending, failed, ready]);
+    if (image?.dataset.preloadFailed) {
+      delete image.dataset.preloadFailed;
+      // A shared image is already promoted to foreground by WorkImage.
+      if (!image.dataset.workSrc) image.src = selected.url;
+    } else if (image?.dataset.ready) {
+      onReady?.(image);
+      if (preview) {
+        // Keep the small cover underneath the original until its fade ends.
+        if (reducedMotion() || !surface.current?.querySelector(".artwork-preview:not([hidden])")) {
+          setPreview(false);
+          return;
+        }
+        const timer = window.setTimeout(() => setPreview(false), 220);
+        return () => window.clearTimeout(timer);
+      }
+    }
+  }, [selected.url, ready]);
 
   function retryOriginal(image: HTMLImageElement, original: string) {
     delete image.dataset.fallbackApplied;
     delete image.dataset.ready;
-    image.src = original;
+    if (image.dataset.workSrc) image.dispatchEvent(new Event("kuma:retry-image"));
+    else image.src = original;
   }
 
   useLayoutEffect(() => {
@@ -164,12 +187,30 @@ export function ArtworkReel({ images, index, offset: step, move, detailTitle, fa
     return () => window.removeEventListener(event, retry);
   }, [detail]);
 
-  async function loaded(image: HTMLImageElement) {
+  function remember(image: HTMLImageElement, url: string) {
+    if (window.dlsitePlayer?.isMobile || image.dataset.fallbackApplied || image.dataset.preloadFailed) return;
+    const bytes = image.naturalWidth * image.naturalHeight * 4;
+    if (!bytes || bytes > extraBytes) return;
+    const viewed = image === current.current;
+    setDecoded(previous => {
+      // Most recent visits first. Speculative decodes can use leftover space
+      // but should never displace a photo the user has actually looked at.
+      const next = previous.filter(photo => photo.url !== url);
+      const firstPreload = viewed ? 0 : next.findIndex(photo => !photo.viewed);
+      next.splice(firstPreload < 0 ? next.length : firstPreload, 0, { url, bytes, viewed });
+      return next;
+    });
+  }
+
+  async function loaded(image: HTMLImageElement, url: string) {
+    const src = image.src;
     if (image.decode) {
       try { await image.decode(); }
       catch { if (!image.naturalWidth) return; }
     }
+    if (!image.isConnected || image.src !== src) return;
     image.dataset.ready = "true";
+    remember(image, url);
     // A preloaded neighbour can become current while decode is in flight.
     if (image === current.current) signalReady();
   }
@@ -180,10 +221,9 @@ export function ArtworkReel({ images, index, offset: step, move, detailTitle, fa
       setShowPosition(false);
       return;
     }
-    // Count from the last revealed photo, not the start of a slow request.
     const timer = window.setTimeout(() => setShowPosition(false), 1500);
     return () => window.clearTimeout(timer);
-  }, [fullscreen, showPosition, shown, count]);
+  }, [fullscreen, showPosition, selected.url, count]);
 
   useLayoutEffect(() => {
     if (!fullscreen) return;
@@ -226,6 +266,10 @@ export function ArtworkReel({ images, index, offset: step, move, detailTitle, fa
 
   function cancelDrag() {
     stopScroll();
+    if (trackpad.current) {
+      trackpad.current = null;
+      settle();
+    }
     const held = drag.current;
     if (!held) return;
     drag.current = null;
@@ -233,7 +277,31 @@ export function ArtworkReel({ images, index, offset: step, move, detailTitle, fa
     if (held.canPage && (!held.touch || held.touch.axis === "page")) settle();
   }
 
+  const pan = useEffectEvent(({ phase, distance }: GalleryPan) => {
+    if (phase === "start") {
+      const width = surface.current?.getBoundingClientRect().width;
+      if (drag.current || count < 2 || !width) return;
+      stop();
+      trackpad.current = { origin: position.current, width, time: performance.now(), reduced: reducedMotion() };
+    }
+    const held = trackpad.current;
+    if (!held) return;
+    if (phase === "cancel") return cancelDrag();
+    // AppKit sends cumulative points, including reversals, but never momentum.
+    // One stroke can cross at most one photo, even on the compact cover.
+    if (!held.reduced) place(held.origin + Math.max(-1, Math.min(1, distance / held.width)), true);
+    if (phase !== "end") return;
+    trackpad.current = null;
+    const travel = Math.abs(distance);
+    if (travel > Math.min(held.width * .3, 110) || flicked(travel, performance.now() - held.time)) {
+      flushSync(() => move(Math.sign(distance)));
+    } else settle();
+  });
+
   useLayoutEffect(() => {
+    const reel = surface.current;
+    const onPan = (event: Event) => pan((event as CustomEvent<GalleryPan>).detail);
+    reel?.addEventListener(galleryPan, onPan);
     const interrupt = (event: globalThis.PointerEvent) => {
       if (event.pointerType === "touch" && !event.isPrimary && drag.current?.touch) cancelDrag();
       else if (!(event.target instanceof Node) || !surface.current?.contains(event.target)) stopScroll();
@@ -244,6 +312,7 @@ export function ArtworkReel({ images, index, offset: step, move, detailTitle, fa
       window.addEventListener("wheel", stopScroll, { passive: true });
     }
     return () => {
+      reel?.removeEventListener(galleryPan, onPan);
       window.removeEventListener("blur", cancelDrag);
       window.removeEventListener("pointerdown", interrupt, true);
       window.removeEventListener("wheel", stopScroll);
@@ -255,11 +324,12 @@ export function ArtworkReel({ images, index, offset: step, move, detailTitle, fa
   function begin(event: PointerEvent<HTMLDivElement>) {
     if (!event.isPrimary || event.button !== 0 || event.ctrlKey || drag.current) return;
     event.preventDefault();
+    trackpad.current = null;
     suppressClick.current = false;
     if (!fullscreen) event.currentTarget.closest<HTMLElement>(".now-playing-gallery")?.focus({ preventScroll: true });
-    const canPage = count > 1 && !pending;
+    const canPage = count > 1;
     const touch: DetailTouch | null = detail && count > 1 && event.pointerType === "touch" && window.dlsitePlayer?.isMobile ? {
-      axis: "pending", continuing: !!animation.current || (pending && from >= 0),
+      axis: "pending", continuing: !!animation.current,
       list: fullscreen ? null : event.currentTarget.closest<HTMLElement>(".detail-stack"),
       lastY: event.clientY, lastTime: event.timeStamp, velocity: 0,
     } : null;
@@ -269,8 +339,7 @@ export function ArtworkReel({ images, index, offset: step, move, detailTitle, fa
     if (canPage && !touch) stop();
     drag.current = { id: event.pointerId, x: event.clientX, y: event.clientY, time: event.timeStamp,
       origin: position.current, width: event.currentTarget.getBoundingClientRect().width,
-      canPage, reduced: reducedMotion(), moved: stoppingScroll, touch,
-      waiting: Array.from(event.currentTarget.querySelectorAll<HTMLImageElement>("img:not([data-ready])")) };
+      canPage, reduced: reducedMotion(), moved: stoppingScroll, touch };
   }
 
   function track(event: PointerEvent<HTMLDivElement>) {
@@ -297,18 +366,14 @@ export function ArtworkReel({ images, index, offset: step, move, detailTitle, fa
     if (touch?.axis === "scroll") return scrollDetail(touch, event, held.reduced);
     const horizontal = touch ? touch.axis === "page" : distance > Math.abs(dy);
     if (event.type === "pointermove") {
-      if (!held.canPage || !horizontal || !held.width || held.reduced) return;
-      // Don't pull the current photo off an undecoded neighbour. Release still
-      // selects it, and reveal starts the same slide as soon as it's ready.
-      const neighbour = images[(index + Math.sign(dx) + count) % count]!.url;
-      if (held.waiting.some(image => !image.dataset.ready && image.getAttribute("src") === neighbour)) return;
+      // Once a pan has started, keep tracking through zero on a reversal.
+      if (!held.canPage || !held.width || held.reduced) return;
+      if (!horizontal && (touch || position.current === held.origin)) return;
       place(held.origin + dx / held.width, true);
       return;
     }
-    // A second flick can skip a slow image without exposing an empty frame.
-    if (touch && !horizontal) return;
-    if (!held.canPage && (!touch || count < 2 || from < 0)) return;
-    const flick = distance >= 32 && distance > (event.timeStamp - held.time) * .45;
+    if (!held.canPage || (touch && !horizontal)) return;
+    const flick = flicked(distance, event.timeStamp - held.time);
     const dragged = held.width ? distance > held.width * .3 : distance >= swipeThreshold;
     if (!horizontal || (!flick && !dragged)) return settle();
     const pages = Math.sign(dx) * (held.width ? Math.max(1, Math.round(distance / held.width)) : 1);
@@ -319,27 +384,43 @@ export function ArtworkReel({ images, index, offset: step, move, detailTitle, fa
     move(pages);
   }
 
-  // The requested image stays mounted even if it hasn't loaded yet. This
-  // keeps the previous image visible on slow connections and ignores stale loads.
+  // Keep the pair under the pointer mounted across the selection commit.
+  const from = anchor === selected.url ? index : images.findIndex(image => image.url === anchor);
   const pages = new Map<string, number | null>();
-  pages.set(selected.url, pending && from >= 0 ? step : 0);
+  pages.set(selected.url, 0);
   if (from >= 0) {
     // A long drag may show the current URL again, one full cycle away.
     for (const page of band ? [band - Math.sign(band), band] : [0]) {
-      const url = outgoing?.page === page ? outgoing.url : images[((from + page) % count + count) % count]!.url;
-      if (!pending || url !== selected.url) pages.set(url, page);
+      const leaving = outgoing?.get(page);
+      const url = leaving && urls.has(leaving) ? leaving : images[((from + page) % count + count) % count]!.url;
+      pages.set(url, page);
     }
     // A hidden neighbour keeps its decoded node when it enters the reel.
-    if (detail || fullscreen) {
-      for (const direction of [-1, 1]) {
-        const url = images[(from + direction + count) % count]!.url;
-        if (!pages.has(url)) pages.set(url, null);
-      }
+    for (const direction of [-1, 1]) {
+      const url = images[(from + direction + count) % count]!.url;
+      if (!pages.has(url)) pages.set(url, null);
     }
   }
 
+  // The gesture and its neighbours own their nodes regardless of size.
+  // A selection change rebases the pages in a layout effect before paint.
+  // Wait for that new pair before evicting anything to make room for it.
+  let remaining = extraBytes, slots = extraPhotos;
+  const retained = decoded.filter(({ url, bytes }) => {
+    if (!urls.has(url) || failed?.has(url)) return false;
+    if (pages.has(url)) return true;
+    if (anchor === selected.url && (slots <= 0 || bytes > remaining)) return false;
+    pages.set(url, null);
+    remaining -= bytes;
+    slots--;
+    return true;
+  });
+  // Forget evictions with their nodes. A future render must never recreate
+  // a discarded img as an unsolicited background request.
+  if (retained.length !== decoded.length) setDecoded(retained);
+
   const alt = detail
-    ? visible === 0 ? `${detailTitle} 封面` : `${detailTitle} 图片 ${visible + 1}`
+    ? index === 0 ? `${detailTitle} 封面` : `${detailTitle} 图片 ${index + 1}`
     : selected.cover ? "作品封面" : `作品图片 ${index + 1}`;
 
   return (
@@ -373,14 +454,9 @@ export function ArtworkReel({ images, index, offset: step, move, detailTitle, fa
         data-paged={count > 1 || undefined} data-moving={band !== 0 || undefined}
         onPointerDown={begin} onPointerMove={track} onPointerUp={track} onPointerCancel={track} onLostPointerCapture={track}
         onWheel={event => { if (drag.current) event.stopPropagation(); }}>
-        {pending && from < 0 && !failed?.has(selected.url) &&
-          <span aria-hidden="true" className="artwork-placeholder">
-            <ArtworkPreview url={selected.url} /><MusicNotes size={40} weight="duotone" />
-          </span>}
-        {pending && from >= 0 && <span role="status" className="gallery-wait">正在加载第 {index + 1} 张图片…</span>}
+        {preview && !failed?.has(selected.url) && <ArtworkPreview url={selected.url} />}
         {[...pages].map(([url, page]) => {
           const active = url === selected.url;
-          const primary = detail ? url === images[visible]!.url : active;
           const style = page === null ? undefined : {
             transform: `translate3d(calc(${page * 100}% + var(--reel-shift, 0%)), 0, 0)`,
             objectFit: detail && (fullscreen || url !== images[0]!.url) ? "contain" as const : undefined,
@@ -393,29 +469,39 @@ export function ArtworkReel({ images, index, offset: step, move, detailTitle, fa
             </div>
           );
           return (
-            <img key={url} ref={active ? current : undefined} src={url} hidden={page === null}
-              decoding="async" fetchPriority={active ? "high" : "low"}
-              className={detail ? primary ? "work-detail-cover" : undefined : "now-playing-gallery-image"}
-              style={style} draggable={false} aria-hidden={!primary || undefined} alt={primary ? alt : ""}
-              data-waiting={active && pending && from >= 0 || undefined}
-              data-outgoing={page !== null && !active && (pending || !!outgoing) || undefined}
-              data-slide={page !== null ? slide : undefined}
-              onLoad={event => void loaded(event.currentTarget)}
-              onError={({ currentTarget }) => {
-                if (onError) onError(url);
-                else if (!currentTarget.dataset.fallbackApplied) {
-                  if (images[0]?.cover && url === images[0].url) setMissingCover(url);
-                  currentTarget.dataset.fallbackApplied = url;
-                  currentTarget.src = fallbackCover;
-                }
-              }} />
+            <Fragment key={url}>
+              <WorkImage ref={active ? current : undefined} src={url} hidden={page === null}
+                decoding="async" fetchPriority={active ? "high" : "low"}
+                className={detail ? active ? "work-detail-cover" : undefined : "now-playing-gallery-image"}
+                style={style} draggable={false} aria-hidden={!active || undefined} alt={active ? alt : ""}
+                data-outgoing={page !== null && !active && !!outgoing || undefined}
+                data-slide={page !== null ? slide : undefined}
+                onLoad={event => void loaded(event.currentTarget, url)}
+                onError={({ currentTarget }) => {
+                  if (currentTarget.dataset.ready) {
+                    delete currentTarget.dataset.ready;
+                    setDecoded(previous => previous.filter(photo => photo.url !== url));
+                  }
+                  if (currentTarget !== current.current) {
+                    // A background failure shouldn't poison the first real visit.
+                    currentTarget.dataset.preloadFailed = "true";
+                  } else if (onError) onError(url);
+                  else if (!currentTarget.dataset.fallbackApplied) {
+                    if (images[0]?.cover && url === images[0].url) setMissingCover(url);
+                    currentTarget.dataset.fallbackApplied = url;
+                    currentTarget.src = fallbackCover;
+                  }
+                }} />
+              {style && <span className="gallery-wait" style={{ transform: style.transform }}
+                role="progressbar" aria-label="正在加载图片" aria-hidden={!active || undefined} />}
+            </Fragment>
           );
         })}
       </div>
       {fullscreen && <div className="artwork-shade" aria-hidden="true" />}
       {(fullscreen || detail) && count > 1 && (
         <span key={fullscreen ? "full" : "compact"} className="work-detail-cover-position"
-          aria-hidden={fullscreen && !showPosition ? true : undefined}>{visible + 1} / {count}</span>
+          aria-hidden={fullscreen && !showPosition ? true : undefined}>{index + 1} / {count}</span>
       )}
     </div>
   );

@@ -309,6 +309,7 @@ export function LibraryGrid({
   const grid = useMemo(() => {
     const renderCard = (work: WorkSummary, index: number) => {
       const card = <WorkCard
+        keepCover={visibleWorks.length <= 24}
         eagerCover={index < 8}
         activeCollectionId={activeCollectionId}
         collectionIds={collectionIdsByWorkId.get(work.id) ?? emptyCollectionIds}

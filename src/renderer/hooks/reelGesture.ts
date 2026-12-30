@@ -7,3 +7,51 @@ export function reelAxis(dx: number, dy: number, continuing: boolean): "pending"
   if (x >= 8 && y <= x * (continuing ? 1.65 : 1.2)) return "page";
   return y < (continuing ? 26 : 15) ? "pending" : "scroll";
 }
+
+export const galleryPan = "kuma:gallery-pan";
+export type GalleryPan = { phase: "start" | "move" | "end" | "cancel"; distance: number };
+export type GallerySwipe = [number, number, number, 0 | 1 | 2 | GalleryPan["phase"]];
+export const workspacePan = "kuma:workspace-pan";
+export type WorkspacePan = GalleryPan & { origin: Element; y: number };
+
+export function macTrackpad() {
+  return window.dlsitePlayer?.isTauri && window.dlsitePlayer.platform === "darwin";
+}
+
+export function trackpadBlocked(origin?: Element) {
+  return Array.from(document.querySelectorAll('[role="dialog"], [role="menu"], .player-queue-list .dragging'))
+    .some(node => !node.closest("[inert], [hidden]") &&
+      !(origin && node.matches(".artwork-viewer") && node.contains(origin)));
+}
+
+// AppKit measures points from the bottom left. Hit-test only once per gesture:
+// the cursor can leave the artwork or cross a navigation button during a pan.
+export function gallerySwipeRouter() {
+  let send: ((phase: GalleryPan["phase"], distance: number) => void) | undefined;
+  return ([x, y, distance, mode]: GallerySwipe) => {
+    if (mode === "start" || typeof mode === "number") {
+      const top = window.innerHeight - y;
+      const target = document.elementFromPoint(x, top);
+      const stage = target?.closest(".work-detail-cover-frame, .now-playing-gallery-stage");
+      if (typeof mode === "number") {
+        if (stage) target?.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaX: distance, deltaMode: mode }));
+        return;
+      }
+      send?.("cancel", 0);
+      send = undefined;
+      if (!target || target.closest("[inert]") || trackpadBlocked(target)) return;
+      const reel = stage?.querySelector(".gallery-reel[data-paged]");
+      if (reel) {
+        send = (phase, distance) => {
+          if (phase === "end" && (reel.closest("[inert]") || trackpadBlocked(reel))) phase = "cancel";
+          reel.dispatchEvent(new CustomEvent<GalleryPan>(galleryPan, { detail: { phase, distance } }));
+        };
+      } else if (target.closest(".workspace")) {
+        send = (phase, distance) => document.dispatchEvent(
+          new CustomEvent<WorkspacePan>(workspacePan, { detail: { origin: target, y: top, phase, distance } }));
+      }
+    }
+    send?.(mode, distance);
+    if (mode === "end" || mode === "cancel") send = undefined;
+  };
+}

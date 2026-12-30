@@ -44,8 +44,9 @@ export function MobileNowPlaying(props: NowPlayingViewProps) {
 function TimedLyrics({ player, scrubbing }: { player: MobilePlayerProps; scrubbing: boolean }) {
   const seconds = useAudioTime(player.nativeClock, player.currentTimeSeconds);
   const { delayMs, hideFuture } = player.subtitleTiming ?? {};
-  const { active, anchor, count } = transcriptPosition(player.cues, seconds, delayMs, hideFuture);
+  const { active, anchor, count, preview } = transcriptPosition(player.cues, seconds, delayMs, hideFuture);
   return <MobileLyrics cues={player.cues} index={active} anchor={anchor} count={count} delayMs={delayMs}
+    hideFuture={hideFuture} preview={preview}
     size={player.subtitleFontScale} onSeek={player.onSeekTo} scrubbing={scrubbing} />;
 }
 
@@ -378,7 +379,7 @@ function MobilePlayer(player: MobilePlayerProps & { compact: boolean }) {
         : (player.queue.length > 1 || player.queueActions?.restore) && <QueuePreview player={player} expanded={expanded} open={() => changeQueue(true)} />)}
       {expanded && <div className="mobile-reading" inert={!queueOpen && !showCaptions}
         onClick={event => {
-          if (compact && !queueOpen && showCaptions && !(event.target as Element).closest("button")) toggleCaptions();
+          if (compact && !queueOpen && showCaptions && !(event.target as Element).closest("button, .subtitle-preview")) toggleCaptions();
         }}>
         {compact && <div className="mobile-track">
           <button className="mobile-small-cover" type="button" aria-label={queueOpen ? "返回播放视图" : "返回封面"}

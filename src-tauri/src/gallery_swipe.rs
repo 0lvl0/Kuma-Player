@@ -10,27 +10,59 @@ use tauri::{Emitter, WebviewWindow};
 pub struct Available;
 
 #[derive(Default, Clone, Copy)]
-struct Stroke {
-    x: f64,
-    y: f64,
-    decided: bool,
+enum Stroke {
+    #[default]
+    Idle,
+    Pending {
+        x: f64,
+        y: f64,
+    },
+    Horizontal(f64),
 }
 
 impl Stroke {
-    fn push(&mut self, phase: Phase, dx: f64, dy: f64) -> Option<f64> {
+    // Send the full displacement so the view can drop intermediate frames.
+    fn push(
+        &mut self,
+        phase: Phase,
+        dx: f64,
+        dy: f64,
+        modified: bool,
+    ) -> Option<(f64, &'static str)> {
         if phase.contains(Phase::Began) {
-            *self = Self::default();
+            *self = Self::Pending { x: 0., y: 0. };
         }
-        if self.decided || !phase.intersects(Phase::Began | Phase::Changed) {
+        let cancelled = modified || phase.contains(Phase::Cancelled);
+        if cancelled || phase.contains(Phase::Ended) {
+            return match std::mem::take(self) {
+                Self::Horizontal(x) if cancelled => Some((x, "cancel")),
+                Self::Horizontal(x) => Some((x + dx, "end")),
+                _ => None,
+            };
+        }
+        if !phase.intersects(Phase::Began | Phase::Changed) {
             return None;
         }
-        self.x += dx;
-        self.y += dy;
-        if self.x.abs().max(self.y.abs()) < 44.0 {
-            return None;
+        match *self {
+            Self::Pending { x, y } => {
+                let (x, y) = (x + dx, y + dy);
+                // Allow a few diagonal points before committing to vertical scroll.
+                if x.abs() >= 2. && x.abs() > y.abs() * 1.55 {
+                    *self = Self::Horizontal(x);
+                    return Some((x, "start"));
+                } else if y.abs() < 5. {
+                    *self = Self::Pending { x, y };
+                } else {
+                    *self = Self::Idle;
+                }
+                None
+            }
+            Self::Horizontal(x) if dx != 0. => {
+                *self = Self::Horizontal(x + dx);
+                Some((x + dx, "move"))
+            }
+            _ => None,
         }
-        self.decided = true;
-        (self.x.abs() > self.y.abs()).then(|| self.x.signum())
     }
 }
 
@@ -39,6 +71,7 @@ pub fn observe(window: WebviewWindow) -> Option<impl FnOnce()> {
     let native = window.ns_window().ok()?.cast::<NSWindow>();
     let number = unsafe { native.as_ref()? }.windowNumber();
     let stroke = Cell::new(Stroke::default());
+    let origin = Cell::new((0.0, 0.0));
     let handler = RcBlock::new(move |ptr: NonNull<NSEvent>| {
         // AppKit lends the event for the duration of this callback.
         let event = unsafe { ptr.as_ref() };
@@ -49,19 +82,27 @@ pub fn observe(window: WebviewWindow) -> Option<impl FnOnce()> {
             let modified = event
                 .modifierFlags()
                 .intersects(Keys::Control | Keys::Option | Keys::Command);
-            let turn = if phase.is_empty() {
+            if phase.is_empty() {
                 // A conventional mouse has no phases. Preserve pixel/line units.
-                (dx.abs() > dy.abs()).then_some((dx, u8::from(!event.hasPreciseScrollingDeltas())))
+                if !modified && dx.abs() > dy.abs() {
+                    let point = event.locationInWindow();
+                    let mode = u8::from(!event.hasPreciseScrollingDeltas());
+                    let _ = window.emit_to("main", "gallery:swipe", (point.x, point.y, dx, mode));
+                }
             } else {
+                // Routing must use the pointer at contact, even if deciding
+                // the initial axis takes more than one event.
+                if phase.contains(Phase::Began) {
+                    let point = event.locationInWindow();
+                    origin.set((point.x, point.y));
+                }
                 let mut state = stroke.get();
-                let page = state.push(phase, dx, dy);
-                state.decided |= modified;
+                let update = state.push(phase, dx, dy, modified);
                 stroke.set(state);
-                page.map(|direction| (direction, 2))
-            };
-            if let Some((delta, mode)) = turn.filter(|_| !modified) {
-                let point = event.locationInWindow();
-                let _ = window.emit_to("main", "gallery:swipe", (point.x, point.y, delta, mode));
+                if let Some((distance, phase)) = update {
+                    let (x, y) = origin.get();
+                    let _ = window.emit_to("main", "gallery:swipe", (x, y, distance, phase));
+                }
             }
         }
         ptr.as_ptr()
@@ -79,16 +120,60 @@ mod tests {
     use super::*;
 
     #[test]
-    fn each_stroke_decides_once_even_when_it_speeds_up_or_changes_direction() {
+    fn ambiguous_first_points_do_not_discard_a_horizontal_swipe() {
         let mut stroke = Stroke::default();
-        assert_eq!(stroke.push(Phase::Began, 15., 1.), None);
-        assert_eq!(stroke.push(Phase::Changed, 30., 1.), Some(1.));
-        for x in [90., 12., 62., 80., -85.] {
-            assert_eq!(stroke.push(Phase::Changed, x, 0.), None);
+        assert_eq!(stroke.push(Phase::Began, 1., 2., false), None);
+        assert_eq!(stroke.push(Phase::Changed, 2., 1., false), None);
+        assert_eq!(
+            stroke.push(Phase::Changed, 7., 0., false),
+            Some((10., "start"))
+        );
+    }
+
+    #[test]
+    fn horizontal_stroke_tracks_the_full_distance_even_after_reversing() {
+        let mut stroke = Stroke::default();
+        assert_eq!(stroke.push(Phase::Began, 1., 0., false), None);
+        assert_eq!(
+            stroke.push(Phase::Changed, 1., 1., false),
+            Some((2., "start"))
+        );
+        assert_eq!(
+            stroke.push(Phase::Changed, 70., 0., false),
+            Some((72., "move"))
+        );
+        assert_eq!(
+            stroke.push(Phase::Changed, -81., 40., false),
+            Some((-9., "move"))
+        );
+        assert_eq!(
+            stroke.push(Phase::Ended, -1., 0., false),
+            Some((-10., "end"))
+        );
+        assert_eq!(stroke.push(Phase::Changed, 80., 0., false), None);
+    }
+
+    #[test]
+    fn vertical_or_modified_strokes_stay_silent_until_the_next_begin() {
+        let mut stroke = Stroke::default();
+        for (x, y, modified) in [(1., 5., false), (12., 10., false), (90., 1., true)] {
+            assert_eq!(stroke.push(Phase::Began, x, y, modified), None);
+            assert_eq!(stroke.push(Phase::Changed, 100., 0., false), None);
+            assert_eq!(stroke.push(Phase::Ended, 0., 0., false), None);
         }
-        assert_eq!(stroke.push(Phase::Began, 60., 0.), Some(1.));
-        assert_eq!(stroke.push(Phase::Began, -56., 0.), Some(-1.));
-        assert_eq!(stroke.push(Phase::Began, 5., 70.), None);
-        assert_eq!(stroke.push(Phase::Changed, 100., 0.), None);
+    }
+
+    #[test]
+    fn losing_a_stroke_or_pressing_a_modifier_cancels_once() {
+        let mut stroke = Stroke::default();
+        for (phase, modified) in [(Phase::Cancelled, false), (Phase::Changed, true)] {
+            assert_eq!(
+                stroke.push(Phase::Began, 10., 0., false),
+                Some((10., "start"))
+            );
+            assert_eq!(stroke.push(phase, 0., 0., modified), Some((10., "cancel")));
+            assert_eq!(stroke.push(Phase::Changed, 60., 0., false), None);
+            assert_eq!(stroke.push(Phase::Ended, 0., 0., false), None);
+        }
     }
 }

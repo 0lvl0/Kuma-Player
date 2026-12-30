@@ -2,6 +2,7 @@ import { gatewayReady } from "../tauri/mediaRecovery";
 import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent } from "react";
 import { createPortal, flushSync } from "react-dom";
 import { ArtworkPreview } from "./ArtworkPreview";
+import { WorkImage } from "./WorkImageTile";
 
 interface LightboxImage {
   url: string;
@@ -192,7 +193,7 @@ function Photo({ image, active }: { image: LightboxImage; active: boolean }) {
   return <>
     {active && <ArtworkPreview url={image.url} ready={loaded} />}
     {active && !loaded && <span className="lightbox-loading" role="status">正在载入图片…</span>}
-    <img ref={photo} alt={image.relativePath} decoding="async" fetchPriority={active ? "high" : "low"}
+    <WorkImage ref={photo} alt={image.relativePath} decoding="async" fetchPriority={active ? "high" : "low"}
       data-loaded={loaded} onLoad={async ({ currentTarget }) => {
         try { await currentTarget.decode?.(); }
         catch {

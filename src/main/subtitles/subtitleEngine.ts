@@ -29,10 +29,13 @@ export function findCuePosition(cues: SubtitleCue[], positionMs: number) {
     else high = mid;
   }
 
-  if (low === 0) return { active: -1, anchor: timeline[0]?.index ?? -1 };
+  // A shorter, fully overlapped cue never becomes active. Preview the next
+  // entry on the display timeline, which may skip such cues.
+  const next = timeline[low]?.index;
+  if (low === 0) return { active: -1, anchor: next ?? -1, next };
   const anchor = timeline[low - 1].index;
   const pastLast = low === timeline.length && positionMs >= cues[anchor].endMs;
-  return { active: pastLast ? -1 : anchor, anchor };
+  return { active: pastLast ? -1 : anchor, anchor, next };
 }
 
 export function findCueAt(cues: SubtitleCue[], positionMs: number): SubtitleCue | null {

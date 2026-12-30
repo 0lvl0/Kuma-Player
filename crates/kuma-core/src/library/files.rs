@@ -45,6 +45,36 @@ fn local_digest(entry: &Entry<'_>) -> [u8; 32] {
     hash.finalize().into()
 }
 
+// Remote paths can change independently during signed-link refresh or server
+// rebinding. Compare the ordered rows in the current transaction, including
+// complete URLs. Retain durations learned from playback if the server omits them.
+fn remote_files_match(db: &Connection, work: u64, files: &[IndexedFile]) -> Fallible<bool> {
+    let mut query = db.prepare_cached(
+        "SELECT sort_order,type,path,relative_path,size_bytes,duration_ms,remote_id,stream_url
+         FROM media_files WHERE work_id=?1 AND EXISTS(SELECT 1 FROM file_search WHERE work_id=?1)
+         ORDER BY sort_order",
+    )?;
+    let mut rows = query.query([work])?;
+    for (order, file) in files.iter().enumerate() {
+        let Some(row) = rows.next()? else {
+            return Ok(false);
+        };
+        if row.get::<_, usize>(0)? != order
+            || row.get_ref(1)?.as_str()? != file.kind
+            || row.get_ref(2)?.as_str()? != file.path
+            || row.get_ref(3)?.as_str()? != file.relative
+            || row.get::<_, u64>(4)? != file.size
+            || (file.duration.unwrap_or_default() > 0
+                && row.get::<_, Option<u64>>(5)? != file.duration)
+            || row.get_ref(6)?.as_str_or_null()? != file.remote_id.as_deref()
+            || row.get_ref(7)?.as_str_or_null()? != file.stream.as_deref()
+        {
+            return Ok(false);
+        }
+    }
+    Ok(rows.next()?.is_none())
+}
+
 pub(super) fn store(db: &Connection, entry: Entry<'_>, mark_played: bool) -> Fallible<u64> {
     let digest = entry.remote.is_none().then(|| local_digest(&entry));
     if let Some(hash) = &digest {
@@ -104,6 +134,11 @@ pub(super) fn store(db: &Connection, entry: Entry<'_>, mark_played: bool) -> Fal
       WHERE works.root_id=excluded.root_id RETURNING id")?.query_row(
       params![entry.id,entry.root,source,entry.kind,entry.base,entry.language,external,entry.rj,entry.title,
           creator,entry.cover,metadata,audio,video,image,subs,stamp], |r|r.get::<_,u64>(0))?;
+    // Keep the history and metadata upsert above even for a track change
+    // in the same album. The saved progress already belongs to these rows.
+    if entry.remote.is_some() && remote_files_match(db, id, entry.files)? {
+        return Ok(id);
+    }
     db.execute("DELETE FROM media_files WHERE work_id=?", [id])?;
     let mut insert=db.prepare_cached("INSERT INTO media_files
          (work_id,sort_order,type,path,relative_path,size_bytes,duration_ms,remote_id,stream_url) VALUES(?,?,?,?,?,?,?,?,?)")?;

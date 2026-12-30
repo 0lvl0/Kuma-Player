@@ -259,7 +259,7 @@ try {
   await page.locator(".gallery-reel .artwork-preview:not([hidden])").waitFor();
   release();
   await page.locator(".gallery-reel img[data-ready]").waitFor();
-  assert.equal(await page.locator(".gallery-reel .artwork-preview").count(), 0);
+  await page.locator(".gallery-reel .artwork-preview").waitFor({ state: "detached", timeout: 1000 });
   await page.evaluate(() => window.dispatchEvent(new CustomEvent("kuma:audio-session", { detail: "memory-warning" })));
   await page.waitForFunction(() => !document.querySelector(".fs-work-card img[src]"));
   assert.ok(await page.locator(".gallery-reel img[data-ready]").isVisible(), "pressure removed the visible artwork");

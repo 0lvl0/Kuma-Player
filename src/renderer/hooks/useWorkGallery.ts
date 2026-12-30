@@ -1,4 +1,5 @@
-import { useMemo, useRef, useState, type WheelEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type WheelEvent } from "react";
+import { prepareWorkImages } from "./workImages";
 import { kikoeruImageUrl } from "../../shared/kikoeruProvider";
 import type { WorkSummary } from "../components/types";
 
@@ -39,6 +40,7 @@ export function useWorkGallery(work: WorkSummary) {
     }
     return next;
   }, [work.id, work.coverPath, work.mediaFiles]);
+  useEffect(() => prepareWorkImages(images), [images]);
   const [{ url: selectedUrl, offset }, setSelection] = useState(initial);
   const wheel = useRef({ last: 0, distance: 0, turnedAt: null as number | null, tail: 0 });
   // The mobile player owns its own numeric selection. Its gallery URL stays
@@ -73,7 +75,7 @@ export function useWorkGallery(work: WorkSummary) {
     if (!multiple || event.ctrlKey || event.metaKey || event.altKey
       || Math.abs(deltaX) <= Math.abs(deltaY)) return;
 
-    // The macOS bridge already delivered this gesture as a single page event.
+    // The macOS bridge already delivered the pan or mouse wheel input.
     if (event.isTrusted && window.dlsitePlayer?.nativeGallerySwipes) return;
     if (deltaMode === 2) return move(Math.sign(deltaX));
 

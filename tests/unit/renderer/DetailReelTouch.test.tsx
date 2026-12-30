@@ -108,13 +108,17 @@ it("取消触摸、丢失捕获、第二指和失焦都能归位，下一次正�
 });
 
 it("邻图未载入时可连翻，旧解码不能抢回当前图片", () => {
-  const { touch, image, visible } = setup(false);
+  const { touch, image, visible, reel } = setup(false);
   const slow = image(1);
   for (let turn = 0; turn < 2; turn++) {
+    const start = parseFloat(reel.style.getPropertyValue("--reel-shift")) || 0;
     touch("pointerdown");
     touch("pointermove", 112, 119, 90);
+    expect(parseFloat(reel.style.getPropertyValue("--reel-shift"))).toBeCloseTo(start - 35);
     touch("pointerup", 112, 130, 125);
-    expect(visible()).toBe(image(0));
+    expect(visible()).toBe(image(turn + 1));
+    expect(visible()).not.toHaveAttribute("data-ready");
+    act(() => vi.advanceTimersByTime(65));
   }
   fireEvent.load(image(2));
   fireEvent.load(slow);

@@ -6,7 +6,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function setup() {
+function setup(hideFuture = false) {
   let now = 0;
   let next: FrameRequestCallback | undefined;
   vi.spyOn(performance, "now").mockImplementation(() => now);
@@ -17,7 +17,7 @@ function setup() {
   });
   vi.stubGlobal("cancelAnimationFrame", () => { next = undefined; });
   const box = { scrollTop: 0, clientHeight: 500, scrollHeight: 50000, animate: vi.fn() };
-  const scroll = createLyricScroll(box as unknown as HTMLElement);
+  const scroll = createLyricScroll(box as unknown as HTMLElement, hideFuture);
   function line(target: number) {
     return { offsetTop: target + 225, offsetHeight: 50 } as HTMLElement;
   }
@@ -30,6 +30,16 @@ function setup() {
   }
   return { box, scroll, line, advance };
 }
+
+it("防剧透贴底跟随，当前句太长时优先显示句首", () => {
+  const { box, scroll, line } = setup(true);
+  box.scrollHeight = 1000;
+  scroll.center(line(650), false);
+  expect(box.scrollTop).toBe(500);
+  const tall = { offsetTop: 350, offsetHeight: 580 } as HTMLElement;
+  scroll.center(tall, false);
+  expect(box.scrollTop).toBe(350);
+});
 
 it.each([60, 120])("拖动按时间平滑跟随，反向立即掉头，松手不回弹（%i Hz）", hz => {
   const { box, scroll, line, advance } = setup();

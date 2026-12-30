@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { NowPlayingGallery } from "../../../src/renderer/components/NowPlayingGallery";
+import { gallerySwipeRouter, type GallerySwipe } from "../../../src/renderer/hooks/reelGesture";
 import type { WorkSummary } from "../../../src/renderer/components/types";
 import type { LibraryMediaItem } from "../../../src/shared/types";
 
@@ -31,14 +32,14 @@ describe("播放页左右切图与音轨名", () => {
   const track = "Disc 01/02 雨后的森林.FLAC";
   const outgoing = () => gallery().querySelector<HTMLImageElement>(".now-playing-gallery-image[data-outgoing]");
   const load = () => fireEvent.load(mainImage()!);
-  function setup(tauri = true, reduce = false) {
+  function setup(tauri = true, reduce = false, album = work) {
     vi.stubGlobal("dlsitePlayer", tauri ? { isTauri: true } : {});
     vi.stubGlobal("matchMedia", (query: string) => ({ matches: reduce && query === "(prefers-reduced-motion: reduce)" }));
     const drawImage = vi.fn();
     vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
       clearRect: vi.fn(), drawImage, filter: "none",
     } as unknown as CanvasRenderingContext2D);
-    const view = render(<NowPlayingGallery work={work} trackName={track} />);
+    const view = render(<NowPlayingGallery work={album} trackName={track} />);
     load();
     return { drawImage, ...view };
   }
@@ -136,13 +137,13 @@ describe("播放页左右切图与音轨名", () => {
       const before = mainImage();
       go();
       expect(mainImage()).toHaveAttribute("src", url);
-      expect(mainImage()).toHaveAttribute("data-waiting");
+      expect(mainImage()).toHaveAttribute("data-slide", direction);
       expect(outgoing()).toBe(before);
       expect(outgoing()).toHaveAttribute("aria-hidden", "true");
       load();
       expect(mainImage()).toHaveAttribute("data-slide", direction);
       expect(outgoing()).toHaveAttribute("data-slide", direction);
-      expect(mainImage()).not.toHaveAttribute("data-waiting");
+      expect(mainImage()).toHaveAttribute("data-ready");
       act(() => vi.advanceTimersByTime(320));
       expect(outgoing()).toBeNull();
       expect(mainImage()).not.toHaveAttribute("data-slide");
@@ -173,6 +174,63 @@ describe("播放页左右切图与音轨名", () => {
     return { art, pointer, shift: () => parseFloat(art.style.getPropertyValue("--reel-shift")) };
   }
 
+  it("Mac 触控板从第一段开始跟手，反向、取消、惯性和连续翻慢图都保持同一目标", () => {
+    vi.useFakeTimers();
+    setup();
+    const { art, shift } = reelDrag();
+    const route = gallerySwipeRouter();
+    const send = (mode: GallerySwipe[3], x: number) => act(() => route([60, 80, x, mode]));
+    const hit = vi.fn((): Element | null => art);
+    const original = document.elementFromPoint;
+    document.elementFromPoint = hit;
+    try {
+      send("start", 4);
+      expect(shift()).toBe(-1);
+      hit.mockReturnValue(null);
+      send("move", 160);
+      expect(shift()).toBe(-40);
+      send("move", -80);
+      expect(shift()).toBe(20);
+      send("cancel", -80);
+      act(() => vi.advanceTimersByTime(320));
+      expect(shift()).toBe(0);
+      expect(hit).toHaveBeenCalledOnce();
+      expect(hit).toHaveBeenCalledWith(60, window.innerHeight - 80);
+      hit.mockReturnValue(gallery().querySelector(".now-playing-gallery-next"));
+      send("start", 18);
+      send("end", 18);
+      act(() => vi.advanceTimersByTime(320));
+      expect(mainImage()).toHaveAttribute("src", cover);
+      send("start", 12);
+      send("move", 200);
+      expect(shift()).toBe(-50);
+      send("end", 200);
+      expect(mainImage()).toHaveAttribute("src", first);
+      expect(shift()).toBe(50);
+      act(() => vi.advanceTimersByTime(70));
+      const interrupted = shift();
+      send("start", 40);
+      expect(shift()).toBeCloseTo(interrupted - 10);
+      send("move", 900);
+      send("end", 900);
+      send("move", 1000);
+      act(() => vi.advanceTimersByTime(320));
+      expect(shift()).toBe(0);
+      expect(mainImage()).toHaveAttribute("src", second);
+      expect(mainImage()).not.toHaveAttribute("data-ready");
+      send("start", -160);
+      fireEvent(window, new Event("blur"));
+      send("end", -200);
+      act(() => vi.advanceTimersByTime(320));
+      expect(shift()).toBe(0);
+      expect(mainImage()).toHaveAttribute("src", second);
+      send(2, 1);
+      expect(mainImage()).toHaveAttribute("src", cover);
+    } finally {
+      document.elementFromPoint = original;
+    }
+  });
+
   it("按住就阻止选字，拖到一半能看到邻图，反向跨过首图后从当前位置吸附", () => {
     vi.useFakeTimers();
     const { drawImage } = setup();
@@ -183,6 +241,8 @@ describe("播放页左右切图与音轨名", () => {
     pointer("pointermove", 0, 100);
     expect(shift()).toBe(-50);
     expect(art.querySelector('img[aria-hidden]')).toHaveAttribute("src", first);
+    pointer("pointermove", 200, 190);
+    expect(shift()).toBe(0);
     pointer("pointermove", 360, 240);
     expect(shift()).toBe(40);
     const preview = art.querySelector('img[aria-hidden]')!;
@@ -196,7 +256,8 @@ describe("播放页左右切图与音轨名", () => {
     expect(thumbnail(3)).toHaveAttribute("aria-current", "true");
     act(() => vi.advanceTimersByTime(330));
     expect(shift()).toBe(0);
-    expect(art.querySelectorAll("img")).toHaveLength(1);
+    expect(art.querySelectorAll("img:not([hidden])")).toHaveLength(1);
+    expect(art.querySelectorAll("img[hidden]")).toHaveLength(2);
   });
 
   it("慢短拖、取消和窗口失焦归位，轻甩会翻页，动画途中可接着拖", () => {
@@ -299,7 +360,7 @@ describe("播放页左右切图与音轨名", () => {
     } finally { document.removeEventListener("keydown", onKey); }
   });
 
-  it("播放页全屏只在新图就绪后显示页码，连翻重新计时，重新打开保持隐藏", () => {
+  it("播放页全屏翻页时立即显示页码，连翻重新计时，迟到的图片不重启计时", () => {
     vi.useFakeTimers();
     setup();
     fireEvent.click(mainImage()!);
@@ -308,15 +369,12 @@ describe("播放页左右切图与音轨名", () => {
     expect(viewer.querySelector("button")).toBeNull();
     expect(counter()).toHaveAttribute("aria-hidden", "true");
     swipe(1, 100, 2);
-    act(() => vi.advanceTimersByTime(1800));
-    expect(counter()).toHaveAttribute("aria-hidden", "true");
-    load();
     expect(counter()).toHaveTextContent("2 / 3");
     expect(counter()).not.toHaveAttribute("aria-hidden");
     act(() => vi.advanceTimersByTime(1100));
     fireEvent.keyDown(viewer, { key: "ArrowRight" });
-    load();
     act(() => vi.advanceTimersByTime(800));
+    load();
     expect(counter()).toHaveTextContent("3 / 3");
     expect(counter()).not.toHaveAttribute("aria-hidden");
     act(() => vi.advanceTimersByTime(701));
@@ -327,7 +385,7 @@ describe("播放页左右切图与音轨名", () => {
     expect(counter()).toHaveAttribute("aria-hidden", "true");
   });
 
-  it("取消拖动不吞掉下一次点击，全屏拖向慢图时等解码完成再滑入", () => {
+  it("取消拖动不吞掉下一次点击，慢图解码期间先完成滑动，解码后不再滑动", async () => {
     vi.useFakeTimers();
     setup();
     const { art, pointer, shift } = reelDrag();
@@ -339,15 +397,22 @@ describe("播放页左右切图与音轨名", () => {
     expect(screen.getByRole("dialog")).toBeVisible();
     pointer("pointerdown", 320, 500);
     pointer("pointermove", 100, 600);
-    expect(shift()).toBe(0);
+    expect(shift()).toBeCloseTo(-55);
     pointer("pointerup", 100, 630);
     fireEvent.click(art);
     expect(outgoing()).toHaveAttribute("src", cover);
-    expect(mainImage()).toHaveAttribute("data-waiting");
+    let finish!: () => void;
+    mainImage()!.decode = () => new Promise(resolve => { finish = resolve; });
     load();
     expect(mainImage()).toHaveAttribute("data-slide", "next");
-    expect(shift()).toBe(100);
+    expect(shift()).toBeCloseTo(45);
     act(() => vi.advanceTimersByTime(320));
+    expect(shift()).toBe(0);
+    expect(mainImage()).not.toHaveAttribute("data-ready");
+    expect(outgoing()).toBeNull();
+    await act(async () => finish());
+    expect(mainImage()).toHaveAttribute("data-ready");
+    expect(mainImage()).not.toHaveAttribute("data-slide");
     expect(shift()).toBe(0);
     expect(screen.getByRole("dialog")).toBeVisible();
   });
@@ -374,7 +439,7 @@ describe("播放页左右切图与音轨名", () => {
     expect(thumbnail(2)).toHaveAttribute("aria-current", "true");
   });
 
-  it("连续点击和快速反向只保留两张图，过期加载不改变虚化背景，动画结束后回收", () => {
+  it("连续点击和快速反向复用相邻图片，过期加载不改变虚化背景", () => {
     vi.useFakeTimers();
     const { drawImage } = setup();
     const initial = mainImage()!;
@@ -382,11 +447,13 @@ describe("播放页左右切图与音轨名", () => {
     const stale = mainImage()!;
     next();
     const target = mainImage()!;
-    expect(outgoing()).toBe(initial);
+    expect(outgoing()).toBe(stale);
+    expect(initial).toHaveAttribute("data-outgoing");
     fireEvent.load(stale);
     expect(drawImage).toHaveBeenCalledTimes(1);
     load();
     expect(drawImage).toHaveBeenLastCalledWith(target, -3, -2, 30, 20);
+    act(() => vi.advanceTimersByTime(90));
     next();
     expect(mainImage()).toBe(initial);
     expect(mainImage()).toHaveAttribute("data-slide", "next");
@@ -395,17 +462,97 @@ describe("播放页左右切图与音轨名", () => {
     expect(mainImage()).toBe(target);
     expect(mainImage()).toHaveAttribute("data-slide", "previous");
     expect(drawImage.mock.calls.map(([image]) => image)).toEqual([initial, target, initial, target]);
-    expect(gallery().querySelectorAll(".now-playing-gallery-image")).toHaveLength(2);
+    expect(gallery().querySelectorAll(".now-playing-gallery-image")).toHaveLength(3);
     act(() => vi.advanceTimersByTime(400));
     expect(outgoing()).toBeNull();
     expect(mainImage()).toBe(target);
   });
 
+  it("跨缩略图跳选时再翻页，滑出中的画面不会被自然顺序的邻图替换", () => {
+    vi.useFakeTimers();
+    setup().rerender(<NowPlayingGallery work={{ ...work, mediaFiles: [first, second, "4.jpg", "5.jpg"].map(image) }} />);
+    const initial = mainImage()!;
+    fireEvent.click(thumbnail(4));
+    act(() => vi.advanceTimersByTime(48));
+    next();
+    expect(initial).toHaveAttribute("data-outgoing");
+    expect(initial.style.transform).toContain("-200%");
+    act(() => vi.advanceTimersByTime(320));
+    expect(mainImage()).toHaveAttribute("src", "5.jpg");
+    expect(initial).toHaveAttribute("hidden");
+  });
+
+  it("播放页大图按解码尺寸回收，优先保留最近回看的原图，预读不挤掉已看页", () => {
+    // Each 4096 × 4096 image needs 64 MiB, leaving room for two extra photos.
+    vi.spyOn(HTMLImageElement.prototype, "naturalWidth", "get").mockReturnValue(4096);
+    vi.spyOn(HTMLImageElement.prototype, "naturalHeight", "get").mockReturnValue(4096);
+    setup(true, true, { ...work, mediaFiles: Array.from({ length: 11 }, (_, i) => image(`${i + 1}.jpg`)) });
+    const reel = mainImage()!.parentElement!;
+    const seen = [mainImage()!];
+    expect(reel.querySelectorAll("img")).toHaveLength(3);
+    for (let i = 1; i <= 3; i++) {
+      next();
+      load();
+      seen.push(mainImage()!);
+    }
+    const preload = reel.querySelector('img[src="4.jpg"]')!;
+    fireEvent.load(preload);
+    expect(reel.querySelectorAll("img")).toHaveLength(5);
+    fireEvent.click(thumbnail(2));
+    expect(mainImage()).toBe(seen[1]);
+    expect(mainImage()).toHaveAttribute("data-ready");
+    fireEvent.click(thumbnail(8));
+    expect(preload).not.toBeInTheDocument();
+    expect(seen[0]).not.toBeInTheDocument();
+    expect(seen[2]).not.toBeInTheDocument();
+    expect(seen[1]).toHaveAttribute("hidden");
+    expect(seen[3]).toHaveAttribute("hidden");
+    expect(reel.querySelectorAll("img")).toHaveLength(5);
+    load();
+    fireEvent.click(thumbnail(4));
+    expect(mainImage()).toBe(seen[3]);
+    expect(mainImage()).toHaveAttribute("data-ready");
+  });
+
+  it("小图也只保留 16 张额外原图，失败页恢复后不会自行重新请求", () => {
+    vi.spyOn(HTMLImageElement.prototype, "naturalWidth", "get").mockReturnValue(320);
+    vi.spyOn(HTMLImageElement.prototype, "naturalHeight", "get").mockReturnValue(240);
+    setup(true, true, { ...work, mediaFiles: Array.from({ length: 30 }, (_, i) => image(`${i + 1}.jpg`)) });
+    const reel = mainImage()!.parentElement!;
+    const oldest = mainImage();
+    for (let i = 1; i <= 20; i++) {
+      fireEvent.keyDown(reel, { key: "ArrowRight" });
+      load();
+    }
+    expect(oldest).not.toBeInTheDocument();
+    expect(reel.querySelectorAll("img")).toHaveLength(19);
+    expect(reel.querySelector('img[src="3.jpg"]')).toHaveAttribute("data-ready");
+    fireEvent.error(mainImage()!);
+    fireEvent.click(thumbnail(1));
+    fireEvent(window, new Event("online"));
+    expect(reel.querySelector('img[src="20.jpg"]')).toBeNull();
+  });
+
+  it("相邻图预载失败不影响首次翻入时重试", () => {
+    setup();
+    const neighbour = gallery().querySelector<HTMLImageElement>(`.gallery-reel img[src="${first}"]`)!;
+    fireEvent.error(neighbour);
+    expect(neighbour).toHaveAttribute("data-preload-failed");
+    next();
+    expect(mainImage()).toBe(neighbour);
+    expect(neighbour).not.toHaveAttribute("data-preload-failed");
+    load();
+    expect(neighbour).toHaveAttribute("data-ready");
+    expect(screen.queryByText("图片加载失败")).toBeNull();
+  });
+
   it("Tauri 加载失败显示提示并移除旧背景，之后可以继续翻页", () => {
+    vi.useFakeTimers();
     setup();
     next();
     fireEvent.error(mainImage()!);
     expect(screen.getByText("图片加载失败")).toBeVisible();
+    act(() => vi.advanceTimersByTime(320));
     expect(outgoing()).toBeNull();
     expect(gallery().querySelector(".now-playing-backdrop")).toBeNull();
     next();

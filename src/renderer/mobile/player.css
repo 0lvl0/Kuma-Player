@@ -439,6 +439,13 @@
   max-width: 100%;
 }
 .mobile-lyrics-scroll::before, .mobile-lyrics-scroll::after { content: ""; display: block; height: 50%; }
+.mobile-lyrics-scroll[data-hide-future] {
+  --fade: linear-gradient(transparent, #000b 11%, black 26%, black 94%, #0008);
+}
+.mobile-lyrics-scroll[data-hide-future]:not([data-windowed])::before,
+.mobile-lyrics-scroll[data-hide-future]::after { display: none; }
+.mobile-lyrics-scroll .subtitle-preview { padding-block: .35em .6em; }
+.mobile-lyrics-scroll .subtitle-preview canvas:first-child:not(:only-child) { font-size: .85em; }
 /* Preserve the scroll extent while rows mount and unmount. The lyrics'
    half-viewport end insets are included in the measured height. */
 .mobile-lyrics-scroll[data-windowed]::after { display: none; }

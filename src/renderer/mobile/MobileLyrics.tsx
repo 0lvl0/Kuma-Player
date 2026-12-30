@@ -1,5 +1,6 @@
 import { memo, useCallback, useLayoutEffect, useRef, useState, type Ref } from "react";
 import { Crosshair } from "@phosphor-icons/react";
+import { SubtitlePreview } from "../components/SubtitlePreview";
 import { cueSeekSeconds, subtitleParagraphs } from "../subtitleTimeline";
 import type { SubtitleCue, SubtitleFontScale } from "../../shared/types";
 import { createLyricScroll } from "./lyricScroll";
@@ -10,6 +11,8 @@ interface LyricsProps {
   index: number;
   anchor: number;
   count?: number;
+  hideFuture?: boolean;
+  preview?: SubtitleCue;
   delayMs?: number;
   scrubbing?: boolean;
   size: SubtitleFontScale;
@@ -38,7 +41,9 @@ const LyricLine = memo(function LyricLine({ cue, current, seek, ref, index, top,
   </button>;
 });
 
-export const MobileLyrics = memo(function MobileLyrics({ cues, index, anchor, count = cues.length, delayMs, size, onSeek, scrubbing = false }: LyricsProps) {
+export const MobileLyrics = memo(function MobileLyrics({
+  cues, index, anchor, count = cues.length, hideFuture = false, preview, delayMs, size, onSeek, scrubbing = false,
+}: LyricsProps) {
   const pane = useRef<HTMLDivElement>(null);
   const scroll = useRef<ReturnType<typeof createLyricScroll> | null>(null);
   const [browsing, setBrowsing] = useState(false);
@@ -47,7 +52,7 @@ export const MobileLyrics = memo(function MobileLyrics({ cues, index, anchor, co
   const following = useRef(true);
   const wasScrubbing = useRef(false);
   const [padding, setPadding] = useState(200);
-  const rows = usePlayerRows(pane, { count, current: anchor, estimate: 54, padding });
+  const rows = usePlayerRows(pane, { count, current: anchor, estimate: 54, padding: hideFuture ? 0 : padding });
   const active = useRef<HTMLElement | null>(null);
   const { followTarget } = rows;
 
@@ -58,11 +63,19 @@ export const MobileLyrics = memo(function MobileLyrics({ cues, index, anchor, co
     }
   }, [followTarget]);
 
+  // Switching modes changes the reading position, even on the same cue.
+  // Keep the manual-browse timer alive across the virtual list threshold.
+  useLayoutEffect(() => {
+    following.current = true;
+    setBrowsing(false);
+    return () => clearTimeout(resumeTimer.current);
+  }, [hideFuture]);
+
   useLayoutEffect(() => {
     const box = pane.current!;
-    scroll.current = createLyricScroll(box);
+    scroll.current = createLyricScroll(box, hideFuture);
     const resize = () => {
-      if (rows.enabled) setPadding(box.clientHeight / 2);
+      if (rows.enabled && !hideFuture) setPadding(box.clientHeight / 2);
       center(false);
     };
     const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(resize) : undefined;
@@ -70,10 +83,9 @@ export const MobileLyrics = memo(function MobileLyrics({ cues, index, anchor, co
     resize();
     return () => {
       observer?.disconnect();
-      clearTimeout(resumeTimer.current);
       scroll.current?.stop();
     };
-  }, [center, rows.enabled]);
+  }, [center, rows.enabled, hideFuture]);
 
   useLayoutEffect(() => {
     active.current = rows.rowAt(anchor) ?? null;
@@ -133,7 +145,7 @@ export const MobileLyrics = memo(function MobileLyrics({ cues, index, anchor, co
 
   return (
     <div className="mobile-lyrics" data-size={size} data-scrubbing={scrubbing || undefined}>
-      <div className="mobile-lyrics-scroll" aria-label="同步字幕" ref={pane} {...rows.paneProps}
+      <div className="mobile-lyrics-scroll" aria-label="同步字幕" data-hide-future={hideFuture || undefined} ref={pane} {...rows.paneProps}
         onKeyDown={event => {
           if (event.altKey || event.metaKey || event.ctrlKey || event.shiftKey || event.nativeEvent.isComposing) return;
           const i = Number((event.target as HTMLElement).dataset.index);
@@ -161,6 +173,7 @@ export const MobileLyrics = memo(function MobileLyrics({ cues, index, anchor, co
         {!count && cues.length > 0 && <span className="mobile-lyric-body">等待第一句…</span>}
         {rows.map((i, top) => <LyricLine key={i} ref={rows.measure} index={i} count={count} top={top}
           delayMs={delayMs} cue={cues[i]} current={index === i} seek={seek} />)}
+        {preview && <SubtitlePreview cue={preview} />}
       </div>
       {browsing && anchor >= 0 && <button type="button" className="mobile-resume-lyrics"
         onClick={resume}><Crosshair size={17} />回到当前句</button>}

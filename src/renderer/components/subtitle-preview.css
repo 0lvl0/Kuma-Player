@@ -1,0 +1,50 @@
+/* The preview stays in the scroll flow, including below virtualized rows. */
+.subtitle-preview {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  max-height: 24%;
+  overflow: hidden;
+  opacity: .7;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+.subtitle-preview canvas {
+  height: 1.5em;
+  min-height: 0;
+  max-width: 94%;
+  filter: blur(.22em);
+  pointer-events: none;
+}
+[data-cream-player] .subtitle-preview { filter: invert(1); }
+
+/* Auto margins use only the spare space of short transcripts. The first
+   line of an overflowing transcript remains reachable by scrolling up. */
+.now-playing-lyrics[data-hide-future],
+.mobile-lyrics-scroll[data-hide-future]:not([data-windowed]) {
+  display: flex;
+  flex-direction: column;
+}
+.now-playing-lyrics[data-hide-future] > *,
+.mobile-lyrics-scroll[data-hide-future] > * { flex: none; }
+.app-shell .audio-now-playing .now-playing-lyrics[data-hide-future] > :first-child,
+.mobile-lyrics-scroll[data-hide-future] > :first-child { margin-block-start: auto; }
+
+.now-playing-lyrics[data-hide-future] .subtitle-preview {
+  font-size: calc(var(--now-playing-cue-size) * var(--now-playing-cue-scale));
+}
+.audio-now-playing .now-playing-lyrics[data-hide-future] .now-playing-cue { padding-inline: 6%; }
+.audio-now-playing .now-playing-lyrics[data-hide-future] .now-playing-cue[aria-current] > span {
+  transform: scale(1.12);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .now-playing-lyrics[data-hide-future] .now-playing-cue[aria-current] > span,
+  .mobile-lyrics:not([data-scrubbing]) [data-hide-future] button[aria-current] .mobile-lyric-body {
+    animation: subtitle-reveal 310ms cubic-bezier(.22,.6,.25,1);
+  }
+  @keyframes subtitle-reveal {
+    from { opacity: .5; filter: blur(.22em); transform: scale(.86); }
+  }
+}

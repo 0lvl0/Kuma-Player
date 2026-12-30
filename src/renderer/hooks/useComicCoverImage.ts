@@ -1,10 +1,12 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { coverGeneration, retainCover, takeCover } from "./coverPool";
 import { gatewayReady, isGatewayUrl } from "../tauri/mediaRecovery";
 import { coverDelays, scheduleCoverRetry } from "./useCoverRetry";
 import { useCoverSlot } from "./useCoverSlot";
 import { useNearComicViewport } from "./useNearComicViewport";
 
 type Phase = "loading" | "retrying" | "failed" | "ready";
+type CardStyle = { alt: string; className?: string; fit?: "cover" | "contain" };
 const successListeners = new Map<string, Set<() => void>>();
 
 function reportSuccess(url: string): void {
@@ -13,13 +15,17 @@ function reportSuccess(url: string): void {
 
 /** A failed card can recover when another instance, such as its detail cover, succeeds. */
 export function useComicCoverImage(url: string | null, immediate: boolean,
-  { card = !immediate, recycle = false }: { card?: boolean; recycle?: boolean } = {}) {
+  { card = !immediate, recycle = false, style }: { card?: boolean; recycle?: boolean; style?: CardStyle } = {}) {
   const [phase, setPhase] = useState<Phase>("loading");
   const phaseRef = useRef<Phase>("loading");
   const [attempt, setAttempt] = useState(0);
   const retries = useRef(0);
   const retryDelays = coverDelays(url);
   const image = useRef<HTMLImageElement>(null);
+  const slot = useRef<HTMLSpanElement>(null);
+  const pooled = !!(card && style && window.dlsitePlayer?.isTauri && !window.dlsitePlayer.isMobile
+    && isGatewayUrl(url));
+  const { alt, className, fit } = style ?? {};
   const generation = useRef(0);
   const mounted = useRef(true);
   const limited = Boolean(url && card && window.dlsitePlayer?.isMobile);
@@ -66,10 +72,49 @@ export function useComicCoverImage(url: string | null, immediate: boolean,
     mounted.current = true;
     return () => { mounted.current = false; generation.current += 1; };
   }, []);
+  // Only this slot owns imperative children. The card, placeholder and retry
+  // state remain React-owned, and a parked image retains no component callbacks.
+  useLayoutEffect(() => {
+    if (!pooled || !shouldRequest || !url || !slot.current) return;
+    const epoch = coverGeneration();
+    const cached = takeCover(url);
+    const node = cached ?? new Image();
+    image.current = node;
+    node.toggleAttribute("data-reused", !!cached);
+    node.onload = () => void decode(node);
+    node.onerror = () => fail(node);
+    if (!cached) {
+      node.decoding = "async";
+      node.loading = immediate ? "eager" : "lazy";
+      node.src = url;
+    } else {
+      transition("ready");
+    }
+    slot.current.append(node);
+    return () => {
+      generation.current++;
+      image.current = null;
+      node.onload = node.onerror = null;
+      node.remove();
+      if (node.dataset.artwork === "ready" || node.dataset.ready === "true") retainCover(url, node, epoch);
+      else node.removeAttribute("src");
+    };
+  }, [pooled, shouldRequest, url, immediate, attempt, decode, fail, transition]);
+  useLayoutEffect(() => {
+    const node = image.current;
+    if (!pooled || !node) return;
+    node.alt = alt ?? "";
+    node.className = className ?? "";
+    node.style.objectFit = fit ?? "";
+    if (fit) node.dataset.ready = String(ready || node.hasAttribute("data-reused"));
+    else node.dataset.artwork = ready || node.hasAttribute("data-reused") ? "ready" : "loading";
+  }, [pooled, shouldRequest, url, immediate, attempt, alt, className, fit, ready]);
   useEffect(() => {
+    if (pooled) return;
     const element = image.current;
     // StrictMode replays cleanup on the same element; restore any source it released.
-    if (element && url && element.getAttribute("src") !== url) element.setAttribute("src", url);
+    if (element && url && (element.dataset.artworkOrigin !== url || !element.hasAttribute("src"))
+      && element.getAttribute("src") !== url) element.setAttribute("src", url);
     if (element?.complete && element.naturalWidth > 0) void decode(element);
     return () => {
       generation.current += 1;
@@ -77,7 +122,7 @@ export function useComicCoverImage(url: string | null, immediate: boolean,
       // finishes a transition. Drop the resource on detachment as well.
       if (element && (!element.isConnected || phaseRef.current !== "ready")) element.removeAttribute("src");
     };
-  }, [decode, shouldRequest, attempt, url]);
+  }, [decode, shouldRequest, attempt, url, pooled]);
   useEffect(() => {
     // A WebView can leave a request pending without emitting load or error.
     // Bound the time it can hold a preview slot; use the same finite retries.
@@ -134,5 +179,5 @@ export function useComicCoverImage(url: string | null, immediate: boolean,
     };
   }, [failed, near, restart, url]);
 
-  return { container, near, image, attempt, ready, failed, decode, fail, shouldRequest };
+  return { container, near, image, attempt, ready, failed, decode, fail, shouldRequest, slot: pooled ? slot : null };
 }

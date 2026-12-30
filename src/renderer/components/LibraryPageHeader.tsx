@@ -93,7 +93,7 @@ export function LibrarySearch({ label, placeholder, value, onChange, inputRef }:
         || !(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== "k"
         || document.querySelector('[aria-modal="true"]')) return;
       const input = field.current?.querySelector("input");
-      if (!input) return;
+      if (!input || input.closest("[inert]")) return;
       event.preventDefault();
       input.focus();
       input.select();

@@ -23,11 +23,12 @@ export function cueSeekSeconds(cue: SubtitleCue, delayMs = 0) {
 
 export function transcriptPosition(cues: SubtitleCue[], seconds: number, delayMs = 0, hideFuture = false) {
   const time = subtitleTimeMs(seconds, delayMs);
-  const { active, anchor } = findCuePosition(cues, time);
+  const { active, anchor, next } = findCuePosition(cues, time);
   // Before the first line findCuePosition anchors to a future cue. A hidden
   // line must not expose text via the keyboard, accessibility or copy actions.
   const count = hideFuture ? (anchor >= 0 && cues[anchor].startMs <= time ? anchor + 1 : 0) : cues.length;
-  return { active, anchor: count ? anchor : -1, count };
+  const preview = hideFuture && next !== undefined ? cues[next] : undefined;
+  return { active, anchor: count ? anchor : -1, count, preview };
 }
 
 // Reflow soft breaks within one cue. Keep the original and its translation

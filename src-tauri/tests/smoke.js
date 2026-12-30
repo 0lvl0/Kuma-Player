@@ -133,7 +133,18 @@
       const rect = node.getBoundingClientRect();
       if (window.dlsitePlayer.platform==='darwin') {
         check(window.dlsitePlayer.nativeGallerySwipes, 'native gallery gestures connected');
-        await send('smoke:gallerySwipe', [rect.left+rect.width/2, innerHeight-rect.top-rect.height/2, direction, 2]);
+        const distance = direction * rect.width * .4;
+        const pan = (dx, phase) => send('smoke:gallerySwipe',
+          [rect.left+rect.width/2, innerHeight-rect.top-rect.height/2, dx, phase]);
+        const image = node.closest('.artwork-viewer').querySelector('img:not([aria-hidden])');
+        const origin = image.getBoundingClientRect().left;
+        await pan(direction * 4, 'start');
+        await pan(distance, 'move');
+        if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
+          await wait('trackpad follows before release', () =>
+            Math.abs(image.getBoundingClientRect().left - origin + distance) < 1);
+        }
+        await pan(distance, 'end');
       } else {
         node.dispatchEvent(new WheelEvent('wheel',{bubbles:true,deltaX:direction,deltaMode:2}));
       }
@@ -153,7 +164,7 @@
           return offset>1 && offset<frame.width-1 && Math.abs(Math.abs(incoming.left-outgoing.left)-frame.width)<1;
         });
       }
-      await wait(name+' settles',()=>!reel.dataset.moving && !reel.querySelector('[data-waiting], [data-outgoing]'));
+      await wait(name+' settles',()=>!reel.dataset.moving && !reel.querySelector('[data-outgoing]'));
       const viewer = reel.closest('[aria-modal]');
       if (viewer) {
         const position = viewer.querySelector('.work-detail-cover-position');
@@ -366,7 +377,7 @@
     await wait('cancelled pan returns to cover',()=>!reel.dataset.moving && Math.abs(photo.getBoundingClientRect().left-startX)<1);
     await swipe(reel,1);
     await checkSlide('player cover',reel,'next');
-    await wait('player swipe',()=>el('.now-playing-gallery-image')!==photo && !reel.dataset.moving && !el('[data-waiting]'));
+    await wait('player swipe',()=>el('.now-playing-gallery-image')!==photo && !reel.dataset.moving && el('.now-playing-gallery-image')?.dataset.ready);
     const secondary = el('.now-playing-gallery-image');
     secondary.click();
     const zoom = await wait('player photo opens fullscreen',()=>el('.now-playing-gallery [aria-modal]'));
@@ -375,7 +386,7 @@
       && reel.clientWidth===innerWidth && reel.clientHeight===innerHeight,'fullscreen on top of player controls');
     await swipe(reel,-1);
     await checkSlide('player fullscreen',reel,'previous');
-    await wait('player reverse swipe',()=>el('.now-playing-gallery-image')?.src===photo.src && !reel.dataset.moving && !el('[data-waiting]'));
+    await wait('player reverse swipe',()=>el('.now-playing-gallery-image')?.src===photo.src && !reel.dataset.moving && el('.now-playing-gallery-image')?.dataset.ready);
     el('.now-playing-gallery-image').click();
     await checkZoom('player zoom out after swipe',zoom,false);
     await wait('single click exits to player',()=>!zoom.hasAttribute('aria-modal') && reel.clientWidth<innerWidth);
@@ -388,7 +399,7 @@
       if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
         await wait(direction+' image transition',()=>el('.now-playing-gallery-image[data-slide="'+direction+'"]'));
       }
-      await wait(direction+' transition settled',()=>!el('[data-outgoing]')&&!el('[data-waiting]'));
+      await wait(direction+' transition settled',()=>!el('[data-outgoing]') && el('.now-playing-gallery-image')?.dataset.ready);
     }
     const backdrop = await wait('artwork tint',()=>el('.now-playing-backdrop canvas'));
     check(style('.sidebar').backgroundColor===lightRail && style('.player-bar').backgroundImage===lightDock,

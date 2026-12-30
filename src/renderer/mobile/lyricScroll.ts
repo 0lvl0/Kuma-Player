@@ -1,5 +1,5 @@
 /** Keep subpixel motion between frames. WebKit can round every scrollTop write. */
-export function createLyricScroll(box: HTMLElement) {
+export function createLyricScroll(box: HTMLElement, hideFuture = false) {
   let frame: number | undefined;
   let position = 0;
   let target = 0;
@@ -39,7 +39,9 @@ export function createLyricScroll(box: HTMLElement) {
 
   function center(line: HTMLElement, animate: boolean, scrubbing = false) {
     const height = box.clientHeight;
-    const top = line.offsetTop - Math.max(0, (height - line.offsetHeight) / 2);
+    // With only a preview below the current line, clamp to the bottom
+    // of the transcript without scrolling past the start of a tall line.
+    const top = line.offsetTop - (hideFuture ? 0 : Math.max(0, (height - line.offsetHeight) / 2));
     const sameLine = line === destination;
     destination = line;
     const previousTarget = target;

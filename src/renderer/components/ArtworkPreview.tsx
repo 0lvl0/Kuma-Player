@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef } from "react";
 import { cardPreview, localCardPreview } from "./CardArtwork";
+import { peekCover } from "../hooks/coverPool";
 import "./artwork-preview.css";
 
 /** Draw an already decoded card/slide while the original loads. Match the
@@ -20,11 +21,12 @@ export function ArtworkPreview({ url, ready = false }: { url: string; ready?: bo
       return () => window.clearTimeout(timer);
     }
     const preview = localCardPreview(cardPreview(url));
-    const sources = document.querySelectorAll<HTMLImageElement>(
+    const retained = peekCover(preview);
+    const sources = retained ? [retained] : document.querySelectorAll<HTMLImageElement>(
       '.card-artwork img[data-artwork="ready"], .comic-cover-image[data-ready="true"], .gallery-reel img[data-ready], .mobile-slide img[data-ready]',
     );
     for (const source of sources) {
-      const path = source.getAttribute("src");
+      const path = source.dataset.workSrc ?? source.dataset.artworkOrigin ?? source.getAttribute("src");
       if ((path !== url && path !== preview) || !source.naturalWidth || !source.naturalHeight) continue;
       const scale = Math.min(1, 192 / Math.max(source.naturalWidth, source.naturalHeight));
       canvas.width = Math.max(1, Math.round(source.naturalWidth * scale));

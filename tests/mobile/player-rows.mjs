@@ -89,13 +89,15 @@ const bundle = await build({
       }));
       const art = "data:image/svg+xml," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600"><rect width="800" height="600" fill="#633769"/></svg>');
       const work = { id: "tablet", title: "测试图集", mediaFiles: [{ type: "image", url: art }] };
-      root.render(<main className="app-shell" data-tauri-shell="true"><section className="workspace">
+      window.playAt = (seconds, hideFuture = false) => root.render(<main className="app-shell" data-tauri-shell="true"><section className="workspace">
         <SleepProvider><MobileNowPlaying work={work} mediaType="audio" mediaUrl="test" trackName="测试音轨"
           onLocate={() => window.located = true} onBack={() => window.collapsed = true}
-          currentTimeSeconds={15552} durationSeconds={20000} subtitleFontScale="large" cues={lines}
+          currentTimeSeconds={seconds} durationSeconds={20000} subtitleFontScale="large" cues={lines}
+          subtitleTiming={{hideFuture, delayMs: 0, saved: true}}
           availableSubtitles={[]} queue={queue} queueIndex={6543}
           queueActions={{ move: pass, shuffle: pass, restore: pass }} onStop={pass} onSeekTo={pass} /></SleepProvider>
       </section></main>);
+      window.playAt(15552);
     };
     window.draw("queue");
   ` },
@@ -318,6 +320,26 @@ try {
   await centered(15552);
   const tallLyrics = await inspect("lyrics", 15552);
   assert.ok(tallLyrics.pane[1] > 400, "Portrait transcript should use the space below the 4:3 cover");
+  // Rewind across the virtual list threshold while keeping the next cue concealed.
+  for (const index of [15552, 80, 79]) {
+    await page.evaluate(i => window.playAt(i, true), index);
+    await page.waitForFunction(i => {
+      const box = document.querySelector(".mobile-lyrics-scroll[data-hide-future]");
+      const active = box?.querySelector('[data-index="' + i + '"][aria-current]')?.getBoundingClientRect();
+      const preview = box?.querySelector(".subtitle-preview")?.getBoundingClientRect();
+      if (!active || !preview) return false;
+      const bounds = box.getBoundingClientRect();
+      return active.top + active.height / 2 > bounds.top + bounds.height / 2 && preview.top >= active.bottom - 1
+        && preview.bottom > bounds.top + bounds.height * .8 && preview.bottom <= bounds.bottom + 1;
+    }, index);
+    const preview = pane.locator('.subtitle-preview[aria-hidden="true"]');
+    assert.ok(await preview.evaluate(el => el.querySelector("canvas")?.clientHeight > 0 && !el.textContent && !el.querySelector("button")));
+    assert.equal(await row(index + 1).count(), 0);
+    if (index === 15552) await bounded();
+  }
+  await page.evaluate(() => window.playAt(15552));
+  await centered(15552);
+  assert.equal(await pane.locator(".subtitle-preview").count(), 0);
   await page.setViewportSize(landscape);
   await centered(15552);
   await inspect("lyrics", 15552);

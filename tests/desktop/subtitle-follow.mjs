@@ -23,9 +23,10 @@ const bundle = await build({
       translatedText: i % 3 === 1 ? "A rainy night in the mountains. ".repeat(3) : null,
     }));
     const work = { id: "test", title: "山间", mediaFiles: [] };
-    window.seek = (seconds, size) => flushSync(() => root.render(<NowPlayingView
+    window.seek = (seconds, size, hideFuture = false) => flushSync(() => root.render(<NowPlayingView
       work={work} mediaType="audio" mediaUrl="fixture" playing currentTimeSeconds={seconds}
       durationSeconds={122} subtitleFontScale={size} cues={cues} availableSubtitles={[]}
+      subtitleTiming={{hideFuture, delayMs: 0, saved: true}}
       queue={[]} detailQueue={{visible:false}} />));
   ` },
 });
@@ -64,7 +65,36 @@ try {
       assert.ok(Math.abs(result.offset) < 1, "a long seek left the active subtitle outside the reading position");
     }
   }
-  console.log("Passed desktop subtitle layout and long seeks in both themes and all three sizes.");
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  for (const [seconds, hideFuture] of [[1, true], [89, true], [89, false], [120, true]]) {
+    const result = await page.evaluate(async ([seconds, hideFuture]) => {
+      window.seek(seconds, "medium", hideFuture);
+      await new Promise(requestAnimationFrame);
+      const pane = document.querySelector(".now-playing-lyrics");
+      const box = pane.getBoundingClientRect();
+      const active = pane.querySelector("p.active").getBoundingClientRect();
+      const previews = pane.querySelectorAll(".subtitle-preview");
+      const preview = previews[0];
+      const canvas = preview?.querySelector("canvas");
+      const last = preview?.getBoundingClientRect() ?? active;
+      return {
+        hidden: pane.hasAttribute("data-hide-future"), cues: pane.querySelectorAll(".now-playing-cue").length,
+        previews: previews.length, safe: preview?.matches('[aria-hidden="true"]') && !preview.textContent
+          && canvas?.clientHeight > 0 && getComputedStyle(canvas).filter.includes("blur(") && !preview.querySelector("button"),
+        center: (active.top + active.height / 2 - box.top) / box.height,
+        bottom: (last.bottom - box.top) / box.height, gap: last.top - active.bottom,
+      };
+    }, [seconds, hideFuture]);
+    assert.equal(result.hidden, hideFuture);
+    assert.equal(result.cues, hideFuture ? seconds : 120);
+    assert.equal(result.previews, hideFuture && seconds < 120 ? 1 : 0);
+    if (result.previews) assert.ok(result.safe && result.gap >= -1, "Preview should be unreadable and below the current cue");
+    if (hideFuture) assert.ok(result.center > .5 && result.bottom > .8 && result.bottom <= 1.01, "Hidden transcript should follow the bottom edge");
+    else assert.ok(Math.abs(result.center - .5) < .01, "Disabling spoiler protection should recenter the same cue");
+    // A click on the preview must not suspend following for the next cue.
+    if (seconds === 1) await page.locator(".subtitle-preview").click();
+  }
+  console.log("Passed desktop subtitle layout, long seeks and spoiler protection.");
 } finally {
   await browser.close();
 }

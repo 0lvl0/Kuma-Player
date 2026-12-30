@@ -1,16 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { channels } from "../../main/ipc/channels";
 import type { LibraryMediaItem, LibrarySubtitleItem, LibraryWorkSummary, SubtitleCue } from "../../shared/types";
 import { occurrence } from "../playbackHistory";
-import { api } from "../api/client";
 import { normalizeSubtitleDelay } from "../subtitleTimeline";
 import { readPreference, rememberPreference } from "../uiPreferences";
-
-function parse(subtitle: LibrarySubtitleItem) {
-  return api.invoke<SubtitleCue[]>(channels.subtitleParse, {
-    path: /^https?:\/\//i.test(subtitle.url) ? subtitle.url : subtitle.path,
-  });
-}
+import { readSubtitle, type SubtitleRead } from "./remoteSubtitles";
 
 function failure(error: unknown) {
   return error instanceof Error ? error.message : "字幕加载失败。";
@@ -19,7 +12,7 @@ function failure(error: unknown) {
 interface PreparedSubtitle {
   workId: string;
   subtitle: LibrarySubtitleItem;
-  request: Promise<SubtitleCue[]>;
+  read: SubtitleRead;
 }
 
 const emptyCues: SubtitleCue[] = [];
@@ -62,33 +55,33 @@ export function usePlaybackSubtitles(
   const pending = useRef<PreparedSubtitle | null>(null);
   const activeRequest = useRef(0);
 
-  const select = useCallback(async (subtitle: LibrarySubtitleItem, request = parse(subtitle)) => {
+  const select = useCallback(async (subtitle: LibrarySubtitleItem, read = readSubtitle(workId, subtitle)) => {
     const generation = ++activeRequest.current;
     setError(null);
     try {
-      const cues = await request;
-      if (!Array.isArray(cues)) throw new Error("字幕文件无法读取。");
+      const cues = await read.request;
+      if (read.invalidated) throw new Error("字幕缓存已重置，请重新选择字幕。");
       if (generation === activeRequest.current) {
-        const ordered = [...cues].sort((a, b) => a.startMs - b.startMs);
         const delayKey = `subtitle.delay.v1:${trackKey}:${JSON.stringify([subtitle.id, subtitle.relativePath])}`;
         const delayMs = normalizeSubtitleDelay(Number(readPreference(delayKey)));
-        setActive({ key, subtitle, cues: ordered, delayKey, delayMs, saved: true });
+        setActive({ key, subtitle, cues, delayKey, delayMs, saved: true });
       }
     } catch (reason) {
       if (generation === activeRequest.current) setError(failure(reason));
     }
-  }, [key, trackKey]);
+  }, [key, trackKey, workId]);
 
   const selectForDetail = useCallback(async (subtitle: LibrarySubtitleItem) => {
     if (!detailId) return;
     if (detailId === workId) return select(subtitle);
     // Browsing another work must leave the current subtitles untouched. Reuse
     // this promise even when the user presses play before parsing finishes.
-    const prepared = { workId: detailId, subtitle, request: parse(subtitle) };
+    const prepared = { workId: detailId, subtitle, read: readSubtitle(detailId, subtitle) };
     pending.current = prepared;
     setFeedback(null);
     try {
-      if (!Array.isArray(await prepared.request)) throw new Error("字幕文件无法读取。");
+      await prepared.read.request;
+      if (prepared.read.invalidated) return;
       if (pending.current === prepared) setFeedback({ id: detailId, text: `已选择 ${subtitle.relativePath}，播放本作品时生效。` });
     } catch (reason) {
       if (pending.current !== prepared) return;
@@ -106,10 +99,17 @@ export function usePlaybackSubtitles(
     if (prepared?.workId === workId) {
       pending.current = null;
       setFeedback(null);
-      void select(prepared.subtitle, prepared.request);
-    } else if (media.matchedSubtitle) {
-      void select(media.matchedSubtitle);
+      // Resolve a remote preselection against the actual playback manifest.
+      // A renewed link must be authorized again, even if the old one was warm.
+      if (prepared.read.reusable && work) {
+        const { id, relativePath } = prepared.subtitle;
+        const row = work.subtitleFiles.find(item => item.id === id && item.relativePath === relativePath);
+        if (row && !prepared.read.invalidated) return void select(row);
+      } else if (prepared.read.reusable?.() ?? true) {
+        return void select(prepared.subtitle, prepared.read);
+      }
     }
+    if (media.matchedSubtitle) void select(media.matchedSubtitle);
     // URL refreshes may rebuild the media object without changing the track.
   }, [key, select, workId]);
 

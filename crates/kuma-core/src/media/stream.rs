@@ -4,6 +4,7 @@ use super::{
     *,
 };
 mod seek;
+use crate::services::covers;
 use axum::body::Bytes;
 use reqwest::Response as Upstream;
 use std::{
@@ -18,6 +19,9 @@ const FAILED: StatusCode = StatusCode::BAD_GATEWAY;
 pub(super) struct FromServer {
     pub shared: bool,
 }
+
+#[derive(Clone)]
+pub(super) struct Redirected;
 
 // On a network transition an old socket may not fail immediately. Expire
 // idle audio reads before the renderer retries. Slow but advancing transfers,
@@ -69,15 +73,42 @@ pub(super) async fn fetch(
     range: Option<&str>,
     method: Method,
 ) -> Result<Upstream, StatusCode> {
+    fetch_inner(core, source, range, method, None).await
+}
+
+pub(super) async fn fetch_cover(
+    core: &Arc<Core>,
+    source: &Remote,
+    validator: Option<&covers::Validator>,
+) -> Result<Upstream, StatusCode> {
+    let validator =
+        validator.filter(|v| preview::image_limit(source).is_some() && covers::valid_etag(&v.etag));
+    fetch_inner(core, source, None, Method::GET, validator).await
+}
+
+async fn fetch_inner(
+    core: &Arc<Core>,
+    source: &Remote,
+    range: Option<&str>,
+    method: Method,
+    validator: Option<&covers::Validator>,
+) -> Result<Upstream, StatusCode> {
     let Some(plan) = media_route(core, source).await? else {
-        return audio_deadline(source, open(core, source, range, method, None)).await?;
+        return audio_deadline(source, open(core, source, range, method, None, validator)).await?;
     };
     let get = method == Method::GET;
     let primary = plan.primary();
     let request = |base| {
         audio_deadline(
             source,
-            open(core, source, range, method.clone(), Some((primary, base))),
+            open(
+                core,
+                source,
+                range,
+                method.clone(),
+                Some((primary, base)),
+                validator,
+            ),
         )
     };
     let call = |base| async move {
@@ -201,6 +232,7 @@ pub(super) async fn chunk(
                         Some(range),
                         Method::GET,
                         Some((primary, base)),
+                        None,
                     ),
                 )
                 .await??;
@@ -230,6 +262,7 @@ async fn open(
     range: Option<&str>,
     method: Method,
     route: Option<(&str, &str)>,
+    validator: Option<&covers::Validator>,
 ) -> Result<Upstream, StatusCode> {
     let (token, retry) = if source.scope.starts_with("kikoeru:") {
         let access = kikoeru::authorize_at(
@@ -262,7 +295,12 @@ async fn open(
         url::Url::parse(&source.url)
     }
     .map_err(|_| FAILED)?;
-    let request = |url: &url::Url, token: Option<&str>| {
+    // An alternate route or redirect may have a different representation.
+    // Only send an opaque tag back to the exact URL that supplied it.
+    let tag = validator
+        .filter(|v| v.target == <[u8; 32]>::from(Sha256::digest(origin.as_str().as_bytes())))
+        .map(|v| v.etag.as_str());
+    let request = |url: &url::Url, token: Option<&str>, etag: Option<&str>| {
         let mut req = core
             .http
             .request(method.clone(), url.clone())
@@ -273,9 +311,12 @@ async fn open(
         if let Some(r) = range {
             req = req.header(header::RANGE, r);
         }
+        if let Some(value) = etag {
+            req = req.header(header::IF_NONE_MATCH, value);
+        }
         req.send()
     };
-    let mut resp = request(&origin, token.as_deref())
+    let mut resp = request(&origin, token.as_deref(), tag)
         .await
         .map_err(transport_status)?;
     // Only the first, authenticated API hop can trigger a read retry. Never
@@ -292,13 +333,31 @@ async fn open(
             if !source.active(core).await {
                 return Err(StatusCode::FORBIDDEN);
             }
-            resp = request(&origin, Some(&renewed))
+            resp = request(&origin, Some(&renewed), tag)
                 .await
                 .map_err(transport_status)?;
         }
     }
     let mut redirects = 0;
     while resp.status().is_redirection() {
+        if resp.status() == StatusCode::NOT_MODIFIED {
+            let sent = tag
+                .filter(|_| redirects == 0 && resp.url() == &origin)
+                .ok_or(FAILED)?;
+            // If-None-Match uses weak comparison. A conflicting or duplicate
+            // ETag cannot validate our bytes, even on the original route.
+            let mut tags = resp.headers().get_all(header::ETAG).into_iter();
+            if let Some(value) = tags.next() {
+                let actual = value.to_str().map_err(|_| FAILED)?;
+                if tags.next().is_some()
+                    || actual.strip_prefix("W/").unwrap_or(actual)
+                        != sent.strip_prefix("W/").unwrap_or(sent)
+                {
+                    return Err(FAILED);
+                }
+            }
+            break;
+        }
         if redirects == 4 || !source.scope.starts_with("kikoeru:") {
             return Err(FAILED);
         }
@@ -316,7 +375,10 @@ async fn open(
             return Err(StatusCode::FORBIDDEN);
         }
         drop(resp);
-        resp = request(&next, None).await.map_err(transport_status)?;
+        resp = request(&next, None, None).await.map_err(transport_status)?;
+    }
+    if redirects > 0 {
+        resp.extensions_mut().insert(Redirected);
     }
     if !source.active(core).await {
         return Err(StatusCode::FORBIDDEN);

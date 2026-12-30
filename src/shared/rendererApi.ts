@@ -21,6 +21,7 @@ export interface RendererApi {
   shuffleQueue?: (input: { current: number; tracks: ([owner: number, relativePath: string] | null)[] }) => Promise<number[]>;
   prefetchAudio?: (media: ResolveMediaCachePayload | null) =>
     Promise<{ status: "ready" | "skipped" | "cancelled" | "unavailable" }>;
+  readWorkImage?: (url: string) => Promise<ArrayBuffer>;
   diagnostics?: {
     resources?: () => Promise<PlaybackResources>;
     record: (event: PlaybackEvent) => Promise<void>;

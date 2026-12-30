@@ -133,6 +133,22 @@ fn check_page(webview: &tauri::Webview) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(desktop)]
+#[tauri::command]
+async fn work_image(
+    window: WebviewWindow,
+    core: State<'_, Arc<Core>>,
+    url: String,
+) -> Result<tauri::ipc::Response, String> {
+    check_page(window.as_ref())?;
+    if window.label() != "main" {
+        return Err("仅主窗口可读取作品图片。".into());
+    }
+    core.read_work_image(&url)
+        .await
+        .map(tauri::ipc::Response::new)
+}
+
 #[tauri::command]
 async fn player(
     window: WebviewWindow,
@@ -296,6 +312,10 @@ pub fn run() {
                 invoke.resolver.reject(error);
                 return true;
             }
+            #[cfg(desktop)]
+            let handle: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool =
+                tauri::generate_handler![player, work_image];
+            #[cfg(mobile)]
             let handle: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool =
                 tauri::generate_handler![player];
             handle(invoke)
@@ -318,6 +338,7 @@ pub fn run() {
                 app.manage(temp);
                 core
             };
+            core.enable_image_updates();
             tauri::async_runtime::block_on(core.start_media())?;
             #[cfg(mobile)]
             {

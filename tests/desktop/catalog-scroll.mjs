@@ -229,8 +229,20 @@ try {
     await card(1).waitFor();
     await resize(1860, 1100);
   }
-  await page.evaluate(() => { window.dlsitePlayer.platform = "darwin"; window.show("local"); });
+  await resize(1180, 760);
+  await page.evaluate(() => { window.dlsitePlayer.platform = "darwin"; window.show("local", 14); });
   const first = list.locator(".work-card").first();
+  const cover = first.locator("img[data-artwork=ready]");
+  await cover.waitFor();
+  const initial = await cover.elementHandle();
+  await scroll(1);
+  await page.waitForTimeout(550);
+  assert.ok(await initial.evaluate(node => node.isConnected && node.dataset.artwork === "ready"));
+  await scroll(0);
+  assert.ok(await cover.evaluate((node, before) => node === before, initial));
+  await initial.dispose();
+  await resize(1860, 1100);
+  await page.evaluate(() => window.show("local"));
   await first.locator("img[data-artwork=ready]").waitFor();
   for (let n = 80; n <= 200; n += 40) {
     await scroll(1);

@@ -1,6 +1,7 @@
 import { ArrowLeft, Playlist, SignIn, UserCircle } from "@phosphor-icons/react";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { DismissPane, MobilePage } from "../mobile/MobilePages";
+import { macTrackpad } from "../hooks/reelGesture";
 import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import { channels } from "../../main/ipc/channels";
 import type { AsmrPlaylistsSnapshot } from "../../shared/asmrPlaylists";
@@ -274,7 +275,7 @@ function ConnectedPlaylists({ root, username, onLogin, onBack, libraryProps }: A
       </div>}
     </div>
   </section>;
-  if (!window.dlsitePlayer?.isMobile) return list || directory;
+  if (!window.dlsitePlayer?.isMobile && !macTrackpad()) return list || directory;
   return <>
     <MobilePage name="index" covered={!!selected}>{directory}</MobilePage>
     {list && <MobilePage name="playlist" covered={false}>{list}</MobilePage>}

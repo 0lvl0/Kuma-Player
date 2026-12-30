@@ -148,9 +148,11 @@ export function useKikoeruLibrary({
   const [lastPage, setLastPage] = useState<{ catalog: string; data: KikoeruWorksPage }>();
   const previousPage = !batchSize && isAsmr && lastPage?.catalog === catalog && lastPage.data.currentPage !== page
     ? lastPage.data : undefined;
-  const queryKey = batchSize
-    ? ["kikoeru", root?.id, root?.path, "works", "scroll", batchSize, catalog]
-    : ["kikoeru", root?.id, root?.path, "works", page, effectiveSearch, tagFilter, sortMode, effectiveSubtitleFilter];
+  const scrollKey = useMemo(() => batchSize
+    ? ["kikoeru", root?.id, root?.path, "works", "scroll", batchSize, catalog] as const
+    : undefined, [root?.id, root?.path, batchSize, catalog]);
+  const queryKey = scrollKey ??
+    ["kikoeru", root?.id, root?.path, "works", page, effectiveSearch, tagFilter, sortMode, effectiveSubtitleFilter];
   const request: WorksRequest = {
     rootId: root?.id ?? 0,
     pageSize: batchSize ?? 50,
@@ -172,11 +174,46 @@ export function useKikoeruLibrary({
     staleTime: 30_000,
     // ASMR.ONE can take the full upstream timeout to report an unavailable origin.
     retry: batchSize && isAsmr ? false : 1,
-    ...(batchSize ? { gcTime: 0, structuralSharing: false, refetchOnWindowFocus: false, refetchOnReconnect: false } : {}),
+    ...(batchSize ? { gcTime: 30_000, structuralSharing: false, refetchOnWindowFocus: false, refetchOnReconnect: false } : {}),
     queryFn: context => batchSize
       ? readBatch(request, ++generation.current, context.signal, undefined, isAsmr)
       : api.invoke<KikoeruWorksPage>(channels.kikoeruListWorks, { ...request, page }),
   });
+
+  // Keep the current feed plus two recently visited filters. TanStack owns
+  // the data and freshness timers. Count overflow too, and never pin a long
+  // scrolling session or carry rows across a source or page-size change.
+  const recentFilters = useRef<NonNullable<typeof scrollKey>[]>([]);
+  useEffect(() => {
+    const cache = queryClient.getQueryCache();
+    const keep = scrollKey ? [scrollKey] : [];
+    let remaining = mobile ? 120 : 240;
+    for (const key of recentFilters.current) {
+      const query = cache.find<CatalogPage>({ queryKey: key });
+      if (!query || query.getObserversCount()) continue;
+      const { data, isInvalidated, status } = query.state;
+      const count = data ? data.items.length + (data.cursor?.overflow.length ?? 0) : 0;
+      if (!scrollKey || key[1] !== scrollKey[1] || key[2] !== scrollKey[2] || key[5] !== scrollKey[5]
+        || !data || isInvalidated || status !== "success" || count > remaining || keep.length >= 3) {
+        cache.remove(query);
+      } else {
+        remaining -= count;
+        keep.push(key);
+      }
+    }
+    recentFilters.current = keep;
+    if (!mobile || !scrollKey) return;
+    const onPressure = (event: Event) => {
+      if ((event as CustomEvent).detail !== "memory-warning") return;
+      for (const key of recentFilters.current.slice(1)) {
+        const query = cache.find({ queryKey: key });
+        if (query && !query.getObserversCount()) cache.remove(query);
+      }
+      recentFilters.current = [scrollKey];
+    };
+    window.addEventListener("kuma:audio-session", onPressure);
+    return () => window.removeEventListener("kuma:audio-session", onPressure);
+  }, [queryClient, scrollKey, mobile]);
 
   // Reading an older page from the query cache says nothing about the current connection.
   const [lastCheck, setLastCheck] = useState<{ source: string; at: number; error: Error | null }>();
@@ -340,6 +377,11 @@ export function useKikoeruLibrary({
       });
     },
     onSuccess: ({ root: connectedRoot }) => {
+      // A different account can reconnect to the same source address.
+      queryClient.removeQueries({
+        queryKey: ["kikoeru", connectedRoot.id],
+        predicate: query => query.queryKey[4] === "scroll" && !query.getObserversCount(),
+      });
       void queryClient.invalidateQueries({ queryKey: ["kikoeru", connectedRoot.id] });
       return refreshKikoeruAccounts(queryClient);
     },

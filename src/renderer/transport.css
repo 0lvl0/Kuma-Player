@@ -582,6 +582,16 @@
     animation: player-reveal 140ms var(--fs-ease);
   }
 }
+
+/* Keep the neighboring reading pane out of the artwork column. */
+.now-playing-panel:has(.now-playing-content[data-turning]) { overflow: clip; }
+.now-playing-content[data-turning] > * { transition: none; pointer-events: none; }
+.now-playing-content[data-turning=""] > [inert] {
+  visibility: visible;
+  opacity: 1;
+  transform: translateX(-100%);
+}
+.now-playing-content[data-turning=""] > .now-playing-inline-queue[inert] { transform: translateX(100%); }
 @keyframes player-reveal {
   from { opacity: 0; transform: translateY(4px); }
 }

@@ -21,6 +21,8 @@ import { defaultPlaybackSeekSeconds } from "../playbackPreferences";
 import { isGatewayUrl, pauseStream, recentFailure, retryFailedStream, watchStream } from "../tauri/mediaRecovery";
 import { MobileMini } from "../mobile/MobileMini";
 import { PlayerCover } from "./CardArtwork";
+import { sharedImage } from "../hooks/workImages";
+import { WorkImage } from "./WorkImageTile";
 import { ComicCover } from "./ComicCover";
 import { audioTrackName, PlaybackQueue, PlaybackTimeline, TransportButtons, rangeFill } from "./PlaybackControls";
 
@@ -843,6 +845,8 @@ export function PlayerBar({
           <span aria-hidden="true" className="player-cover" />
         ) : coverPath && workId?.startsWith("voice-comic:") ? (
           <ComicCover key={coverPath} url={coverPath} title={workTitle ?? "作品"} layout="compact" fit="cover" className="player-cover" />
+        ) : coverPath && sharedImage(coverPath) ? (
+          <WorkImage src={coverPath} preview alt="" className="player-cover" decoding="async" />
         ) : coverPath ? (
           <PlayerCover key={coverPath} className="player-cover" url={kikoeruImageUrl(workId, coverPath)} />
         ) : (

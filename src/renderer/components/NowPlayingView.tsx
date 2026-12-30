@@ -21,6 +21,7 @@ import {
 import { displayTextForCue } from "../../main/subtitles/subtitleEngine";
 import { cueSeekSeconds, subtitleParagraphs, transcriptPosition } from "../subtitleTimeline";
 import type { SubtitleTiming } from "../hooks/usePlaybackSubtitles";
+import { SubtitlePreview } from "./SubtitlePreview";
 import { SubtitleTimingControls } from "./SubtitleTimingControls";
 import { MobileNowPlaying } from "../mobile/MobilePlayer";
 import { useVideoDock } from "../hooks/useVideoDock";
@@ -253,10 +254,10 @@ function DesktopNowPlayingView({
     showVideoChrome();
   }, [showVideoChrome, toggleVideoChrome, videoRef]);
 
-  const delayMs = subtitleTiming?.delayMs;
-  const { active: activeCueIndex, anchor: anchorCueIndex, count: visibleCount } = useMemo(
-    () => transcriptPosition(cues, safeCurrentTime, delayMs, subtitleTiming?.hideFuture),
-    [cues, safeCurrentTime, delayMs, subtitleTiming?.hideFuture],
+  const { delayMs, hideFuture } = subtitleTiming ?? {};
+  const { active: activeCueIndex, anchor: anchorCueIndex, count: visibleCount, preview } = useMemo(
+    () => transcriptPosition(cues, safeCurrentTime, delayMs, hideFuture),
+    [cues, safeCurrentTime, delayMs, hideFuture],
   );
 
   // The audio transcript needs every line. A video only displays one cue.
@@ -270,28 +271,32 @@ function DesktopNowPlayingView({
     [activeCueIndex, cueLines, videoCue],
   );
 
-  const centerSubtitle = useCallback((subtitle: HTMLElement | null, instant = false) => {
+  const alignSubtitle = useCallback((subtitle: HTMLElement | null, instant = false) => {
     const lyrics = lyricsRef.current;
     if (!lyrics || !subtitle) return;
     const lyricsBounds = lyrics.getBoundingClientRect();
     const cueBounds = subtitle.getBoundingClientRect();
-    const delta = cueBounds.top - lyricsBounds.top - lyrics.clientTop - (lyrics.clientHeight - cueBounds.height) / 2;
+    const top = cueBounds.top - lyricsBounds.top - lyrics.clientTop;
+    // Follow the bottom of the preview, unless that would clip the start of a long cue.
+    const delta = hideFuture
+      ? Math.min(top, lyrics.scrollHeight - lyrics.clientHeight - lyrics.scrollTop)
+      : top - (lyrics.clientHeight - cueBounds.height) / 2;
     // After a long seek, skip the intervening screens of unrelated lines.
     const jump = instant || Math.abs(delta) > lyrics.clientHeight;
     lyrics.scrollTo?.({
       top: Math.max(0, lyrics.scrollTop + delta),
       behavior: jump || window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth",
     });
-  }, []);
+  }, [hideFuture]);
 
   const followSubtitle = useCallback(() => {
-    centerSubtitle(anchorCueRef.current);
-  }, [centerSubtitle]);
+    alignSubtitle(anchorCueRef.current);
+  }, [alignSubtitle]);
 
   // Align before paint when reopening the player, returning from the queue or loading subtitles.
   useLayoutEffect(() => {
-    if (!showQueue && !showVideo) centerSubtitle(anchorCueRef.current, true);
-  }, [centerSubtitle, showQueue, showVideo, currentSubtitlePath]);
+    if (!showQueue && !showVideo) alignSubtitle(anchorCueRef.current, true);
+  }, [alignSubtitle, showQueue, showVideo, currentSubtitlePath]);
 
   const seekToSubtitle = useCallback((cue: SubtitleCue, paragraph: HTMLElement | null) => {
     if (!hasMedia || !Number.isFinite(cue.startMs) || cue.startMs < 0) return;
@@ -299,9 +304,9 @@ function DesktopNowPlayingView({
     subtitleFollowTimerRef.current = null;
     manualSubtitleScrollRef.current = false;
     onSeekTo(cueSeekSeconds(cue, delayMs));
-    // Center the selected paragraph immediately; the previous active ref can lag a render.
-    centerSubtitle(paragraph);
-  }, [centerSubtitle, delayMs, hasMedia, onSeekTo]);
+    // Use the selected paragraph immediately; the previous active ref can lag a render.
+    alignSubtitle(paragraph);
+  }, [alignSubtitle, delayMs, hasMedia, onSeekTo]);
 
   useEffect(() => {
     const lyrics = lyricsRef.current;
@@ -322,7 +327,8 @@ function DesktopNowPlayingView({
         followSubtitle();
       }, 3000);
     };
-    const beginManualScroll = () => {
+    const beginManualScroll = (event?: WheelEvent) => {
+      if (event && window.dlsitePlayer?.nativeGallerySwipes && Math.abs(event.deltaX) > Math.abs(event.deltaY)) return;
       if (!manualSubtitleScrollRef.current) {
         // 先停止尚未结束的自动平滑滚动，再把位置交给用户。
         lyrics.scrollTo?.({ top: lyrics.scrollTop, behavior: "instant" });
@@ -334,7 +340,7 @@ function DesktopNowPlayingView({
       if (manualSubtitleScrollRef.current) deferFollowing();
     };
     const holdPointer = (event: PointerEvent) => {
-      if (event.button !== 0) return;
+      if (event.button !== 0 || (event.target instanceof Element && event.target.closest(".subtitle-preview"))) return;
       pointerHeld = true;
       beginManualScroll();
     };
@@ -763,6 +769,7 @@ function DesktopNowPlayingView({
               aria-hidden={showQueue}
               inert={showQueue}
               data-font-scale={subtitleFontScale}
+              data-hide-future={hideFuture && cues.length > 0 || undefined}
               ref={lyricsRef}
               role="region"
               tabIndex={0}
@@ -798,6 +805,7 @@ function DesktopNowPlayingView({
               ) : (
                 <p className="empty-lyrics">{cues.length ? "等待第一句…" : "当前曲目还没有加载字幕。"}</p>
               )}
+              {preview && <SubtitlePreview cue={preview} />}
             </div>
           </div>
         </div>

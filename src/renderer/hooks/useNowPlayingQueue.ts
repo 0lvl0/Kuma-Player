@@ -12,7 +12,7 @@ export function useNowPlayingQueue({ enabled, hasLyrics, queueLength, canRestore
   const [opener, setOpener] = useState<HTMLButtonElement | null>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const automatic = enabled && !hasLyrics && (queueLength > 1 || canRestore);
-  if (!enabled && opener) setOpener(null);
+  if ((!enabled || automatic) && opener) setOpener(null);
 
   const close = useCallback(() => {
     setOpener(null);
