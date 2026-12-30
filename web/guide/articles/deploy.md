@@ -1,15 +1,15 @@
 # 在 NAS 上部署下载服务
 
-这篇写给管理 NAS 的人。目标是让播放器提交任务、NAS 保存文件，最后在 Kikoeru 搜到新作品。
+下载服务接收播放器提交的任务，将文件保存到 NAS，再通知 Kikoeru 扫描入库。
 
-> 拿到服务地址和令牌的听众可以跳过本页，直接[设置 NAS 下载](nas.md)。这份指南以局域网、首次部署和直连 ASMR.ONE 为例。
+> 已有下载服务地址和令牌，可以直接[设置 NAS 下载](nas.md)。
 
 ## 开始前准备 {#prepare}
 
-先确认你已有可用的 [Kikoeru 服务](kikoeru.md#host)，并在服务端成功扫描过作品。当前下载器按 Number178 的 Socket.IO 2.x 扫描接口适配，请准备有扫描权限的账号。普通听众无需知道扫描密码。
+以下以局域网内首次部署、NAS 直连 ASMR.ONE 为例。先确认 [Kikoeru 服务](kikoeru.md#host)能扫描到作品。下载器使用 Socket.IO 2.x 扫描接口。使用 `Number178/kikoeru-express` 时，扫描账号需填 `admin`，密码只在 NAS 上配置。
 
-- NAS 上有 Python 3 和 [Docker Compose](https://docs.docker.com/compose/install/)，可使用 `docker compose` 命令。请用有权运行 Compose、读写媒体目录的普通用户，初始化工具拒绝用 root 配置下载。
-- 取得和这版播放器配套的服务部署文件。请向测试包提供者索取，本站未提供服务包。在 NAS 上展开后，应能找到 `deploy/setup.py`、`deploy/nas-download/compose.yml` 和 `nas-downloader/Dockerfile`。仅复制 Compose 文件无法构建。
+- 在 NAS 上安装 Python 3 和 [Docker Compose](https://docs.docker.com/compose/install/)。请用有权运行 Compose、读写媒体目录的普通用户，初始化工具拒绝用 root 配置下载。
+- 将项目中的 `deploy` 和 `nas-downloader` 目录放在同一级。仅复制 Compose 文件无法构建服务。
 - 记录播放器能访问的下载地址、下载容器能访问的 Kikoeru 地址，以及 Kikoeru 扫描的实际目录。
 
 在包含 `deploy` 的项目根目录中执行以下只读检查。
@@ -102,6 +102,6 @@ docker compose up -d --build
 docker compose ps
 ```
 
-- **容器反复退出**。在 Compose 目录运行 `docker compose logs --tail=50 downloader`，只在自己机器上检查错误。先核对运行账号和文件权限。
-- **检测成功，实际下载失败**。状态探测只检查部分接口，仍要验证 NAS 能访问该作品的实际媒体节点。
-- **文件在，作品查不到**。检查 Kikoeru 的读取权限、扫描范围和账号，再看[等待入库的处理方式](nas.md#import)。
+- **容器反复退出**　在 Compose 目录运行 `docker compose logs --tail=50 downloader`，只在自己机器上查看日志。先核对运行账号和文件权限。
+- **检测成功，实际下载失败**　检测只覆盖部分接口，请确认 NAS 能访问该作品的媒体节点。
+- **文件已保存，作品查不到**　检查 Kikoeru 的读取权限、扫描范围和账号，再看[等待入库的处理方式](nas.md#import)。

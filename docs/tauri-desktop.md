@@ -59,13 +59,13 @@ npm run dev
 
 Tauri 桌面版从 [tauri.conf.json](../src-tauri/tauri.conf.json) 的 `bundle.macOS.bundleVersion` 读取 Build 号。这个字段直接写入 Mac 应用的 `CFBundleVersion`，Windows 和 Mac 的设置页也读取同一个值。开发、直接运行 Cargo、本地打包和 GitHub Actions 都使用当前提交里的编号。重复打包不会递增。
 
-发布同一版本的下一批桌面包时，只改一次 `bundleVersion`，例如把 `"3"` 改为 `"4"`，随代码一起提交。发布新版本时，在更新版本号的同一提交中将它设为 `"1"`。编号必须是正整数的十进制字符串，不能有前导零。两台电脑同步到同一提交后再各自打包。切回旧提交会恢复该提交的编号。
+同一版本发布下一批桌面包时，递增 `bundleVersion`。更新版本号时，在同一次提交中将它重置为 `"1"`。编号必须是无前导零的十进制正整数字符串。Mac 和 Windows 从同一提交打包。
 
 iOS 和 Android 沿用各自的[移动端编号规则](tauri-mobile.md)。
 
 ### 打包后的自动清理
 
-Tauri 的 Mac、Windows、iOS 和 Android 打包脚本会在本次安装包生成并通过检查后清理工作区。Mac 核对应用标识、版本、Build 号和代码签名，生成 DMG 时另验映像。Windows 对 NSIS 安装程序核对文件名与可执行文件头。移动端的检查见[移动端构建说明](tauri-mobile.md)。这些检查不代替公证或真机安装验收。
+Tauri 的 Mac、Windows、iOS 和 Android 打包脚本在安装包通过检查后清理构建缓存。Mac 核对应用标识、版本、Build 号和代码签名，生成 DMG 时另验映像。Windows 对 NSIS 安装程序核对文件名与可执行文件头。移动端的检查见[移动端构建说明](tauri-mobile.md)。这些检查不代替公证或真机安装验收。
 
 清理范围包括当前项目的 Cargo 编译中间文件、iOS 模拟器和专项测试构建缓存、Gradle 中间文件及 Vite 缓存。保留 `release/`、桌面应用包、iOS 真机静态库、Android 安装包与 JNI 库、构建计数、项目依赖、签名资料和预览文件。不会扫描系统临时目录或其他项目进行删除。
 
@@ -90,7 +90,7 @@ Tauri 的 Mac、Windows、iOS 和 Android 打包脚本会在本次安装包生�
 - macOS 多个来源同时检测网络卷时共享探测结果。手动重连超时后可以修改 SMB 地址。扫描期间已移走的顶层作品目录会跳过，根目录断开或作品内部读取失败时保留旧索引。
 - 网格优先请求首批封面。较大的本地 JPEG 按需缩小解码，预览内存缓存上限为 16 MiB。详情和图库始终请求原图。
 - 播放通过随机路径的回环网关。读取时校验本地路径或当前账号，播放缓存默认 5 GiB，按 2 MiB 分块。并发读者可以共享同一次下载，已收到的字节可立即播放。完整性校验通过后才写入缓存。磁盘缓存不可用时仍可打开本地库。
-- 缓存库首次升级时根据分块索引计算占用，以后在写入和淘汰事务中同步更新。Kikoeru 和 ASMR.ONE 的媒体、图片和字幕请求遇到原站拒绝认证时，如已保存密码且本次尚未续签，会续签并重试一次。重定向目标不会收到登录凭据。
+- 缓存占用随分块的写入和淘汰同步更新。Kikoeru 和 ASMR.ONE 的媒体、图片和字幕请求遇到原站拒绝认证时，如已保存密码且本次尚未续签，会续签并重试一次。重定向目标不会收到登录凭据。
 - macOS 支持直接播放兼容 WebM 的 Matroska 内容。对符合条件的 H.264、HEVC 视频及 AAC-LC、双声道或单声道 Opus 和 MP3 组合，按需换封装到临时 MP4。保留主要音视频轨的编码数据。大文件首次准备需要时间与临时空间，远程 MKV 可能需要先下载。未实现通用转码、内嵌字幕提取和多音轨切换。
 - 外挂字幕支持 SRT、VTT、LRC、ASS，优先识别 Unicode，非 UTF-8 字幕尝试旧式编码检测。短文本或多种编码混合时可能误判。
 
@@ -98,7 +98,7 @@ Tauri 的 Mac、Windows、iOS 和 Android 打包脚本会在本次安装包生�
 
 macOS 和 Windows 桌面均使用系统 WebView 的音视频元素，分别由 WebKit 和 WebView2 播放。播放器通过网页媒体会话接收系统支持的媒体命令。桌面字幕浮窗、图库手势、托盘等系统集成独立于音频解码。
 
-iOS 和 Android 的原生音频继续使用共享的 Rust 播放队列，分别由 AVPlayer 和 ExoPlayer 输出。移动端的命令顺序、解码回调、队列溢出和过期事件测试已纳入常规 `cargo test --workspace --locked`。单独执行 `cargo test --locked -p kuma-tauri --lib native_audio::` 可验证这些逻辑，无需启动播放器或模拟器。`npm run test:tauri` 会打开真实桌面窗口，仅在适合进行界面验收时运行。
+iOS 和 Android 共用 Rust 播放队列，分别由 AVPlayer 和 ExoPlayer 输出。移动端的命令顺序、解码回调、队列溢出和过期事件测试已纳入常规 `cargo test --workspace --locked`。单独执行 `cargo test --locked -p kuma-tauri --lib native_audio::` 可验证这些逻辑，无需启动播放器或模拟器。`npm run test:tauri` 会打开真实桌面窗口，仅在适合进行界面验收时运行。
 
 ## Windows 原生输出测试
 
@@ -106,7 +106,7 @@ iOS 和 Android 的原生音频继续使用共享的 Rust 播放队列，分别�
 
 该适配器只编入上述测试目标。Windows 正常构建继续通过 WebView2 播放。跨平台的指令测试和交叉编译无法验证 Windows 解码、系统媒体控制或音频设备，仍需在有音频设备的 Windows 环境执行测试。
 
-## 复测与移动端边界
+## 构建与测试命令
 
 ```sh
 npm run build:tauri-ui
@@ -125,4 +125,4 @@ npm run test:tauri
 cargo test -p kuma-core --lib anonymous_public_asmr_smoke -- --ignored --nocapture
 ```
 
-iOS 和 Android 测试版已接入这个 Tauri 工程，共用 Rust 核心和 React 状态层。手机、平板交互与移动构建见[移动端测试版](tauri-mobile.md)。
+手机和平板的构建、播放和测试方法见[移动端开发说明](tauri-mobile.md)。

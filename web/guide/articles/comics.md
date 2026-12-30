@@ -1,6 +1,6 @@
 # 连接和部署音声漫画
 
-用独立的漫画服务浏览 NAS 上的视频、封面、字幕和不同版本。只听音声时，可以让这个入口保持关闭。
+连接音声漫画服务后，可以浏览 NAS 上的封面、视频和字幕，选择想看的版本。
 
 ## 连接已有服务 {#connect}
 
@@ -13,7 +13,9 @@
 
 ## 选版本和播放 {#play}
 
-在播放器的「音声漫画」里点封面打开详情，点「播放版本」下想看的那一行就会开始播放。收起视频后可以换版本。点「添加到 Kuma 播放列表」可以选择已有列表或新建列表，无需先播放。从「最近播放」打开则会直接续播上次观看的版本。
+在「音声漫画」里点封面，在「播放版本」下选一个版本播放。收起视频后可换版本。从「最近播放」打开时会续播上次观看的版本。
+
+想留到以后看，在详情页点「添加到 Kuma 播放列表」，选择已有列表或新建列表。
 
 大型漫画库第一次按标签、版本或名称筛选时，播放器需要逐批读取目录。可以先浏览已经加载的作品。如果入口或播放记录突然看不到，先检查「设置 → 音声漫画」开关和当前连接。
 
@@ -34,7 +36,7 @@
 
 ## 初始化和启动 {#deploy}
 
-需要 NAS 上的 Python 3、[Docker Compose](https://docs.docker.com/compose/install/) 和包含漫画后端的完整部署文件。请向测试包提供者索取，确认包含 `deploy/setup.py`、`deploy/voice-comic/compose.yaml`、`server/Dockerfile` 和配套构建文件。
+在 NAS 上准备 Python 3、[Docker Compose](https://docs.docker.com/compose/install/) 和完整的项目源码。确认项目包含 `deploy/setup.py`、`deploy/voice-comic/compose.yaml` 和 `server/Dockerfile`。仅复制 Compose 文件无法构建服务。
 
 在项目根目录运行首次配置工具。
 

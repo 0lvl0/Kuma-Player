@@ -1,19 +1,19 @@
 # 安装指南
 
-Mac 测试包已带本地临时签名。iPhone 和 iPad 需要用自己的 Apple 账户签名。本站暂未开放安装包下载。
+按设备选择安装方式。本站暂未开放安装包下载，已有安装包可直接按下表操作。
 
-> 安装前请核对来源、版本、Build 和设备型号。提供者公布了 SHA-256 时，请逐位比对。文件来源不明、校验不符或系统报告损坏、恶意软件时，停止安装。也可以[请 Agent 协助检查和安装](#agent)。
-
-| 设备 | 安装文件 | 这版的准备情况 |
+| 设备 | 安装文件 | 系统与签名 |
 | --- | --- | --- |
-| [macOS](#mac) | `.dmg` | Apple 芯片与 Intel 通用测试包，未经 Apple 公证 |
-| [Windows](#windows) | `.exe` | x64 测试包，尚待 Windows 实机验证 |
-| [iPhone 和 iPad](#ios) | `.ipa` | 未签名测试包，用电脑自签安装 |
+| [macOS](#mac) | `.dmg` | macOS 12 及以上，支持 Apple 芯片和 Intel。应用带本地临时签名，未经 Apple 公证 |
+| [Windows](#windows) | `.exe` | x64，需要 WebView2 |
+| [iPhone 和 iPad](#ios) | `.ipa` | iOS 或 iPadOS 16 及以上，需要用自己的 Apple 账户签名 |
 | [Android](#android) | `.apk` | ARM64，当前未提供发行包 |
+
+> 安装前核对文件来源、版本和架构。若有 SHA-256 校验值，请先比对。来源不明、校验不符或系统提示文件损坏、含有恶意软件时，停止安装。也可以[请 Agent 协助检查和安装](#agent)。
 
 ## macOS {#mac}
 
-文件名带 `universal` 的通用版适用于 macOS 12 及以上的 Apple 芯片和 Intel Mac。当前 DMG 里的应用已有临时签名，通常无需重签或登录 Apple 账户。临时签名无法证明发布者身份。
+DMG 内的应用已有临时签名，通常无需重新签名或登录 Apple 账户。临时签名无法证明发布者身份。
 
 1. 双击打开 DMG。把 Kuma Player 拖到「应用程序」文件夹，推出磁盘映像。遇到同名应用先看[更新前的检查](#upgrade)。
 2. 从「应用程序」打开 Kuma Player。若只提示无法验证开发者或未公证，确认来源可信且文件完整后，可在「系统设置 → 隐私与安全性」中找到 Kuma Player，点「仍要打开」。较早系统可在「系统偏好设置 → 安全性与隐私 → 通用」中查看。详见 [Apple 的 Mac App 安全说明](https://support.apple.com/zh-cn/102445)。
@@ -21,7 +21,7 @@ Mac 测试包已带本地临时签名。iPhone 和 iPad 需要用自己的 Apple
 
 ### 给自己构建的 Mac 应用签名 {#mac-sign}
 
-仅当你从可信源码构建了**未签名**的应用时使用。退出应用，在终端进入存放 `Kuma Player.app` 的可写目录，对副本执行以下命令。第一条添加本地临时签名，第二条检查签名。已签名的测试包可以跳过这一步。
+仅当你从可信源码构建了**未签名**的应用时使用。退出应用，在终端进入存放 `Kuma Player.app` 的可写目录，对副本执行以下命令。第一条添加本地临时签名，第二条检查签名。已签名的应用可跳过这一步。
 
 ```sh
 codesign --sign - --options runtime --timestamp=none "Kuma Player.app" &&
@@ -32,8 +32,6 @@ codesign --verify --strict --all-architectures --verbose=2 "Kuma Player.app"
 
 ## Windows {#windows}
 
-以下步骤适用于 Windows x64 安装程序。
-
 1. 在「设置 → 系统 → 系统信息」查看系统类型，核对安装包适用的处理器架构。
 2. 双击安装程序，选择界面语言，按向导为当前用户安装。若系统提示风险或来源不明，请先核实发布者。
 3. 从开始菜单启动 Kuma Player，确认能打开「最近播放」。点「添加文件夹」试播本地文件。
@@ -42,7 +40,7 @@ codesign --verify --strict --all-architectures --verbose=2 "Kuma Player.app"
 
 ## iPhone 和 iPad {#ios}
 
-本版面向 iOS / iPadOS 16 及以上系统。文件名带 `unsigned` 的 IPA 还没签名，直接在「文件」里点开无法完成安装。以下用电脑端第三方工具 [Sideloadly](https://sideloadly.io/) 演示侧载安装。
+文件名带 `unsigned` 的 IPA 需要先签名。以下以电脑端工具 [Sideloadly](https://sideloadly.io/) 为例。
 
 1. 在电脑上从工具官网核对系统要求并安装工具。连接并解锁自己的设备，核对信任提示中的电脑。
 2. 把 IPA 拖入工具，选对目标设备，填写自己的 Apple 账户，点「Start」。确认接受第三方工具的登录方式后，亲自完成登录和双重认证。不要把密码或验证码发给他人或 Agent。
@@ -61,7 +59,7 @@ codesign --verify --strict --all-architectures --verbose=2 "Kuma Player.app"
 安装包位于【本机路径】，可信来源提供的 SHA-256 为【校验值或未提供】。
 先检查文件来源、版本、架构和签名状态。有校验值时请比对。
 遇到来源不明、校验失败、损坏或恶意软件提示，立即停止。
-Mac 测试包已有临时签名时直接安装，不要强制重签。
+Mac 应用已有临时签名时不要强制重签。
 如果是我自行构建的未签名 Mac 应用，只给副本添加本地临时签名并验证。
 iPhone 或 iPad 请协助我用 Sideloadly 选对设备和 IPA，提示我亲自登录和授权。
 不要读取或保存我的密码、验证码和私钥。不要关闭系统防护。
@@ -71,7 +69,7 @@ iPhone 或 iPad 请协助我用 Sideloadly 选对设备和 IPA，提示我亲自
 
 ## Android {#android}
 
-手机和平板按以下步骤安装适用的 APK。若拿到的是 AAB，请联系提供者获取可安装的 APK。
+请使用适合设备的 APK 安装。AAB 不能直接在手机上安装。
 
 1. 核对设备是否支持该包的 ARM64 架构。将 APK 传到设备，在文件管理器中打开。
 2. 如果系统要求允许该来源安装应用，先核实来源和签名。只对本次使用的文件管理器按需授权，安装后可以关闭该授权。不同厂商菜单名称有差异，参阅 [Android 安装说明](https://support.google.com/android/answer/9457058?hl=zh-Hans)。
@@ -81,6 +79,4 @@ iPhone 或 iPad 请协助我用 Sideloadly 选对设备和 IPA，提示我亲自
 
 ## 更新前的检查 {#upgrade}
 
-- 在「设置」底部记下版本和 Build。先比较版本号，再比较同一版本的 Build。
-- 备份自己导入的原文件，记录常用服务地址。手机导入的副本存在应用目录内，卸载前确认你还有原件。
-- 更新后先核对「最近播放」「我喜欢的」和已保存的服务，再试播本地与在线各一条。遇到问题请保留原数据并查看[播放诊断](diagnostics.md)。
+在「设置」底部查看版本和构建号（Build）。更新前备份导入文件的原件，记录常用服务地址。遇到签名冲突时请保留原应用，卸载可能会删除本机导入的文件。

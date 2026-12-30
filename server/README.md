@@ -1,10 +1,10 @@
 # NAS 媒体服务
 
-桌面端的「音声漫画」使用[音声漫画 Compose 项目](../deploy/voice-comic/README.md)，该项目会自动配置只读媒体挂载、索引卷与访问令牌。
+播放器的「音声漫画」使用[音声漫画 Compose 项目](../deploy/voice-comic/README.md)，由它配置只读媒体挂载、索引卷与访问令牌。
 
-`server/docker-compose.example.yml` 供本机开发通用媒体 API 使用，宿主机只发布到回环接口。通用模式和正式漫画模式均默认对健康检查以外的 API 验证 Bearer 令牌。首次启动会在数据卷创建 `/data/api-token`，也可以通过 `NAS_API_TOKEN_FILE` 指定已有令牌文件。测试漫画模式仍要求显式提供文件。
+`server/docker-compose.example.yml` 用于本机开发通用媒体 API，宿主机只发布到回环接口。通用模式和音声漫画模式首次启动时会在数据卷创建 `/data/api-token`，也可以通过 `NAS_API_TOKEN_FILE` 指定已有令牌文件。`voice-comic-test` 模式必须指定该文件。
 
-旧的通用客户端升级时需要发送 `Authorization: Bearer <令牌>`。本机测试可将请求头直接从容器送入 curl，不把令牌写入命令历史。
+除 `/health` 外，所有 API 默认要求请求头 `Authorization: Bearer <令牌>`。本机测试可将请求头直接从容器送入 curl，避免把令牌写入命令历史。
 
 ```sh
 docker compose -f server/docker-compose.example.yml exec -T nas-media-server cat /data/api-token \

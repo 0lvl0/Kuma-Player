@@ -59,7 +59,7 @@ const directory = groups.map(([heading, , entries], i) =>
     const {title, description} = search.find(entry => entry.id === key)
     return `**[${title}](${key}.md)**　${description}`
   }).join('\n\n')).join('\n\n')
-render('index', `# 使用文档\n\n第一次使用，建议从「快速开始」选一种播放方式。已经装好了？在搜索框里输入按钮名、任务状态或设备名称。\n\n${directory}`)
+render('index', `# 使用文档\n\n从「快速开始」选择播放方式，或搜索按钮名称、设备和提示信息。\n\n${directory}`)
 
 // Check the final output, including anchors in generated navigation, before replacing a preview.
 const ids = new Map()

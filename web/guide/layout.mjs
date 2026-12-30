@@ -84,13 +84,13 @@ ${body}
 }
 
 const features = [
-  ['clock-counter-clockwise', '从上次停下的地方继续', '打开「最近播放」，点一部作品就能接着听。电脑可以添加整个文件夹，手机和平板可以一次导入多条音轨。', '了解本地文件', 'local', 'start', '最近播放中的首次使用入口'],
-  ['subtitles', '听音轨，跟着字幕读', '在播放页选择对应的字幕文件，边听边读。电脑上还可以打开字幕浮窗，切到其他窗口时也能看到台词。', '设置播放与字幕', 'playback', 'player', '音频播放页和同步字幕'],
-  ['hard-drives', '把作品存到 NAS', '从 ASMR.ONE 作品详情勾选所需文件。NAS 会接手下载，完成后交给 Kikoeru 扫描，关掉播放器也能继续。', '配置 NAS 下载', 'nas', 'nas', '连接检测和 NAS 下载任务'],
+  ['clock-counter-clockwise', '从上次停下的地方继续', '电脑可以添加整个文件夹，手机和平板可以一次导入多条音轨。下次打开「最近播放」，点作品就能接着听。', '了解本地文件', 'local', 'start', '最近播放中的首次使用入口'],
+  ['subtitles', '跟着字幕听', '双语字幕分行显示，时间对不上时可以手动校准。电脑上打开字幕浮窗，切到其他窗口也能看到台词。', '设置播放与字幕', 'playback', 'player', '音频播放页和同步字幕'],
+  ['hard-drives', '把作品存到 NAS', '在 ASMR.ONE 选好文件，交给 NAS 下载。关掉播放器后下载仍会继续，完成后下载服务会通知 Kikoeru 扫描。', '配置 NAS 下载', 'nas', 'nas', '连接检测和 NAS 下载任务'],
 ]
 export function homepage() {
   const description = '在电脑、手机和平板上播放本地音声，浏览 ASMR.ONE，或连接自己的 Kikoeru 资料库。'
-  const entries = { local: '添加文件夹或导入音轨', asmr: '在线浏览与播放', kikoeru: '连接自建音声库', nas: '保存作品并自动入库' }
+  const entries = { local: '添加文件夹或导入音轨', asmr: '在线浏览与播放', kikoeru: '连接自建音声库', nas: '下载作品并请求扫描' }
   return shell({ title: 'Kuma Player · 跨平台音声播放器', description, body: `
   <main id="main">
     <section class="hero"><div class="wrap hero-copy">
