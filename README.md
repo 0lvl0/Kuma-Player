@@ -1,77 +1,43 @@
 # Kuma Player
 
-本项目只维护 Rust、Tauri 2 和 React 版本。开发与构建统一使用 `main` 分支，Electron 版已停止维护。
+Kuma Player 是一款跨平台音声播放器，支持 macOS、Windows、iOS、iPadOS 和 Android。你可以播放本地文件，连接自建的 Kikoeru 音声库，或直接浏览 ASMR.ONE。
 
-[安装与个人签名指南](web/guide/articles/install.md)包含 Mac、iPhone 和 iPad 的操作步骤，以及可以交给本机 Agent 的安装指令。
+[安装与个人签名](web/guide/articles/install.md) · [快速开始](docs/getting-started.md) · [播放与字幕](web/guide/articles/playback.md) · [常见问题](web/guide/articles/faq.md)
 
-Kuma Player 的桌面版与移动测试版共用 Rust、Tauri 2 和 React 工程。移动端的独立触控界面和构建方法见[移动端测试版](docs/tauri-mobile.md)。每次打开都从「最近播放」开始。没有播放记录时，可直接浏览 ASMR.ONE 或连接自建服务。电脑上可直接添加本地文件夹。手机和平板默认隐藏「本机」，需要导入文件时，打开「设置 → 在底栏显示『本机』」。详见[首次使用与 NAS 配置](docs/getting-started.md)和[桌面版构建与开发说明](docs/tauri-desktop.md)。
+## 开始听
 
-Kuma Player 可以播放本地音声、自建 Kikoeru 资料库和 ASMR.ONE 作品。可以直接连接已有服务器，也可以只播放电脑上的文件夹。桌面端提供作品封面、音轨、图片、视频、字幕、播放进度和收藏。
+- **电脑**　点「添加文件夹」。文件夹里有多部作品时选「主资料库」，只有一部时选「单部作品」。
+- **手机和平板**　在设置里打开「在底栏显示『本机』」，再从「本机」导入音轨、封面和字幕。
+- **ASMR.ONE**　点「浏览 ASMR.ONE」即可匿名播放。登录后可以管理自己的[播放列表](web/guide/articles/lists.md)。
 
-在「设置」右上角可以选择跟随系统、奶油白或深蓝灰。选择会自动保存在本机。音频播放页跟随外观设置，保留封面虚化背景。视频保持深色衬底。
+点开作品，选择一条音轨开始播放。下次在同一台设备上打开「最近播放」，就能接着听。
 
-音声按原速播放。后退和前进默认各跳转 15 秒，可在「设置 → 播放控制」分别修改。偏好自动保存成功后，页面底部会短暂显示「已应用修改」。
+## 播放与收藏
 
-点击底栏空白处或时间可展开音频播放页，再点一次即可收回。底栏的 CC 可以直接开关桌面字幕浮窗。点击播放页右上角的「字幕」即可选择字幕文件，或点选小、中、大三档字号。字号同时应用于播放页和桌面浮窗。
-
-播放页点击标题或定位图标可以回到正在听的那一轨。通过字幕设置可以校准时间、隐藏后续台词。点击月亮可以选择定时或播完本轨再暂停。详见[搜索与播放控制](docs/getting-started.md#搜索与播放控制)。
-
-Kikoeru 和 ASMR.ONE 作品详情里的「下载到本机」支持勾选目录或单个文件，默认不选。下载完成后，从「Kuma 播放列表 → 离线下载」打开作品。详见[按需离线](docs/getting-started.md#按需离线)。
+- **同步字幕**　原文和译文分行显示，可校准字幕时间、隐藏后续台词。电脑上点播放条的 CC 按钮可打开字幕浮窗。
+- **分支剧情**　从「文件」点播时，队列只包含当前文件夹这一层的音轨和视频。关闭循环后，播完这一层就会停下，等你选择下一条分支。
+- **定时暂停**　点播放页的月亮图标，设置倒计时或选择播完当前音轨后暂停。
+- **收藏与离线**　点封面上的爱心，把作品加入本机的「我喜欢的」。也可以在 Kikoeru 或 ASMR.ONE 作品详情中勾选文件[下载到本机](docs/getting-started.md#按需离线)。
 
 ## 连接自己的 Kikoeru
 
-开发 Kuma Player 时使用的是 Number17 维护的 Kikoeru 服务端。服务端源码和 Windows 版本见 [Number17 的 Kikoeru 项目主页](https://number17.online/docs/kikoeru-server/)，Docker 部署命令见 [number17/kikoeru 镜像说明](https://hub.docker.com/r/number17/kikoeru)。
+在「设置 → Kikoeru」中点「添加」，填写浏览器能打开的服务首页地址，按需填写账号和密码，再点「保存并连接」。
 
-在桌面端打开「设置 → Kikoeru → 添加」，填写其他设备访问 Kikoeru 时使用的服务根地址。启用了 Kikoeru 登录时，填上该服务器的用户名和密码，点击「保存并连接」。免登录的资料库可将两个字段留空。
+已有服务器可参考[连接与线路设置](web/guide/articles/kikoeru.md)。首次搭建可查看 [Kikoeru 服务端](https://number17.online/docs/kikoeru-server/) 或 [Docker 镜像说明](https://hub.docker.com/r/number17/kikoeru)。
 
-暂时不用自建服务器时，可以在设置里关闭「Kikoeru」开关。侧栏会隐藏该入口，已保存的连接仍会保留。ASMR.ONE 可以继续使用。
-
-Kikoeru、音声漫画和「NAS 下载」各自保留多组连接。每个服务地址保存一组登录信息，切换时从下拉菜单选择即可。要更新密码或密钥，点击「编辑」。更换地址会另存为新连接，验证失败时保留原选择。
-
-| Kikoeru 的运行方式 | 播放器填写的地址示例 | 要点 |
-| --- | --- | --- |
-| 局域网主机或 NAS | `http://nas.local:8080`，或直接填 `主机:端口` | 主机名可换成局域网 IP，端口与服务器实际设置一致。 |
-| Docker 已映射端口 | `http://nas.local:12345` | Number17 的示例将宿主机端口 `12345` 映射到容器端口 `8888`。填写 NAS 地址和实际发布的宿主机端口。 |
-| 域名映射或 HTTPS 反向代理 | `https://audio.example.org` | 代理需转发 Kikoeru API、封面及媒体请求，并保留 Authorization 和 Range 请求头。 |
-| 挂载在域名子路径 | `https://media.example.org/kikoeru` | 填写完整前缀。代理需将此前缀下的 API 和媒体路由转发给同一实例。 |
-
-示例使用占位主机名和端口。先在**运行播放器的电脑**上用浏览器打开自己的 Kikoeru 网站，确认能看到作品，再复制服务根地址。录入账号时使用播放器的登录框。地址中请省略作品详情、查询参数和账号密码。跨公网访问时使用 HTTPS。
-
-播放器从 Kikoeru 读取作品列表、文件夹层级、封面和音轨。向下滚动时会提前加载下一批作品。首次建库和添加新作品后，请在 Kikoeru 服务端扫描。播放分段缓存的设置见 [媒体缓存](docs/media-cache.md)。
-
-## 使用 ASMR.ONE
-
-打开「设置 → ASMR.ONE → 账号与节点」，选择节点或填写 `https://asmr.one`，点击「连接 ASMR.ONE」即可匿名浏览、搜索和播放。登录站点账号后，打开侧栏「ASMR.ONE」，点击页面右上角的「ASMR.ONE 列表」即可查看自己创建和收藏的播放列表。设置中可手动测速或启用自动选择节点。自建账号和 ASMR.ONE 账号各自保存。
-
-在 Kikoeru、ASMR.ONE 和个人播放列表中，单击封面或列表行进入详情，返回时保留浏览位置。悬停封面或用键盘聚焦卡片，可直接播放、暂停或续播。
-
-登录后，点 ASMR.ONE 作品卡片上的列表加号，或在作品详情右上角点「ASMR.ONE 列表」。已加入的列表会自动勾选，可连续选择多个列表。勾选即添加，取消勾选即移出，每次操作都会写回 ASMR.ONE 并刷新对应列表。收藏的他人列表只读。
-
-要把作品加入本机的自建列表，点播放按钮旁的「添加到 Kuma 播放列表」。这些列表可在「Kuma 播放列表」中查看，不会同步到 ASMR.ONE。
-
-如需把在线作品下载到 NAS 并交由 Kikoeru 入库，可另行配置下载服务。部署说明见 [保存到 NAS](docs/nas-download.md)。
-
-## 我喜欢的
-
-点击 Kikoeru、ASMR.ONE、音声漫画或本地作品封面左上角的爱心，即可加入「Kuma 播放列表 → 我喜欢的」。电脑端的「Kuma 播放列表」在侧栏，移动端在「最近播放」右上角。再次点击爱心可取消。收藏保存在本机，按收藏时间从新到旧排列，可以搜索和连续滚动浏览。尚未播放的作品也能收藏。点爱心不会写入最近播放，也不会修改 ASMR.ONE 的在线列表。
-
-## 可选的音声漫画
-
-音声漫画默认关闭。需要时，在设置里打开「音声漫画」开关，点击「添加」，填写漫画服务地址和访问令牌，保存后打开侧栏的「音声漫画」。关闭开关会隐藏入口和漫画播放记录。
-
-NAS 用户可以直接使用仓库内的独立 Docker Compose 项目。准备一个已有的媒体目录，按示例填写目录和监听地址，启动后读取本机生成的令牌即可。作品目录以只读方式挂载。参见 [音声漫画 NAS 部署](docs/voice-comic-import.md) 和 [可选网页端](deploy/voice-comic-web/README.md)。
+使用 NAS 时，还可以配置[下载服务](docs/nas-download.md)，将选中的文件保存到 NAS 并交给 Kikoeru 扫描。音声漫画有独立的[部署说明](docs/voice-comic-import.md)和[网页播放器](deploy/voice-comic-web/README.md)。
 
 ## 从源码运行
 
-安装 Node.js 24、Rust stable 及平台构建工具后运行以下命令。
+Kuma Player 使用 Rust、Tauri 2 和 React 开发。安装 Rust 稳定版、Node.js 24 及对应平台的构建工具后，在项目根目录运行以下命令。
 
 ```sh
 npm ci --ignore-scripts
 npm run dev
 ```
 
-使用 `npm run package:mac` 或 `npm run package:win` 制作当前平台的应用。构建、测试、配置目录、格式兼容和移动端接入边界见[桌面开发说明](docs/tauri-desktop.md)。NAS、漫画服务和独立网页仍按各自文档运行。
+[桌面端构建与测试](docs/tauri-desktop.md) · [移动端构建与测试](docs/tauri-mobile.md)
 
 ## 许可证
 
-Kuma Player 采用 [GNU Affero 通用公共许可证第 3 版（AGPL-3.0-only）](LICENSE)。
+[GNU Affero 通用公共许可证第 3 版（AGPL-3.0-only）](LICENSE)
