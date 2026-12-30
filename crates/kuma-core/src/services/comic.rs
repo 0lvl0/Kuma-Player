@@ -1,0 +1,451 @@
+use super::{read_bytes, tags, Profile, Service, MAX_JSON, MAX_SAFE_INTEGER};
+use crate::Core;
+use chrono::{DateTime, SecondsFormat};
+use regex::Regex;
+use serde_json::{json, Value};
+use std::sync::Arc;
+use std::{collections::HashSet, sync::LazyLock, time::Duration};
+
+mod pages;
+pub(super) use pages::Catalog;
+
+const INVALID: &str = "音声漫画服务数据格式不兼容，请刷新后重试。";
+const UNAVAILABLE: &str = "音声漫画服务暂时无法读取，请稍后重试。";
+const OFFLINE: &str = "无法连接音声漫画服务，请检查网络和配置。";
+const SCAN_CLOSED: &str = "当前音声漫画服务没有开放扫描。";
+const CHANGED: &str = "漫画来源已变更，请刷新资料库后重试。";
+const DISABLED: &str = "音声漫画功能已关闭。";
+
+static WORK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^voice-comic:(?:(?:RJ|BJ|VJ)[0-9]{6,9}|local-[a-f0-9]{64})$").unwrap()
+});
+static FILE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^voice-comic-file[-:][a-f0-9]{64}$").unwrap());
+pub(super) static CODE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:RJ|BJ|VJ)[0-9]{6,9}$").unwrap());
+
+pub(super) fn enabled(core: &Core) -> Result<(), String> {
+    if core.setting("voiceComic.enabled") == true {
+        Ok(())
+    } else {
+        Err(DISABLED.into())
+    }
+}
+
+pub(super) fn session(core: &Core) -> Result<Profile, String> {
+    enabled(core)?;
+    Service::Comic
+        .read(core)?
+        .current()
+        .cloned()
+        .ok_or_else(|| "尚未配置音声漫画资料库。".into())
+}
+
+fn current(core: &Core, p: &Profile) -> Result<(), String> {
+    if session(core)? != *p {
+        return Err(CHANGED.into());
+    }
+    Ok(())
+}
+
+pub(super) async fn dispatch(
+    core: &Arc<Core>,
+    action: &str,
+    payload: Value,
+) -> Result<Value, String> {
+    if action == "getConnection"
+        && payload["firstSetup"] == true
+        && core.blocking(enabled).await.is_err()
+    {
+        // A deliberate first-run action may check for an existing profile. Do not
+        // expose saved addresses or enable any catalog, history or media access.
+        let configured = core
+            .blocking(|core| Ok(Service::Comic.read(core)?.current().is_some()))
+            .await?;
+        return Ok(json!({"configured":configured, "needsSetup":!configured, "serviceUrl":""}));
+    }
+    if action == "setup" {
+        return Ok(match setup(core, &payload).await {
+            Ok(public) => json!({"connection":public}),
+            Err(message) => json!({"error":message}),
+        });
+    }
+    if action == "dlsiteTags" {
+        return Ok(if core.blocking(enabled).await.is_ok() {
+            tags::get(core, &payload).await
+        } else {
+            json!([])
+        });
+    }
+    let profiles = core
+        .blocking(|core| {
+            enabled(core)?;
+            Service::Comic.read(core)
+        })
+        .await?;
+    let active = profiles.current();
+    match action {
+        "getConfig" => {
+            return Ok(
+                json!({"configured":active.is_some(), "hasToken":active.is_some(),
+            "serviceUrl":profiles.active.as_deref().unwrap_or(""), "sourceId":active.map(|p| &p.id)}),
+            )
+        }
+        "getConnection" => return Ok(profiles.public(Service::Comic)),
+        "recentWorks" if active.is_none() => return Ok(json!([])),
+        _ => (),
+    }
+    let p = active.ok_or("尚未配置音声漫画资料库。")?;
+    match action {
+        "listWorks" => pages::list(core, p, payload).await,
+        "recentWorks" => {
+            let p = p.clone();
+            core.blocking(move |core| {
+                let mut works = super::history::recent(core, &p)?;
+                attach_all(core, &p, &mut works)?;
+                Ok(Value::Array(works))
+            })
+            .await
+        }
+        "rememberWork" => {
+            let p = p.clone();
+            core.blocking(move |core| {
+                let catalog = core.services.catalog.lock().map_err(|_| CHANGED)?;
+                current(core, &p)?;
+                super::history::remember(core, &p, &payload, &catalog.works)
+            })
+            .await
+        }
+        "getScanStatus" => match request(core, p, "/api/admin/scan/status", true).await {
+            Err(e) if e == SCAN_CLOSED => Ok(Value::Null),
+            Ok(v) => scan_status(&v),
+            Err(e) => Err(e),
+        },
+        "startScan" => {
+            let data = request(core, p, "/api/admin/scan", true).await?;
+            let accepted = data["accepted"].as_bool().ok_or(INVALID)?;
+            Ok(json!({"accepted":accepted,"status":scan_status(&data["status"])?}))
+        }
+        _ => Err("未知的音声漫画请求。".into()),
+    }
+}
+
+async fn setup(core: &Arc<Core>, payload: &Value) -> Result<Value, String> {
+    let _setup = core
+        .services
+        .setup
+        .try_lock()
+        .map_err(|_| "正在验证音声漫画服务，请稍候。")?;
+    let first = payload["firstSetup"] == true;
+    let (initial, mut profiles) = core
+        .blocking(move |core| {
+            let initial = core.setting("voiceComic.enabled");
+            let first_setup = first && initial != true;
+            if !first_setup {
+                enabled(core)?;
+            }
+            let profiles = Service::Comic.read(core)?;
+            if first_setup && !profiles.entries.is_empty() {
+                return Err("已有漫画连接，请先开启音声漫画。".into());
+            }
+            Ok((initial, profiles))
+        })
+        .await?;
+    profiles.select(Service::Comic, payload)?;
+    let p = profiles.current().ok_or(INVALID)?;
+    verify(core, p, false).await?;
+    core.blocking(move |core| {
+        let mut catalog = core.services.catalog.lock().map_err(|_| CHANGED)?;
+        if core.setting("voiceComic.enabled") != initial {
+            return Err(CHANGED.into());
+        }
+        profiles.save(Service::Comic, core)?;
+        catalog.clear();
+        Ok(profiles.public(Service::Comic))
+    })
+    .await
+}
+
+pub(super) async fn verify(
+    core: &Arc<Core>,
+    p: &Profile,
+    active: bool,
+) -> Result<Option<u64>, String> {
+    let summary = request(core, p, "/api/library/summary", active).await?;
+    if !matches!(
+        summary["libraryKind"].as_str(),
+        Some("voice-comic" | "voice-comic-test")
+    ) {
+        return Err("连接的服务不是音声漫画资料库。".into());
+    }
+    Ok(summary["workCount"]
+        .as_u64()
+        .filter(|n| *n <= MAX_SAFE_INTEGER))
+}
+
+async fn request(core: &Arc<Core>, p: &Profile, path: &str, active: bool) -> Result<Value, String> {
+    let check = || {
+        let profile = p.clone();
+        core.blocking(move |core| current(core, &profile))
+    };
+    if !active {
+        if path != "/api/library/summary" {
+            return Err(DISABLED.into());
+        }
+        return request_at(core, p, &p.url, path, false).await;
+    }
+    let plan = Service::Comic.plan(core, p).await?;
+    plan.run(
+        core,
+        path != "/api/admin/scan",
+        |base| async move {
+            check().await?;
+            request_at(core, p, base, path, true).await
+        },
+        |r| r.as_ref().is_err_and(|e| e == OFFLINE),
+    )
+    .await
+}
+
+async fn request_at(
+    core: &Arc<Core>,
+    p: &Profile,
+    base: &str,
+    path: &str,
+    active: bool,
+) -> Result<Value, String> {
+    let url = format!("{base}{path}");
+    let req = if path == "/api/admin/scan" {
+        core.http.post(url)
+    } else {
+        core.http.get(url)
+    };
+    let response = req
+        .header("Accept", "application/json")
+        .bearer_auth(&p.token)
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+        .map_err(|_| OFFLINE)?;
+    if active {
+        let profile = p.clone();
+        core.blocking(move |core| current(core, &profile)).await?;
+    }
+    match response.status().as_u16() {
+        403..=405 if path.starts_with("/api/admin/scan") => return Err(SCAN_CLOSED.into()),
+        401 | 403 => return Err("漫画访问密钥无效或权限不足，未更改原配置。".into()),
+        200..=299 => (),
+        408 | 429 | 500..=599 => return Err(OFFLINE.into()),
+        _ => return Err(UNAVAILABLE.into()),
+    }
+    let bytes = read_bytes(response, MAX_JSON).await.map_err(|e| match e {
+        super::ReadError::Network(_) => OFFLINE,
+        super::ReadError::Limit => INVALID,
+    })?;
+    let profile = p.clone();
+    core.blocking(move |core| {
+        if active {
+            current(core, &profile)?;
+        }
+        serde_json::from_slice(&bytes).map_err(|_| INVALID.into())
+    })
+    .await
+}
+
+fn scan_status(data: &Value) -> Result<Value, String> {
+    let timestamp = |name: &str| -> Result<Value, String> {
+        match data.get(name) {
+            Some(Value::Null) => Ok(Value::Null),
+            Some(Value::String(s)) => Ok(json!(DateTime::parse_from_rfc3339(s)
+                .map_err(|_| INVALID)?
+                .to_utc()
+                .to_rfc3339_opts(SecondsFormat::Millis, true))),
+            _ => Err(INVALID.into()),
+        }
+    };
+    let running = data["running"].as_bool().ok_or(INVALID)?;
+    let error = match data.get("lastError") {
+        Some(Value::String(s)) if !s.is_empty() => {
+            json!("扫描未完成，现有目录已保留。请检查 NAS 来源目录和服务日志。")
+        }
+        Some(Value::String(_) | Value::Null) => Value::Null,
+        _ => return Err(INVALID.into()),
+    };
+    Ok(
+        json!({"running":running,"lastStartedAt":timestamp("lastStartedAt")?,
+        "lastCompletedAt":timestamp("lastCompletedAt")?,"lastError":error}),
+    )
+}
+
+fn text<'a>(v: &'a Value, max: usize, token: &str) -> Option<&'a str> {
+    v.as_str()
+        .filter(|s| s.encode_utf16().count() <= max)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains(token) && !s.contains('\0'))
+}
+
+fn duration(v: &Value) -> Option<&Value> {
+    v.as_f64()
+        .is_some_and(|n| n.is_finite() && n > 0.)
+        .then_some(v)
+}
+
+// Only fixed endpoint shapes can receive a token. Canonicalized paths, never
+// live proxy URLs or absolute host filenames, are stored in history snapshots.
+pub(super) fn resource(raw: &str) -> Result<String, String> {
+    if let Some(code) = raw
+        .strip_prefix("/api/voice-comic/covers/")
+        .filter(|id| CODE.is_match(id))
+    {
+        return Ok(format!("/api/voice-comic/covers/{code}"));
+    }
+    for prefix in ["/api/media/", "/api/assets/"] {
+        if let Some(encoded) = raw.strip_prefix(prefix) {
+            let id = encoded.replace("%3A", ":").replace("%3a", ":");
+            if FILE.is_match(&id) {
+                return Ok(format!("{prefix}{}", id.replace(':', "%3A")));
+            }
+        }
+    }
+    Err(INVALID.into())
+}
+
+fn parse_work(raw: &Value, p: &Profile) -> Result<Value, String> {
+    let source = &p.id;
+    let work = raw["id"]
+        .as_str()
+        .filter(|s| WORK.is_match(s) && !s.contains(&p.token))
+        .ok_or(INVALID)?;
+    let meta = &raw["metadataJson"];
+    let mut metadata = json!({"provider":"voice-comic","voiceComicSourceId":source,"voiceComicBackendWorkId":work,
+        "voiceComicEditions":{}, "voiceComicDurationsMs":{}});
+    for key in [
+        "work_name",
+        "title",
+        "circle",
+        "maker_name",
+        "created_at",
+        "updated_at",
+        "release",
+        "product_id",
+    ] {
+        if let Some(v) = text(&meta[key], 32_768, &p.token) {
+            metadata[key] = json!(v);
+        }
+    }
+    for key in ["genres", "tags"] {
+        if let Some(tags) = meta[key].as_array() {
+            metadata[key] = Value::Array(
+                tags.iter()
+                    .filter_map(|v| {
+                        text(v, 512, &p.token)
+                            .or_else(|| text(&v["name"], 512, &p.token))
+                            .map(|s| json!(s))
+                    })
+                    .take(500)
+                    .collect(),
+            );
+        }
+    }
+    for key in ["durationMs", "totalDurationMs"] {
+        if let Some(v) = duration(&meta[key]) {
+            metadata[key] = v.clone();
+        }
+    }
+    let mut ids = HashSet::new();
+    let mut media = Vec::new();
+    let (mut videos, mut audios, mut images) = (0, 0, 0);
+    for file in raw["mediaFiles"].as_array().ok_or(INVALID)? {
+        let remote = file["id"]
+            .as_str()
+            .filter(|s| FILE.is_match(s) && !s.contains(&p.token) && ids.insert(*s))
+            .ok_or(INVALID)?;
+        let path = file["relativePath"]
+            .as_str()
+            .filter(|s| {
+                s.encode_utf16().count() <= 4096
+                    && !s.chars().any(|c| c.is_ascii_control())
+                    && !s.contains(&p.token)
+            })
+            .ok_or(INVALID)?;
+        let url = resource(file["url"].as_str().ok_or(INVALID)?)?;
+        if url != format!("/api/media/{}", remote.replace(':', "%3A")) {
+            return Err(INVALID.into());
+        }
+        let id = format!("voice-comic:{source}:media:{remote}");
+        match file["type"].as_str() {
+            Some("video") => {
+                videos += 1;
+                metadata["voiceComicEditions"][&id] =
+                    json!(if meta["voiceComicEditions"][remote] == "translated" {
+                        "translated"
+                    } else {
+                        "original"
+                    });
+            }
+            Some("audio") => audios += 1,
+            Some("image") => images += 1,
+            _ => return Err(INVALID.into()),
+        }
+        let ms = duration(&meta["voiceComicDurationsMs"][remote])
+            .or_else(|| duration(&file["durationMs"]));
+        if let Some(v) = ms {
+            metadata["voiceComicDurationsMs"][&id] = v.clone();
+        }
+        let mut item = json!({"id":id, "path":id, "type":file["type"], "relativePath":path,
+            "url":url, "streamUrl":null, "durationMs":ms});
+        if let Some(bytes) = file["sizeBytes"]
+            .as_u64()
+            .filter(|n| *n <= MAX_SAFE_INTEGER)
+        {
+            item["sizeBytes"] = json!(bytes);
+        }
+        media.push(item);
+    }
+    let cover = match &raw["coverPath"] {
+        Value::Null => Value::Null,
+        Value::String(s) if !s.contains(&p.token) => json!(resource(s)?),
+        _ => return Err(INVALID.into()),
+    };
+    let field = |k: &str| text(&raw[k], 4096, &p.token);
+    Ok(json!({
+        "id":format!("voice-comic:{source}:work:{work}"),"sourceType":"manual",
+        "externalId":field("externalId"), "rjCode":field("rjCode"),
+        "workKind":if raw["workKind"]=="single_file" {"single_file"} else {"folder"},
+        "language":"unknown", "creator":field("creator").or_else(|| field("circle")),
+        "title":text(&raw["title"],32_768,&p.token), "coverPath":cover,
+        "rootPaths":[], "audioCount":audios, "imageCount":images, "videoCount":videos,
+        "hasSubtitles":false, "progress":0, "lastPlayedAt":null,
+        "mediaFiles":media, "subtitleFiles":[], "metadataJson":metadata
+    }))
+}
+
+fn attach_all(core: &Core, p: &Profile, works: &mut [Value]) -> Result<(), String> {
+    let scope = p.scope();
+    for work in works {
+        attach_resources(core, p, &scope, work)?;
+    }
+    current(core, p)
+}
+
+fn attach_resources(core: &Core, p: &Profile, scope: &str, work: &mut Value) -> Result<(), String> {
+    let proxy = |path: &Value, scope: &str, cache: bool, track: &Value| -> Result<Value, String> {
+        let path = resource(path.as_str().ok_or(INVALID)?)?;
+        let url = format!("{}{path}", p.url);
+        Ok(json!(core
+            .media
+            .named_remote(&url, None, scope, cache, track)))
+    };
+    if !work["coverPath"].is_null() {
+        work["coverPath"] = proxy(
+            &work["coverPath"],
+            &format!("{scope}:cover"),
+            false,
+            &Value::Null,
+        )?;
+    }
+    for file in work["mediaFiles"].as_array_mut().ok_or(INVALID)? {
+        file["url"] = proxy(&file["url"], scope, file["type"] != "image", file)?;
+    }
+    Ok(())
+}

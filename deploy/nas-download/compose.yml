@@ -1,0 +1,36 @@
+services:
+  downloader:
+    build:
+      context: ../../nas-downloader
+    restart: unless-stopped
+    init: true
+    user: "${NAS_UID:?Set NAS_UID}:${NAS_GID:?Set NAS_GID}"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,mode=1777,noexec,nosuid,nodev
+    mem_limit: "${NAS_DOWNLOAD_MEMORY:-768m}"
+    environment:
+      HOST: 0.0.0.0
+      PORT: "8092"
+      NAS_LIBRARY_ROOT: "/storage/${NAS_LIBRARY_SUBDIR:?Set NAS_LIBRARY_SUBDIR}"
+      NAS_STAGING_ROOT: /storage/.kuma-download-staging
+      NAS_DATA_DIR: /data
+      NAS_DOWNLOAD_TOKEN_FILE: /run/secrets/api-token
+      NAS_DOWNLOAD_ALLOW_DIRECT: "${NAS_DOWNLOAD_ALLOW_DIRECT:-0}"
+      NAS_DOWNLOAD_PROXY_URL: "${NAS_DOWNLOAD_PROXY_URL:-}"
+      KIKOERU_URL: "${KIKOERU_URL:?Set KIKOERU_URL}"
+      KIKOERU_USERNAME: "${KIKOERU_USERNAME:?Set KIKOERU_USERNAME}"
+      KIKOERU_PASSWORD_FILE: /run/secrets/kikoeru-password
+      KIKOERU_SCAN_TIMEOUT: "600"
+    ports:
+      - "${NAS_BIND_IP:-127.0.0.1}:${NAS_DOWNLOAD_PORT:-8092}:8092"
+    volumes:
+      - type: bind
+        source: ${NAS_STORAGE_PARENT:?Set NAS_STORAGE_PARENT}
+        target: /storage
+        bind:
+          create_host_path: false
+      - ./state:/data
+      - ./private/downloader:/run/secrets:ro

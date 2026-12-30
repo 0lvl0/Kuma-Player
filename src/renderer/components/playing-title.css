@@ -1,0 +1,30 @@
+.playing-title-link {
+  display: flex;
+  position: relative;
+  min-width: 0;
+  align-items: center;
+  justify-content: center;
+  pointer-events: auto;
+}
+.app-shell .playing-title-link > h1 { min-width: 0; padding-inline: 0; }
+.app-shell .playing-title-link > button {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 36px;
+  height: 36px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+.app-shell .playing-title-link > button::after { content: ""; position: absolute; inset: 0; }
+.app-shell .playing-title-link:hover > button { color: var(--fs-accent); }
+.mobile-app .mobile-player-head .playing-title-link { flex: 1; }
+.mobile-app .app-shell .playing-title-link > button { width: 44px; height: 44px; }
+/* The touch press must not move the stretched hit area back onto the icon. */
+.mobile-app .app-shell .mobile-player-head .playing-title-link > button:active { transform: none; }
+.app-shell .now-playing-video-stage.controls-hidden .playing-title-link { pointer-events: none; }
+@media (prefers-reduced-motion: reduce) {
+  .app-shell .playing-title-link:has([data-overflow="true"]) > button::after { content: none; }
+}

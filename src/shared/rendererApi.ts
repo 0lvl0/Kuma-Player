@@ -1,0 +1,46 @@
+import type { IpcEventChannel, IpcInvokeChannel } from "../main/ipc/channels.js";
+import type { ResolveMediaCachePayload } from "./mediaCache.js";
+import type { PlaybackEvent, PlaybackIncident, PlaybackPlan, PlaybackResources, PlaybackSnapshot } from "./playbackRuntime.js";
+import type { NativeAudio } from "./nativeAudio.js";
+
+export type SleepTimer = { track?: false; deadline: number; minutes: number }
+  | { track: true; id?: number };
+export type SleepChoice = number | "track" | null;
+
+/** Tauri 宿主与渲染层共享的受限接口。 */
+export interface RendererApi {
+  invoke: <T>(channel: IpcInvokeChannel, payload?: unknown) => Promise<T>;
+  on: (channel: IpcEventChannel, listener: (payload: unknown) => void) => () => void;
+  /** 宿主平台。无宿主的界面预览可省略。 */
+  platform?: string;
+  isTauri?: boolean;
+  setWindowAppearance?: (appearance: import("./appearance.js").Appearance) => Promise<void>;
+  routes?: import("./serviceRoutes.js").ServiceRoutes;
+  recoverGateway?: (resetRoutes?: boolean) => Promise<{ restarted: boolean }>;
+  planPlayback?: (snapshot: PlaybackSnapshot) => Promise<PlaybackPlan>;
+  shuffleQueue?: (input: { current: number; tracks: ([owner: number, relativePath: string] | null)[] }) => Promise<number[]>;
+  prefetchAudio?: (media: ResolveMediaCachePayload | null) =>
+    Promise<{ status: "ready" | "skipped" | "cancelled" | "unavailable" }>;
+  diagnostics?: {
+    resources?: () => Promise<PlaybackResources>;
+    record: (event: PlaybackEvent) => Promise<void>;
+    list: () => Promise<PlaybackIncident[]>;
+    clear: () => Promise<void>;
+  };
+  isMobile?: boolean;
+  queueHistory?: import("./queueHistory").QueueHistory;
+  nativeAudio?: NativeAudio;
+  sleepTimer?: {
+    read: () => Promise<SleepTimer | null>;
+    set: (choice: SleepChoice) => Promise<SleepTimer | null>;
+    onExpired: (listener: (deadline: number) => void) => () => void;
+    onTrackCleared?: (listener: (id: number) => void) => () => void;
+  };
+  nativeGallerySwipes?: boolean;
+  addCollectionWorks?: (collectionId: number, workIds: string[]) =>
+    Promise<{ added: number; existing: number; failed: number }>;
+  supportsMediaCache?: boolean;
+  offline?: import("./offline.js").OfflineStore;
+  supportsNasDownload?: boolean;
+  supportsVoiceComics?: boolean;
+}

@@ -1,0 +1,167 @@
+.asmr-playlists-view {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  background: var(--fs-bg);
+  color: var(--fs-text);
+}
+.asmr-playlists-directory {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 18px var(--library-page-inset) 28px;
+}
+/* Only the horizontal desktop header needs to reserve space for sync time.
+   On a phone the flex axis runs down the screen. */
+.asmr-playlists-view > .library-page-header .library-header-meta {
+  flex-wrap: nowrap;
+  column-gap: 6px;
+}
+:root:not(.mobile-app) .asmr-playlists-view > .library-page-header .library-header-meta {
+  flex: 1 1 30em;
+}
+.asmr-playlists-view .library-account-name { display: block; }
+.asmr-playlist-count { flex: none; }
+.asmr-playlists-view .fs-library-view .library-header-actions { align-self: flex-start; }
+
+/* Both labels size the same grid cell, including the inactive one. */
+.asmr-playlist-sync-label { display: grid; }
+.asmr-playlist-sync-label > span { grid-area: 1 / 1; }
+.asmr-playlist-sync-label > [aria-hidden="true"] { visibility: hidden; }
+
+.asmr-playlists-view .library-header-meta time,
+.library-header-meta .asmr-playlist-description {
+  display: block;
+  max-width: 30em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.asmr-playlist-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 230px), 1fr)); gap: 14px; }
+.asmr-playlist-card { display: flex; flex-direction: column; align-items: flex-start; text-align: left; cursor: pointer; gap: 10px; padding: 20px; min-height: 156px; min-width: 0; border: 1px solid var(--fs-border); border-radius: 10px; background: var(--fs-surface); color: var(--fs-text); }
+.asmr-playlist-card:hover { border-color: var(--fs-accent); }
+.asmr-playlist-card svg { color: var(--fs-accent); }
+.asmr-playlist-card strong { font-size: 16px; overflow-wrap: anywhere; }
+.asmr-playlist-card span { color: var(--fs-text-muted); font-size: 12px; }
+.asmr-playlist-card p { margin: 0; color: var(--fs-text-muted); font-size: 13px; line-height: 1.6; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+.asmr-playlist-card:focus-visible { outline: 2px solid var(--fs-blue); outline-offset: 3px; }
+.mobile-app .asmr-playlists-view .library-header-identity { flex-wrap: nowrap; flex-direction: column; align-items: start; gap: 2px; }
+.mobile-app .asmr-playlists-view .library-header-heading { flex-wrap: nowrap; }
+.mobile-app .asmr-playlists-view .library-header-identity h1 { max-width: 100%; }
+.mobile-app .asmr-playlists-view .library-header-meta { flex: none; }
+.mobile-app .asmr-playlists-view .library-header-actions { flex: none; align-self: center; }
+.mobile-app .asmr-playlists-view .library-header-meta .asmr-playlist-count { display: inline-flex; }
+.mobile-app .asmr-playlists-view .library-header-meta .asmr-playlist-count::before { margin-right: 2px; }
+@media (max-width: 740px), (max-height: 520px) and (max-width: 960px) {
+  .mobile-app .asmr-playlists-view .library-header-identity h1 { font-size: clamp(15px, 9vw - 14px, 20px); }
+  .mobile-app .asmr-playlists-view .library-header-search { max-width: none; }
+  .mobile-app .asmr-playlists-directory { padding-top: 10px; }
+  .mobile-app .asmr-playlist-grid { grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr)); gap: 9px; }
+  .mobile-app .asmr-playlist-card {
+    display: grid;
+    grid-template-columns: 44px minmax(0, 1fr) 12px;
+    align-items: center;
+    gap: 4px 13px;
+    min-height: 74px;
+    padding: 13px 16px 13px 13px;
+    border-radius: 15px;
+  }
+  .mobile-app .asmr-playlist-card > svg {
+    grid-area: 1 / 1 / 3;
+    width: 44px; height: 44px;
+    padding: 10px;
+    border-radius: 12px;
+    background: var(--fs-accent-soft);
+  }
+  .mobile-app .asmr-playlist-card > :is(strong, span, p) {
+    grid-column: 2;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    line-height: 1.4;
+  }
+  .mobile-app .asmr-playlist-card > strong { white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+  .mobile-app .asmr-playlist-card > p { display: block; }
+  .mobile-app .asmr-playlist-card::after {
+    content: "";
+    grid-area: 1 / 3 / 3;
+    width: 7px; height: 7px;
+    border: solid var(--fs-text-faint);
+    border-width: 1.5px 1.5px 0 0;
+    transform: rotate(45deg);
+  }
+  .mobile-app .asmr-playlist-card:active { background: var(--fs-accent-soft); }
+}
+@media (hover: none) {
+  .mobile-app .asmr-playlist-card:hover:not(:active) { border-color: var(--fs-border); }
+}
+.asmr-playlists-empty { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; min-height: 240px; padding: 44px 24px; color: var(--fs-text-muted); text-align: center; }
+.asmr-playlists-empty p { margin: 0; font-size: 14px; }
+.asmr-playlists-empty button { padding: 6px 12px; border: 1px solid var(--fs-border); border-radius: var(--fs-radius-sm); background: var(--fs-control); color: var(--fs-text); cursor: pointer; }
+
+.asmr-playlists-view > .fs-result-state { flex: 1; min-height: 0; }
+
+.asmr-card-add {
+  position: absolute;
+  right: 0;
+  bottom: 2px;
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  color: var(--fs-text-muted);
+  background: transparent;
+  cursor: pointer;
+}
+.asmr-card-add:is(:hover, :focus-visible) { color: var(--fs-blue); background: var(--fs-blue-soft); }
+.fs-grid .fs-work-card:has(.asmr-card-add) .fs-work-card-copy { padding-right: 40px; }
+
+.dialog-box.asmr-editor {
+  width: min(440px, 94vw);
+  min-width: 0;
+  max-height: 90vh;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+.asmr-editor .dialog-description {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+.asmr-editor-choices { max-height: 46vh; overflow-y: auto; overscroll-behavior: contain; }
+.asmr-editor input[type="search"] { margin-bottom: 12px; }
+.asmr-editor-choices label {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  min-height: 48px;
+  margin-block: 3px;
+  padding: 8px 12px;
+  border-radius: var(--fs-radius-md);
+  cursor: pointer;
+  font-size: 15px;
+}
+.asmr-editor-choices label:hover { background: var(--fs-control-hover); }
+.asmr-editor-choices label[data-included="true"] { background: var(--fs-blue-soft); }
+.asmr-editor-choices label:focus-within { box-shadow: inset 0 0 0 2px var(--fs-blue); }
+.dialog-box .asmr-editor-choices input {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  padding: 0;
+  accent-color: var(--fs-blue);
+  cursor: inherit;
+}
+.asmr-editor-choices span { flex: 1; min-width: 0; }
+.asmr-editor-choices small, .asmr-editor-status { color: var(--fs-text-muted); font-size: 13px; }
+.asmr-editor-status, .asmr-editor [role="alert"] { margin: 14px 0 0; line-height: 1.5; }
+.asmr-editor [role="alert"] { color: var(--fs-danger); }

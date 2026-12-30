@@ -1,0 +1,5 @@
+*
+!Dockerfile
+!voiceComicWebServer.mjs
+!dist-voice-comic-web/
+!dist-voice-comic-web/**

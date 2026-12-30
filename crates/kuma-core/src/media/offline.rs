@@ -1,0 +1,116 @@
+//! Explicit copies use the same authenticated, failover-aware read as playback,
+//! but stream directly to a private temporary file without filling the LRU.
+use super::*;
+use std::path::Path;
+use tokio::io::AsyncWriteExt;
+
+const RESERVE: u64 = 100 * 1024 * 1024;
+
+#[cfg(unix)]
+pub(crate) fn available(dir: &Path) -> Option<u64> {
+    use std::{ffi::CString, mem::MaybeUninit, os::unix::ffi::OsStrExt};
+    let path = CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let mut info = MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: the NUL-terminated path lives through the call. statvfs fills
+    // the complete struct on success and the failure path never reads it.
+    let stat = unsafe {
+        if libc::statvfs(path.as_ptr(), info.as_mut_ptr()) != 0 {
+            return None;
+        }
+        info.assume_init()
+    };
+    (stat.f_bavail as u64).checked_mul(stat.f_frsize as u64)
+}
+
+#[cfg(windows)]
+pub(crate) fn available(dir: &Path) -> Option<u64> {
+    use std::{os::windows::ffi::OsStrExt, ptr::null_mut};
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let path: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let mut free = 0;
+    // SAFETY: path is terminated and all optional unused outputs are null.
+    let ok = unsafe { GetDiskFreeSpaceExW(path.as_ptr(), &mut free, null_mut(), null_mut()) };
+    (ok != 0).then_some(free)
+}
+
+pub(crate) fn check_space(dir: &Path, bytes: u64) -> Result<(), String> {
+    if available(dir).is_some_and(|n| n < bytes.saturating_add(RESERVE)) {
+        return Err("本机空间不足，需额外保留 100 MiB。请减少所选文件或清理空间。".into());
+    }
+    Ok(())
+}
+
+pub(crate) async fn save(
+    core: &Arc<Core>,
+    scope: &str,
+    track: &Value,
+    dir: &Path,
+    progress: impl Fn(u64),
+) -> Result<(tempfile::TempPath, u64), String> {
+    let url = track["path"].as_str().ok_or("缺少媒体地址。")?;
+    let source = Remote::from_track(url, scope, false, track);
+    let mut response = stream::fetch(core, &source, None, Method::GET)
+        .await
+        .map_err(|_| "无法读取文件，请检查网络和登录状态。")?;
+    let mime = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|s| s.to_str().ok())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if response.status() != StatusCode::OK
+        || response.headers().contains_key(header::CONTENT_RANGE)
+        || mime.contains("html")
+        || mime.contains("json")
+    {
+        return Err("服务器没有返回完整的媒体文件。".into());
+    }
+    let declared = track["sizeBytes"].as_u64().filter(|n| *n > 0);
+    let expected = response.content_length().or(declared);
+    let mismatch = "文件大小与目录不符，请刷新文件后重试。";
+    if declared.is_some() && expected != declared {
+        return Err(mismatch.into());
+    }
+    check_space(dir, expected.unwrap_or_default())?;
+    let (file, temp) = tempfile::Builder::new()
+        .prefix(".kuma-part-")
+        .tempfile_in(dir)
+        .map_err(|_| "无法创建离线文件，请检查可用空间。")?
+        .into_parts();
+    let mut output =
+        tokio::io::BufWriter::with_capacity(256 * 1024, tokio::fs::File::from_std(file));
+    let mut written = 0u64;
+    let mut next_check = 0;
+    let io_error = "写入离线文件失败，请检查可用空间。";
+    while let Some(bytes) = stream::chunk(core, &source, &mut response)
+        .await
+        .map_err(|_| "下载中断，已保存的完整文件可以继续使用。")?
+    {
+        if written + bytes.len() as u64 > next_check {
+            if !source.active(core).await {
+                return Err("来源已变更，请重新打开作品。".into());
+            }
+            let buffered = output.buffer().len() as u64;
+            let minimum = bytes.len() as u64;
+            let remaining = expected.map(|n| n.saturating_sub(written));
+            let budget = available(dir).map(|n| n.saturating_sub(RESERVE + buffered));
+            if budget.is_some_and(|n| n < remaining.unwrap_or(minimum).max(minimum)) {
+                return Err("可用空间不足，已停止下载并保留完成的文件。".into());
+            }
+            next_check = written + budget.unwrap_or(u64::MAX).min(2 * 1024 * 1024);
+        }
+        written += bytes.len() as u64;
+        if expected.is_some_and(|n| written > n) {
+            return Err(mismatch.into());
+        }
+        output.write_all(&bytes).await.map_err(|_| io_error)?;
+        progress(written);
+    }
+    if written == 0 || expected.is_some_and(|n| written != n) {
+        return Err(mismatch.into());
+    }
+    output.flush().await.map_err(|_| io_error)?;
+    output.get_ref().sync_all().await.map_err(|_| io_error)?;
+    check_space(dir, 0)?;
+    Ok((temp, written))
+}

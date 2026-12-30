@@ -1,0 +1,42 @@
+import { describe, expect, it } from "vitest";
+import { isAllowedKikoeruResourceUrl, isAsmrServerUrl, normalizeAsmrServerUrl } from "../../../src/shared/kikoeruProvider";
+
+const api = "https://api.asmr-200.com";
+const cdn = "https://raw.kiko-play-niptan.one/track.mp3";
+
+describe("ASMR Online resource policy", () => {
+  it.each(["https://asmr.one", "http://www.asmr.one/works/", "https://asmr-300.com/", "https://www.asmr-200.com"])(
+    "maps a known website root to its API: %s", (url) => expect(normalizeAsmrServerUrl(url)).toBe(api),
+  );
+
+  it("preserves an explicitly selected API mirror and leaves NAS addresses alone", () => {
+    expect(normalizeAsmrServerUrl("http://api.asmr-300.com/")).toBe("https://api.asmr-300.com");
+    expect(normalizeAsmrServerUrl("http://library.example.test:8080/kikoeru")).toBe("http://library.example.test:8080/kikoeru");
+    expect(normalizeAsmrServerUrl("https://asmr.one.example.test")).toBe("https://asmr.one.example.test");
+  });
+
+  it.each(["https://asmr.one:8443", "https://user:password@asmr.one", "https://asmr.one/work/42", "https://api.asmr-200.com/api", "https://asmr.one?token=secret", "https://asmr.one/#work"])(
+    "rejects ambiguous or credential-bearing ASMR server addresses: %s", (url) => {
+      expect(() => normalizeAsmrServerUrl(url)).toThrow("根地址");
+    },
+  );
+
+  it.each(["http://api.asmr-200.com", "https://api.asmr-200.com:8443", "https://api.asmr-200.com/nested", "https://api.asmr-200.com.example.test", "https://asmr.one"])(
+    "does not grant ASMR provider permissions to %s", (url) => {
+      expect(isAsmrServerUrl(url)).toBe(false);
+      expect(isAllowedKikoeruResourceUrl(url, cdn)).toBe(false);
+    },
+  );
+
+  it("allows the verified CDN and API mirrors only for an ASMR API source", () => {
+    expect(isAsmrServerUrl(api)).toBe(true);
+    expect(isAllowedKikoeruResourceUrl(api, cdn)).toBe(true);
+    expect(isAllowedKikoeruResourceUrl(api, "https://api.asmr-300.com/api/cover/42")).toBe(true);
+    expect(isAllowedKikoeruResourceUrl("http://library.example.test:8080", cdn)).toBe(false);
+    expect(isAllowedKikoeruResourceUrl("http://library.example.test:8080", "http://library.example.test:8080/api/media/42")).toBe(true);
+  });
+
+  it.each(["http://raw.kiko-play-niptan.one/track.mp3", "https://raw.kiko-play-niptan.one:8443/track.mp3", "https://raw.kiko-play-niptan.one.example.test/track.mp3", "https://other.kiko-play-niptan.one/track.mp3", "https://user@raw.kiko-play-niptan.one/track.mp3", "file:///tmp/track.mp3", "https://api.asmr-200.com@evil.test/track.mp3"])(
+    "rejects untrusted media destinations: %s", (url) => expect(isAllowedKikoeruResourceUrl(api, url)).toBe(false),
+  );
+});

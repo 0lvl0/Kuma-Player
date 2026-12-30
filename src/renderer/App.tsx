@@ -1,0 +1,2518 @@
+import { flushSync } from "react-dom";
+import { QueryClient, QueryClientProvider, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
+import { channels } from "../main/ipc/channels";
+import type { LibraryScanPayload, LibraryScanResponse } from "../main/ipc/libraryHandlers";
+import { api } from "./api/client";
+import connectionArt from "./assets/kuma-dusk.jpg";
+import { useImageLightbox } from "./hooks/useImageLightbox";
+import { useCachedMediaUrl } from "./hooks/useCachedMediaUrl";
+import { usePlaybackPlan } from "./hooks/usePlaybackPlan";
+import { useLibraryPageSize } from "./hooks/useLibraryPageSize";
+import { CatalogSnapshot } from "./hooks/useCatalogSnapshot";
+import { useLibrarySearch } from "./hooks/useLibrarySearch";
+import { readPreference, rememberPreference } from "./uiPreferences";
+import { PlaybackScrubContext, type PlaybackScrubScope } from "./hooks/usePlaybackScrub";
+import { useNowPlayingQueue } from "./hooks/useNowPlayingQueue";
+import { usePlayerTransition } from "./hooks/usePlayerTransition";
+import { AppShell } from "./components/AppShell";
+import { OfflineDownloadPicker, OfflineEmpty, OfflineFileManager, useOfflineDownloads } from "./components/OfflineLibrary";
+import { WindowsTitleBar } from "./components/WindowsTitleBar";
+import { RecentStart, type SetupService } from "./components/RecentStart";
+import { LibraryGrid } from "./components/LibraryGrid";
+import { MediaViewer } from "./components/MediaViewer";
+import { ClearPendingMetadataWorksDialog, ClearRootIndexDialog, LibraryDepthDialog, ManageCollectionDialog, UrlInputDialog, type CollectionChange } from "./components/Dialogs";
+import { NowPlayingView } from "./components/NowPlayingView";
+import {
+  PlayerBar,
+  describePlayRejection,
+  type PlaybackTransportState,
+} from "./components/PlayerBar";
+import { SettingsView, type MobileSettingsSection } from "./components/SettingsView";
+import { AsmrPlaylistEditor } from "./components/AsmrPlaylistEditor";
+import { AsmrPlaylistsView } from "./components/AsmrPlaylistsView";
+import { VoiceComicLibraryView, type VoiceComicVersion, type VoiceComicWork } from "./components/VoiceComicLibraryView";
+import { VoiceComicDetail } from "./components/VoiceComicDetail";
+import { WorkDetail, type MediaSelection } from "./components/WorkDetail";
+import { useKikoeruSource } from "./components/KikoeruSourceHint";
+import { FavoriteContext, remoteWorkSnapshot, resolveFavorites, useWorkFavorites } from "./components/WorkFavorites";
+import { DetailCollectionButton, type CollectionTarget } from "./components/DetailCollectionButton";
+import {
+  KikoeruLibraryView,
+  type KikoeruSortMode,
+  type KikoeruSubtitleFilter,
+} from "./components/KikoeruLibraryView";
+import { currentSubtitleText } from "./subtitleTimeline";
+import { isWorkMetadataPending, normalizeWorkMetadata } from "./components/workMetadata";
+import type { CollectionSummary, WorkSummary } from "./components/types";
+import type { ClearPendingMetadataWorksResult, LibraryCollectionSummary, LibraryMediaItem, LibraryRootReconnectResult, LibraryRootSummary, LibraryRootType, LibraryWorkSummary, SubtitleFontScale } from "../shared/types";
+import type { KikoeruTag, KikoeruTrackResult } from "../shared/kikoeru";
+import { isAsmrServerUrl, normalizeKikoeruBaseUrl } from "../shared/kikoeruProvider";
+import { asmrAutoSelectSettingKey, asmrServers } from "../shared/asmrServers";
+import { useAsmrServers } from "./hooks/useAsmrServers";
+import type { ScanProgress } from "../main/library/libraryScanner";
+import { loadPlayback, rememberWebPlayback, resumeTarget } from "./playbackHistory";
+import type { SavedQueue } from "../shared/queueHistory";
+import { type EnqueueFile, usePlaybackSession } from "./hooks/usePlaybackSession";
+import { usePlaybackSubtitles } from "./hooks/usePlaybackSubtitles";
+import { SleepTimerContext, useSleepTimer } from "./hooks/useSleepTimer";
+import { isWorkFromKikoeruRoot, refreshKikoeruAccounts, useKikoeruLibrary } from "./hooks/useKikoeruLibrary";
+import { readPlaybackSeekIntervals } from "./playbackPreferences";
+import { voiceComicEnabledSettingKey } from "../shared/voiceComics";
+import { DismissPane, MobilePages, DesktopPages } from "./mobile/MobilePages";
+import { pauseStream, retryFailedStream } from "./tauri/mediaRecovery";
+import { useNativeAudio } from "./mobile/useNativeAudio";
+import { MobileMini } from "./mobile/MobileMini";
+import { MobileLists } from "./mobile/MobileLists";
+import { watchMobileManifests } from "./mobile/manifestCache";
+import { useMobileBack } from "./mobile/useMobileBack";
+import { useVoiceComicLibrary } from "./hooks/useVoiceComicLibrary";
+import { isVoiceComicWork } from "./voiceComicAppCatalog";
+import { samePlaybackMedia } from "./samePlaybackMedia";
+
+const libraryRootSettingKey = "library.rootPath";
+const subtitleFontScaleStorageKey = "subtitle.fontScale";
+const showKikoeruStorageKey = "sidebar.showKikoeru";
+const showLocalLibraryStorageKey = "mobile.showLocalLibrary";
+const defaultAsmrServerUrl = "https://asmr.one";
+
+type RemoteLibraryView = "kikoeru" | "asmr";
+type StartMediaOptions = MediaSelection & { saved?: SavedQueue | null };
+
+const initialRemoteBrowse = {
+  page: 1,
+  searchQuery: "",
+  sortMode: "updated" as KikoeruSortMode,
+  subtitleFilter: "all" as KikoeruSubtitleFilter,
+  activeTags: [] as KikoeruTag[],
+};
+
+function readShowKikoeru() {
+  return readPreference(showKikoeruStorageKey) !== "false";
+}
+
+function remoteLibraryView(serverUrl: string): RemoteLibraryView {
+  return isAsmrServerUrl(serverUrl) ? "asmr" : "kikoeru";
+}
+
+function activeRemoteRoot(roots: LibraryRootSummary[], view: RemoteLibraryView) {
+  return roots.find((root) => root.type === "kikoeru" && root.status !== "removed"
+    && remoteLibraryView(root.path) === view) ?? null;
+}
+
+function storeConnectedRoot(roots: LibraryRootSummary[], connected: LibraryRootSummary) {
+  const view = remoteLibraryView(connected.path);
+  return [connected, ...roots.filter((root) => root.id !== connected.id).map((root) =>
+    root.type === "kikoeru" && remoteLibraryView(root.path) === view && root.status !== "removed"
+      ? { ...root, status: "removed" as const } : root)];
+}
+
+function filterWorksByView(works: WorkSummary[], view: string): WorkSummary[] {
+  if (view.startsWith("collection:")) return works;
+  if (view === "kikoeru") return works.filter(isKikoeruWork);
+  if (view === "recent") {
+    return works
+      .filter((work) => Boolean(work.lastPlayedAt?.trim()) || work.progress > 0)
+      .sort((a, b) => lastPlayedTimestamp(b) - lastPlayedTimestamp(a));
+  }
+  const localWorks = works.filter((work) => !isRemoteNasWork(work) && !isKikoeruWork(work) && !isVoiceComicWork(work));
+  return localWorks;
+}
+
+function lastPlayedTimestamp(work: WorkSummary): number {
+  if (!work.lastPlayedAt) return 0;
+  const timestamp = Date.parse(work.lastPlayedAt);
+  return Number.isFinite(timestamp) ? timestamp : 0;
+}
+
+function isRemoteNasWork(work: WorkSummary): boolean {
+  if (isKikoeruWork(work)) return false;
+  return work.hasRemoteMedia === true || (work.rootPaths ?? []).some((rootPath) => /^https?:\/\//i.test(rootPath)) ||
+    work.mediaFiles.some((file) => /^https?:\/\//i.test(file.url)
+      && !/^http:\/\/127\.0\.0\.1:\d+\/kuma\//.test(file.url));
+}
+
+function isKikoeruWork(work: WorkSummary): boolean {
+  return work.sourceType === "kikoeru" || work.id.startsWith("kikoeru:")
+    || (work.rootPaths ?? []).some((rootPath) => rootPath.startsWith("kikoeru:"));
+}
+
+function readSubtitleFontScale(): SubtitleFontScale {
+  const fontScale = readPreference(subtitleFontScaleStorageKey);
+  return fontScale === "small" || fontScale === "medium" || fontScale === "large" ? fontScale : "medium";
+}
+
+function isScanProgress(payload: unknown): payload is ScanProgress {
+  if (!payload || typeof payload !== "object") return false;
+  const candidate = payload as Partial<ScanProgress>;
+  return (
+    (candidate.phase === "started" || candidate.phase === "scanning" || candidate.phase === "paused" || candidate.phase === "completed") &&
+    typeof candidate.visitedDirectories === "number" &&
+    typeof candidate.visitedFiles === "number" &&
+    typeof candidate.worksFound === "number" &&
+    typeof candidate.unclassifiedPaths === "number"
+  );
+}
+
+function isWorkSummary(payload: unknown): payload is LibraryWorkSummary {
+  if (!payload || typeof payload !== "object") return false;
+  const candidate = payload as Partial<LibraryWorkSummary>;
+  return (
+    typeof candidate.id === "string" &&
+    typeof candidate.sourceType === "string" &&
+    typeof candidate.workKind === "string" &&
+    typeof candidate.language === "string" &&
+    typeof candidate.audioCount === "number" &&
+    typeof candidate.imageCount === "number" &&
+    typeof candidate.videoCount === "number" &&
+    Array.isArray(candidate.mediaFiles) &&
+    Array.isArray(candidate.subtitleFiles)
+  );
+}
+
+function isCollectionSummary(payload: unknown): payload is LibraryCollectionSummary {
+  if (!payload || typeof payload !== "object") return false;
+  const candidate = payload as Partial<LibraryCollectionSummary>;
+  return (
+    typeof candidate.id === "number" &&
+    typeof candidate.name === "string" &&
+    Array.isArray(candidate.workIds) &&
+    candidate.workIds.every((workId) => typeof workId === "string")
+  );
+}
+
+function isLibraryRootSummary(payload: unknown): payload is LibraryRootSummary {
+  if (!payload || typeof payload !== "object") return false;
+  const candidate = payload as Partial<LibraryRootSummary>;
+  return (
+    typeof candidate.id === "number" &&
+    (candidate.type === "local" || candidate.type === "dlsite" || candidate.type === "remote" || candidate.type === "kikoeru") &&
+    typeof candidate.path === "string" &&
+    typeof candidate.name === "string" &&
+    (candidate.workDirectoryDepth === 0 || candidate.workDirectoryDepth === 1) &&
+    (candidate.status === "available" || candidate.status === "unreachable" || candidate.status === "removed") &&
+    typeof candidate.workCount === "number"
+  );
+}
+
+function upsertWorkSummary(works: WorkSummary[], work: WorkSummary): WorkSummary[] {
+  const index = works.findIndex((item) => item.id === work.id);
+  if (index === -1) {
+    return [...works, work].sort((a, b) => a.id.localeCompare(b.id));
+  }
+
+  return works.map((item) => (item.id === work.id ? work : item));
+}
+
+function formatScanProgress(progress: ScanProgress): string {
+  if (progress.phase === "started") {
+    return "正在准备扫描资料库...";
+  }
+  if (progress.phase === "paused") {
+    return `扫描已暂停：已检查 ${progress.visitedDirectories} 个目录 / ${progress.visitedFiles} 个文件，发现 ${progress.worksFound} 个作品。`;
+  }
+
+  const prefix = progress.phase === "completed" ? "扫描完成" : "正在扫描";
+  return `${prefix}：已检查 ${progress.visitedDirectories} 个目录 / ${progress.visitedFiles} 个文件，发现 ${progress.worksFound} 个作品。`;
+}
+
+export default function App() {
+  const desktop = window.dlsitePlayer;
+  const [queryClient] = useState(() => new QueryClient({
+    defaultOptions: { queries: { refetchOnWindowFocus: false } },
+  }));
+  useEffect(() => {
+    if (desktop?.isMobile) return watchMobileManifests(queryClient);
+  }, [desktop?.isMobile, queryClient]);
+  return (
+    <QueryClientProvider client={queryClient}>
+      {desktop?.platform === "win32" ? (
+        <div className="windows-player-window">
+          <WindowsTitleBar desktop={desktop} />
+          <div className="windows-player-content"><AppContent /></div>
+        </div>
+      ) : <AppContent />}
+    </QueryClientProvider>
+  );
+}
+
+type WorkFiles = Pick<WorkSummary, "mediaFiles" | "subtitleFiles">;
+
+function indexedFiles(id: string) {
+  return {
+    queryKey: [channels.libraryWorkFiles, id],
+    queryFn: () => api.invoke<WorkFiles>(channels.libraryWorkFiles, id),
+    networkMode: "always" as const,
+    retry: false,
+    staleTime: Infinity,
+    gcTime: 0,
+  };
+}
+
+// The open detail and the playing work can share one directory, even offline.
+// A different card gets its own query, so a late reply cannot replace it.
+function useIndexedFiles(card: WorkSummary | null) {
+  const id = card?.filesDeferred ? card.id : "";
+  const query = useQuery({ ...indexedFiles(id), enabled: Boolean(id) });
+  const work = useMemo(() => card?.filesDeferred && query.data
+    ? { ...card, ...query.data, filesDeferred: false }
+    : card, [card, query.data]);
+  return { work, query };
+}
+
+function AppContent() {
+  const mobile = window.dlsitePlayer?.isMobile;
+  const pageSize = useLibraryPageSize();
+  const batchSize = window.dlsitePlayer?.isTauri ? pageSize : undefined;
+  const supportsVoiceComics = window.dlsitePlayer?.supportsVoiceComics === true;
+  const queryClient = useQueryClient();
+  useEffect(() => window.dlsitePlayer?.routes?.onChange(service => {
+    if (document.hidden || service === "nas") return;
+    // A public proxy can hide the scan endpoint. Recheck it on a new
+    // path, without rebuilding a working feed or moving its scroll position.
+    void queryClient.refetchQueries({
+      type: "active",
+      predicate: ({ queryKey: [kind, action, base], state }) => {
+        if (state.fetchStatus !== "idle") return false;
+        if (kind === "voice-comic" && service !== "kikoeru") {
+          return (action === "scan-status" && state.data === null)
+            || (state.status === "error" && ["paged", "desktop-catalog", "scan-status"].includes(String(action)));
+        }
+        return service !== "comic" && kind === "kikoeru" && state.status === "error"
+          && typeof base === "string" && !isAsmrServerUrl(base);
+      },
+    }, { cancelRefetch: false });
+  }), [queryClient]);
+  const comicPreference = useQuery({
+    queryKey: [voiceComicEnabledSettingKey],
+    networkMode: "always",
+    enabled: supportsVoiceComics,
+    queryFn: async () => await api.invoke(channels.settingsGet, voiceComicEnabledSettingKey) === true,
+    staleTime: Infinity,
+    retry: false,
+  });
+  const voiceComicEnabled = supportsVoiceComics && comicPreference.data === true;
+  const [showKikoeru, setShowKikoeru] = useState(readShowKikoeru);
+  const [showLocalLibrary, setShowLocalLibrary] = useState(() =>
+    !mobile || readPreference(showLocalLibraryStorageKey) === "true");
+  const [activeView, setActiveView] = useState("recent");
+  const [scanMessage, setScanMessage] = useState<string | null>(null);
+  const [routeNotice, setRouteNotice] = useState<string | null>(null);
+  const favorites = useWorkFavorites(setScanMessage);
+  const showingFavorites = activeView === "favorites";
+  const [works, setWorks] = useState<WorkSummary[]>([]);
+  // Playback checkpoints update cards without changing searchable file names.
+  const [mediaRevision, setMediaRevision] = useState(0);
+  const [storedCollections, setCollections] = useState<CollectionSummary[]>([]);
+  const [managedCollection, setManagedCollection] = useState<(CollectionSummary & { confirmDelete?: boolean }) | null>(null);
+  const activeCollection = storedCollections.find((list) => activeView === `collection:${list.id}`);
+  const collectionComicIds = useMemo(
+    () => showingFavorites ? favorites.entries.filter(isVoiceComicWork).map(entry => entry.id)
+      : activeCollection?.workIds.filter((id) => isVoiceComicWork({ id })) ?? [],
+    [activeCollection, showingFavorites, favorites.entries],
+  );
+  // A service shortcut opens its setup form, while a row in Settings opens its overview.
+  const [settingsRoute, setSettingsRoute] = useState<{ server?: RemoteLibraryView | SetupService; section?: MobileSettingsSection }>({});
+  const { server: settingsServer } = settingsRoute;
+  const [loadingHistory, setLoadingHistory] = useState(true);
+  const historyRevision = useRef(0);
+  // Native playback can restore its own queue directly. The launch screen
+  // only needs played works, even on a phone with thousands of local albums.
+  const historyFirst = Boolean(mobile && window.dlsitePlayer?.nativeAudio);
+  const [historyOnly, setHistoryOnly] = useState(historyFirst);
+  const setupComic = activeView === "settings" && settingsServer === "voice-comic"
+    && (voiceComicEnabled || window.dlsitePlayer?.isTauri === true);
+  const voiceComic = useVoiceComicLibrary({
+    batchSize,
+    enabled: voiceComicEnabled,
+    showCatalog: activeView === "voice-comic",
+    showRecent: activeView === "recent",
+    showConnection: activeView === "settings" && (voiceComicEnabled || setupComic),
+    collectionIds: collectionComicIds,
+  });
+  const allWorks = useMemo(() => {
+    if (!voiceComicEnabled) return works.filter((work) => !isVoiceComicWork(work));
+    const merged = new Map(works.map((work) => [work.id, work]));
+    for (const work of voiceComic.libraryWorks) merged.set(work.id, work);
+    for (const history of voiceComic.recentWorks) {
+      const current = merged.get(history.id);
+      if (!current) {
+        merged.set(history.id, history);
+      } else if (lastPlayedTimestamp(history) >= lastPlayedTimestamp(current)) {
+        // A persisted playback snapshot can predate newly scanned video versions.
+        // Keep the live catalog and apply only the newer playback fields.
+        const lastMediaId = history.metadataJson?.voiceComicLastPlayedMediaId;
+        const lastPosition = history.metadataJson?.voiceComicLastPositionMs;
+        merged.set(history.id, {
+          ...current, lastPlayedAt: history.lastPlayedAt, progress: history.progress,
+          metadataJson: { ...current.metadataJson,
+            ...(typeof lastMediaId === "string" ? { voiceComicLastPlayedMediaId: lastMediaId } : {}),
+            ...(typeof lastPosition === "number" ? { voiceComicLastPositionMs: lastPosition } : {}),
+          },
+        });
+      }
+    }
+    return Array.from(merged.values());
+  }, [works, voiceComicEnabled, voiceComic.libraryWorks, voiceComic.recentWorks]);
+  const indexedIds = useMemo(() => new Set(works.map(work => work.id)), [works]);
+  const collections = useMemo(() => {
+    return storedCollections.map((collection) => ({
+      ...collection,
+      workIds: collection.workIds.filter((id) => isVoiceComicWork({ id }) ? voiceComicEnabled : historyOnly || indexedIds.has(id)),
+    }));
+  }, [storedCollections, indexedIds, voiceComicEnabled, historyOnly]);
+  const [selectedCard, setSelectedWork] = useState<WorkSummary | null>(null);
+  const offline = window.dlsitePlayer?.offline;
+  const showingOffline = !!offline && activeView === "offline";
+  const [location, setLocation] = useState<{
+    workId: string; fromFiles: boolean; sequence: number;
+    origin?: { work: WorkSummary; media: LibraryMediaItem | null; loadingFiles: boolean };
+  }>();
+  const origin = location?.workId === selectedCard?.id ? location?.origin : undefined;
+  useEffect(() => {
+    if (location && selectedCard?.id !== location.workId) setLocation(undefined);
+  }, [location, selectedCard?.id]);
+  const { work: selectedWork, query: directory } = useIndexedFiles(selectedCard);
+  const comicId = selectedWork && isVoiceComicWork(selectedWork) ? selectedWork.id : null;
+  const comicDetail = useMemo(() => comicId ? voiceComic.displayWorks.find(work => work.id === comicId) : undefined,
+    [comicId, voiceComic.displayWorks]);
+  useEffect(() => {
+    if (comicId && !comicDetail && !voiceComic.isPending) {
+      setSelectedWork(current => current?.id === comicId ? null : current);
+    }
+  }, [comicId, comicDetail, voiceComic.isPending]);
+  const [remoteBrowse, setRemoteBrowse] = useState({ kikoeru: { ...initialRemoteBrowse, sortMode: "release" as KikoeruSortMode }, asmr: initialRemoteBrowse });
+  const updateRemoteBrowse = useCallback((view: RemoteLibraryView, update: Partial<typeof initialRemoteBrowse>) => {
+    setRemoteBrowse((current) => ({ ...current, [view]: { ...current[view], ...update } }));
+  }, []);
+  const catalogReturn = useRef<{ id: string; top: number } | null>(null);
+  const catalogSnapshot = useRef<(() => void) | null>(null);
+  const connectionInFlightRef = useRef(new Set<RemoteLibraryView>());
+  const openPlaylistsAfterLoginRef = useRef(false);
+  const [startupAsmrPending, setStartupAsmrPending] = useState(true);
+  const [startupConnectionPending, setStartupConnectionPending] = useState(true);
+  const [subtitleEnabled, setSubtitleEnabled] = useState(false);
+  const [libraryRoot, setLibraryRoot] = useState<string | null>(null);
+  const [libraryRoots, setLibraryRoots] = useState<LibraryRootSummary[]>([]);
+  const [isScanning, setIsScanning] = useState(false);
+  const [isScanPaused, setIsScanPaused] = useState(false);
+  const [reconnectingRootId, setReconnectingRootId] = useState<number | null>(null);
+  const [successNotice, setSuccessNotice] = useState<{ text: string; destination?: string } | null>(null);
+  useEffect(() => {
+    if (!successNotice) return;
+    const timeout = window.setTimeout(() => setSuccessNotice(null), 3000);
+    return () => window.clearTimeout(timeout);
+  }, [successNotice]);
+  useEffect(() => setSuccessNotice((notice) => notice?.destination === activeView ? notice : null), [activeView]);
+  const [playbackErrorMessage, setPlaybackErrorMessage] = useState<string | null>(null);
+  const clearPlaybackError = useCallback(() => setPlaybackErrorMessage(null), []);
+  const [webFailed, setWebFailed] = useState(false);
+  const reportWebFailure = useCallback((message: string) => {
+    setWebFailed(true);
+    setPlaybackErrorMessage(message);
+  }, []);
+  const resetWebFailure = useCallback(() => {
+    setWebFailed(false);
+    setPlaybackErrorMessage(null);
+  }, []);
+  const [urlInputDialog, setUrlInputDialog] = useState<{
+    title: string;
+    description?: string;
+    initialValue?: string;
+    placeholder?: string;
+    onSubmit: (url: string) => void;
+  } | null>(null);
+  const [libraryDepthDialog, setLibraryDepthDialog] = useState<{ rootType: LibraryRootType } | null>(null);
+  const [clearPendingMetadataDialogStableIds, setClearPendingMetadataDialogStableIds] = useState<string[] | null>(null);
+  const [clearRootIndexDialogRoot, setClearRootIndexDialogRoot] = useState<LibraryRootSummary | null>(null);
+  const [isClearingPendingMetadata, setIsClearingPendingMetadata] = useState(false);
+  const [activeMedia, setActiveMedia] = useState<LibraryMediaItem | null>(null);
+  const [searchQueries, setSearchQueries] = useState<Record<string, string>>({});
+  const searchQuery = searchQueries[activeView] ?? "";
+  const setSearchQuery = useCallback((query: string) => {
+    setSearchQueries((prev) => ({ ...prev, [activeView]: query }));
+  }, [activeView]);
+  const [currentTimeSeconds, setCurrentTimeSeconds] = useState(0);
+  const sessionVolume = useRef(1);
+  const [webTransport, setWebTransport] = useState<PlaybackTransportState>({
+    playing: false,
+    durationSeconds: 0,
+    volume: 1,
+  });
+  const setPlaybackTransport = useCallback((state: PlaybackTransportState) => {
+    sessionVolume.current = state.volume;
+    setWebTransport(state);
+  }, []);
+  const [playbackSeekIntervals, setPlaybackSeekIntervals] = useState(readPlaybackSeekIntervals);
+  const [subtitleFontScale, setSubtitleFontScale] = useState<SubtitleFontScale>(readSubtitleFontScale);
+  const [isRefreshingMetadata, setIsRefreshingMetadata] = useState(false);
+  const [fileRefresh, setFileRefresh] = useState<{ workId: string; loading: boolean; error: string | null } | null>(null);
+  const fileRefreshRequestRef = useRef(0);
+  const [nowPlayingOpen, setNowPlayingOpen] = useState(false);
+  const [previewing, setPreviewing] = useState(false);
+  const lightbox = useImageLightbox();
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  // A slow track listing or NAS reconnect must never replace a newer selection.
+  const playbackRequestRef = useRef(0);
+  const lastSubtitleTextRef = useRef<string | null>(null);
+  const playback = usePlaybackSession();
+  const selectedWorkRef = useRef<WorkSummary | null>(null);
+  const playbackWork = playback.session?.work ?? null;
+  const playingCard = useMemo(() => playbackWork?.id
+    ? allWorks.find(work => work.id === playbackWork.id) ?? null : null, [allWorks, playbackWork?.id]);
+  const { work: indexedPlayback } = useIndexedFiles(playingCard && !isKikoeruWork(playingCard) ? playingCard : null);
+  const toggleComics = useMutation({
+    mutationFn: (enabled: boolean) => api.invoke(channels.settingsUpdate, { key: voiceComicEnabledSettingKey, value: enabled }),
+    onSuccess: (_, enabled) => {
+      queryClient.setQueryData([voiceComicEnabledSettingKey], enabled);
+      if (!enabled && playbackWork && isVoiceComicWork(playbackWork)) {
+        playback.stop();
+        setNowPlayingOpen(false);
+      }
+    },
+  });
+  const playingMedia = playback.session?.track ?? null;
+  const playingComic = Boolean(playbackWork && isVoiceComicWork(playbackWork));
+  const subtitleVisible = subtitleEnabled && !playingComic;
+  const currentMediaType = playingMedia?.type === "audio" || playingMedia?.type === "video"
+    ? playingMedia.type
+    : null;
+  const handleProgressSaved = useCallback((id: string, progress: number) => {
+    setWorks((current) => {
+      const saved = current.find((work) => work.id === id);
+      if (!saved || saved.progress === progress) return current;
+      return upsertWorkSummary(current, { ...saved, progress });
+    });
+  }, []);
+  const native = useNativeAudio(playback, {
+    volume: sessionVolume,
+    onAudioFallback: () => { sleepTimer.handoffWebTrack(); },
+    onError: setPlaybackErrorMessage,
+    onProgress: handleProgressSaved,
+    onStopped: () => {
+      playbackRequestRef.current++;
+      playback.stop();
+      setNowPlayingOpen(false);
+      setActiveMedia(null);
+      setCurrentTimeSeconds(0);
+      setPlaybackErrorMessage(null);
+    },
+  });
+  // WebView playback uses the same Rust store. The native actor records
+  // its own selection, including media keys and automatic background skips.
+  const webSession = native.active ? null : playback.session;
+  const webSource = webSession?.webSource ?? webSession?.track ?? null;
+  const written = useRef<typeof webSession>(null);
+  useEffect(() => {
+    const previous = written.current;
+    written.current = webSession;
+    if (!webSession || !window.dlsitePlayer?.queueHistory) return;
+    const sameLayout = previous?.queue === webSession.queue && previous.beforeShuffle === webSession.beforeShuffle
+      && previous.work.id === webSession.work.id && previous.queueMode === webSession.queueMode;
+    void rememberWebPlayback(webSession, sameLayout).catch(() => {
+      if (written.current === webSession) written.current = null;
+    });
+  }, [webSession]);
+
+  const playbackTransport = native.active ? {
+    playing: native.playing, buffering: native.busy, durationSeconds: native.duration, volume: native.volume,
+  } : webTransport;
+  const { url: webUrl, warning: mediaCacheWarning, dismissWarning: dismissMediaCacheWarning, retry: retryLookup }
+    = useCachedMediaUrl(webSource, playbackWork?.id);
+  const loadedWebTrack = useRef<LibraryMediaItem | null>(null);
+  loadedWebTrack.current = webUrl && !webFailed ? playingMedia : null;
+  // If a pinned transport fails after a rotation, retry the renewed entry
+  // through the normal resolver, never the expired link or a direct URL.
+  const retrySource = webSession?.webSource && (retryLookup || webFailed) &&
+    (webSource?.url !== playingMedia?.url || webSource?.streamUrl !== playingMedia?.streamUrl)
+    ? () => playback.playAt(webSession.queueIndex) : retryLookup;
+  // Only an explicit play request overrides a paused WebView on URL renewal.
+  const retryHandoff = useRef<typeof native.fallback>(null);
+  const retryMedia = retrySource && native.fallback ? () => {
+    retryHandoff.current = native.fallback;
+    retrySource();
+  } : retrySource;
+  // A non-null UI identity enables the timeline. It never becomes a media src.
+  const currentMediaUrl = native.active ? "native:" + native.key : webUrl;
+  const playbackPlan = usePlaybackPlan(native.active ? null : playback.session, audioRef, webUrl);
+  const scrub = useMemo<PlaybackScrubScope>(() => ({
+    mediaUrl: currentMediaUrl, transport: { current: native.active ? native.clock.transport : null },
+  }), [currentMediaUrl, native.active, native.clock]);
+  const previousTrack = useCallback(() => {
+    playbackRequestRef.current++;
+    if (native.active) return native.issue({ op: "previous" });
+    if (playbackPlan) {
+      if (playbackPlan.previousIndex != null) playback.playAt(playbackPlan.previousIndex);
+    } else playback.previous();
+  }, [native.active, native.issue, playbackPlan, playback.playAt, playback.previous]);
+  const nextTrack = useCallback(() => {
+    playbackRequestRef.current++;
+    if (native.active) return native.issue({ op: "next" });
+    if (playbackPlan) {
+      if (playbackPlan.nextIndex != null) playback.playAt(playbackPlan.nextIndex);
+    } else playback.next();
+  }, [native.active, native.issue, playbackPlan, playback.next, playback.playAt]);
+  const canPrevious = native.active ? native.canPrevious : playback.canPrevious;
+  const canNext = native.active ? native.canNext : playback.canNext;
+  const currentFilePath = (webSource ?? playingMedia)?.path ?? null;
+  // A late cache resolution can replace null with a URL even after a playback
+  // error. Only a source change or an actual recovery can clear that error.
+  useEffect(() => {
+    // A native skip may report its new selection and a denied grant together.
+    if (!native.failed) resetWebFailure();
+  }, [native.failed, resetWebFailure, currentFilePath, playbackWork?.id, webSource?.url, webSource?.streamUrl]);
+  const getActivePlaybackElement = useCallback((): HTMLMediaElement | null => {
+    if (currentMediaType === "video") return videoRef.current;
+    if (currentMediaType === "audio") return audioRef.current;
+    return null;
+  }, [currentMediaType]);
+  const resumeCurrent = useCallback(() => {
+    if (native.active) return native.issue({ op: "play" });
+    if (retryMedia) return retryMedia();
+    const element = getActivePlaybackElement();
+    if (!element || !currentMediaUrl || retryFailedStream(element) || !element.paused) return;
+    const requestId = playbackRequestRef.current;
+    void Promise.resolve(element.play()).catch((error) => {
+      const message = describePlayRejection(error);
+      if (message && playbackRequestRef.current === requestId) reportWebFailure(message);
+    });
+  }, [currentMediaUrl, getActivePlaybackElement, native.active, native.issue, retryMedia, reportWebFailure]);
+  const handlePlayQueueItem = useCallback((index: number) => {
+    playbackRequestRef.current++;
+    if (playback.session?.queueIndex === index) resumeCurrent();
+    else if (native.active) native.issue({ op: "select", index });
+    else playback.playAt(index);
+  }, [native.active, native.issue, playback.playAt, playback.session?.queueIndex, resumeCurrent]);
+  const {
+    cues: subtitleCues, path: currentSubtitlePath, error: subtitleMessage, feedback: detailSubtitleFeedback,
+    select: handleSelectSubtitle, selectForDetail: handleSelectDetailSubtitle, timing: subtitleTiming,
+  } = usePlaybackSubtitles(playbackWork?.id, playingComic ? null : playingMedia, selectedWork?.id, playbackWork);
+  const audioDetail = nowPlayingOpen && currentMediaType === "audio";
+  const waitingForLyrics = Boolean(playingMedia?.matchedSubtitle && !currentSubtitlePath && !subtitleMessage);
+  const detailQueue = useNowPlayingQueue({
+    enabled: audioDetail,
+    hasLyrics: subtitleCues.length > 0 || waitingForLyrics,
+    queueLength: playback.session?.queue.length ?? 0,
+    canRestore: Boolean(playback.queueActions?.restore),
+  });
+  const activeDetailVideo = currentMediaType === "video" && playbackWork?.id === selectedWork?.id
+    ? playingMedia
+    : activeMedia?.type === "video"
+      && selectedWork?.mediaFiles.some((media) => media.type === "video" && media.path === activeMedia.path)
+      ? activeMedia
+      : null;
+  const kikoeruRoot = activeRemoteRoot(libraryRoots, "kikoeru");
+  const asmrRoot = activeRemoteRoot(libraryRoots, "asmr");
+  const favoriteWorks = useMemo(() => showingFavorites ? resolveFavorites(favorites.entries, allWorks, asmrRoot) : [],
+    [showingFavorites, favorites.entries, allWorks, asmrRoot]);
+  const favoriteCount = useMemo(() => favorites.entries.filter(entry =>
+    entry.remote || (isVoiceComicWork(entry) ? voiceComicEnabled : historyOnly || indexedIds.has(entry.id))
+  ).length, [indexedIds, favorites.entries, voiceComicEnabled, historyOnly]);
+  const resolveWorkRoot = useCallback((work: WorkSummary) => {
+    if (!isKikoeruWork(work)) return null;
+    if (kikoeruRoot && isWorkFromKikoeruRoot(work, kikoeruRoot)) return kikoeruRoot;
+    if (asmrRoot && isWorkFromKikoeruRoot(work, asmrRoot)) return asmrRoot;
+    return null;
+  }, [kikoeruRoot, asmrRoot]);
+  const playbackRoot = playbackWork ? resolveWorkRoot(playbackWork) : null;
+  const remoteHistory = useMemo(() => new Map(works.filter(isKikoeruWork).map((work) => [work.id, work])), [works]);
+  const detailRoot = selectedWork ? resolveWorkRoot(selectedWork) : null;
+  const detailCatalogHidden = !showKikoeru && !!detailRoot && detailRoot === kikoeruRoot;
+  const selfHostedSource = useKikoeruSource(
+    window.dlsitePlayer?.isTauri && showKikoeru && detailRoot && detailRoot === asmrRoot
+      && location?.workId !== selectedWork?.id ? selectedWork : null,
+    kikoeruRoot,
+  );
+  const kikoeru = useKikoeruLibrary({
+    catalogEnabled: showKikoeru && (!mobile || activeView === "kikoeru"),
+    batchSize,
+    history: remoteHistory,
+    ...remoteBrowse.kikoeru,
+    selectedWork: detailRoot && detailRoot === kikoeruRoot ? selectedWork : null,
+    root: kikoeruRoot,
+  });
+  const asmrLibrary = useKikoeruLibrary({
+    catalogEnabled: !mobile || activeView === "asmr",
+    batchSize,
+    history: remoteHistory,
+    ...remoteBrowse.asmr,
+    root: startupAsmrPending ? null : asmrRoot,
+    selectedWork: detailRoot && detailRoot === asmrRoot ? selectedWork : null,
+  });
+  const remoteDetail = kikoeru.detailQuery.data ?? asmrLibrary.detailQuery.data;
+  useEffect(() => {
+    if (!remoteDetail) return;
+    // 详情和文件目录并行加载，较晚返回的简介不能清掉已加载的音轨。
+    setSelectedWork(current => current?.id === remoteDetail.id ? {
+      ...current, metadataJson: remoteDetail.metadataJson ?? current.metadataJson,
+      title: remoteDetail.title ?? current.title, creator: remoteDetail.creator ?? current.creator,
+      coverPath: remoteDetail.coverPath ?? current.coverPath,
+    } : current);
+  }, [remoteDetail]);
+  const asmr = useAsmrServers();
+  const asmrUsername = kikoeru.accounts.find((account) => account.serverUrl === asmrRoot?.path)?.username ?? null;
+
+  const openServerSettings = (view: RemoteLibraryView | SetupService, openPlaylistsAfterLogin = false) => {
+    openPlaylistsAfterLoginRef.current = openPlaylistsAfterLogin;
+    setSettingsRoute({ server: view });
+    setActiveView("settings");
+  };
+
+  const refreshLibraryRoots = useCallback(async (): Promise<LibraryRootSummary[]> => {
+    const roots = await api.invoke<LibraryRootSummary[]>(channels.libraryListRoots);
+    const validRoots = Array.isArray(roots) ? roots.filter(isLibraryRootSummary) : [];
+    setLibraryRoots(validRoots);
+    return validRoots;
+  }, []);
+
+  const refreshWorks = useCallback(async (recentOnly = false): Promise<WorkSummary[]> => {
+    const revision = ++historyRevision.current;
+    const updatedWorks = recentOnly
+      ? await api.invoke<WorkSummary[]>(channels.libraryListWorks, { recentOnly: true })
+      : await api.invoke<WorkSummary[]>(channels.libraryListWorks);
+    const validWorks = Array.isArray(updatedWorks) ? updatedWorks.filter(isWorkSummary) : [];
+    if (revision === historyRevision.current) {
+      setWorks(validWorks);
+      setMediaRevision(value => value + 1);
+      setHistoryOnly(recentOnly);
+      setLoadingHistory(false);
+    }
+    // A rescan or a remounted share can change paths without changing the work ID.
+    await queryClient.invalidateQueries({ queryKey: [channels.libraryWorkFiles] });
+    return validWorks;
+  }, [queryClient]);
+
+  const downloads = useOfflineDownloads(offline, showingOffline, (text, failed) => {
+    if (failed) setScanMessage(text);
+    else setSuccessNotice({ text });
+    void refreshWorks().then(updated => {
+      setSelectedWork(current => current?.id.startsWith("local:offline:")
+        ? updated.find(work => work.id === current.id) ?? null : current);
+    }).catch(() => setScanMessage("离线目录刷新失败，请重新打开。"));
+  });
+  const { setManaging: setOfflineManager } = downloads;
+  const needsIndex = activeView === "library" || showingFavorites || activeView.startsWith("collection:");
+  useEffect(() => {
+    if (!historyOnly || !needsIndex) return;
+    setLoadingHistory(true);
+    void refreshWorks().catch(() => {
+      setLoadingHistory(false);
+      setScanMessage("读取本机资料库失败，请重新打开本机页面。");
+    });
+  }, [historyOnly, needsIndex, refreshWorks]);
+
+  const refreshCollections = useCallback(async () => {
+    const updatedCollections = await api.invoke<CollectionSummary[]>(channels.collectionList);
+    if (Array.isArray(updatedCollections)) {
+      setCollections(updatedCollections.filter(isCollectionSummary));
+    }
+  }, []);
+
+  useEffect(() => {
+    selectedWorkRef.current = selectedWork;
+  }, [selectedWork]);
+
+  const reconcileIndexedPlayback = useEffectEvent((work: WorkSummary) => {
+    // A catalog refresh can renew a comic route before the user taps replay.
+    // Preserve the decoder's URL while still refreshing other files and metadata.
+    if (playingComic && playingMedia) {
+      const renewed = work.mediaFiles.find(item => item.url !== playingMedia.url
+        && samePlaybackMedia(work, item, playbackWork?.id, playingMedia));
+      if (renewed) {
+        const mediaFiles = work.mediaFiles.map(item => item === renewed ? { ...item, url: playingMedia.url } : item);
+        work = { ...work, mediaFiles };
+      }
+    }
+    playback.reconcileWorks([work]);
+  });
+  useEffect(() => {
+    if (indexedPlayback && !indexedPlayback.filesDeferred) reconcileIndexedPlayback(indexedPlayback);
+  }, [indexedPlayback]);
+
+  useEffect(() => {
+    const currentWork = selectedWorkRef.current;
+    // Kikoeru directories come from the server; a recent-play snapshot may be older.
+    if (!currentWork || isKikoeruWork(currentWork)) return;
+    const refreshedWork = allWorks.find((work) => work.id === currentWork.id);
+    if (!refreshedWork) return;
+    selectedWorkRef.current = refreshedWork;
+    setSelectedWork(refreshedWork);
+    setActiveMedia((currentMedia) => {
+      if (!currentMedia) return currentMedia;
+      return refreshedWork.mediaFiles.find((candidate) => (
+        (currentMedia.id && candidate.id === currentMedia.id)
+        || (candidate.type === currentMedia.type && candidate.relativePath === currentMedia.relativePath)
+      )) ?? currentMedia;
+    });
+  }, [allWorks]);
+
+  const performLibraryRootReconnect = useCallback(async (
+    root: LibraryRootSummary,
+    mountUrl?: string,
+    force = false,
+    refreshOnSuccess = true,
+  ): Promise<LibraryRootReconnectResult | null> => {
+    setReconnectingRootId(root.id);
+    setScanMessage(`正在连接 ${root.name}...`);
+    try {
+      const result = await api.invoke<LibraryRootReconnectResult>(channels.libraryReconnectRoot, {
+        rootId: root.id,
+        ...(mountUrl ? { mountUrl } : {}),
+        ...(force ? { force: true } : {}),
+      });
+      setLibraryRoots((current) => [result.root, ...current.filter((item) => item.id !== result.root.id)]);
+      if (result.connected) {
+        setLibraryRoot(result.root.path);
+        if (refreshOnSuccess) await refreshWorks();
+      }
+      setScanMessage(result.message);
+      return result;
+    } catch (error) {
+      setScanMessage(formatDesktopError(error, "NAS 重新连接失败。"));
+      return null;
+    } finally {
+      setReconnectingRootId((current) => current === root.id ? null : current);
+    }
+  }, [refreshWorks]);
+
+  const handleReconnectLibraryRoot = useCallback((root: LibraryRootSummary): void => {
+    void performLibraryRootReconnect(root, undefined, true).then((result) => {
+      if (!result?.needsConfiguration) return;
+      setUrlInputDialog({
+        title: `设置 ${root.name} 自动连接`,
+        description: "这里只保存 NAS 主机和共享名，不保存密码。首次认证时请让 macOS 钥匙串记住密码。",
+        initialValue: result.suggestedMountUrl ?? "smb://",
+        placeholder: "smb://NAS地址/共享名",
+        onSubmit: (mountUrl) => void performLibraryRootReconnect(root, mountUrl, true),
+      });
+    });
+  }, [performLibraryRootReconnect]);
+
+  useEffect(() => {
+    const reconnectOnReturn = (): void => {
+      if (document.visibilityState === "hidden" || isScanning) return;
+      void refreshLibraryRoots().then((roots) => Promise.allSettled(
+        roots
+          .filter((root) => (root.type === "local" || root.type === "dlsite") && root.status === "unreachable")
+          .map((root) => performLibraryRootReconnect(root)),
+      )).catch(() => {
+        // Cached works remain visible even when reachability probing fails.
+      });
+    };
+    window.addEventListener("focus", reconnectOnReturn);
+    document.addEventListener("visibilitychange", reconnectOnReturn);
+    return () => {
+      window.removeEventListener("focus", reconnectOnReturn);
+      document.removeEventListener("visibilitychange", reconnectOnReturn);
+    };
+  }, [isScanning, performLibraryRootReconnect, refreshLibraryRoots]);
+
+  const remembered = useRef<{ rootId: number; work: WorkSummary; path: string } | null>(null);
+  useEffect(() => {
+    const previous = remembered.current;
+    if (previous && native.active && !playback.session?.waitingForPlay &&
+        previous.work === playbackWork && previous.rootId === playbackRoot?.id && playingMedia) {
+      // The live player already exposes the selected track. Updating the
+      // entire history (and the indexes derived from it) on every skip is
+      // unnecessary. Preserve the final selection when leaving this work.
+      previous.path = playingMedia.relativePath;
+      return;
+    }
+    remembered.current = null;
+    if (previous) {
+      const id = previous.work.id;
+      const path = previous.path;
+      setWorks(current => {
+        const card = current.find(item => item.id === id);
+        return !card || card.lastPlayedRelativePath === path ? current
+          : upsertWorkSummary(current, { ...card, lastPlayedRelativePath: path });
+      });
+    }
+    if (playback.session?.waitingForPlay || !playbackRoot || !playbackWork || !playingMedia) return;
+
+    const entry = native.active
+      ? { rootId: playbackRoot.id, work: playbackWork, path: playingMedia.relativePath } : null;
+    remembered.current = entry;
+    let disposed = false;
+    void api.invoke<{ ok: boolean; lastPlayedAt: string }>(channels.playbackRememberWork, {
+      rootId: playbackRoot.id, work: playbackWork,
+    }).then(result => {
+      if ((entry ? remembered.current !== entry : disposed) || typeof result?.lastPlayedAt !== "string") return;
+      const path = entry?.path ?? playingMedia.relativePath;
+      setMediaRevision(value => value + 1);
+      setWorks(current => upsertWorkSummary(current, {
+        ...playbackWork,
+        ...(entry ? { mediaFiles: [], subtitleFiles: [], filesDeferred: true, hasRemoteMedia: true } : {}),
+        progress: current.find(work => work.id === playbackWork.id)?.progress ?? playbackWork.progress,
+        lastPlayedAt: result.lastPlayedAt,
+        lastPlayedRelativePath: path,
+      }));
+    }).catch(() => {
+      if (remembered.current === entry) remembered.current = null;
+    });
+    return () => { disposed = true; };
+  }, [playback.session?.waitingForPlay, playbackRoot?.id, playbackWork?.id, native.active,
+    native.active ? playbackWork : null, playingMedia?.id, playingMedia?.path]);
+
+  useEffect(() => {
+    if (playback.session?.waitingForPlay || !voiceComicEnabled || !playbackWork || !isVoiceComicWork(playbackWork) || !playingMedia?.id) return;
+    let disposed = false;
+    void voiceComic.remember(playbackWork, playingMedia.id).catch(() => {
+      if (!disposed) setScanMessage("当前视频仍可播放，但最近播放记录未能保存，请稍后重试。");
+    });
+    return () => { disposed = true; };
+  }, [playback.session?.waitingForPlay, voiceComicEnabled, voiceComic.remember, playbackWork?.id, playingMedia?.id]);
+
+  useEffect(() => {
+    let disposed = false;
+    void (async () => {
+      // Show history independently of saved servers, their reachability and other caches.
+      const revision = ++historyRevision.current;
+      const initial = historyFirst
+        ? api.invoke<WorkSummary[]>(channels.libraryListWorks, { recentOnly: true })
+        : api.invoke<WorkSummary[]>(channels.libraryListWorks);
+      void Promise.resolve(initial).then(items => {
+        if (!disposed && revision === historyRevision.current && Array.isArray(items)) setWorks(items.filter(isWorkSummary));
+      }).catch(() => {
+        if (!disposed && revision === historyRevision.current) setScanMessage("读取最近播放失败，请点击最近播放重试。");
+      }).finally(() => {
+        if (!disposed && revision === historyRevision.current) setLoadingHistory(false);
+      });
+      const cachedDataPromise = Promise.allSettled([
+        api.invoke<string | null>(channels.settingsGet, libraryRootSettingKey),
+        api.invoke<CollectionSummary[]>(channels.collectionList),
+      ]).then(([rootPathResult, collectionsResult]) => {
+        if (disposed) return;
+        if (
+          rootPathResult.status === "fulfilled" &&
+          typeof rootPathResult.value === "string" &&
+          rootPathResult.value.length > 0
+        ) {
+          setLibraryRoot(rootPathResult.value);
+        }
+        if (collectionsResult.status === "fulfilled" && Array.isArray(collectionsResult.value)) {
+          setCollections(collectionsResult.value.filter(isCollectionSummary));
+        }
+      });
+
+      let validRoots: LibraryRootSummary[] = [];
+      try {
+        const cachedRoots = await api.invoke<LibraryRootSummary[]>(channels.libraryListRoots, { checkReachability: false });
+        if (disposed) return;
+        validRoots = Array.isArray(cachedRoots) ? cachedRoots.filter(isLibraryRootSummary) : [];
+        setLibraryRoots(validRoots);
+        const offlineFilesystemRoots = validRoots.filter(
+          (root) => (root.type === "local" || root.type === "dlsite") && root.status === "unreachable",
+        );
+        if (offlineFilesystemRoots.length > 0) {
+          void Promise.allSettled(offlineFilesystemRoots.map((root) => performLibraryRootReconnect(root)));
+        }
+      } catch {
+        if (!disposed) setScanMessage("读取本地目录缓存失败。");
+      }
+
+      if (disposed) return;
+      setStartupConnectionPending(false);
+      const savedAsmr = activeRemoteRoot(validRoots, "asmr");
+      if (savedAsmr) {
+        try {
+          const autoSelect = await api.invoke(channels.settingsGet, asmrAutoSelectSettingKey);
+          if (disposed) return;
+          if (autoSelect === true) {
+            const connected = await api.invoke<{ root: LibraryRootSummary }>(channels.kikoeruConnect, {
+              rootId: savedAsmr.id, serverUrl: savedAsmr.path,
+            });
+            if (!disposed && connected?.root && isLibraryRootSummary(connected.root)) {
+              await refreshKikoeruAccounts(queryClient);
+              if (disposed) return;
+              setLibraryRoots((current) => storeConnectedRoot(current, connected.root));
+            }
+          }
+        } catch (error) {
+          if (!disposed) {
+            if (window.dlsitePlayer?.isTauri) {
+              const reason = formatAsmrCatalogError(error);
+              setRouteNotice(/HTTP 522\b/.test(reason)
+                ? "ASMR.ONE 自动选线超时（HTTP 522），已保留原节点。"
+                : `ASMR.ONE 自动选线未完成，已保留原节点。${reason}`);
+            } else {
+              setScanMessage(`自动选线未完成，保留原节点。${formatKikoeruError(error)}`);
+            }
+          }
+        }
+      }
+      if (!disposed) setStartupAsmrPending(false);
+      await cachedDataPromise;
+    })().catch(() => {
+      if (!disposed) {
+        setLoadingHistory(false);
+        setStartupConnectionPending(false);
+        setStartupAsmrPending(false);
+        setScanMessage("读取本地目录缓存失败。");
+      }
+    });
+
+    return () => {
+      disposed = true;
+    };
+  }, [performLibraryRootReconnect, queryClient, historyFirst]);
+
+  useEffect(() => {
+    const dispose = api.on(channels.libraryScanProgress, (payload) => {
+      if (!isScanProgress(payload)) return;
+      if (payload.phase === "started") {
+        setLibraryRoot(payload.rootPath);
+      }
+      setIsScanPaused(payload.phase === "paused");
+      setScanMessage(formatScanProgress(payload));
+    });
+    return () => {
+      dispose?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    const dispose = api.on(channels.libraryWorkFound, (payload) => {
+      // The scanner may group adjacent cards into one update.
+      const cards = Array.isArray(payload) ? payload.filter(isWorkSummary)
+        : isWorkSummary(payload) ? [payload] : [];
+      if (!cards.length) return;
+      setMediaRevision(value => value + 1);
+      setWorks(current => {
+        if (cards.length === 1) return upsertWorkSummary(current, cards[0]);
+        const byId = new Map(current.map(work => [work.id, work]));
+        for (const card of cards) byId.set(card.id, card);
+        return Array.from(byId.values());
+      });
+    });
+    const disposeMetadata = api.on(channels.libraryMetadataUpdated, (payload) => {
+      const update = payload as Pick<WorkSummary, "id" | "title" | "coverPath" | "metadataJson">;
+      if (!update?.id || !update.metadataJson) return;
+      setWorks((current) => current.map((work) => work.id === update.id ? {
+        ...work,
+        title: update.title ?? work.title,
+        coverPath: update.coverPath ?? work.coverPath,
+        metadataJson: update.metadataJson,
+      } : work));
+    });
+    return () => {
+      dispose?.();
+      disposeMetadata?.();
+    };
+  }, []);
+
+  const scanControl = useRef({ running: false, stopped: false });
+  const scanLibrary = useCallback(async (requests: LibraryScanPayload[]) => {
+    if (scanControl.current.running || isClearingPendingMetadata) return;
+    if (!requests.length) {
+      setScanMessage("请先添加一个资料库。");
+      return;
+    }
+    const control = { running: true, stopped: false };
+    scanControl.current = control;
+    setIsScanning(true);
+    setSuccessNotice(null);
+    setScanMessage(requests[0].rootPath ? "正在重新扫描资料库..." : "请选择资料库目录...");
+    const failures: string[] = [];
+    const scanned: WorkSummary[] = [];
+    let completed = 0;
+    try {
+      for (const request of requests) {
+        if (control.stopped) break;
+        try {
+          const result = await api.invoke<LibraryScanResponse>(channels.libraryScan, request);
+          if (result.cancelled) {
+            setScanMessage(null);
+            return;
+          }
+          for (const work of result.works) if (isWorkSummary(work)) scanned.push(work);
+          setLibraryRoot(result.rootPath);
+          if (result.stopped) control.stopped = true;
+          else completed++;
+        } catch (error) {
+          const reason = formatDesktopError(error, "扫描失败，已继续显示上次索引。");
+          failures.push(requests.length > 1 ? `${request.rootPath}（${reason}）` : reason);
+        }
+      }
+
+      const refreshed = await Promise.allSettled([refreshWorks(), refreshLibraryRoots(), refreshCollections()]);
+      if (refreshed[0].status === "fulfilled" && !refreshed[0].value.length && scanned.length) setWorks(scanned);
+      if (refreshed.some((result) => result.status === "rejected")) failures.push("界面刷新未完成，请刷新重试。");
+      const summary = requests.length === 1
+        ? `已从该来源扫描 ${scanned.length} 个作品。`
+        : `已扫描 ${completed} 个来源，共 ${scanned.length} 个作品。`;
+      if (control.stopped) {
+        setScanMessage(`扫描已停止，已保留本次扫描到的 ${scanned.length} 个作品。${failures.join(" ")}`);
+      } else if (failures.length) {
+        setScanMessage((completed ? summary : "") + failures.join(" "));
+      } else {
+        setScanMessage(null);
+        setSuccessNotice({ text: summary });
+      }
+    } finally {
+      control.running = false;
+      setIsScanning(false);
+      setIsScanPaused(false);
+    }
+  }, [isClearingPendingMetadata, refreshCollections, refreshLibraryRoots, refreshWorks]);
+
+  const [refreshingCollection, setRefreshingCollection] = useState(false);
+  const refreshActiveCollection = useCallback(async () => {
+    setRefreshingCollection(true);
+    setScanMessage(null);
+    const results = await Promise.allSettled([
+      showingFavorites ? favorites.refetch({ throwOnError: true }) : refreshCollections(), refreshWorks(),
+      ...(voiceComicEnabled && collectionComicIds.length ? [voiceComic.refreshCollection()] : []),
+    ]);
+    if (results.some((result) => result.status === "rejected")) setScanMessage("列表未能完整刷新，请稍后重试。");
+    else setSuccessNotice({ text: "列表已刷新。" });
+    setRefreshingCollection(false);
+  }, [refreshCollections, refreshWorks, voiceComicEnabled, collectionComicIds, voiceComic.refreshCollection,
+    showingFavorites, favorites.refetch]);
+
+  const connectKikoeruLibrary = useCallback(async (
+    serverUrl: string,
+    credentials?: { username: string; password: string },
+  ): Promise<void> => {
+    const url = normalizeKikoeruBaseUrl(serverUrl.trim());
+    const view = remoteLibraryView(url);
+    const connecting = connectionInFlightRef.current;
+    if ((view === "asmr" ? startupAsmrPending : startupConnectionPending) || connecting.has(view)) {
+      throw new Error("正在连接服务器，请稍候。");
+    }
+    connecting.add(view);
+    const openPlaylistsAfterLogin = openPlaylistsAfterLoginRef.current;
+    setScanMessage(null);
+    try {
+      const previousRoot = view === "asmr" ? asmrRoot : kikoeruRoot;
+      const previousUser = kikoeru.accounts.find(account => account.serverUrl === previousRoot?.path)?.username;
+      const connect = view === "asmr" ? asmrLibrary.connect : kikoeru.connect;
+      const result = await connect({ serverUrl: url, ...credentials });
+      if (view === "asmr") setRouteNotice(null);
+      setLibraryRoots((current) => storeConnectedRoot(current, result.root));
+      const changedAccount = credentials && credentials.username.trim() !== previousUser;
+      if (changedAccount || result.root.path !== previousRoot?.path || result.root.id !== previousRoot?.id) {
+        if (previousRoot) {
+          playbackRequestRef.current++;
+          fileRefreshRequestRef.current++;
+          setFileRefresh(null);
+          playback.detachSource(work => isKikoeruWork(work) && isWorkFromKikoeruRoot(work, previousRoot));
+          setSelectedWork((current) => current && isWorkFromKikoeruRoot(current, previousRoot) ? null : current);
+        }
+        // ASMR.ONE mirrors share one catalog. Kikoeru tag IDs belong to a particular server.
+        if (view === "kikoeru") updateRemoteBrowse(view, { ...initialRemoteBrowse, sortMode: "release" });
+        catalogReturn.current = null;
+      }
+      setActiveView((current) => {
+        if (current !== activeView || current === "asmr-playlists") return current;
+        if (current === "settings" && settingsServer !== "kikoeru" && view === "kikoeru") return current;
+        return view === "asmr" && (credentials || openPlaylistsAfterLogin && asmrUsername)
+          ? "asmr-playlists" : view;
+      });
+      void refreshWorks().catch(() => {});
+    } catch (error) {
+      if (activeView !== "settings" && activeView !== "asmr" && activeView !== "kikoeru") {
+        setScanMessage(formatKikoeruError(error));
+      }
+      throw error;
+    } finally {
+      connecting.delete(view);
+    }
+  }, [activeView, asmrLibrary.connect, asmrRoot, asmrUsername, kikoeru.connect, kikoeru.accounts, kikoeruRoot, playback.detachSource,
+    refreshWorks, settingsServer, startupAsmrPending, startupConnectionPending, updateRemoteBrowse]);
+
+  const syncKikoeruLibrary = useCallback(async (serverUrl?: string): Promise<void> => {
+    if (serverUrl) {
+      return connectKikoeruLibrary(serverUrl).catch(() => {});
+    }
+    setSettingsRoute({ server: "kikoeru" });
+    setActiveView("settings");
+  }, [connectKikoeruLibrary]);
+
+  const handleClearRootIndex = useCallback(async (root: LibraryRootSummary): Promise<void> => {
+    try {
+      const roots = await api.invoke<LibraryRootSummary[]>(channels.libraryClearRootIndex, { rootId: root.id });
+      setLibraryRoots(Array.isArray(roots) ? roots.filter(isLibraryRootSummary) : []);
+      setLibraryRoot((current) => current === root.path ? null : current);
+      const refreshed = await Promise.allSettled([refreshWorks(), refreshCollections()]);
+      const warning = refreshed.some((result) => result.status === "rejected") ? "，界面刷新未完成，请刷新重试。" : "";
+      setScanMessage(`已清除来源索引：${root.name}${warning}`);
+    } catch (error) {
+      setScanMessage(error instanceof Error ? error.message : "清除来源索引失败。");
+    }
+  }, [refreshCollections, refreshWorks]);
+
+  const handleClearPendingMetadataWorks = useCallback(async (stableIds: string[]): Promise<void> => {
+    setClearPendingMetadataDialogStableIds(null);
+    setIsClearingPendingMetadata(true);
+    let result: ClearPendingMetadataWorksResult;
+    try {
+      result = await api.invoke<ClearPendingMetadataWorksResult>(
+        channels.libraryClearPendingMetadataWorks,
+        { stableIds },
+      );
+    } catch (error) {
+      setScanMessage(formatDesktopError(error, "清除待同步作品失败。"));
+      setIsClearingPendingMetadata(false);
+      return;
+    }
+
+    const refreshResults = await Promise.allSettled([
+      refreshWorks(),
+      refreshLibraryRoots(),
+      refreshCollections(),
+    ]);
+    const refreshIncomplete = refreshResults.some((refreshResult) => refreshResult.status === "rejected");
+    const resultMessage = result.removed > 0
+      ? `已从资料库索引清除 ${result.removed} 个待同步作品，磁盘和 NAS 原文件未删除。`
+      : "没有需要清除的待同步作品。";
+    setScanMessage(
+      refreshIncomplete
+        ? `${resultMessage} 但界面刷新未完整完成，请点击刷新重试。`
+        : resultMessage,
+    );
+    setIsClearingPendingMetadata(false);
+  }, [refreshCollections, refreshLibraryRoots, refreshWorks]);
+
+  const handleScanPause = useCallback(() => {
+    void api.invoke(channels.libraryScanPause).catch(error => setScanMessage(formatDesktopError(error, "暂停扫描失败。")));
+  }, []);
+
+  const handleScanResume = useCallback(() => {
+    void api.invoke(channels.libraryScanResume).catch(error => setScanMessage(formatDesktopError(error, "继续扫描失败。")));
+  }, []);
+
+  const handleScanStop = useCallback(() => {
+    scanControl.current.stopped = true;
+    setScanMessage("正在停止扫描…");
+    void api.invoke(channels.libraryScanStop).catch((error) => setScanMessage(formatDesktopError(error, "停止扫描失败。")));
+  }, []);
+
+  const startMediaPlaybackNow = useCallback((work: WorkSummary, media: LibraryMediaItem,
+    { saved, folderQueue }: StartMediaOptions, sameTrack = false) => {
+    if (media.type !== "audio" && media.type !== "video") return;
+    const requestId = playbackRequestRef.current;
+    const queue = isVoiceComicWork(work) ? [media] : folderQueue;
+    const start = (history?: SavedQueue | null) => {
+      if (requestId !== playbackRequestRef.current) return;
+      if (!sameTrack) {
+        setCurrentTimeSeconds(0);
+        setPlaybackErrorMessage(null);
+      }
+      playback.start({ work, track: media, saved: history, queue, fromFileTree: !!folderQueue,
+        webSource: sameTrack ? playback.session?.webSource : undefined });
+    };
+    if (!queue && saved === undefined && window.dlsitePlayer?.queueHistory
+      && (playback.session?.work.id !== work.id || playback.session.queueMode === "selection")) {
+      void loadPlayback(work).then(start);
+    } else start(saved);
+  }, [playback]);
+
+  const startMediaPlayback = useCallback((work: WorkSummary, media: LibraryMediaItem, options: StartMediaOptions = {}) => {
+    if (media.type !== "audio" && media.type !== "video") return;
+    const requestId = ++playbackRequestRef.current;
+    if (samePlaybackMedia(work, media, playbackWork?.id, playingMedia)) {
+      // A file click can narrow the current queue without restarting the decoder.
+      // The header's Continue action, unlike a track row, keeps the active queue.
+      if (options.folderQueue || (playback.session?.fromFileTree && !options.resume)) {
+        startMediaPlaybackNow(work, media, options, true);
+      }
+      resumeCurrent();
+      return;
+    }
+    const filesystemRoot = libraryRoots.find(
+      (root) => (root.type === "local" || root.type === "dlsite")
+        && root.status !== "removed"
+        && mediaPathBelongsToRoot(media.path, root.path),
+    );
+    const shouldEnsureAvailable = filesystemRoot
+      && (filesystemRoot.status === "unreachable" || isNetworkRootPath(filesystemRoot.path));
+    if (!shouldEnsureAvailable) {
+      startMediaPlaybackNow(work, media, options);
+      return;
+    }
+    const reconnectRoot = filesystemRoot;
+
+    const reconnectAndPlay = async (mountUrl?: string): Promise<void> => {
+      const result = await performLibraryRootReconnect(reconnectRoot, mountUrl, true, false);
+      if (!result || requestId !== playbackRequestRef.current) return;
+      if (result.needsConfiguration) {
+        setUrlInputDialog({
+          title: `设置 ${reconnectRoot.name} 自动连接`,
+          description: "这里只保存 NAS 主机和共享名，不保存密码。连接成功后会继续播放你刚才选择的文件。",
+          initialValue: result.suggestedMountUrl ?? "smb://",
+          placeholder: "smb://NAS地址/共享名",
+          onSubmit: reconnect,
+        });
+        return;
+      }
+      if (!result.connected) return;
+
+      const refreshedWorks = await refreshWorks();
+      if (requestId !== playbackRequestRef.current) return;
+      const card = refreshedWorks.find(candidate => candidate.id === work.id);
+      if (!card) throw new Error("重连后未找到原作品，请刷新资料库。");
+      const refreshedWork = card.filesDeferred
+        ? { ...card, ...await queryClient.fetchQuery(indexedFiles(card.id)), filesDeferred: false } : card;
+      if (requestId !== playbackRequestRef.current) return;
+      const refreshedMedia = refreshedWork.mediaFiles.find(
+        (candidate) => candidate.type === media.type && candidate.relativePath === media.relativePath,
+      );
+      if (!refreshedMedia) throw new Error("重连后未找到原文件，请刷新资料库。");
+      // A remount changes paths and URLs. Resolve the visible rows against the new mount.
+      let folderQueue: LibraryMediaItem[] | undefined;
+      if (options.folderQueue) {
+        const files = new Map(refreshedWork.mediaFiles.map(item => [item.relativePath, item]));
+        folderQueue = options.folderQueue.flatMap(item => {
+          const fresh = files.get(item.relativePath);
+          return fresh?.type === item.type ? [fresh] : [];
+        });
+      }
+      startMediaPlaybackNow(refreshedWork, refreshedMedia, { folderQueue });
+    };
+
+    function reconnect(mountUrl?: string) {
+      void reconnectAndPlay(mountUrl).catch(error => {
+        if (requestId === playbackRequestRef.current) setScanMessage(formatDesktopError(error, "重新读取文件失败。"));
+      });
+    }
+    reconnect();
+  }, [libraryRoots, performLibraryRootReconnect, playback.session?.fromFileTree, playbackWork?.id, playingMedia, queryClient, refreshWorks, resumeCurrent, startMediaPlaybackNow]);
+
+  const handleSelectMedia = useCallback((media: LibraryMediaItem, selection?: MediaSelection) => {
+    setActiveMedia(media);
+    if ((media.type === "audio" || media.type === "video") && selectedWork) {
+      startMediaPlayback(selectedWork, media, selection);
+    } else if (media.type === "image" && selectedWork) {
+      // 收集同作品所有图片，打开灯箱
+      const images = selectedWork.mediaFiles.filter((f) => f.type === "image");
+      lightbox.openLightbox(images, media);
+    }
+  }, [lightbox, selectedWork, startMediaPlayback]);
+
+  const handleVoiceComicStart = useCallback((work: WorkSummary, media: LibraryMediaItem | undefined) => {
+    if (!voiceComicEnabled || !isVoiceComicWork(work) || media?.type !== "video") {
+      setScanMessage("这部作品暂无可播放的视频版本，请刷新音声漫画资料库。");
+      return;
+    }
+    // Keep the detail under the video. Recent playback still opens directly.
+    setSelectedWork(current => current?.id === work.id ? current : null);
+    setActiveMedia(null);
+    startMediaPlayback(work, media);
+    setNowPlayingOpen(true);
+  }, [voiceComicEnabled, startMediaPlayback]);
+
+  const handleVoiceComicPlay = useCallback((displayWork: VoiceComicWork, version: VoiceComicVersion) => {
+    const work = allWorks.find((candidate) => candidate.id === displayWork.id);
+    if (!work) {
+      setScanMessage("这部作品的播放信息已变化，请刷新资料库后重试。");
+      return;
+    }
+    handleVoiceComicStart(work, work.mediaFiles.find((media) => media.id === version.id && media.type === "video"));
+  }, [allWorks, handleVoiceComicStart]);
+
+  const handleVoiceComicContinue = useCallback((work: WorkSummary) => {
+    const lastMediaId = work.metadataJson?.voiceComicLastPlayedMediaId;
+    const media = work.mediaFiles.find((candidate) => candidate.type === "video" && candidate.id === lastMediaId)
+      ?? work.mediaFiles.find((candidate) => candidate.type === "video");
+    handleVoiceComicStart(work, media);
+  }, [handleVoiceComicStart]);
+
+  const handleToggleSubtitle = useCallback(() => {
+    const element = getActivePlaybackElement();
+    if (element && Number.isFinite(element.currentTime)) setCurrentTimeSeconds(element.currentTime);
+    setSubtitleEnabled((visible) => !visible);
+  }, [getActivePlaybackElement]);
+
+  useEffect(() => {
+    if (window.dlsitePlayer?.isMobile) return;
+    if (!subtitleVisible) {
+      if (lastSubtitleTextRef.current !== null) {
+        lastSubtitleTextRef.current = null;
+        void Promise.resolve(api.invoke(channels.subtitleWindowHide)).catch(() => setScanMessage("字幕浮窗关闭失败。"));
+      }
+      return;
+    }
+    const text = currentSubtitleText(subtitleCues, currentTimeSeconds, subtitleTiming.delayMs);
+    const dedupeKey = `${subtitleFontScale}|${text}`;
+    if (lastSubtitleTextRef.current === dedupeKey) return;
+    const opening = lastSubtitleTextRef.current === null;
+    lastSubtitleTextRef.current = dedupeKey;
+    // Prime the native window before showing it, even when playback is paused.
+    const update = api.invoke(channels.subtitleWindowUpdate,
+      subtitleFontScale === "medium" ? { text } : { style: { fontScale: subtitleFontScale }, text });
+    const show = opening ? api.invoke(channels.subtitleWindowShow) : undefined;
+    void Promise.all([update, show]).catch(() => {
+      if (lastSubtitleTextRef.current !== dedupeKey) return;
+      setSubtitleEnabled(false);
+      setScanMessage("字幕浮窗更新失败，请重新打开。");
+    });
+  }, [subtitleVisible, subtitleCues, currentTimeSeconds, subtitleFontScale, subtitleTiming.delayMs]);
+
+  const setNowPlayingVisible = useCallback((open: boolean) => {
+    if (open) catalogSnapshot.current?.();
+    const element = getActivePlaybackElement();
+    if (element && Number.isFinite(element.currentTime)) {
+      setCurrentTimeSeconds(element.currentTime);
+    }
+    setPreviewing(false);
+    setNowPlayingOpen(open);
+  }, [getActivePlaybackElement]);
+
+  const handleNavigate = useCallback((view: string) => {
+    catalogReturn.current = null;
+    setOfflineManager("");
+    openPlaylistsAfterLoginRef.current = false;
+    setActiveView(view);
+    setSelectedWork(null);
+    setSettingsRoute({});
+    setNowPlayingVisible(false);
+    if (view === "recent") {
+      void Promise.all([
+        refreshWorks(historyOnly),
+        ...(voiceComicEnabled ? [voiceComic.refreshRecent()] : []),
+      ]).catch((error) => {
+        setScanMessage(error instanceof Error ? error.message : "刷新最近播放失败。");
+      });
+    }
+  }, [refreshWorks, setNowPlayingVisible, historyOnly, voiceComicEnabled, voiceComic.refreshRecent, setOfflineManager]);
+
+  const transitionPlayer = usePlayerTransition(currentMediaType === "audio", setNowPlayingVisible,
+    mobile ? setPreviewing : undefined);
+  const onPlayerPull = useCallback((phase: "start" | "cancel" | "commit") => {
+    if (phase === "commit") setNowPlayingVisible(false);
+    else if (phase === "start") flushSync(() => setPreviewing(true));
+    else setPreviewing(false);
+  }, [setNowPlayingVisible]);
+  const playerOpen = nowPlayingOpen && !!playbackWork;
+  const preview = Boolean(mobile && previewing && playerOpen);
+  const handleCloseNowPlaying = useCallback(() => transitionPlayer(false), [transitionPlayer]);
+  const locatePlaying = () => {
+    if (!playbackWork || !playingMedia) return;
+    // Repeated jumps replace the located detail, never the page we came from.
+    // Keep the resolved directory; a deferred card alone would unmount its tree.
+    const source = origin ?? (!location && selectedWork ? {
+      work: selectedWork, media: activeMedia,
+      loadingFiles: fileRefresh?.workId === selectedWork.id && fileRefresh.loading,
+    } : undefined);
+    setOfflineManager("");
+    if (activeView === "settings") setActiveView("recent");
+    // Use the owner of the current queue item. Looking around must not
+    // refresh the stream, rebuild the queue or change playback state.
+    setSelectedWork(playbackWork);
+    setLocation(previous => ({
+      workId: playbackWork.id, fromFiles: Boolean(playback.session?.fromFileTree),
+      sequence: (previous?.sequence ?? 0) + 1,
+      origin: source?.work.id !== playbackWork.id ? source : undefined,
+    }));
+    setActiveMedia(playingMedia);
+    setNowPlayingVisible(false);
+  };
+
+  const closeWork = () => {
+    if (origin) {
+      setLocation(undefined);
+      setSelectedWork(origin.work);
+      setActiveMedia(origin.media);
+      // Rejoin the existing request or its cached result. It may have finished
+      // behind the player or during the return gesture.
+      if (origin.loadingFiles) void handleRefreshKikoeruFiles(origin.work, false);
+      return;
+    }
+    if (mobile || navigator.maxTouchPoints > 0) catalogReturn.current = null;
+    setOfflineManager("");
+    setSelectedWork(null);
+    setActiveMedia(null);
+    setNowPlayingVisible(false);
+  };
+  const dismissPage = useMobileBack(Boolean(mobile), () => {
+    if (nowPlayingOpen) handleCloseNowPlaying();
+    else if (selectedWork || downloads.album) closeWork();
+    else if (activeView === "asmr-playlists") handleNavigate("asmr");
+    else if (activeView !== "recent") handleNavigate("recent");
+    else return false;
+    return true;
+  }, onPlayerPull);
+
+  const handleStopPlayback = useCallback(() => {
+    playbackRequestRef.current++;
+    pauseStream(getActivePlaybackElement());
+    playback.stop();
+    setNowPlayingOpen(false);
+    setActiveMedia(null);
+    setCurrentTimeSeconds(0);
+    setPlaybackErrorMessage(null);
+  }, [getActivePlaybackElement, playback.stop]);
+  const sleepTimer = useSleepTimer(handleStopPlayback, playingMedia &&
+    [playbackWork?.id, playingMedia.type, playingMedia.id, playingMedia.relativePath].join("\0"), native.active);
+
+  const handleTogglePlayback = useCallback(() => {
+    if (native.active) {
+      playbackRequestRef.current++;
+      return native.toggle();
+    }
+    if (retryMedia) return retryMedia();
+    const element = getActivePlaybackElement();
+    if (!element) return;
+    playbackRequestRef.current++;
+    if (retryFailedStream(element)) return;
+    if (element.paused) {
+      resumeCurrent();
+    } else {
+      pauseStream(element);
+    }
+  }, [getActivePlaybackElement, native.active, native.toggle, resumeCurrent, retryMedia]);
+
+  const handleSeekBy = useCallback((offsetSeconds: number) => {
+    if (native.active) return native.seek(native.clock.position() + offsetSeconds);
+    const element = getActivePlaybackElement();
+    if (!element) return;
+    const durationLimit = Number.isFinite(element.duration) && element.duration > 0
+      ? element.duration
+      : Math.max(0, element.currentTime + offsetSeconds);
+    const nextTime = Math.max(0, Math.min(durationLimit, element.currentTime + offsetSeconds));
+    if (scrub.transport.current) return scrub.transport.current.seek(nextTime);
+    element.currentTime = nextTime;
+    setCurrentTimeSeconds(nextTime);
+  }, [getActivePlaybackElement, native.active, native.clock, native.seek, scrub]);
+
+  const handleSeekTo = useCallback((timeSeconds: number) => {
+    if (native.active) return native.seek(timeSeconds);
+    const element = getActivePlaybackElement();
+    if (!element || !Number.isFinite(timeSeconds)) return;
+    const durationLimit = Number.isFinite(element.duration) && element.duration > 0
+      ? element.duration
+      : Math.max(0, timeSeconds);
+    const nextTime = Math.max(0, Math.min(durationLimit, timeSeconds));
+    if (scrub.transport.current) return scrub.transport.current.seek(nextTime);
+    element.currentTime = nextTime;
+    setCurrentTimeSeconds(nextTime);
+  }, [getActivePlaybackElement, native.active, native.seek, scrub]);
+
+  const handlePlaybackVolumeChange = useCallback((nextVolume: number) => {
+    const element = getActivePlaybackElement();
+    if (!element || !Number.isFinite(nextVolume)) return;
+    element.volume = Math.min(1, Math.max(0, nextVolume));
+  }, [getActivePlaybackElement]);
+
+  const handleRefreshMetadata = useCallback(async () => {
+    if (!selectedWork?.rjCode || isKikoeruWork(selectedWork) || isRemoteNasWork(selectedWork) || isVoiceComicWork(selectedWork)) return;
+    setScanMessage(null);
+    setIsRefreshingMetadata(true);
+    try {
+      const result = await api.invoke<{ updated: boolean; reason?: string }>(channels.libraryRefreshMetadata, {
+        stableId: selectedWork.id,
+        rjCode: selectedWork.rjCode,
+        force: true,
+      });
+      if (!result?.updated) {
+        if (selectedWorkRef.current?.id === selectedWork.id) {
+          setScanMessage(result?.reason === "invalid_work"
+            ? "作品或 RJ 编号已变更，无法同步，请刷新资料库。"
+            : "未取得作品元数据，已保留原有资料，请稍后重试。");
+        }
+        return;
+      }
+      await refreshWorks();
+      if (selectedWorkRef.current?.id === selectedWork.id) setSuccessNotice({ text: "作品元数据已更新。" });
+    } catch (error) {
+      if (selectedWorkRef.current?.id === selectedWork.id) setScanMessage(formatDesktopError(error, "元数据同步失败。"));
+    } finally {
+      setIsRefreshingMetadata(false);
+    }
+  }, [refreshWorks, selectedWork]);
+
+  const handleSubtitleFontScaleChange = useCallback((fontScale: SubtitleFontScale) => {
+    setSubtitleFontScale(fontScale);
+    if (!rememberPreference(subtitleFontScaleStorageKey, fontScale)) setScanMessage("字幕字号仅在本次打开期间生效。");
+  }, []);
+
+  const handleMetadataFilter = useCallback((query: string, byTag = false) => {
+    if (!selectedWork) return;
+    if (isKikoeruWork(selectedWork)) {
+      const source = resolveWorkRoot(selectedWork);
+      if (!source) {
+        setScanMessage("当前作品的在线来源已断开，请重新连接后筛选。");
+        return;
+      }
+      const view = remoteLibraryView(source.path);
+      const tags = selectedWork.metadataJson?.tags;
+      const tag = byTag && Array.isArray(tags) ? tags.find(item => item?.name === query) : null;
+      const id = Number(tag?.id);
+      const tagFilter = Number.isSafeInteger(id) && id > 0 ? { id, name: query } : null;
+      catalogReturn.current = null;
+      updateRemoteBrowse(view, { searchQuery: tagFilter ? "" : query, activeTags: tagFilter ? [tagFilter] : [], page: 1 });
+      setActiveView(view);
+    } else {
+      catalogReturn.current = null;
+      const view = activeView === "recent" || activeView === "favorites" || activeView === "offline" || activeCollection
+        ? activeView : showLocalLibrary ? "library" : "recent";
+      setSearchQueries((current) => ({ ...current, [view]: query }));
+      setActiveView(view);
+    }
+    setSelectedWork(null);
+    setActiveMedia(null);
+  }, [activeCollection, activeView, resolveWorkRoot, selectedWork, showLocalLibrary, updateRemoteBrowse]);
+
+  const handleUpdateWork = useCallback(async (data: { stableId: string; title?: string; creator?: string; tags?: string[] }) => {
+    try {
+      await api.invoke(channels.libraryUpdateWork, data);
+      await refreshWorks();
+    } catch (error) {
+      setScanMessage(formatDesktopError(error, "作品资料更新失败，请重试。"));
+    }
+  }, [refreshWorks]);
+
+  const handleCreateCollection = useCallback(async (rawName: string) => {
+    const name = rawName.trim();
+    if (!name) return;
+    try {
+      const created = await api.invoke<CollectionSummary>(channels.collectionCreate, { name });
+      await refreshCollections();
+      setActiveView(`collection:${created.id}`);
+      setSelectedWork(null);
+      setActiveMedia(null);
+    } catch (error) {
+      setScanMessage(error instanceof Error ? error.message : "创建列表失败。");
+    }
+  }, [refreshCollections]);
+
+  const handleCollectionChange = useCallback(async (change: CollectionChange) => {
+    if (!managedCollection) throw new Error("请选择要管理的列表。");
+    const collectionId = managedCollection.id;
+    try {
+      const result = change.action === "rename"
+        ? await api.invoke<{ ok: boolean }>(channels.collectionRename, { collectionId, name: change.name })
+        : await api.invoke<{ ok: boolean }>(channels.collectionDelete, { collectionId });
+      if (!result?.ok) throw new Error("列表更新失败，请重试。");
+    } catch (error) {
+      throw new Error(formatDesktopError(error, "列表更新失败，请重试。"));
+    }
+    if (change.action === "rename") {
+      setCollections((lists) => lists.map((list) => list.id === collectionId ? { ...list, name: change.name } : list));
+    } else {
+      setCollections((lists) => lists.filter((list) => list.id !== collectionId));
+      const view = `collection:${collectionId}`;
+      setSearchQueries((queries) => ({ ...queries, [view]: "" }));
+      const destination = mobile ? "recent" : "library";
+      setActiveView((current) => current === view ? destination : current);
+      setSuccessNotice({ text: `已删除列表「${managedCollection.name}」`, destination });
+    }
+  }, [managedCollection, mobile]);
+
+  const addCollectionItem = useCallback(async (target: CollectionTarget, work: WorkSummary) => {
+    const remote = window.dlsitePlayer?.isTauri ? remoteWorkSnapshot(work) : null;
+    const result = await api.invoke<{ added: boolean; collectionId?: number }>(channels.collectionAddWork, {
+      ...target, workId: work.id, ...(remote ? { remote } : {}),
+    });
+    if (typeof result?.added !== "boolean") throw new Error("添加到 Kuma 播放列表失败，请重试。");
+    // Unplayed online works have no card in the local index yet. Keep existing
+    // progress and the active queue untouched, and fetch tracks only on open.
+    if (remote) setWorks(current => current.some(row => row.id === remote.id) ? current : [...current, remote]);
+    const id = result.collectionId;
+    if (window.dlsitePlayer?.isTauri && id) {
+      // The insert has already committed. A follow-up read failure must not
+      // prompt the user to create a second list with the same name.
+      setCollections(current => {
+        if ("newName" in target && !current.some(list => list.id === id)) {
+          return [...current, {id, name: target.newName, workIds: [work.id]}];
+        }
+        return current.map(list => list.id !== id || list.workIds.includes(work.id)
+          ? list : {...list, workIds: [work.id, ...list.workIds]});
+      });
+    } else {
+      await refreshCollections();
+    }
+    setSuccessNotice({ text: `${result.added ? "已添加到 Kuma 播放列表" : "Kuma 播放列表已包含"}：${work.title ?? work.id}` });
+  }, [refreshCollections]);
+
+  const handleAddToCollection = useCallback(async (collectionId: number, work: WorkSummary) => {
+    try {
+      await addCollectionItem({collectionId}, work);
+    } catch (error) {
+      setScanMessage(error instanceof Error ? error.message : "添加到 Kuma 播放列表失败，请重试。");
+    }
+  }, [addCollectionItem]);
+
+  const handleRemoveFromCollection = useCallback(async (collectionId: number, work: WorkSummary) => {
+    try {
+      await api.invoke(channels.collectionRemoveWork, { collectionId, workId: work.id });
+      await refreshCollections();
+      setSuccessNotice({ text: `已从列表移除：${work.title ?? work.id}` });
+    } catch (error) {
+      setScanMessage(error instanceof Error ? error.message : "移除列表失败。");
+    }
+  }, [refreshCollections]);
+
+  const handleAddAllToCollection = useCallback(async (collectionId: number, worksToAdd: WorkSummary[]) => {
+    let added = 0;
+    let existing = 0;
+    let failed = 0;
+    if (window.dlsitePlayer?.addCollectionWorks) {
+      try {
+        ({ added, existing, failed } = await window.dlsitePlayer.addCollectionWorks(
+          collectionId, worksToAdd.map(work => work.id),
+        ));
+      } catch {
+        setScanMessage("未能完成批量收藏，请刷新列表后重试。");
+        return;
+      }
+    } else {
+      for (const work of worksToAdd) {
+        try {
+          const result = await api.invoke<{ added: boolean }>(channels.collectionAddWork, { collectionId, workId: work.id });
+          if (result.added) added++;
+          else if (result.added === false) existing++;
+          else failed++;
+        } catch {
+          failed++;
+        }
+      }
+    }
+    const text = `批量收藏完成，新增 ${added} 部，已有 ${existing} 部，失败 ${failed} 部。`;
+    try {
+      await refreshCollections();
+      if (failed) setScanMessage(text);
+      else {
+        setScanMessage(null);
+        setSuccessNotice({ text });
+      }
+    } catch {
+      setScanMessage(`${text}列表刷新失败，请重试。`);
+    }
+  }, [refreshCollections]);
+
+  const viewWorks = useMemo(() => {
+    if (showingOffline) return downloads.works;
+    const byId = activeCollection ? new Map(allWorks.map((work) => [work.id, work])) : null;
+    return showingFavorites ? favoriteWorks : activeCollection && byId
+      ? activeCollection.workIds
+        .map((id) => byId.get(id))
+        .filter((w): w is WorkSummary => w !== undefined)
+      : filterWorksByView(allWorks, activeView);
+  }, [allWorks, activeView, activeCollection, showingFavorites, favoriteWorks, showingOffline, downloads.works]);
+  const search = useLibrarySearch(viewWorks, searchQuery, mediaRevision);
+  const filteredWorks = search.works;
+  const canClearPendingMetadata = activeView === "library";
+  const pendingMetadataWorkIds = useMemo(() => {
+    if (!canClearPendingMetadata) return [];
+    const scopedWorks = filterWorksByView(works, "library");
+    return scopedWorks.filter(isWorkMetadataPending).map((work) => work.id);
+  }, [activeView, canClearPendingMetadata, works]);
+
+  const playbackWorkMetadata = useMemo(
+    () => (playbackWork ? normalizeWorkMetadata(playbackWork) : null),
+    [playbackWork],
+  );
+
+
+  // 系统媒体键与锁屏信息（MediaSession）：元数据、播放状态、按键处理与进度。
+  // Keep artwork and metadata stable across timeupdate events. In WebKit, assigning
+  // a new MediaMetadata object can cause a fresh system artwork request.
+  const trackTitle = playingMedia?.relativePath.split(/[\\/]/).pop()?.replace(/\.[^.]+$/, "")
+    ?? playbackWork?.title ?? playbackWork?.externalId ?? "未命名媒体";
+  const album = playbackWork?.title ?? "";
+  const artist = playbackWorkMetadata?.circle ?? playbackWork?.creator ?? "";
+  const artwork = playbackWork?.coverPath ?? null;
+  useEffect(() => {
+    if (!("mediaSession" in navigator) || typeof MediaMetadata === "undefined") return;
+    navigator.mediaSession.metadata = currentMediaUrl && !native.active ? new MediaMetadata({
+      title: trackTitle, artist, album, artwork: mediaSessionArtwork(artwork),
+    }) : null;
+  }, [native.active, currentMediaUrl, trackTitle, artist, album, artwork]);
+
+  useEffect(() => {
+    if (!("mediaSession" in navigator)) return;
+    const session = navigator.mediaSession;
+    const element = getActivePlaybackElement();
+    if (!currentMediaUrl || !element) {
+      session.playbackState = "none";
+      return;
+    }
+    session.playbackState = playbackTransport.playing ? "playing" : "paused";
+    let previous = 0;
+    const publish = () => {
+      const { duration, currentTime, playbackRate } = element;
+      if (!Number.isFinite(duration) || duration <= 0 || !Number.isFinite(currentTime)) return;
+      try {
+        session.setPositionState?.({
+          duration, position: Math.min(Math.max(0, currentTime), duration),
+          playbackRate: playbackRate > 0 ? playbackRate : 1,
+        });
+        previous = Date.now();
+      } catch { /* A source change can temporarily invalidate duration. */ }
+    };
+    const tick = () => { if (Date.now() - previous >= 1000) publish(); };
+    publish();
+    element.addEventListener("timeupdate", tick);
+    element.addEventListener("seeked", publish);
+    element.addEventListener("durationchange", publish);
+    element.addEventListener("ratechange", publish);
+    return () => {
+      element.removeEventListener("timeupdate", tick);
+      element.removeEventListener("seeked", publish);
+      element.removeEventListener("durationchange", publish);
+      element.removeEventListener("ratechange", publish);
+    };
+  }, [currentMediaUrl, getActivePlaybackElement, playbackTransport.playing]);
+
+  useEffect(() => {
+    if (!("mediaSession" in navigator)) return;
+    const session = navigator.mediaSession;
+    if (native.active) return;
+    const setHandler = (action: MediaSessionAction, handler: MediaSessionActionHandler | null) => {
+      try {
+        session.setActionHandler(action, handler);
+      } catch {
+        // 环境不支持的动作（如 seekto 在旧版本）会抛错，忽略即可。
+      }
+    };
+    setHandler("play", () => {
+      resumeCurrent();
+    });
+    setHandler("pause", () => {
+      pauseStream(getActivePlaybackElement());
+    });
+    setHandler("previoustrack", canPrevious ? previousTrack : null);
+    setHandler("nexttrack", canNext ? nextTrack : null);
+    setHandler("seekbackward", (details) => {
+      handleSeekBy(-(details.seekOffset ?? playbackSeekIntervals.backwardSeconds));
+    });
+    setHandler("seekforward", (details) => {
+      handleSeekBy(details.seekOffset ?? playbackSeekIntervals.forwardSeconds);
+    });
+    setHandler("seekto", (details) => {
+      if (typeof details.seekTime === "number") handleSeekTo(details.seekTime);
+    });
+    return () => {
+      setHandler("play", null);
+      setHandler("pause", null);
+      setHandler("previoustrack", null);
+      setHandler("nexttrack", null);
+      setHandler("seekbackward", null);
+      setHandler("seekforward", null);
+      setHandler("seekto", null);
+    };
+  }, [
+    getActivePlaybackElement,
+    handleSeekBy,
+    handleSeekTo,
+    canPrevious, canNext, previousTrack, nextTrack, native.active,
+    resumeCurrent,
+    playbackSeekIntervals.backwardSeconds,
+    playbackSeekIntervals.forwardSeconds,
+  ]);
+
+  const currentLibraryRoots = useMemo(
+    () => libraryRoots.filter((root) => (root.type === "local" || root.type === "dlsite") && root.status !== "removed"),
+    [libraryRoots],
+  );
+  const scanRequest = (root: LibraryRootSummary): LibraryScanPayload => ({
+    rootType: root.type, rootPath: root.path, workDirectoryDepth: root.workDirectoryDepth,
+  });
+  const currentLibraryRootLabel =
+    currentLibraryRoots.length === 1
+      ? currentLibraryRoots[0].path
+      : currentLibraryRoots.length > 1
+        ? `${currentLibraryRoots.length} 个来源`
+        : libraryRoot;
+
+  const isAsmrView = activeView === "asmr" || activeView === "asmr-playlists";
+  const remoteView = isAsmrView ? "asmr" : "kikoeru";
+  const remote = isAsmrView ? asmrLibrary : kikoeru;
+  const remoteRoot = isAsmrView ? asmrRoot : kikoeruRoot;
+  const remotePending = (isAsmrView ? startupAsmrPending : startupConnectionPending) || remote.isConnecting;
+  const browse = remoteBrowse[remoteView];
+  const pageData = remote.pageData;
+  const remoteWorks = pageData?.items ?? [];
+  const ensureWorkTracks = (work: WorkSummary, options?: { force?: boolean }) => {
+    const root = resolveWorkRoot(work);
+    if (!root) throw new Error("这部作品的服务器未连接。");
+    return (remoteLibraryView(root.path) === "asmr" ? asmrLibrary : kikoeru).ensureTracks(work, options);
+  };
+
+  const handleKikoeruContinue = useCallback(async (work: WorkSummary) => {
+    const requestId = ++playbackRequestRef.current;
+    if (playbackWork?.id === work.id && playingMedia) {
+      resumeCurrent();
+      return;
+    }
+    try {
+      const tracks = await ensureWorkTracks(work);
+      if (requestId !== playbackRequestRef.current) return;
+      const playableWork = mergeKikoeruTracks(work, tracks);
+      const saved = window.dlsitePlayer?.queueHistory ? await loadPlayback(playableWork) : undefined;
+      if (requestId !== playbackRequestRef.current) return;
+      const track = resumeTarget(playableWork, null, remoteHistory.get(work.id)?.lastPlayedRelativePath, saved)?.track
+        ?? playableWork.mediaFiles.find(media => media.type === "audio" || media.type === "video");
+      if (!track) {
+        setScanMessage("这部作品没有可播放的音频或视频。");
+        return;
+      }
+      startMediaPlayback(playableWork, track, { saved });
+    } catch (error) {
+      if (requestId === playbackRequestRef.current) setScanMessage(formatKikoeruError(error));
+    }
+  }, [ensureWorkTracks, playbackWork?.id, playingMedia, remoteHistory, resumeCurrent, startMediaPlayback]);
+
+  const handleRefreshKikoeruFiles = useCallback(async (work: WorkSummary, force = true) => {
+    const requestId = ++fileRefreshRequestRef.current;
+    setFileRefresh({ workId: work.id, loading: true, error: null });
+    try {
+      const tracks = await ensureWorkTracks(work, { force });
+      if (requestId !== fileRefreshRequestRef.current) return;
+      setSelectedWork((current) => current?.id === work.id ? mergeKikoeruTracks(current, tracks) : current);
+      // Resolve the selection at commit time. A user may have changed
+      // tracks while the server was renewing the rest of the manifest.
+      playback.reconcileWorks([mergeKikoeruTracks(work, tracks)], loadedWebTrack.current);
+      setFileRefresh({ workId: work.id, loading: false, error: null });
+    } catch (error) {
+      if (requestId !== fileRefreshRequestRef.current) return;
+      const hint = work.mediaFiles.length || work.subtitleFiles.length ? "已保留现有目录，请重试。" : "请点击刷新文件重试。";
+      setFileRefresh({ workId: work.id, loading: false, error: `刷新文件失败：${formatKikoeruError(error)} ${hint}` });
+    }
+  }, [ensureWorkTracks, playback.reconcileWorks]);
+
+  const handleOpenKikoeruDetails = useCallback(async (work: WorkSummary) => {
+    setSelectedWork(work);
+    await handleRefreshKikoeruFiles(work);
+  }, [handleRefreshKikoeruFiles]);
+
+  const listPaused = remote.listQuery.isPaused;
+  const remoteListStatus = pageData ? "ready"
+    : remotePending || (remoteRoot && remote.listQuery.isPending && !listPaused) ? "loading"
+      : "error";
+  const nodeOffline = isAsmrView && asmr.latencies.some((result) => result.serverUrl === remoteRoot?.path
+    && result.status === "offline" && Date.parse(result.checkedAt) > remote.lastListCheck.at);
+  const checkingList = isAsmrView && remote.listQuery.isFetching && (!remote.scrollFeed || !pageData);
+  const remoteError = (isAsmrView ? remote.listQuery.failureReason ?? remote.lastListCheck.error : remote.listQuery.error)
+    ?? (remoteRoot ? null : remote.connectError);
+  const listError = listPaused ? "网络已断开，恢复后将自动重试。"
+    : remoteError ? (isAsmrView ? formatAsmrCatalogError(remoteError) : formatKikoeruError(remoteError))
+    : nodeOffline && asmr.latencies.length === asmrServers.length && asmr.latencies.every((node) => node.status === "offline")
+      ? "ASMR.ONE 暂无可用节点。"
+    : nodeOffline ? "ASMR.ONE 当前节点暂时无法连接。" : null;
+  const staleCatalog = isAsmrView && pageData && !listError && !checkingList && !remotePending && remote.listQuery.isStale;
+
+  const cardPlayback = playbackWork && playingMedia
+    ? { workId: playbackWork.id, playing: playbackTransport.playing, toggle: handleTogglePlayback }
+    : undefined;
+
+  const remoteLibrary = (
+    <KikoeruLibraryView
+      key={remoteView}
+      scrollFeed={remote.scrollFeed}
+      asmrUsername={asmrUsername}
+      onOpenAsmrAccount={() => openServerSettings("asmr", true)}
+      onOpenAsmrPlaylists={() => handleNavigate("asmr-playlists")}
+      onConfigureServer={() => openServerSettings(remoteView)}
+      activeTags={browse.activeTags}
+      otherTagRoot={isAsmrView ? (showKikoeru ? kikoeruRoot : null) : asmrRoot}
+      playback={cardPlayback}
+      returnPosition={catalogReturn}
+      connectionStatus={remotePending || checkingList ? "checking" : remoteRoot && !listError ? "online" : "offline"}
+      headerMeta={staleCatalog ? <span>上次更新 {new Date(remote.listQuery.dataUpdatedAt).toLocaleTimeString()}</span> : undefined}
+      currentPage={pageData?.currentPage ?? browse.page}
+      requestedPage={isAsmrView ? browse.page : undefined}
+      error={listError}
+      onContinuePlay={(work) => void handleKikoeruContinue(work)}
+      onOpenDetails={(work) => void handleOpenKikoeruDetails(work)}
+      onPageChange={(page) => {
+        if (isAsmrView && page === browse.page && listError) void remote.listQuery.refetch({ cancelRefetch: false });
+        else updateRemoteBrowse(remoteView, { page });
+      }}
+      onRetry={() => {
+        if (remoteRoot) return remote.listQuery.refetch({ cancelRefetch: false }).then(result => result.isSuccess);
+        else if (isAsmrView) void connectKikoeruLibrary(defaultAsmrServerUrl).catch(() => {});
+        else void syncKikoeruLibrary();
+      }}
+      onSearchQueryChange={(searchQuery) => updateRemoteBrowse(remoteView, { searchQuery, page: 1 })}
+      onSortModeChange={(sortMode) => updateRemoteBrowse(remoteView, { sortMode, page: 1 })}
+      onSubtitleFilterChange={(subtitleFilter) => updateRemoteBrowse(remoteView, { subtitleFilter, page: 1 })}
+      onTagFilterChange={(activeTags) => updateRemoteBrowse(remoteView, { activeTags, page: 1 })}
+      root={remoteRoot}
+      searchQuery={browse.searchQuery}
+      summarizeWork={remote.summarizeWork}
+      sortMode={browse.sortMode}
+      sourceScope={remoteView}
+      status={remoteListStatus}
+      subtitleFilter={browse.subtitleFilter}
+      totalCount={pageData?.totalCount ?? 0}
+      totalPages={pageData?.totalPages ?? 1}
+      works={remoteWorks}
+    />
+  );
+
+  const asmrIssue = asmrLibrary.scrollFeed?.error ?? asmrLibrary.listQuery.error;
+  const asmrOperation = remoteBrowse.asmr.activeTags.length ? "标签筛选" : remoteBrowse.asmr.searchQuery.trim() ? "搜索" : "作品列表";
+  const hasLocal = currentLibraryRoots.length > 0;
+  const hasComics = voiceComicEnabled && !voiceComic.isUnconfigured;
+  const addLibrary = () => mobile ? void scanLibrary([{ rootType: "local", workDirectoryDepth: 0 }])
+    : setLibraryDepthDialog({ rootType: "local" });
+  const startHere = activeView === "recent" && !filteredWorks.length && !searchQuery.trim() ? (
+    <RecentStart mobile={mobile}
+      pending={loadingHistory || startupConnectionPending || comicPreference.isLoading || voiceComic.recentPending}
+      showKikoeru={showKikoeru}
+      hasLocal={hasLocal}
+      hasKikoeru={Boolean(kikoeruRoot)}
+      hasComics={hasComics}
+      connecting={!asmrRoot && (startupAsmrPending || asmrLibrary.isConnecting)}
+      onLocal={showLocalLibrary ? () => {
+        handleNavigate("library");
+        if (!hasLocal) addLibrary();
+      } : undefined}
+      onOnline={() => {
+        handleNavigate("asmr");
+        if (!asmrRoot) void connectKikoeruLibrary(defaultAsmrServerUrl).catch(() => {});
+      }}
+      onService={service => {
+        if (service === "kikoeru" && kikoeruRoot) handleNavigate(service);
+        else if (service === "voice-comic" && hasComics) handleNavigate(service);
+        else openServerSettings(service);
+      }}
+    />
+  ) : null;
+  const settings = activeView === "settings" && (mobile || !playerOpen) ? (
+      <SettingsView
+        sleepTimer={sleepTimer}
+        focusServer={settingsServer === "voice-comic" && !setupComic ? undefined : settingsServer}
+        mobileSection={settingsRoute.section}
+        onMobileSectionChange={section => {
+          openPlaylistsAfterLoginRef.current = false;
+          setSettingsRoute({ section });
+        }}
+        asmrLatencies={asmr.latencies}
+        isMeasuringAsmr={asmr.isMeasuring}
+        asmrAutoSelect={asmr.autoSelect}
+        asmrPreferencePending={asmr.preferencePending}
+        asmrPreferenceError={asmr.preferenceError}
+        asmrProbeError={asmr.probeError}
+        asmrCatalogIssue={batchSize && asmrRoot && asmrIssue
+          ? `当前节点最近一次${asmrOperation}${/HTTP 522\b/.test(String(asmrIssue)) ? "超时（HTTP 522）" : "请求失败"}，可在作品库重试。`
+          : null}
+        onMeasureAsmr={() => asmr.measure(true)}
+        onAsmrAutoSelectChange={asmr.setAutoSelect}
+        onSelectAsmrServer={async (serverUrl) => {
+          // A deliberate node choice takes precedence over the automatic preference.
+          await asmr.setAutoSelect(false);
+          await connectKikoeruLibrary(serverUrl);
+        }}
+        kikoeruAccounts={kikoeru.accounts}
+        showLocalLibrary={showLocalLibrary}
+        onLocalLibraryVisibilityChange={visible => {
+          localStorage.setItem(showLocalLibraryStorageKey, String(visible));
+          setShowLocalLibrary(visible);
+        }}
+        showKikoeru={showKikoeru}
+        onKikoeruVisibilityChange={visible => {
+          localStorage.setItem(showKikoeruStorageKey, String(visible));
+          setShowKikoeru(visible);
+          if (!visible && settingsServer === "kikoeru") setSettingsRoute({});
+        }}
+        kikoeruServerUrl={kikoeruRoot?.path ?? ""}
+        asmrServerUrl={asmrRoot?.path ?? ""}
+        isConnectingKikoeru={startupConnectionPending || kikoeru.isConnecting}
+        isConnectingAsmr={startupAsmrPending || asmrLibrary.isConnecting}
+        kikoeruConnectionError={kikoeru.connectError ? formatKikoeruError(kikoeru.connectError) : null}
+        asmrConnectionError={asmrLibrary.connectError ? formatKikoeruError(asmrLibrary.connectError) : null}
+        onConnectKikoeru={connectKikoeruLibrary}
+        voiceComicEnabled={voiceComicEnabled}
+        voiceComicPreferencePending={comicPreference.isLoading || toggleComics.isPending}
+        voiceComicPreferenceError={toggleComics.isError ? "音声漫画开关保存失败，请重试。" : voiceComic.connectionError}
+        onToggleVoiceComic={supportsVoiceComics
+          ? (enabled, onSaved) => toggleComics.mutate(enabled, { onSuccess: onSaved })
+          : undefined}
+        voiceComicConnection={voiceComicEnabled || setupComic ? voiceComic.connection : undefined}
+        onSetupVoiceComic={(voiceComicEnabled || setupComic) ? async input => {
+          const saved = await voiceComic.setup(input);
+          if (saved.serviceUrl !== voiceComic.connection?.serviceUrl && playbackWork && isVoiceComicWork(playbackWork)) {
+            playback.stop();
+            setNowPlayingOpen(false);
+          }
+          if (!voiceComicEnabled) {
+            try { await toggleComics.mutateAsync(true); }
+            catch { throw new Error("连接已保存，请重新开启音声漫画。"); }
+          }
+          if (setupComic) setActiveView(current => current === "settings" ? "voice-comic" : current);
+        } : undefined}
+        onBackgroundSaveError={setScanMessage}
+        onPlaybackSeekIntervalsChange={setPlaybackSeekIntervals}
+        playbackSeekIntervals={playbackSeekIntervals}
+      />
+    ) : null;
+  // Keep the video in the same React slot when the library becomes visible again.
+  const videoDocked = !native.active && !nowPlayingOpen && currentMediaType === "video" && Boolean(currentMediaUrl);
+  const player = (nowPlayingOpen || videoDocked) && playbackWork ? (
+      <NowPlayingView
+        nativeClock={native.active ? native.clock : undefined}
+        onPlayerPull={mobile ? onPlayerPull : undefined}
+        buffering={playbackTransport.buffering}
+        subtitlePending={waitingForLyrics}
+        videoDocked={videoDocked}
+        detailQueue={detailQueue}
+        canNext={canNext}
+        canPrevious={canPrevious}
+        cues={subtitleCues}
+        currentTimeSeconds={currentTimeSeconds}
+        durationSeconds={playbackTransport.durationSeconds}
+        subtitleFontScale={subtitleFontScale}
+        subtitleTiming={subtitleTiming}
+        availableSubtitles={playbackWork.subtitleFiles ?? []}
+        currentSubtitlePath={currentSubtitlePath}
+        mediaType={currentMediaType}
+        mediaUrl={currentMediaUrl}
+        retryMedia={retryMedia}
+        playbackError={playbackErrorMessage}
+        onDismissPlaybackError={clearPlaybackError}
+        onNext={nextTrack}
+        onBack={handleCloseNowPlaying}
+        onLocate={window.dlsitePlayer?.isTauri && playingMedia && !playingComic ? locatePlaying : undefined}
+        onPrevious={previousTrack}
+        onSeekBy={handleSeekBy}
+        onSeekTo={handleSeekTo}
+        onStop={handleStopPlayback}
+        onTogglePlay={handleTogglePlayback}
+        onVolumeChange={handlePlaybackVolumeChange}
+        onSubtitleFontScaleChange={handleSubtitleFontScaleChange}
+        onSelectSubtitle={(subtitle) => void handleSelectSubtitle(subtitle)}
+        onPlayQueueItem={handlePlayQueueItem}
+        queueActions={playback.queueActions}
+        playing={playbackTransport.playing}
+        queueIndex={playback.session?.queueIndex ?? -1}
+        queueLength={playback.session?.queue.length ?? 0}
+        queue={playback.session?.queue ?? []}
+        seekBackwardSeconds={playbackSeekIntervals.backwardSeconds}
+        seekForwardSeconds={playbackSeekIntervals.forwardSeconds}
+        trackName={playingMedia?.relativePath ?? null}
+        videoRef={videoRef}
+        volume={playbackTransport.volume}
+        work={playbackWork}
+      />
+    ) : null;
+  const detail = downloads.album && !selectedWork
+    ? <OfflineFileManager downloads={downloads} album={downloads.album}
+        playing={playbackWork?.id === downloads.album.work.id} onBack={() => dismissPage(closeWork)} />
+    : selectedWork && !settings ? comicId ? (
+    comicDetail && voiceComic.paging && <VoiceComicDetail key={comicDetail.id}
+      work={comicDetail} paging={voiceComic.paging}
+      collectionAction={<DetailCollectionButton work={selectedWork} collections={storedCollections} onAdd={addCollectionItem} />}
+      onBack={() => dismissPage(closeWork)}
+      onTag={tag => dismissPage(() => {
+        catalogReturn.current = null;
+        voiceComic.paging?.change({ tag, query: "" });
+        closeWork();
+      })}
+      onLoadDlsiteTags={voiceComic.loadDlsiteTags}
+      lastVersionId={typeof selectedWork.metadataJson?.voiceComicLastPlayedMediaId === "string"
+        ? selectedWork.metadataJson.voiceComicLastPlayedMediaId : undefined}
+      onPlay={handleVoiceComicPlay} />
+  ) : (
+      <>
+        <WorkDetail
+          key={location?.workId === selectedWork.id ? location.sequence : 0}
+          locate={location?.workId === selectedWork.id ? location : undefined}
+          backToWork={!!origin}
+          onDownload={offline && detailRoot && isKikoeruWork(selectedWork)
+            ? () => downloads.setSource(selectedWork) : undefined}
+          selfHostedSource={selfHostedSource}
+          onOpenSelfHosted={handleOpenKikoeruDetails}
+          collectionAction={window.dlsitePlayer?.isTauri
+            ? <DetailCollectionButton key={selectedWork.id} work={selectedWork} collections={storedCollections} onAdd={addCollectionItem} />
+            : undefined}
+          lastPlayedRelativePath={remoteHistory.get(selectedWork.id)?.lastPlayedRelativePath}
+          isRefreshingMetadata={isRefreshingMetadata}
+          onRefreshFiles={isKikoeruWork(selectedWork) ? () => void handleRefreshKikoeruFiles(selectedWork)
+            : directory.isError ? () => void directory.refetch() : undefined}
+          isRefreshingFiles={directory.isFetching || (fileRefresh?.workId === selectedWork.id && fileRefresh.loading)}
+          fileRefreshError={fileRefresh?.workId === selectedWork.id ? fileRefresh.error
+            : directory.isError ? formatDesktopError(directory.error, "读取作品文件失败，请重试。") : null}
+          subtitleFeedback={detailSubtitleFeedback}
+          onBack={() => dismissPage(closeWork)}
+          onRefreshMetadata={isKikoeruWork(selectedWork) || isRemoteNasWork(selectedWork) || isVoiceComicWork(selectedWork)
+            ? undefined : () => void handleRefreshMetadata()}
+          onMetadataFilter={detailCatalogHidden ? undefined : handleMetadataFilter}
+          onTagFilter={detailCatalogHidden ? undefined : (name) => handleMetadataFilter(name, true)}
+          onSelectMedia={handleSelectMedia}
+          onSelectSubtitle={(subtitle) => void handleSelectDetailSubtitle(subtitle)}
+          onUpdateWork={(data) => void handleUpdateWork(data)}
+          activeAudio={playbackWork?.id === selectedWork.id && playingMedia?.type === "audio" ? playingMedia : null}
+          activeVideo={activeDetailVideo}
+          work={selectedWork}
+        />
+        <MediaViewer
+          workId={selectedWork.id}
+          allImages={lightbox.images}
+          currentImageIndex={lightbox.index}
+          lightboxOpen={lightbox.open}
+          onCloseLightbox={lightbox.closeLightbox}
+        />
+      </>
+    ) : null;
+  const catalog = settings ?? (activeView === "voice-comic" && voiceComicEnabled ? (
+      <VoiceComicLibraryView
+        works={voiceComic.displayWorks}
+        paging={voiceComic.paging}
+        returnPosition={catalogReturn}
+        onOpenDetail={voiceComic.paging ? id => {
+          const work = allWorks.find(candidate => candidate.id === id);
+          if (work) setSelectedWork(work);
+          else {
+            catalogReturn.current = null;
+            setScanMessage("这部作品的信息已变化，请刷新漫画资料库后重试。");
+          }
+        } : undefined}
+        onPlay={handleVoiceComicPlay}
+        onLoadDlsiteTags={voiceComic.loadDlsiteTags}
+        connectionError={voiceComic.error}
+        onReconnect={() => void voiceComic.refresh()}
+        scan={voiceComic.scan}
+        closeOnPlay
+        onOpenSettings={voiceComic.isUnconfigured ? () => openServerSettings("voice-comic") : undefined}
+        unconnectedArt={voiceComic.isUnconfigured ? connectionArt : undefined}
+        emptyTitle={voiceComic.isPending ? "正在连接音声漫画资料库"
+          : voiceComic.isUnconfigured ? "尚未配置音声漫画资料库"
+          : voiceComic.error ? "音声漫画资料库暂不可用" : "音声漫画资料库暂无作品"}
+        emptyDescription={voiceComic.isPending ? "正在读取作品封面和视频版本。"
+          : voiceComic.isUnconfigured ? "在设置中填写音声漫画服务地址和访问密钥。"
+          : voiceComic.error ? "检查资料库服务和网络后，可以重新连接。" : voiceComic.scan?.scanUnavailable ? "请在漫画服务端扫描作品目录。" : "首次使用时，请点击「扫描 NAS 目录」导入作品。"}
+      />
+    ) : activeView === "asmr-playlists" ? (
+      <AsmrPlaylistsView
+        root={startupAsmrPending ? null : asmrRoot}
+        username={asmrUsername}
+        onBack={() => dismissPage(() => handleNavigate("asmr"))}
+        onLogin={() => openServerSettings("asmr", true)}
+        onConnectAsmr={() => {
+          if (!startupAsmrPending) void connectKikoeruLibrary(defaultAsmrServerUrl).catch(() => {});
+        }}
+        libraryProps={{
+          summarizeWork: asmrLibrary.summarizeWork,
+          playback: cardPlayback,
+          returnPosition: catalogReturn,
+          onContinuePlay: (work) => void handleKikoeruContinue(work),
+          onOpenDetails: (work) => void handleOpenKikoeruDetails(work),
+        }}
+      />
+    ) : activeView === "kikoeru" || activeView === "asmr" ? (
+      remoteLibrary
+    ) : (
+      <LibraryGrid
+        loading={showingOffline ? downloads.index.isPending : loadingHistory && !filteredWorks.length}
+        onBack={mobile && (showingOffline || showingFavorites || activeCollection)
+          ? () => dismissPage(() => handleNavigate("recent")) : undefined}
+        offline={showingOffline ? {
+          summary: downloads.summary,
+          footer: downloads.footer,
+          onManage: work => setOfflineManager(work.id),
+          status: downloads.status ?? (downloads.issue && <span role="alert">{downloads.issue.message}</span>),
+          empty: <OfflineEmpty haveKikoeru={showKikoeru && !!kikoeruRoot} navigate={handleNavigate}
+            failed={downloads.index.isError} retry={() => void downloads.index.refetch()} />,
+        } : undefined}
+        recentEmpty={startHere}
+        recentActions={mobile && <MobileLists collections={collections} favoriteCount={favoriteCount} showOffline={!!offline}
+          onNavigate={handleNavigate} onCreate={handleCreateCollection} onManage={setManagedCollection} />}
+        returnPosition={catalogReturn}
+        activeCollectionId={activeCollection?.id ?? null}
+        onManageCollection={setManagedCollection}
+        collectionMessage={showingFavorites && favorites.isError ? "读取喜欢的作品失败，请点击刷新。"
+          : showingFavorites && favorites.isPending ? "正在读取喜欢的作品…" : voiceComic.collectionMessage}
+        collections={collections}
+        mode={showingOffline ? "offline" : showingFavorites ? "favorites" : activeView === "recent" ? "recent" : "library"}
+        isScanning={isScanning}
+        isScanPaused={isScanPaused}
+        libraryRoot={currentLibraryRootLabel}
+        libraryRoots={activeCollection || showingFavorites ? [] : currentLibraryRoots}
+        onAddLibrary={addLibrary}
+        refreshingCollection={showingOffline ? downloads.index.isFetching : refreshingCollection}
+        onRescan={showingOffline ? () => void downloads.index.refetch() : activeCollection || showingFavorites
+          ? () => void refreshActiveCollection()
+          : () => void scanLibrary(currentLibraryRoots.map(scanRequest))}
+        onRescanRoot={(root) => void scanLibrary([scanRequest(root)])}
+        onClearRootIndex={setClearRootIndexDialogRoot}
+        onClearPendingMetadataWorks={canClearPendingMetadata
+          ? () => setClearPendingMetadataDialogStableIds(pendingMetadataWorkIds)
+          : undefined}
+        pendingMetadataWorkCount={pendingMetadataWorkIds.length}
+        isClearingPendingMetadata={isClearingPendingMetadata}
+        onReconnectRoot={handleReconnectLibraryRoot}
+        reconnectingRootId={reconnectingRootId}
+        onScanPause={handleScanPause}
+        onScanResume={handleScanResume}
+        onScanStop={handleScanStop}
+        onAddToCollection={handleAddToCollection}
+        onRemoveFromCollection={handleRemoveFromCollection}
+        onAddAllToCollection={handleAddAllToCollection}
+        onSelectWork={(work) => {
+          if (isVoiceComicWork(work)) handleVoiceComicContinue(work);
+          else if (isKikoeruWork(work)) void handleOpenKikoeruDetails(work);
+          else setSelectedWork(work);
+        }}
+        scanMessage={scanMessage}
+        works={filteredWorks}
+        searchMatches={search.matches}
+        searchingFiles={search.pending}
+        searchFailed={search.failed}
+        searchQuery={searchQuery}
+        onSearchQueryChange={setSearchQuery}
+      />
+    ));
+
+  // LibraryGrid 只在本地库视图里渲染 scanMessage；其余视图（Kikoeru/最近播放/详情/设置）
+  // 通过全局横幅反馈，避免操作结果被静默吞掉。
+  const libraryStatusVisible =
+    activeView !== "settings" &&
+    activeView !== "kikoeru" &&
+    activeView !== "asmr" &&
+    activeView !== "asmr-playlists" &&
+    activeView !== "voice-comic" &&
+    activeView !== "recent" &&
+    !showingOffline &&
+    !showingFavorites &&
+    !selectedWork &&
+    !nowPlayingOpen;
+  const showMediaCacheWarning = Boolean(mediaCacheWarning && !playbackErrorMessage && !scanMessage
+    && !remoteError);
+  const showRecentError = voiceComicEnabled && activeView === "recent" && voiceComic.recentError;
+  const shellNotice = playbackErrorMessage
+    ? { kind: "error" as const, text: playbackErrorMessage }
+    : showRecentError
+      ? { kind: "error" as const, text: showRecentError }
+    : !libraryStatusVisible && scanMessage
+      ? { kind: "info" as const, text: scanMessage }
+      : showMediaCacheWarning
+        ? { kind: "info" as const, text: mediaCacheWarning! }
+        : routeNotice ? { kind: "info" as const, text: routeNotice }
+        : successNotice ? { kind: "info" as const, text: successNotice.text } : null;
+
+  const enqueueFile: EnqueueFile = (file, placement) => {
+    const work = selectedWork;
+    if (!work || isVoiceComicWork(work)) return;
+    const media = work.mediaFiles.find(item => item.path === file);
+    if (!media || (media.type !== "audio" && media.type !== "video")) return;
+    // The native player can advance while the page is suspended. Register
+    // a newly queued remote album before it is needed by liveSession, with
+    // no last-played timestamp and without blocking the user's tap.
+    const root = mobile && window.dlsitePlayer?.nativeAudio && resolveWorkRoot(work);
+    if (root && work.id !== playbackWork?.id) {
+      void api.invoke(channels.playbackRememberWork, { rootId: root.id, work, queueOnly: true })
+        .catch(() => setScanMessage("音轨已加入队列，但未能保存目录。重启后可能需要重新选择。"));
+    }
+    playback.enqueue(work, media, placement);
+    const current = playbackWork?.id === work.id && playingMedia?.path === media.path;
+    setSuccessNotice({ text: current ? "当前播放项已在队列中" : !playback.session ? "已加入播放队列"
+      : placement === "next" ? "已设为下一首" : "已加入队列末尾" });
+  };
+
+  const appShell = (
+    <AppShell
+      onEnqueue={enqueueFile}
+      showOffline={!!offline}
+      onManageCollection={(collection, action) => setManagedCollection({ ...collection, confirmDelete: action === "delete" })}
+      showKikoeru={showKikoeru}
+      showLocalLibrary={showLocalLibrary}
+      showVoiceComics={voiceComicEnabled}
+      activeView={activeView}
+      favoriteCount={favoriteCount}
+      collections={collections}
+      notice={nowPlayingOpen && currentMediaType === "video" && !showMediaCacheWarning ? null : shellNotice}
+      onDismissNotice={() => {
+        if (playbackErrorMessage) setPlaybackErrorMessage(null);
+        else if (showRecentError) voiceComic.dismissRecentError();
+        else if (!libraryStatusVisible && scanMessage) setScanMessage(null);
+        else if (showMediaCacheWarning) dismissMediaCacheWarning();
+        else if (routeNotice) setRouteNotice(null);
+        else setSuccessNotice(null);
+      }}
+      onNavigate={handleNavigate}
+      onCreateCollection={(name) => void handleCreateCollection(name)}
+      playerExpanded={playerOpen}
+      playerPreview={preview}
+      playerImmersive={nowPlayingOpen && Boolean(playbackWork) && currentMediaType === "video"}
+      player={native.active ? (
+        <MobileMini nativeClock={native.clock} currentMediaType="audio" currentMediaUrl={currentMediaUrl}
+          workId={playbackWork?.id} workTitle={playbackWork?.title ?? null} creator={artist}
+          trackName={playingMedia?.relativePath ?? null} coverPath={artwork} hideWorkInfo={playerOpen && !preview}
+          playing={native.playing} buffering={native.busy} currentTime={0} durationSeconds={native.duration}
+          canNext={canNext} onNext={nextTrack} onStop={handleStopPlayback} togglePlay={handleTogglePlayback}
+          onOpenNowPlaying={() => transitionPlayer(true)} />
+      ) : (
+        <PlayerBar
+          initialVolume={sessionVolume.current}
+          handoff={native.fallback}
+          retryHandoff={retryHandoff}
+          playbackPlan={playbackPlan}
+          retryMedia={retryMedia}
+          detailQueue={audioDetail ? detailQueue : undefined}
+          audioRef={audioRef}
+          videoRef={videoRef}
+          currentMediaUrl={currentMediaUrl}
+          currentMediaType={currentMediaType}
+          currentFilePath={currentFilePath}
+          mediaId={(webSource ?? playingMedia)?.id}
+          onQueuedPlay={playback.session?.waitingForPlay ? playback.markPlaying : undefined}
+          onComicProgress={voiceComic.updateRecentProgress}
+          workId={playbackWork?.id}
+          workTitle={playbackWork?.title ?? null}
+          coverPath={playbackWork?.coverPath ?? null}
+          creator={playbackWorkMetadata?.circle ?? playbackWork?.creator ?? null}
+          trackName={playingMedia?.relativePath ?? null}
+          onTimeUpdate={nowPlayingOpen || subtitleVisible ? setCurrentTimeSeconds : undefined}
+          onProgressSaved={handleProgressSaved}
+          onOpenNowPlaying={playbackWork ? () => transitionPlayer(true) : undefined}
+          onCloseNowPlaying={handleCloseNowPlaying}
+          hideWorkInfo={playerOpen && !preview}
+          onStop={playingMedia ? handleStopPlayback : undefined}
+          onPrevious={previousTrack}
+          onNext={nextTrack}
+          canPrevious={canPrevious}
+          canNext={canNext}
+          queue={playback.session?.queue ?? []}
+          queueIndex={playback.session?.queueIndex ?? -1}
+          onPlayQueueItem={handlePlayQueueItem}
+          queueActions={playback.queueActions}
+          seekBackwardSeconds={playbackSeekIntervals.backwardSeconds}
+          seekForwardSeconds={playbackSeekIntervals.forwardSeconds}
+          onTransportStateChange={setPlaybackTransport}
+          onPlaybackError={reportWebFailure}
+          onPlaybackRecovered={resetWebFailure}
+          onToggleSubtitle={handleToggleSubtitle}
+          subtitleVisible={subtitleVisible}
+        />
+      )}
+    >
+      {mobile ? <DismissPane.Provider value={dismissPage}>
+        <MobilePages view={activeView} catalog={catalog} asmr={remoteLibrary} detail={detail}
+          stacked={!!origin} playerOpen={playerOpen} preview={preview} />
+      </DismissPane.Provider> : <DesktopPages detail={detail} stacked={!!origin} playerOpen={playerOpen}
+        catalog={<CatalogSnapshot.Provider value={navigator.maxTouchPoints > 0 ? null : catalogSnapshot}>{catalog}</CatalogSnapshot.Provider>} />}
+      {player}
+    </AppShell>
+  );
+
+  return (
+    <>
+      <AsmrPlaylistEditor root={startupAsmrPending ? null : asmrRoot} username={asmrUsername}
+        onLogin={() => openServerSettings("asmr", true)}>
+        <FavoriteContext.Provider value={favorites.controls}>
+          <SleepTimerContext.Provider value={sleepTimer}>
+            <PlaybackScrubContext.Provider value={scrub}>{appShell}</PlaybackScrubContext.Provider>
+          </SleepTimerContext.Provider>
+        </FavoriteContext.Provider>
+      </AsmrPlaylistEditor>
+      {downloads.source && <OfflineDownloadPicker source={downloads.source} downloads={downloads}
+        onOpen={work => {
+          if (activeView === "settings") setActiveView("recent");
+          setNowPlayingVisible(false);
+          setSelectedWork(work);
+          setActiveMedia(null);
+        }} />}
+      {managedCollection ? (
+        <ManageCollectionDialog
+          name={managedCollection.name}
+          initialDelete={managedCollection.confirmDelete}
+          onCancel={() => setManagedCollection(null)}
+          onSubmit={handleCollectionChange}
+        />
+      ) : null}
+      {urlInputDialog ? (
+        <UrlInputDialog
+          initialValue={urlInputDialog.initialValue}
+          description={urlInputDialog.description}
+          placeholder={urlInputDialog.placeholder}
+          title={urlInputDialog.title}
+          onCancel={() => setUrlInputDialog(null)}
+          onSubmit={(url) => {
+            setUrlInputDialog(null);
+            urlInputDialog.onSubmit(url);
+          }}
+        />
+      ) : null}
+      {libraryDepthDialog ? (
+        <LibraryDepthDialog
+          onCancel={() => setLibraryDepthDialog(null)}
+          onSubmit={(workDirectoryDepth) => {
+            const { rootType } = libraryDepthDialog;
+            setLibraryDepthDialog(null);
+            void scanLibrary([{ rootType, workDirectoryDepth }]);
+          }}
+        />
+      ) : null}
+      {clearPendingMetadataDialogStableIds !== null ? (
+        <ClearPendingMetadataWorksDialog
+          count={clearPendingMetadataDialogStableIds.length}
+          onCancel={() => setClearPendingMetadataDialogStableIds(null)}
+          onConfirm={() => void handleClearPendingMetadataWorks(clearPendingMetadataDialogStableIds)}
+        />
+      ) : null}
+      {clearRootIndexDialogRoot ? (
+        <ClearRootIndexDialog
+          root={clearRootIndexDialogRoot}
+          onCancel={() => setClearRootIndexDialogRoot(null)}
+          onConfirm={() => {
+            const root = clearRootIndexDialogRoot;
+            setClearRootIndexDialogRoot(null);
+            void handleClearRootIndex(root);
+          }}
+        />
+      ) : null}
+    </>
+  );
+}
+
+function mergeKikoeruTracks(work: WorkSummary, tracks: KikoeruTrackResult): WorkSummary {
+  return {
+    ...work,
+    mediaCountsKnown: true,
+    filesDeferred: false,
+    audioCount: tracks.audioCount,
+    imageCount: tracks.imageCount,
+    videoCount: tracks.videoCount,
+    hasSubtitles: tracks.hasSubtitles,
+    mediaFiles: tracks.mediaFiles,
+    subtitleFiles: tracks.subtitleFiles,
+  };
+}
+
+function formatAsmrCatalogError(error: unknown): string {
+  const message = formatKikoeruError(error).replace(/^Kikoeru\b/, "ASMR.ONE");
+  const status = message.match(/HTTP (?:5\d\d|408)\b/)?.[0];
+  if (status || /KIKOERU_ERROR:offline:/.test(String(error))) {
+    return `暂时无法连接 ASMR.ONE${status ? `（${status}）` : ""}。`;
+  }
+  return message;
+}
+
+function formatKikoeruError(error: unknown): string {
+  const cleaned = formatDesktopError(error, "Kikoeru 请求失败。");
+  return cleaned.replace(/^(?:KikoeruIpcError:\s*)?KIKOERU_ERROR:(?:offline|auth_required|incompatible):\s*/, "");
+}
+
+function formatDesktopError(error: unknown, fallback: string): string {
+  const message = error instanceof Error ? error.message : typeof error === "string" ? error : fallback;
+  return message.replace(/^Error invoking remote method '[^']+':\s*(?:[\w.]*Error:\s*)?/, "");
+}
+
+function mediaSessionArtwork(coverPath: string | null): MediaImage[] {
+  if (!coverPath) return [];
+  try {
+    const url = new URL(coverPath);
+    // Chromium MediaSession cannot use file URLs, even though the app can display them.
+    return ["http:", "https:", "data:", "blob:"].includes(url.protocol)
+      ? [{ src: url.href, sizes: "512x512" }]
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function mediaPathBelongsToRoot(mediaPath: string, rootPath: string): boolean {
+  const normalizedMediaPath = mediaPath.replace(/\\/g, "/");
+  const normalizedRootPath = rootPath.replace(/\\/g, "/").replace(/\/+$/, "");
+  return normalizedMediaPath === normalizedRootPath || normalizedMediaPath.startsWith(`${normalizedRootPath}/`);
+}
+
+/** 网络位置在播放前先尝试重连：macOS 挂载卷（/Volumes/...）与 Windows UNC（\\\\NAS\\share）。 */
+function isNetworkRootPath(rootPath: string): boolean {
+  return rootPath.startsWith("/Volumes/") || /^\\\\[^\\]+\\/.test(rootPath);
+}

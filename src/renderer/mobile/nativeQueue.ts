@@ -1,0 +1,192 @@
+import { channels } from "../../main/ipc/channels";
+import { mediaPlaybackUrl } from "../../shared/mediaCache";
+import type { NativeAudioState, QueueEdit, QueueRow, QueueTrack } from "../../shared/nativeAudio";
+import type { LibraryWorkSummary } from "../../shared/types";
+import { api } from "../api/client";
+import type { PlayableMediaItem, PlaybackSession } from "../hooks/usePlaybackSession";
+import { loadPlayback, occurrence, restorePlayback } from "../playbackHistory";
+import { adjacentEdit } from "../queueEdit";
+import { trackLabel } from "./trackLabel";
+
+export function audioIdentity(session: PlaybackSession, index = session.queueIndex) {
+  const item = session.queue[index];
+  if (!item) return "";
+  const owner = session.owners?.get(item) ?? session.work;
+  return [owner.id, item.type, item.relativePath, item.id].join("\0");
+}
+
+function mediaFields(work: LibraryWorkSummary, item: PlayableMediaItem) {
+  const duplicate = occurrence(work.mediaFiles, item);
+  return {
+    ...(duplicate ? { occurrence: duplicate } : {}),
+    workId: work.id, mediaId: item.id, relativePath: item.relativePath, type: item.type,
+    title: trackLabel(item.relativePath),
+    url: mediaPlaybackUrl(item) ?? "", sizeBytes: item.sizeBytes,
+  };
+}
+
+function queueTrack(session: PlaybackSession, item: PlayableMediaItem): QueueTrack {
+  const work = session.owners?.get(item) ?? session.work;
+  return { ...mediaFields(work, item), artist: work.creator ?? "", album: work.title ?? "", artwork: work.coverPath };
+}
+
+function sameWork(a: LibraryWorkSummary, b: LibraryWorkSummary) {
+  return a === b || (a.id === b.id && a.coverPath === b.coverPath && a.title === b.title && a.creator === b.creator);
+}
+
+// The first row for each work owns its metadata. A fresh snapshot starts
+// from scratch, and incremental edits always carry self-contained rows.
+export function queueTracks(session: PlaybackSession): QueueRow[] {
+  const { queue, owners, work } = session;
+  if (!owners) {
+    return queue.map((item, index) => index === 0 ? queueTrack(session, item)
+      : { ...mediaFields(work, item), workRef: 0 });
+  }
+  const first = new Map<string | LibraryWorkSummary, number>();
+  return queue.map((item, index) => {
+    const owner = owners.get(item) ?? work;
+    const ref = first.get(owner) ?? first.get(owner.id);
+    if (ref !== undefined && sameWork(owner, owners.get(queue[ref]) ?? work)) {
+      return { ...mediaFields(owner, item), workRef: ref };
+    }
+    first.set(owner, index);
+    first.set(owner.id, index);
+    return queueTrack(session, item);
+  });
+}
+
+// Compare exactly the fields used by queueTrack without allocating identity
+// strings, formatting labels or copying the unchanged part of a long queue.
+function sameRow(a: PlaybackSession, i: number, b: PlaybackSession, j: number) {
+  const item = a.queue[i], next = b.queue[j];
+  const owner = a.owners?.get(item) ?? a.work, other = b.owners?.get(next) ?? b.work;
+  return sameWork(owner, other) &&
+    (item === next || (item.type === next.type && item.id === next.id && item.relativePath === next.relativePath &&
+      item.sizeBytes === next.sizeBytes && mediaPlaybackUrl(item) === mediaPlaybackUrl(next)));
+}
+
+function permutation(a: PlaybackSession, b: PlaybackSession): QueueEdit | "update" {
+  const positions = new Map<PlayableMediaItem, number>();
+  a.queue.forEach((item, i) => positions.set(item, i));
+  if (positions.size !== a.queue.length) return "update";
+  const order: number[] = [];
+  for (const item of b.queue) {
+    const index = positions.get(item);
+    if (index == null || !sameRow(a, index, b, order.length)) return "update";
+    positions.delete(item);
+    order.push(index);
+  }
+  return { order };
+}
+
+// Keep small edits bounded even when the directory contains tens of thousands
+// of files. Compound changes and bulk refreshes use the existing full update.
+const maxChangedRows = 64;
+export function queueDifference(a: PlaybackSession, b: PlaybackSession): QueueEdit | "same" | "update" {
+  if (a.queue === b.queue && a.owners === b.owners && a.work === b.work) return "same";
+  const known = a.work === b.work && adjacentEdit(a.queue, b.queue);
+  if (known) return known;
+  const n = a.queue.length, m = b.queue.length;
+  let first = 0;
+  while (first < Math.min(n, m) && sameRow(a, first, b, first)) first++;
+  if (n !== m) {
+    const remove = Math.max(n - m, 0), add = Math.max(m - n, 0);
+    if (add > maxChangedRows || (a.queueIndex >= first && a.queueIndex < first + remove)) return "update";
+    for (let i = first + remove; i < n; i++) {
+      if (!sameRow(a, i, b, i + m - n)) return "update";
+    }
+    const insert = b.queue.slice(first, first + add).map(item => queueTrack(b, item));
+    return { splice: { at: first, remove, insert } };
+  }
+  if (first === n) return "same";
+  let last = n - 1;
+  while (last > first && sameRow(a, last, b, last)) last--;
+  if (first < last) {
+    let forward = sameRow(a, first, b, last), backward = sameRow(a, last, b, first);
+    for (let i = first; i < last && (forward || backward); i++) {
+      forward &&= sameRow(a, i + 1, b, i);
+      backward &&= sameRow(a, i, b, i + 1);
+    }
+    if (forward || backward) return { move: forward ? [first, last] : [last, first] };
+  }
+  const refresh: [number, QueueTrack][] = [];
+  for (let i = first; i <= last; i++) {
+    if (sameRow(a, i, b, i)) continue;
+    if (audioIdentity(a, i) !== audioIdentity(b, i)) return permutation(a, b);
+    if (refresh.length >= maxChangedRows) return "update";
+    refresh.push([i, queueTrack(b, b.queue[i])]);
+  }
+  return { refresh };
+}
+
+type Files = Pick<LibraryWorkSummary, "mediaFiles" | "subtitleFiles">;
+type Directory = Map<string, PlayableMediaItem | PlayableMediaItem[]>;
+
+// Store an array only for collisions. Legacy snapshots without a media ID
+// may resolve unique names but must never silently choose a duplicate.
+function catalogEntry(entries: Directory, name: string, type?: QueueTrack["type"], mediaId?: string | null) {
+  const candidates = entries.get(name);
+  const matches = (item: PlayableMediaItem) => (!type || item.type === type) && (!mediaId || item.id === mediaId);
+  if (!Array.isArray(candidates)) return candidates && matches(candidates) ? candidates : undefined;
+  const items = candidates.filter(matches);
+  return items.length === 1 ? items[0] : undefined;
+}
+
+// Recover a UI around a live process. Resolve only the works in its queue
+// against the current library. Never serialize a signed URL into localStorage.
+export async function liveSession(state: NativeAudioState): Promise<PlaybackSession | null> {
+  const catalog = state.catalog;
+  if (!catalog?.length || !catalog[state.index]) return null;
+  // Keep just one directory lookup index alive, even for a large mix.
+  // The Rust batch already includes the work files for the requested IDs.
+  const slots = new Map<string, number[]>();
+  catalog.forEach(([id], i) => {
+    const order = slots.get(id);
+    if (order) order.push(i);
+    else slots.set(id, [i]);
+  });
+  const ids = [...slots.keys()];
+  const owners = ids.length > 1 || state.temporary ? new Map<PlayableMediaItem, LibraryWorkSummary>() : undefined;
+  const queue = new Array<PlayableMediaItem>(catalog.length);
+  let current: LibraryWorkSummary | undefined;
+  for (let i = 0; i < ids.length; i += 32) {
+    const queueWorkIds = ids.slice(i, i + 32);
+    const works = await api.invoke<LibraryWorkSummary[]>(channels.libraryListWorks, { queueWorkIds });
+    const found = new Map(works.map(work => [work.id, work]));
+    for (const id of queueWorkIds) {
+      let work = found.get(id);
+      if (!work) return null;
+      if (work.filesDeferred || !work.mediaFiles.length) {
+        const contents = await api.invoke<Files>(channels.libraryWorkFiles, id);
+        work = { ...work, ...contents, filesDeferred: false };
+      }
+      const entries: Directory = new Map();
+      for (const file of work.mediaFiles) {
+        if (file.type !== "audio" && file.type !== "video") continue;
+        const item = file as PlayableMediaItem;
+        const existing = entries.get(file.relativePath);
+        if (Array.isArray(existing)) existing.push(item);
+        else entries.set(file.relativePath, existing ? [existing, item] : item);
+      }
+      for (const index of slots.get(id)!) {
+        const [,name,type,mediaId] = catalog[index];
+        const item = catalogEntry(entries, name, type, mediaId);
+        if (!item) return null;
+        queue[index] = item;
+        owners?.set(item, work);
+        if (index === state.index) current = work;
+      }
+      slots.delete(id);
+    }
+  }
+  if (!current) return null;
+  const track = queue[state.index];
+  const previous = !owners ? restorePlayback(current, track, await loadPlayback(current)) : null;
+  const sameOrder = previous?.queue.length === queue.length && previous.queue.every((item, i) => item === queue[i]);
+  return {
+    work: current, track, queue, queueIndex: state.index, repeatMode: state.repeatMode ?? "off",
+    ...(owners && state.fromFileTree ? { fromFileTree: true } : {}),
+    ...(owners ? { owners, queueMode: "selection" } :
+      sameOrder ? { beforeShuffle: previous.beforeShuffle, queueMode: previous.queueMode } : { queueMode: "manual" }),
+  };
+}

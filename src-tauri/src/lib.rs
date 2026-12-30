@@ -1,0 +1,482 @@
+#[cfg(target_os = "android")]
+mod android;
+#[cfg(target_os = "macos")]
+mod gallery_swipe;
+#[cfg(all(desktop, not(feature = "smoke")))]
+mod import;
+#[cfg(any(mobile, test))]
+mod import_files;
+#[cfg(target_os = "ios")]
+mod ios;
+#[cfg(any(target_os = "android", test))]
+mod local_network;
+#[cfg(mobile)]
+mod mobile;
+// Exercise the mobile queue on every CI host without a platform decoder.
+#[cfg(any(mobile, test))]
+mod native_audio;
+#[cfg(desktop)]
+mod overlay;
+mod scan_events;
+#[cfg(all(desktop, feature = "smoke"))]
+mod smoke;
+#[cfg(target_os = "windows")]
+mod tray;
+#[cfg(all(not(feature = "smoke"), not(target_os = "android")))]
+mod vault;
+#[cfg(all(target_os = "android", not(feature = "smoke")))]
+use android as vault;
+
+use kuma_core::{library, Core};
+use scan_events::ScanEvents;
+use serde_json::{json, Value};
+use std::sync::{Arc, Mutex};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+#[cfg(desktop)]
+use tauri::{Theme, WindowEvent};
+use tauri_plugin_dialog::DialogExt;
+#[cfg(desktop)]
+use tauri_plugin_opener::OpenerExt;
+
+fn message<E: std::fmt::Display>(e: E) -> String {
+    e.to_string()
+}
+
+fn allowed(url: &tauri::Url, label: &str) -> bool {
+    let origin = match (url.scheme(), url.host_str()) {
+        ("tauri", Some("localhost")) => {
+            !cfg!(any(windows, target_os = "android")) && url.port().is_none()
+        }
+        ("http" | "https", Some("tauri.localhost")) => {
+            cfg!(any(windows, target_os = "android")) && url.port().is_none()
+        }
+        ("http", Some("127.0.0.1")) if cfg!(debug_assertions) => url.port() == Some(1420),
+        _ => false,
+    };
+    origin
+        && url.username().is_empty()
+        && url.password().is_none()
+        && match label {
+            "main" => matches!(url.path(), "" | "/" | "/index.html"),
+            "subtitle" => url.path() == "/subtitle.html",
+            _ => false,
+        }
+}
+#[cfg(any(desktop, test))]
+fn external(url: &tauri::Url) -> bool {
+    if url.scheme() != "https"
+        || url.host_str() != Some("www.dlsite.com")
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return false;
+    }
+    let Some(code) = ["/maniax/work/=/product_id/", "/home/work/=/product_id/"]
+        .iter()
+        .find_map(|prefix| url.path().strip_prefix(prefix))
+        .and_then(|s| s.strip_suffix(".html"))
+    else {
+        return false;
+    };
+    ["RJ", "BJ", "VJ"].iter().any(|prefix| {
+        code.strip_prefix(prefix)
+            .is_some_and(|id| (6..=9).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+#[cfg(desktop)]
+fn theme(core: &Core) -> Option<Theme> {
+    match core.setting("app.appearance").as_str() {
+        Some("light") => Some(Theme::Light),
+        Some("dark") => Some(Theme::Dark),
+        _ => None,
+    }
+}
+#[cfg(desktop)]
+fn reveal(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
+
+fn flush_scan(app: &AppHandle) {
+    app.state::<Mutex<ScanEvents>>()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .flush(|name, value| {
+            let _ = app.emit_to("main", name, value);
+        });
+}
+
+#[cfg(mobile)]
+fn trim_media(core: &Arc<Core>) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static TRIMMING: AtomicBool = AtomicBool::new(false);
+    core.cancel_prefetch();
+    if !TRIMMING.swap(true, Ordering::AcqRel) {
+        let core = core.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            core.handle_memory_pressure();
+            TRIMMING.store(false, Ordering::Release);
+        });
+    }
+}
+
+fn check_page(webview: &tauri::Webview) -> Result<(), String> {
+    if !allowed(&webview.url().map_err(message)?, webview.label()) {
+        return Err("不允许的播放器页面。".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn player(
+    window: WebviewWindow,
+    core: State<'_, Arc<Core>>,
+    channel: String,
+    payload: Option<Value>,
+) -> Result<Value, String> {
+    #[cfg(not(target_os = "ios"))]
+    check_page(window.as_ref())?;
+    let app = window.app_handle();
+    let p = payload.unwrap_or_default();
+    #[cfg(desktop)]
+    let mut p = p;
+    let action = channel.as_str();
+    #[cfg(target_os = "android")]
+    android::check_local_network(&core, action, &p).await?;
+    #[cfg(desktop)]
+    if action == "window:drag" {
+        window.start_dragging().map_err(message)?;
+        return Ok(Value::Null);
+    }
+    #[cfg(desktop)]
+    if window.label() == "subtitle" {
+        return if action.starts_with("subtitleOverlay:") {
+            overlay::handle(app, action, p)
+        } else {
+            Err("字幕窗口无此权限。".into())
+        };
+    }
+    #[cfg(all(desktop, feature = "smoke"))]
+    if action.starts_with("smoke:") {
+        if action == "smoke:closeAndReopen" {
+            return smoke::close_and_reopen(app).await;
+        }
+        return smoke::handle(app, &core, action, p);
+    }
+    match action {
+        #[cfg(mobile)]
+        "diagnostics:resources" => Ok(native_audio::resource_snapshot(&core)),
+        #[cfg(desktop)]
+        "diagnostics:resources" => Ok(core.media_stats()),
+        #[cfg(mobile)]
+        "audio:command" => native_audio::command(p).await,
+        #[cfg(target_os = "ios")]
+        "window:appearance" => {
+            ios::set_appearance(&window, p.as_str().unwrap_or_default())?;
+            Ok(Value::Null)
+        }
+        #[cfg(mobile)]
+        "kikoeru:connect" | "library:clearRootIndex" | "library:clearPendingMetadataWorks" => {
+            let result = core.dispatch(action, p).await;
+            native_audio::revalidate().await;
+            result
+        }
+        #[cfg(target_os = "ios")]
+        "mediaCache:prefetchAudio" if !p.is_null() && !ios::may_prefetch() => {
+            Ok(json!({"status":"skipped"}))
+        }
+        #[cfg(target_os = "android")]
+        "mediaCache:prefetchAudio" if !p.is_null() && !android::may_prefetch() => {
+            Ok(json!({"status":"skipped"}))
+        }
+        #[cfg(mobile)]
+        "library:scan" => {
+            let result = if p["rootPath"].is_null() {
+                mobile::import(app, &core).await
+            } else {
+                core.dispatch(action, p).await
+            };
+            flush_scan(app);
+            native_audio::revalidate().await;
+            result
+        }
+        "app:version" => Ok(
+            json!({"version":app.package_info().version.to_string(),"build":env!("KUMA_APP_BUILD")}),
+        ),
+        #[cfg(desktop)]
+        "window:minimize" => window.minimize().map(|_| Value::Null).map_err(message),
+        #[cfg(desktop)]
+        "window:close" => window.close().map(|_| Value::Null).map_err(message),
+        #[cfg(desktop)]
+        "window:toggleMaximize" => {
+            if window.is_maximized().map_err(message)? {
+                window.unmaximize()
+            } else {
+                window.maximize()
+            }
+            .map_err(message)?;
+            Ok(Value::Null)
+        }
+        #[cfg(desktop)]
+        "window:isMaximized" => window.is_maximized().map(Value::Bool).map_err(message),
+        #[cfg(target_os = "macos")]
+        "window:gallerySwipes" => Ok(json!(app.try_state::<gallery_swipe::Available>().is_some())),
+        #[cfg(desktop)]
+        "library:scan" => {
+            if p["rootPath"].is_null() {
+                let picker = app
+                    .dialog()
+                    .file()
+                    .set_title("选择本地音声资料库")
+                    .set_parent(&window);
+                let Some(path) = tokio::task::spawn_blocking(move || picker.blocking_pick_folder())
+                    .await
+                    .map_err(message)?
+                else {
+                    return Ok(
+                        json!({"cancelled":true,"rootPath":null,"works":[],"unclassifiedPaths":[]}),
+                    );
+                };
+                let path = path.into_path().map_err(message)?;
+                library::allow_scan(&core, &path)?;
+                p["rootPath"] = json!(path);
+            }
+            let result = core.dispatch(action, p).await;
+            // Also flush the partial, already indexed results if the scan failed.
+            flush_scan(app);
+            result
+        }
+        #[cfg(desktop)]
+        "settings:update" => {
+            let key = p["key"].as_str().unwrap_or("").to_owned();
+            #[cfg(target_os = "windows")]
+            let previous = core.setting("app.closeToTray") == true;
+            let result = core.dispatch(action, p).await?;
+            if key == "app.appearance" {
+                window.set_theme(theme(&core)).map_err(message)?;
+            }
+            #[cfg(target_os = "windows")]
+            if key == "app.closeToTray" && tray::sync(app, &core).is_err() {
+                core.set_setting("app.closeToTray", &json!(previous))?;
+                let _ = tray::sync(app, &core);
+                return Err("无法更新系统托盘，已保留原设置。".into());
+            }
+            Ok(result)
+        }
+        #[cfg(desktop)]
+        c if c.starts_with("subtitleWindow:") => overlay::handle(app, c, p),
+        _ => core.dispatch(action, p).await,
+    }
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let builder = tauri::Builder::default();
+    // Do not send activation or any test arguments to an already running player.
+    #[cfg(all(desktop, not(feature = "smoke")))]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _, _| reveal(app)));
+    #[cfg(desktop)]
+    let builder = builder.manage(overlay::Overlay::default());
+    let builder = builder
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .manage(Mutex::new(ScanEvents::default()))
+        .invoke_handler(|invoke| {
+            // WebKit delivers iOS IPC on the main thread. Validate the live URL
+            // here before spawning the async command. From a Tokio worker, url()
+            // waits for tao's default run loop mode until UIKit ends a drag.
+            #[cfg(target_os = "ios")]
+            if let Err(error) = check_page(invoke.message.webview_ref()) {
+                invoke.resolver.reject(error);
+                return true;
+            }
+            let handle: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool =
+                tauri::generate_handler![player];
+            handle(invoke)
+        })
+        .setup(|app| {
+            #[cfg(not(feature = "smoke"))]
+            let core = Core::with_key_source(app.path().app_data_dir()?, vault::key)?;
+            #[cfg(all(desktop, feature = "smoke"))]
+            let core = {
+                let (core, fixture) = smoke::Fixture::create()?;
+                app.manage(fixture);
+                core
+            };
+            #[cfg(all(mobile, feature = "smoke"))]
+            let core = {
+                // Compile checks must not enable desktop test commands or
+                // accidentally open a user's library on a mobile target.
+                let temp = tempfile::tempdir()?;
+                let core = Core::open(temp.path().join("profile"))?;
+                app.manage(temp);
+                core
+            };
+            tauri::async_runtime::block_on(core.start_media())?;
+            #[cfg(mobile)]
+            {
+                let handle = app.handle().clone();
+                core.playback_samples(move |sample| {
+                    let _ = handle.emit_to("main", "audio:state", sample);
+                });
+            }
+            let handle = app.handle().clone();
+            core.events(move |event, data| {
+                handle
+                    .state::<Mutex<ScanEvents>>()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .send(event, data, |name, payload| {
+                        let _ = handle.emit_to("main", name, payload);
+                    });
+            });
+            app.manage(core.clone());
+            #[cfg(mobile)]
+            native_audio::attach(Arc::downgrade(&core));
+            #[cfg(target_os = "ios")]
+            ios::attach(Arc::downgrade(&core));
+            #[cfg(target_os = "android")]
+            android::attach(Arc::downgrade(&core));
+            #[cfg(all(desktop, not(feature = "smoke")))]
+            import::read_args(app.handle(), core.clone());
+            #[cfg(desktop)]
+            let links = app.handle().clone();
+            let builder =
+                WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()));
+            #[cfg(all(desktop, feature = "smoke"))]
+            let builder = builder
+                .incognito(true)
+                .initialization_script(include_str!("../tests/smoke.js"));
+            #[cfg(mobile)]
+            mobile::window(builder)?;
+            #[cfg(desktop)]
+            {
+                let w = builder
+                    .title("Kuma Player")
+                    .inner_size(1180., 760.)
+                    .min_inner_size(920., 620.)
+                    .center()
+                    .theme(theme(&core))
+                    .decorations(!cfg!(target_os = "windows"))
+                    .on_navigation(|url| allowed(url, "main"))
+                    .on_new_window(move |url, _| {
+                        if external(&url) {
+                            let _ = links.opener().open_url(url.as_str(), None::<&str>);
+                        }
+                        tauri::webview::NewWindowResponse::Deny
+                    })
+                    .build()?;
+                #[cfg(target_os = "windows")]
+                let _ = tray::sync(app.handle(), &core);
+                let main = w.clone();
+                w.on_window_event(move |event| match event {
+                    WindowEvent::CloseRequested { api, .. } => {
+                        #[cfg(target_os = "windows")]
+                        if tray::hide_on_close(&main) {
+                            api.prevent_close();
+                            return;
+                        }
+                        if cfg!(target_os = "macos") && main.hide().is_ok() {
+                            api.prevent_close();
+                        } else if let Some(win) = main.app_handle().get_webview_window("subtitle") {
+                            let _ = win.destroy();
+                        }
+                    }
+                    #[cfg(target_os = "windows")]
+                    WindowEvent::Resized(_) => {
+                        if let Ok(b) = main.is_maximized() {
+                            let _ = main.emit("window:maximizedChanged", b);
+                        }
+                    }
+                    #[cfg(target_os = "windows")]
+                    WindowEvent::ThemeChanged(_) => {
+                        let _ = tray::sync(main.app_handle(), &core);
+                    }
+                    _ => {}
+                });
+            }
+            Ok(())
+        });
+    #[cfg(target_os = "macos")]
+    let mut stop_swipes = None;
+    builder
+        .build(tauri::generate_context!())
+        .expect("无法启动 Kuma Player")
+        .run(move |_app, _event| {
+            #[cfg(mobile)]
+            if matches!(
+                _event,
+                tauri::RunEvent::Resumed
+                    | tauri::RunEvent::WindowEvent {
+                        event: tauri::WindowEvent::Resumed,
+                        ..
+                    }
+            ) {
+                let _ = _app.emit_to("main", "kuma:resumed", ());
+            }
+            #[cfg(all(desktop, feature = "smoke"))]
+            if let tauri::RunEvent::Exit = _event {
+                if let Some(fixture) = _app.try_state::<smoke::Fixture>() {
+                    fixture.close();
+                }
+            }
+            #[cfg(target_os = "macos")]
+            match _event {
+                tauri::RunEvent::Ready => {
+                    stop_swipes = _app
+                        .get_webview_window("main")
+                        .and_then(gallery_swipe::observe);
+                    if stop_swipes.is_some() {
+                        _app.manage(gallery_swipe::Available);
+                    }
+                }
+                tauri::RunEvent::Exit => {
+                    if let Some(stop) = stop_swipes.take() {
+                        stop();
+                    }
+                }
+                tauri::RunEvent::Reopen { .. } => reveal(_app),
+                _ => {}
+            }
+        });
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn windows_are_isolated() {
+        let u = |s: &str| tauri::Url::parse(s).unwrap();
+        let web_origin = cfg!(any(windows, target_os = "android"));
+        assert_eq!(
+            allowed(&u("tauri://localhost/index.html"), "main"),
+            !web_origin
+        );
+        assert_eq!(
+            allowed(&u("http://tauri.localhost/index.html"), "main"),
+            web_origin
+        );
+        assert_eq!(
+            allowed(&u("https://tauri.localhost/subtitle.html"), "subtitle"),
+            web_origin
+        );
+        assert!(!allowed(
+            &u("http://tauri.localhost:9876/index.html"),
+            "main"
+        ));
+        assert!(!allowed(&u("http://tauri.localhost/subtitle.html"), "main"));
+        assert!(!allowed(&u("tauri://localhost/subtitle.html"), "main"));
+        assert!(!allowed(&u("https://example.org/"), "main"));
+        assert!(external(&u(
+            "https://www.dlsite.com/maniax/work/=/product_id/RJ12345678.html"
+        )));
+        assert!(!external(&u(
+            "https://www.dlsite.com/maniax/work/=/product_id/RJ12345678.html?url=x"
+        )));
+    }
+}

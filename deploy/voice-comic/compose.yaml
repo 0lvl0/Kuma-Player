@@ -1,0 +1,37 @@
+services:
+  voice-comic:
+    build:
+      context: ../..
+      dockerfile: server/Dockerfile
+    restart: unless-stopped
+    init: true
+    ports:
+      - "${VOICE_COMIC_BIND_IP:-127.0.0.1}:${VOICE_COMIC_PORT:-8080}:8080"
+    environment:
+      NAS_LIBRARY_KIND: voice-comic
+      NAS_LIBRARY_ROOT: /library
+      NAS_DATA_DIR: /data
+      NAS_BIND_HOST: 0.0.0.0
+      VOICE_COMIC_ONLINE_METADATA: ${VOICE_COMIC_ONLINE_METADATA:-0}
+      DLSITE_PROXY_URL: ${DLSITE_PROXY_URL:-}
+    volumes:
+      - type: bind
+        source: ${VOICE_COMIC_SOURCE:?Set VOICE_COMIC_SOURCE to the NAS media directory}
+        target: /library
+        read_only: true
+        bind:
+          create_host_path: false
+      - comic-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:8080/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  comic-data:

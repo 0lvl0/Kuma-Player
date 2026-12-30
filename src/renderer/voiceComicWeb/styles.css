@@ -1,0 +1,231 @@
+:root {
+  color-scheme: dark;
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", system-ui, sans-serif;
+  background: #0c0f12;
+  --fs-bg: #0c0f12;
+  --fs-surface: #14191f;
+  --fs-surface-raised: #1a2128;
+  --fs-surface-soft: #212a34;
+  --fs-control: #1a222c;
+  --fs-control-hover: #26303c;
+  --fs-text: #edf1f6;
+  --fs-text-muted: #b1bac7;
+  --fs-text-faint: #909bab;
+  --fs-border: #ffffff22;
+  --fs-border-strong: #ffffff38;
+  --fs-blue: #80b4ff;
+  --fs-blue-soft: #82b6ff24;
+  --fs-on-accent: #101b2b;
+  --library-page-inset: 16px;
+  color: var(--fs-text);
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+body { margin: 0; min-width: 280px; }
+body:has(.voice-comic-web-player[open]), body:has(.dialog-overlay) { overflow: hidden; }
+button, input, select { font: inherit; }
+button, a, label { -webkit-tap-highlight-color: #80b4ff33; }
+button { touch-action: manipulation; }
+button:focus-visible { outline: 2px solid var(--fs-blue); outline-offset: 2px; }
+
+.voice-comic-web-topbar {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding-top: env(safe-area-inset-top, 0px);
+  border-bottom: 1px solid var(--fs-border);
+  background: #14191f;
+}
+
+.voice-comic-web-nav {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  gap: 12px;
+  max-width: 1320px;
+  min-height: 62px;
+  margin-inline: auto;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+}
+
+.voice-comic-web-brand { display: flex; align-items: center; gap: 8px; font-size: 18px; font-weight: 720; }
+.voice-comic-web-brand svg { color: var(--fs-blue); flex-shrink: 0; }
+.voice-comic-web-nav nav { display: flex; gap: 6px; }
+.voice-comic-web-nav button, .voice-comic-web-icon-button, .voice-comic-web-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 44px;
+  padding: 8px 12px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--fs-text-muted);
+  font-size: 14px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.voice-comic-web-nav button[aria-pressed="true"] { background: var(--fs-blue-soft); color: var(--fs-blue); font-weight: 650; }
+.voice-comic-web-actions { display: flex; justify-self: end; }
+.voice-comic-web-actions button { padding-inline: 8px; }
+.voice-comic-web-icon-button { min-width: 44px; flex: 0 0 auto; }
+.voice-comic-web-button { border-color: var(--fs-border); background: var(--fs-control); color: var(--fs-text); }
+.voice-comic-web-icon-button:disabled { opacity: .45; cursor: default; }
+@media (hover: hover) {
+  .voice-comic-web-nav button:not(:disabled):hover,
+  .voice-comic-web-icon-button:hover,
+  .voice-comic-web-button:hover { background: var(--fs-control-hover); color: var(--fs-text); }
+}
+
+.voice-comic-web-main {
+  max-width: 1320px;
+  margin-inline: auto;
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  padding-left: env(safe-area-inset-left, 0px);
+  padding-right: env(safe-area-inset-right, 0px);
+}
+.voice-comic-web-main .voice-comic-page { height: auto; --fs-radius-sm: 7px; }
+.voice-comic-web-main .voice-comic-library { overflow: visible; }
+.voice-comic-web-main .library-page-header { --library-control-height: 48px; z-index: auto; }
+.voice-comic-web-main .library-page-header h1, .voice-comic-web-recent h1 {
+  margin: 0;
+  color: var(--fs-text);
+  font-size: clamp(27px, 4vw, 36px);
+  line-height: 1.2;
+}
+.voice-comic-web-main .library-page-header .library-header-search input { font-size: 16px; }
+.voice-comic-web-main .library-header-segments button { min-height: 44px; font-size: 14px; }
+.voice-comic-web-main .voice-comic-card-title { font-size: 15px; }
+.voice-comic-web-main .voice-comic-card-facts,
+.voice-comic-web-main .voice-comic-card-editions,
+.voice-comic-web-main .voice-comic-card-circle { font-size: 12px; }
+.voice-comic-web-main .voice-comic-primary-button,
+.voice-comic-web-main .voice-comic-close-button,
+.voice-comic-web-main .voice-comic-dlsite-link,
+.voice-comic-web-main .voice-comic-tag-chip { min-height: 44px; }
+.voice-comic-web-main .voice-comic-close-button { width: 44px; }
+
+.voice-comic-web-main .dialog-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 2;
+  display: grid;
+  place-items: center;
+  padding: max(14px, env(safe-area-inset-top, 0px)) max(14px, env(safe-area-inset-right, 0px))
+    max(14px, env(safe-area-inset-bottom, 0px)) max(14px, env(safe-area-inset-left, 0px));
+  background: #000a;
+}
+.voice-comic-web-main .voice-comic-dialog.dialog-box { width: min(100%, 820px); max-height: 100%; }
+
+.voice-comic-web-message, .voice-comic-web-notice {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  margin: 18px;
+  padding: 20px;
+  border: 1px solid var(--fs-border);
+  border-radius: 12px;
+  background: var(--fs-surface);
+  color: var(--fs-text-muted);
+  text-align: center;
+}
+.voice-comic-web-message { flex-direction: column; min-height: 180px; }
+.voice-comic-web-message p, .voice-comic-web-notice p { margin: 0; }
+.voice-comic-web-notice { flex-wrap: wrap; }
+
+.voice-comic-web-recent { padding: 30px clamp(20px, 3vw, 44px) 40px; }
+.voice-comic-web-recent .voice-comic-web-message { margin: 24px 0 0; }
+.voice-comic-web-recent-list { display: grid; gap: 10px; margin: 24px 0 0; padding: 0; list-style: none; }
+.voice-comic-web-recent-list button {
+  display: grid;
+  grid-template-columns: 58px minmax(0, 1fr) auto;
+  align-items: center;
+  width: 100%;
+  gap: 12px;
+  padding: 10px 14px 10px 10px;
+  border: 1px solid var(--fs-border);
+  border-radius: 10px;
+  background: var(--fs-surface);
+  color: var(--fs-blue);
+  text-align: start;
+  cursor: pointer;
+}
+.voice-comic-web-recent-list button > .comic-cover-frame {
+  width: 100%;
+  aspect-ratio: 4 / 5;
+  border: 1px solid var(--fs-border);
+  border-radius: 6px;
+  background: var(--fs-bg);
+}
+.voice-comic-web-recent-list .comic-cover-placeholder span { display: none; }
+.voice-comic-web-recent-info { display: grid; gap: 6px; min-width: 0; }
+.voice-comic-web-recent-info strong { color: var(--fs-text); font-size: 15px; overflow-wrap: anywhere; }
+.voice-comic-web-recent-info span { color: var(--fs-text-muted); font-size: 13px; overflow-wrap: anywhere; }
+
+.voice-comic-web-player {
+  position: fixed;
+  inset: 0;
+  width: min(1120px, calc(100% - max(12px, env(safe-area-inset-left, 0px)) - max(12px, env(safe-area-inset-right, 0px))));
+  max-width: none;
+  max-height: calc(100dvh - max(12px, env(safe-area-inset-top, 0px)) - max(12px, env(safe-area-inset-bottom, 0px)));
+  margin: auto;
+  padding: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--fs-border);
+  border-radius: 14px;
+  background: var(--fs-surface);
+  color: var(--fs-text);
+}
+.voice-comic-web-player::backdrop { background: #000d; }
+.voice-comic-web-player-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 12px 8px 16px;
+}
+.voice-comic-web-player-heading div { min-width: 0; }
+.voice-comic-web-player-heading h2, .voice-comic-web-player-heading p {
+  margin: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.voice-comic-web-player-heading h2 { font-size: clamp(17px, 2vw, 22px); }
+.voice-comic-web-player-heading p { margin-top: 3px; color: var(--fs-text-muted); font-size: 13px; }
+.voice-comic-web-player video {
+  display: block;
+  width: 100%;
+  height: auto;
+  aspect-ratio: 16 / 9;
+  max-height: calc(100dvh - 125px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+  background: #000;
+  object-fit: contain;
+}
+.voice-comic-web-player-status, .voice-comic-web-player-error { margin: 0; padding: 12px 16px; color: var(--fs-text-muted); }
+.voice-comic-web-player-error { display: flex; align-items: center; gap: 12px; justify-content: space-between; }
+.voice-comic-web-player-error p { margin: 0; }
+
+@container (min-width: 600px) and (max-width: 860px) {
+  .voice-comic-web-main .voice-comic-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+
+@media (max-width: 460px) {
+  :root { --library-page-inset: 10px; }
+  .voice-comic-web-nav { gap: 5px; padding-inline: var(--library-page-inset); }
+  .voice-comic-web-nav nav { gap: 3px; }
+  .voice-comic-web-nav nav button { padding-inline: 8px; }
+  .voice-comic-web-nav nav svg { display: none; }
+  .voice-comic-web-brand { gap: 4px; font-size: 16px; }
+  .voice-comic-web-brand svg { width: 19px; }
+}
+
+@media (max-width: 350px) {
+  .voice-comic-web-brand { font-size: 0; gap: 0; }
+  .voice-comic-web-nav { grid-template-columns: auto 1fr auto; }
+  .voice-comic-web-nav nav { justify-content: center; }
+}

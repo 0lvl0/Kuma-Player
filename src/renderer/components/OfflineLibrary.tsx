@@ -1,0 +1,215 @@
+import { ArrowLeft, CaretRight, DownloadSimple, X } from "@phosphor-icons/react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import type { OfflineAlbum, OfflineStore } from "../../shared/offline";
+import type { WorkSummary } from "./types";
+import { getWorkDisplayCode } from "./workMetadata";
+import { upstreamWorkId } from "../hooks/useKikoeruLibrary";
+import { ModalDialog } from "./ModalDialog";
+import { OfflineSelection } from "./OfflineSelection";
+import { bytesLabel } from "./NasDownloadSelectionDialog";
+import "./offline-library.css";
+
+const emptyAlbums: OfflineAlbum[] = [];
+type Selection = Parameters<OfflineStore["download"]>[0]["selected"];
+
+function size(album: OfflineAlbum) {
+  return album.files.reduce((sum, file) => sum + (file.missing ? 0 : file.sizeBytes), 0);
+}
+
+function ManageFiles({ album, busy, remove, playing }: {
+  album: OfflineAlbum; busy: boolean; remove: (paths: string[]) => void; playing: boolean;
+}) {
+  const [paths, setPaths] = useState(new Set<string>());
+  const [confirm, setConfirm] = useState(false);
+  const bytes = album.files.reduce((sum, file) => sum + (!file.missing && paths.has(file.relativePath) ? file.sizeBytes : 0), 0);
+  const onlyExtras = paths.size < album.files.length && !album.files.some(file =>
+    !paths.has(file.relativePath) && !file.missing && (file.type === "audio" || file.type === "video"));
+  return <>
+    <h1>{album.work.title}</h1>
+    <p className="offline-caption">{album.files.length} 个文件 · {bytesLabel(size(album))}</p>
+    <div className="offline-files">
+      {album.files.map(file => <label key={file.relativePath}>
+        <input type="checkbox" disabled={busy || playing} checked={paths.has(file.relativePath)}
+          onChange={event => {
+            const next = new Set(paths);
+            if (event.target.checked) next.add(file.relativePath);
+            else next.delete(file.relativePath);
+            setPaths(next);
+            setConfirm(false);
+          }} />
+        <span>{file.relativePath}</span><small>{file.missing ? "文件缺失" : bytesLabel(file.sizeBytes)}</small>
+      </label>)}
+    </div>
+    {playing ? <p className="offline-caption">请先停止播放这部离线作品，再移除文件。</p> :
+      <div className="nas-selection-footer offline-manage-actions">
+        <button type="button" className="nas-download-secondary" disabled={busy} onClick={() => {
+          setPaths(new Set(paths.size === album.files.length ? [] : album.files.map(f => f.relativePath)));
+          setConfirm(false);
+        }}>{paths.size === album.files.length ? "取消全选" : "全选"}</button>
+        <p>{confirm ? "仅移除本机副本，服务器文件不变。" : "可释放 " + bytesLabel(bytes)}
+          {onlyExtras && <small>剩余文件中没有可播放的音视频。</small>}</p>
+        <button type="button" className="nas-download-secondary offline-delete" disabled={busy || !paths.size}
+          onClick={() => confirm ? remove([...paths]) : setConfirm(true)}>
+          {confirm ? "确认移除" : "移除所选"}（{paths.size}）
+        </button>
+      </div>}
+  </>;
+}
+
+// Navigation can unmount the grid and chooser independently. Keep transfers
+// and their completion callbacks alive in the main application.
+export function useOfflineDownloads(store: OfflineStore | undefined, visible: boolean,
+  onChange: (message: string, failed: boolean) => void) {
+  const [source, setSource] = useState<WorkSummary | null>(null);
+  const [managing, setManaging] = useState("");
+  const client = useQueryClient();
+  const enabled = !!store && (visible || !!source);
+  const index = useQuery({
+    queryKey: ["offline", source?.id ?? null], queryFn: () => store!.list(source?.id),
+    enabled, retry: false, networkMode: "always", gcTime: 0,
+  });
+  const change = useMutation({
+    networkMode: "always",
+    mutationFn: async (op: { download: Parameters<OfflineStore["download"]>[0] } | { id: string; paths: string[] }) => {
+      if ("download" in op) {
+        const { added, cancelled } = await store!.download(op.download);
+        return (cancelled ? "已取消，已保存 " : "已离线保存 ") + added + " 个文件";
+      }
+      await store!.remove(op.id, op.paths);
+      setManaging("");
+      return "已移除所选本机文件";
+    },
+    onSettled: async (message, error) => {
+      await Promise.all([
+        client.invalidateQueries({ queryKey: ["offline"] }),
+        client.invalidateQueries({ queryKey: ["offline-progress"] }),
+      ]);
+      onChange(error?.message ?? message ?? "", !!error);
+    },
+  });
+  const activity = useQuery({
+    queryKey: ["offline-progress"], queryFn: () => store!.progress(), retry: false, networkMode: "always",
+    enabled, gcTime: 0, refetchInterval: q => change.isPending || q.state.data ? 450 : false,
+  });
+  const cancel = useMutation({ networkMode: "always", mutationFn: (id: string) => store!.cancel(id) });
+  const observed = useRef(false);
+  useEffect(() => {
+    if (activity.data === undefined) return;
+    // A restarted WebView can observe a transfer without owning the mutation.
+    if (observed.current && !activity.data && !change.isPending) {
+      void client.invalidateQueries({ queryKey: ["offline"] });
+    }
+    observed.current = !!activity.data && !change.isPending;
+  }, [activity.data, client, change.isPending]);
+
+  const active = activity.data;
+  const busy = change.isPending || !!active;
+  const albums = index.data?.albums ?? emptyAlbums;
+  const byId = useMemo(() => new Map(albums.map(album => [album.work.id, album])), [albums]);
+  const works = useMemo(() => albums.map(album => album.work), [albums]);
+  const summary = useMemo(() => albums.length
+    ? " · 占用 " + bytesLabel(albums.reduce((n, album) => n + size(album), 0)) : "", [albums]);
+  const footer = useCallback((work: WorkSummary, manage: () => void) => {
+    const album = byId.get(work.id);
+    if (!album) return null;
+    return <div className="offline-card-footer">
+      <small>{album.files.some(file => file.missing) ? "部分文件缺失"
+        : !work.audioCount && !work.videoCount ? "仅附件" : album.files.length + " 项"} · {bytesLabel(size(album))}</small>
+      <button type="button" aria-label={`管理离线文件 ${work.title ?? work.id}`} onClick={manage}>管理</button>
+    </div>;
+  }, [byId]);
+
+  function closePicker() {
+    setSource(null);
+    if (!change.isPending) change.reset();
+    cancel.reset();
+  }
+  const status = active ? <div className="offline-progress">
+    <div role="status"><strong>{active.title}</strong>
+      <span>{active.relativePath || "正在核对文件目录…"}</span>
+      <small>已完成 {active.completed} / {active.total} 项 · 已接收 {bytesLabel(active.bytes)}</small>
+    </div>
+    <button type="button" className="nas-download-secondary" disabled={cancel.isPending}
+      onClick={() => cancel.mutate(active.workId)}>取消下载</button>
+  </div> : change.isPending ? <p role="status">正在处理所选文件…</p> : null;
+  const issue = cancel.error ?? change.error;
+  return {
+    source, setSource, closePicker, managing, setManaging,
+    works, summary, footer, index, busy, status, issue,
+    album: visible && !source ? byId.get(managing) : undefined,
+    remove: (id: string, paths: string[]) => change.mutate({ id, paths }),
+    download: (work: WorkSummary, selected: Selection) => change.mutate({ download: {
+      workId: work.id, upstreamId: upstreamWorkId(work), title: work.title || getWorkDisplayCode(work) || "未命名作品",
+      creator: work.creator, rjCode: getWorkDisplayCode(work), selected,
+    } }),
+    message: change.isSuccess ? change.data : null,
+  };
+}
+
+type Downloads = ReturnType<typeof useOfflineDownloads>;
+
+export function OfflineEmpty({ failed, haveKikoeru, navigate, retry }: {
+  failed: boolean; haveKikoeru: boolean; navigate: (view: string) => void; retry: () => void;
+}) {
+  return <div className="empty-state offline-empty">
+    <DownloadSimple aria-hidden="true" size={48} weight="duotone" />
+    <h2>{failed ? "离线下载读取失败" : "暂无离线作品"}</h2>
+    {failed ? <button type="button" onClick={retry}>重新加载</button> : <>
+      <p>在作品详情中点「下载到本机」，选择想离线收听的音轨或视频。</p>
+      <div>
+        {haveKikoeru && <button type="button" onClick={() => navigate("kikoeru")}>浏览 Kikoeru</button>}
+        <button type="button" onClick={() => navigate("asmr")}>浏览 ASMR.ONE</button>
+      </div>
+    </>}
+  </div>;
+}
+
+export function OfflineFileManager({ downloads, album, playing, onBack }: {
+  downloads: Downloads; album: OfflineAlbum; playing: boolean; onBack: () => void;
+}) {
+  return <section className="work-detail offline-manager" aria-label="管理离线文件">
+    <div className="work-detail-toolbar">
+      <button type="button" className="work-detail-back" onClick={onBack}>
+        <ArrowLeft size={18} aria-hidden="true" />返回离线下载
+      </button>
+    </div>
+    <div className="offline-manager-content">
+      {downloads.status}
+      <ManageFiles key={album.work.id} album={album} busy={downloads.busy} playing={playing}
+        remove={paths => downloads.remove(album.work.id, paths)} />
+    </div>
+  </section>;
+}
+
+// Only the explicit file picker is modal. The offline collection and file
+// management are ordinary navigable pages, independent of this chooser.
+export function OfflineDownloadPicker({ source, downloads, onOpen }: {
+  source: WorkSummary; downloads: Downloads; onOpen: (work: WorkSummary) => void;
+}) {
+  const title = useId();
+  const { closePicker, index, issue, message, busy, status } = downloads;
+  const saved = index.data?.albums[0];
+  const files = useMemo(() => saved?.files.filter(f => !f.missing) ?? [], [saved]);
+  return <ModalDialog className="nas-selection-dialog offline-dialog" titleId={title} onClose={closePicker}>
+    <div className="nas-selection-heading">
+      <h3 id={title}>下载到本机</h3>
+      <button type="button" aria-label="关闭离线下载" className="nas-selection-close" onClick={closePicker}><X size={20} /></button>
+    </div>
+    {status}
+    {message && <p role="status" className="offline-caption">{message}</p>}
+    {issue && <p role="alert" className="nas-download-error">{issue.message}</p>}
+    {index.isPending ? <p role="status">正在读取离线文件…</p>
+      : index.isError ? <button type="button" className="nas-download-secondary" onClick={() => void index.refetch()}>读取失败，重新加载</button>
+      : <>
+        <p className="offline-caption">按需选择 MP3、WAV、含音效或无音效版本。离线副本保存在本机，切换账号或清空临时缓存后仍可用。</p>
+        {saved && files.length > 0 && <div className="offline-album">
+          <button type="button" onClick={() => { closePicker(); onOpen(saved.work); }}>
+            打开已下载的 {files.length} 项 <CaretRight size={14} />
+          </button>
+        </div>}
+        <OfflineSelection key={source.id} work={source} saved={files} availableBytes={index.data.availableBytes}
+          busy={busy} onDownload={selected => downloads.download(source, selected)} />
+      </>}
+  </ModalDialog>;
+}

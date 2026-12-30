@@ -1,0 +1,67 @@
+.windows-player-window {
+  display: grid;
+  height: 100%;
+  grid-template-rows: 36px minmax(0, 1fr);
+}
+
+.windows-player-content {
+  min-width: 0;
+  min-height: 0;
+  /* 页内的固定定位弹层以内容区为边界，窗口控制始终可用。 */
+  contain: layout;
+}
+
+.window-titlebar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-left: 15px;
+  border-bottom: 1px solid var(--fs-border);
+  color: var(--fs-text-muted);
+  background: var(--fs-surface);
+  user-select: none;
+  -webkit-app-region: drag;
+}
+
+.window-titlebar-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.window-titlebar-brand svg {
+  color: var(--fs-accent);
+}
+
+.window-titlebar-controls {
+  display: flex;
+  align-self: stretch;
+  -webkit-app-region: no-drag;
+}
+
+.window-titlebar-controls button {
+  display: grid;
+  width: 46px;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  color: inherit;
+  background: transparent;
+}
+
+.window-titlebar-controls button:hover {
+  color: var(--fs-text);
+  background: var(--fs-control-hover);
+}
+
+.window-titlebar-controls .window-titlebar-close:hover {
+  color: white;
+  background: #b73336;
+}
+
+.window-titlebar-controls button:focus-visible {
+  outline-offset: -3px;
+}

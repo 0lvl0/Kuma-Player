@@ -1,0 +1,380 @@
+import fsp from "node:fs/promises";
+import http from "node:http";
+import path from "node:path";
+import { pipeline } from "node:stream/promises";
+import { timingSafeEqual } from "node:crypto";
+import { createRangeResponse } from "./range.js";
+import { scanMediaLibrary } from "./scanner.js";
+import { createIndexStore, type IndexStore } from "./store.js";
+import { ensureHlsManifest, HlsBusy, hlsDirectory } from "./hls.js";
+import type { RemoteMediaItem, RemoteSubtitleItem, ServerMediaFile, ServerWork } from "./types.js";
+
+export interface NasServerOptions {
+  libraryRoot: string;
+  dataDir: string;
+  publicBaseUrl?: string;
+  ffmpegPath?: string;
+  scanMediaLibrary?: typeof scanMediaLibrary;
+  apiToken?: string;
+  libraryKind?: "voice-comic" | "voice-comic-test";
+  resourceBaseUrl?: string;
+  getVoiceComicCoverPath?: (code: string) => Promise<string | null>;
+}
+
+interface ScanStatus {
+  running: boolean;
+  lastStartedAt: string | null;
+  lastCompletedAt: string | null;
+  lastError: string | null;
+}
+
+export function createNasServer(options: NasServerOptions): http.Server {
+  const libraryRoot = path.resolve(options.libraryRoot);
+  const dataDir = path.resolve(options.dataDir);
+  const cacheDir = path.join(dataDir, "cache");
+  const storePromise = createIndexStore(dataDir);
+  const scanLibrary = options.scanMediaLibrary ?? scanMediaLibrary;
+  const scanStatus: ScanStatus = {
+    running: false,
+    lastStartedAt: null,
+    lastCompletedAt: null,
+    lastError: null,
+  };
+
+  const server = http.createServer(async (request, response) => {
+    try {
+      const host = request.headers.host ?? "127.0.0.1";
+      const raw = request.url ?? "/";
+      if (!raw.startsWith("/") || raw.startsWith("//") || raw.includes("\\") || !validHost(host)) {
+        sendJson(response, 400, { error: "bad_request" });
+        return;
+      }
+      const requestUrl = new URL(raw, "http://localhost");
+      const read = request.method === "GET" || request.method === "HEAD";
+
+      if (read && requestUrl.pathname === "/health") {
+        sendJson(response, 200, { ok: true });
+        return;
+      }
+
+      if (options.apiToken && !hasApiToken(request, options.apiToken)) {
+        sendJson(response, 401, { error: "unauthorized" });
+        return;
+      }
+      const store = await storePromise;
+
+      if (read && requestUrl.pathname === "/api/library/summary") {
+        sendJson(response, 200, { ...store.summary(), ...(options.libraryKind ? { libraryKind: options.libraryKind } : {}) });
+        return;
+      }
+
+      if (read && requestUrl.pathname === "/api/works") {
+        const limit = Number(requestUrl.searchParams.get("limit") ?? "50");
+        const result = store.listWorks({
+          limit: Number.isFinite(limit) ? limit : 50,
+          cursor: requestUrl.searchParams.get("cursor") ?? undefined,
+          q: requestUrl.searchParams.get("q") ?? undefined,
+          type: requestUrl.searchParams.get("type") ?? undefined,
+        });
+        const baseUrl = options.resourceBaseUrl ?? baseUrlForRequest(request, options.publicBaseUrl);
+        sendJson(response, 200, {
+          items: result.items.map((work) => workToSummary(work, baseUrl)),
+          nextCursor: result.nextCursor,
+        });
+        return;
+      }
+
+      const workMatch = /^\/api\/works\/([^/]+)$/.exec(requestUrl.pathname);
+      if (read && workMatch) {
+        const work = store.getWork(decodeURIComponent(workMatch[1] ?? ""));
+        if (!work) {
+          sendJson(response, 404, { error: "work_not_found" });
+          return;
+        }
+        sendJson(response, 200, workToSummary(work, options.resourceBaseUrl ?? baseUrlForRequest(request, options.publicBaseUrl)));
+        return;
+      }
+
+      const coverMatch = /^\/api\/voice-comic\/covers\/((?:RJ|BJ|VJ)\d{6,9})$/.exec(requestUrl.pathname);
+      if (read && coverMatch && options.getVoiceComicCoverPath) {
+        const coverPath = await options.getVoiceComicCoverPath(coverMatch[1]!);
+        if (!coverPath || !await isRealPathInsideRoot(dataDir, coverPath)) {
+          sendJson(response, 404, { error: "cover_not_found" });
+          return;
+        }
+        await sendStaticFile(response, coverPath, contentTypeForPath(coverPath));
+        return;
+      }
+
+      const assetMatch = /^\/api\/assets\/([^/]+)$/.exec(requestUrl.pathname);
+      if (read && assetMatch) {
+        await sendFileById(response, store, decodeURIComponent(assetMatch[1] ?? ""), libraryRoot, request.headers.range ?? null);
+        return;
+      }
+
+      const mediaMatch = /^\/api\/media\/([^/]+)$/.exec(requestUrl.pathname);
+      if (read && mediaMatch) {
+        await sendFileById(response, store, decodeURIComponent(mediaMatch[1] ?? ""), libraryRoot, request.headers.range ?? null);
+        return;
+      }
+
+      const streamMatch = /^\/api\/stream\/([^/]+)\/master\.m3u8$/.exec(requestUrl.pathname);
+      if (read && streamMatch) {
+        const file = store.getFile(decodeURIComponent(streamMatch[1] ?? ""));
+        if (!file || !["audio", "video"].includes(file.type) || !await isRealPathInsideRoot(libraryRoot, file.absolutePath)) {
+          sendJson(response, 404, { error: "media_not_found" });
+          return;
+        }
+        try {
+          const manifest = await ensureHlsManifest(file, {
+            cacheDir,
+            publicBaseUrl: options.publicBaseUrl,
+            ffmpegPath: options.ffmpegPath,
+          });
+          await sendStaticFile(response, manifest.manifestPath, "application/vnd.apple.mpegurl");
+        } catch (error) {
+          if (error instanceof HlsBusy) {
+            response.setHeader("retry-after", "2");
+            sendJson(response, 503, { error: "hls_busy" });
+          } else sendJson(response, 502, { error: "hls_generation_failed", message: "媒体转换失败。" });
+        }
+        return;
+      }
+
+      const streamAssetMatch = /^\/api\/stream\/([^/]+)\/([^/]+)$/.exec(requestUrl.pathname);
+      if (read && streamAssetMatch) {
+        const fileId = decodeURIComponent(streamAssetMatch[1] ?? "");
+        const assetName = decodeURIComponent(streamAssetMatch[2] ?? "");
+        if (!isAllowedStreamAssetName(assetName) || !store.getFile(fileId)) {
+          sendJson(response, 404, { error: "stream_asset_not_found" });
+          return;
+        }
+
+        const streamRoot = hlsDirectory(cacheDir, fileId);
+        const assetPath = path.join(streamRoot, assetName);
+        if (!await isRealPathInsideRoot(dataDir, assetPath) || !await isRealPathInsideRoot(streamRoot, assetPath)) {
+          sendJson(response, 404, { error: "stream_asset_not_found" });
+          return;
+        }
+
+        try {
+          await sendStaticFile(response, assetPath, contentTypeForPath(assetPath));
+        } catch {
+          sendJson(response, 404, { error: "stream_asset_not_found" });
+        }
+        return;
+      }
+
+      if (request.method === "POST" && requestUrl.pathname === "/api/admin/scan") {
+        const accepted = startScan(libraryRoot, store, scanStatus, scanLibrary, Boolean(options.libraryKind));
+        sendJson(response, 202, { accepted, status: scanStatus });
+        return;
+      }
+
+      if (request.method === "GET" && requestUrl.pathname === "/api/admin/scan/status") {
+        sendJson(response, 200, scanStatus);
+        return;
+      }
+
+      sendJson(response, 404, { error: "not_found" });
+    } catch (error) {
+      if (response.headersSent || response.destroyed) response.destroy();
+      else if (error instanceof URIError) sendJson(response, 400, { error: "bad_request" });
+      else if (["ENOENT", "EACCES", "ENOTDIR"].includes((error as NodeJS.ErrnoException)?.code ?? "")) {
+        sendJson(response, 404, { error: "media_not_found" });
+      } else sendJson(response, 500, { error: "internal_error" });
+    }
+  });
+
+  // 关闭服务器时释放 sqlite 连接；Windows 上未关闭的文件无法删除（EBUSY）。
+  server.on("close", () => {
+    void storePromise.then((store) => store.close()).catch(() => {});
+  });
+
+  return server;
+}
+
+function startScan(
+  libraryRoot: string,
+  store: IndexStore,
+  scanStatus: ScanStatus,
+  scanLibrary: typeof scanMediaLibrary,
+  redactErrors = false,
+): boolean {
+  if (scanStatus.running) {
+    return false;
+  }
+
+  scanStatus.running = true;
+  scanStatus.lastStartedAt = new Date().toISOString();
+  scanStatus.lastError = null;
+  void scanLibrary(libraryRoot)
+    .then((index) => {
+      store.saveIndex(index);
+      scanStatus.lastCompletedAt = new Date().toISOString();
+    })
+    .catch((error) => {
+      scanStatus.lastError = redactErrors ? "扫描未完成，原索引已保留。请检查来源目录与服务日志。" : error instanceof Error ? error.message : "unknown error";
+      if (redactErrors) console.error("Voice comic scan failed:", error instanceof Error ? error.message : "unknown error");
+    })
+    .finally(() => {
+      scanStatus.running = false;
+    });
+  return true;
+}
+
+async function sendFileById(
+  response: http.ServerResponse,
+  store: IndexStore,
+  fileId: string,
+  libraryRoot: string,
+  rangeHeader: string | string[] | null,
+): Promise<void> {
+  const file = store.getFile(fileId);
+  if (!file || !await isRealPathInsideRoot(libraryRoot, file.absolutePath)) {
+    sendJson(response, 404, { error: "media_not_found" });
+    return;
+  }
+
+  await sendStaticFile(response, file.absolutePath, contentTypeForPath(file.absolutePath),
+    Array.isArray(rangeHeader) ? rangeHeader[0] ?? null : rangeHeader);
+}
+
+async function sendStaticFile(response: http.ServerResponse, filePath: string, contentType: string, range: string | null = null): Promise<void> {
+  const fileResponse = await createRangeResponse(filePath, range, response.req.method === "HEAD");
+  if (response.destroyed) {
+    fileResponse.stream.destroy();
+    return;
+  }
+  response.writeHead(fileResponse.status, {
+    ...fileResponse.headers,
+    "content-type": contentType,
+  });
+  // pipeline owns both ends after headers. A late disk error cannot become a
+  // second JSON reply, and a client disconnect must close the file descriptor.
+  try {
+    await pipeline(fileResponse.stream, response);
+  } catch {
+    response.destroy();
+  }
+}
+
+function workToSummary(work: ServerWork, baseUrl: string) {
+  const normalizedBaseUrl = baseUrl.replace(/\/$/, "");
+  return {
+    id: work.id,
+    sourceType: work.sourceType,
+    externalId: work.externalId,
+    rjCode: work.rjCode,
+    workKind: work.workKind,
+    language: work.language,
+    creator: work.creator,
+    title: work.title,
+    circle: work.circle,
+    coverPath: work.coverAssetId ? `${normalizedBaseUrl}/api/assets/${encodeURIComponent(work.coverAssetId)}` :
+      typeof work.metadataJson?.voiceComicCoverCode === "string" && /^(?:RJ|BJ|VJ)\d{6,9}$/.test(work.metadataJson.voiceComicCoverCode)
+        ? `${normalizedBaseUrl}/api/voice-comic/covers/${work.metadataJson.voiceComicCoverCode}` : null,
+    rootPaths: work.id.startsWith("voice-comic:") ? [] : [work.rootPath],
+    audioCount: countFiles(work, "audio"),
+    imageCount: countFiles(work, "image"),
+    videoCount: countFiles(work, "video"),
+    hasSubtitles: work.files.some((file) => file.type === "subtitle"),
+    progress: 0,
+    mediaFiles: work.files.filter(isPlayableMediaFile).sort(comparePlayableMedia).map((file): RemoteMediaItem => ({
+      id: file.id,
+      type: file.type,
+      path: file.relativePath,
+      relativePath: file.relativePath,
+      url: `${normalizedBaseUrl}/api/media/${encodeURIComponent(file.id)}`,
+      streamUrl: file.type === "audio" || file.type === "video" ? `${normalizedBaseUrl}/api/stream/${encodeURIComponent(file.id)}/master.m3u8` : null,
+    })),
+    subtitleFiles: work.files.filter((file) => file.type === "subtitle").map((file): RemoteSubtitleItem => ({
+      id: file.id,
+      path: file.relativePath,
+      relativePath: file.relativePath,
+      url: `${normalizedBaseUrl}/api/media/${encodeURIComponent(file.id)}`,
+    })),
+    metadataJson: work.metadataJson,
+  };
+}
+
+function countFiles(work: ServerWork, type: "audio" | "image" | "video"): number {
+  return work.files.filter((file) => file.type === type).length;
+}
+
+function isPlayableMediaFile(file: ServerMediaFile): file is ServerMediaFile & { type: "audio" | "video" | "image" } {
+  return file.type === "audio" || file.type === "video" || file.type === "image";
+}
+
+function comparePlayableMedia(a: ServerMediaFile, b: ServerMediaFile): number {
+  const order = { audio: 0, video: 1, image: 2, subtitle: 3 } satisfies Record<ServerMediaFile["type"], number>;
+  return order[a.type] - order[b.type] || a.relativePath.localeCompare(b.relativePath);
+}
+
+function isInsideRoot(root: string, targetPath: string): boolean {
+  const relative = path.relative(root, path.resolve(targetPath));
+  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+}
+
+async function isRealPathInsideRoot(root: string, targetPath: string): Promise<boolean> {
+  try {
+    return isInsideRoot(await fsp.realpath(root), await fsp.realpath(targetPath));
+  } catch { return false; }
+}
+
+function hasApiToken(request: http.IncomingMessage, token: string): boolean {
+  const actual = Buffer.from(request.headers.authorization ?? "");
+  const expected = Buffer.from(`Bearer ${token}`);
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
+
+function validHost(host: string): boolean {
+  if (!host || /[\s/\\@?#%]/.test(host)) return false;
+  try {
+    return Boolean(new URL("http://" + host).hostname);
+  } catch {
+    return false;
+  }
+}
+
+function baseUrlForRequest(request: http.IncomingMessage, configured?: string): string {
+  if (configured && configured !== "http://127.0.0.1") return configured;
+  const host = request.headers.host ?? "127.0.0.1";
+  return `http://${host}`;
+}
+
+function sendJson(response: http.ServerResponse, status: number, body: unknown): void {
+  const payload = JSON.stringify(body);
+  response.writeHead(status, {
+    "content-type": "application/json; charset=utf-8",
+    "content-length": Buffer.byteLength(payload),
+  });
+  response.end(payload);
+}
+
+function contentTypeForPath(filePath: string): string {
+  const extension = path.extname(filePath).toLowerCase();
+  if (extension === ".jpg" || extension === ".jpeg") return "image/jpeg";
+  if (extension === ".png") return "image/png";
+  if (extension === ".webp") return "image/webp";
+  if (extension === ".gif") return "image/gif";
+  if (extension === ".mp3") return "audio/mpeg";
+  if (extension === ".wav") return "audio/wav";
+  if (extension === ".flac") return "audio/flac";
+  if (extension === ".ogg") return "audio/ogg";
+  if (extension === ".m4a") return "audio/mp4";
+  if (extension === ".mp4") return "video/mp4";
+  if (extension === ".webm") return "video/webm";
+  if (extension === ".mkv") return "video/x-matroska";
+  if (extension === ".m3u8") return "application/vnd.apple.mpegurl";
+  if (extension === ".ts") return "video/mp2t";
+  if (extension === ".m4s") return "video/iso.segment";
+  if (extension === ".vtt") return "text/vtt; charset=utf-8";
+  if (extension === ".srt") return "application/x-subrip; charset=utf-8";
+  if (extension === ".ass" || extension === ".lrc") return "text/plain; charset=utf-8";
+  return "application/octet-stream";
+}
+
+function isAllowedStreamAssetName(assetName: string): boolean {
+  return /^[A-Za-z0-9._-]+\.(?:ts|m4s|vtt|m3u8)$/.test(assetName);
+}

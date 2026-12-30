@@ -1,0 +1,591 @@
+import { act, renderHook } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import type { LibraryMediaItem, LibraryWorkSummary } from "../../../src/shared/types";
+import { resumeTarget } from "../../../src/renderer/playbackHistory";
+import { usePlaybackSession } from "../../../src/renderer/hooks/usePlaybackSession";
+
+function media(id: string, type: LibraryMediaItem["type"] = "audio"): LibraryMediaItem {
+  return {
+    id,
+    type,
+    path: `/library/${id}`,
+    relativePath: id,
+    url: `file:///library/${id}`,
+  };
+}
+
+function work(mediaFiles: LibraryMediaItem[]): LibraryWorkSummary {
+  return {
+    id: "work-1",
+    sourceType: "generic_folder",
+    externalId: "work-1",
+    rjCode: null,
+    workKind: "folder",
+    language: "ja",
+    creator: "测试社团",
+    title: "测试作品",
+    coverPath: null,
+    rootPaths: ["/library/work-1"],
+    audioCount: mediaFiles.filter((item) => item.type === "audio").length,
+    imageCount: mediaFiles.filter((item) => item.type === "image").length,
+    videoCount: mediaFiles.filter((item) => item.type === "video").length,
+    hasSubtitles: false,
+    progress: 0,
+    mediaFiles,
+    subtitleFiles: [],
+    metadataJson: null,
+  };
+}
+
+describe("usePlaybackSession", () => {
+  afterEach(() => localStorage.clear());
+
+  it("文件点播替换已有临时队列，刷新和还原不引入子目录，也不覆盖作品的手动顺序", () => {
+    const [a, b, child] = ["A/1.wav", "A/2.wav", "A/YES/3.wav"].map(name => media(name));
+    const album = work([a, child, b]);
+    const { result } = renderHook(() => usePlaybackSession());
+    act(() => result.current.start({ work: album, track: child }));
+    act(() => result.current.queueActions.move(1, 0));
+    act(() => result.current.enqueue({ ...album, id: "other" }, media("other.wav"), "next"));
+    act(() => result.current.start({ work: album, track: b, queue: [a, b], fromFileTree: true }));
+    expect(result.current.session).toMatchObject({ queue: [a, b], queueIndex: 1, track: b });
+    expect(result.current.session?.owners).toBeUndefined();
+    act(() => result.current.queueActions.shuffle!());
+    const fresh = album.mediaFiles.map(item => ({ ...item, url: item.url + "?new" }));
+    const updated = work(fresh);
+    act(() => result.current.reconcileWorks([updated]));
+    expect(result.current.session?.queue).toEqual([fresh[2], fresh[0]]);
+    act(() => result.current.queueActions.restore!());
+    expect(result.current.session?.queue).toEqual([fresh[0], fresh[2]]);
+    expect(result.current.canNext).toBe(false);
+    expect(resumeTarget(updated)?.track).toBe(fresh[1]);
+    act(() => result.current.start({ work: updated, track: fresh[0] }));
+    expect(result.current.session?.queue).toEqual([fresh[1], fresh[0], fresh[2]]);
+  });
+
+  it("旧随机顺序不能重新加入已从手动队列移除的曲目", () => {
+    const [a,b,c] = ["a.wav","b.wav","c.wav"].map(name => media(name));
+    const { result } = renderHook(() => usePlaybackSession());
+    act(() => result.current.start({ work: work([a,b,c]), track: a, saved: {
+      track: "0:audio:a.wav", repeatMode: "off",
+      manual: ["0:audio:b.wav","0:audio:a.wav"], shuffled: ["0:audio:a.wav","0:audio:c.wav"],
+    }}));
+    expect(result.current.session?.queue).toEqual([a]);
+    act(() => result.current.queueActions.restore!());
+    expect(result.current.session).toMatchObject({ queue:[b,a], queueIndex:1, track:a });
+  });
+
+  it("混合队列换签时刷新非当前作品，移除、切歌再还原仍有有效的当前项", () => {
+    const files = (v: number) => ["a.wav","b.wav","c.wav"].map(name => {
+      const url = "https://audio.example/" + name + "?v=" + v;
+      return {...media(name), type:"audio" as const, path:url, url};
+    });
+    const old = files(1), next = files(2), last = files(3);
+    const album = { ...work(old), sourceType:"kikoeru" as const };
+    const d = media("d.wav");
+    const other = { ...work([d]), id:"other" };
+    const { result } = renderHook(() => usePlaybackSession());
+    act(() => result.current.start({ work:album, track:old[0] }));
+    act(() => result.current.enqueue(other,d,"end"));
+    act(() => result.current.queueActions.shuffle!());
+    const index = (id: string) => result.current.session!.queue.findIndex(row => row.id === id);
+    act(() => result.current.playAt(index(d.id!)));
+    const fresh = {...album,mediaFiles:next};
+    act(() => result.current.reconcileWorks([fresh]));
+    expect(result.current.session?.work).toBe(other);
+    expect(result.current.session?.queue[index("b.wav")]).toBe(next[1]);
+    expect(result.current.session?.owners?.get(next[1])).toBe(fresh);
+    act(() => result.current.enqueue({...album,mediaFiles:last},last[1],"end"));
+    expect(result.current.session?.queue).toHaveLength(4);
+    act(() => result.current.playAt(index("a.wav")));
+    act(() => result.current.reconcileWorks([{...album,mediaFiles:last}]));
+    act(() => result.current.queueActions.remove!(index("c.wav")));
+    act(() => result.current.playAt(index("b.wav")));
+    act(() => result.current.queueActions.restore!());
+    const restored = result.current.session!;
+    expect(restored.queue).toEqual([last[0],d,last[1]]);
+    expect(restored.queue[restored.queueIndex]).toBe(last[1]);
+  });
+
+  it("损坏的还原队列不会产生负索引，越界与小数索引也不会替换当前项", () => {
+    const [a,b] = ["a.wav","b.wav"].map(name => ({ ...media(name), type:"audio" as const }));
+    const { result } = renderHook(() => usePlaybackSession());
+    act(() => result.current.reconnect({
+      work:work([a,b]),queue:[a,b],track:b,queueIndex:1,repeatMode:"off",beforeShuffle:[a],
+    }));
+    act(() => result.current.queueActions.restore!());
+    act(() => result.current.playAt(0.5));
+    expect(result.current.session).toMatchObject({queueIndex:1,track:b,queue:[a,b]});
+    expect(result.current.queueActions.restore).toBeUndefined();
+  });
+
+  it("远程源的重名同编号条目按目录序号换签，切换账号只清掉相关队列", () => {
+    const files = (v: number) => [0,1].map(i => ({ ...media("a.wav"),path:`https://example/${i}?v=${v}` }));
+    const original = files(1),fresh = files(2);
+    const album = {...work(original),sourceType:"kikoeru" as const};
+    const d = media("d.wav"),local = {...work([d]),id:"second"};
+    const {result} = renderHook(() => usePlaybackSession());
+    act(() => result.current.start({work:album, track:original[1]}));
+    act(() => result.current.queueActions.move(1,0));
+    act(() => result.current.enqueue(local,d,"end"));
+    act(() => result.current.playAt(2));
+    act(() => result.current.reconcileWorks([{...album, mediaFiles:fresh}]));
+    expect(result.current.session?.queue).toEqual([fresh[1],fresh[0],d]);
+    act(() => result.current.detachSource(w => w.id === album.id));
+    expect(result.current.session).toMatchObject({work:local,queue:[d],track:d,queueIndex:0});
+    act(() => result.current.detachSource(w => w.id === local.id));
+    expect(result.current.session).toBeNull();
+  });
+
+  it("删除正在播放的远程文件时仍更新后续曲目的地址", () => {
+    const a = media("a.wav"),b = media("b.wav");
+    const album = {...work([a,b]),sourceType:"kikoeru" as const};
+    const fresh = {...b,path:"https://example/b?v=2",url:"https://example/b?v=2"};
+    const {result} = renderHook(() => usePlaybackSession());
+    act(() => result.current.start({work:album,track:a}));
+    act(() => result.current.reconcileWorks([{...album, mediaFiles:[fresh]}],a));
+    expect(result.current.session?.track).toBe(a);
+    act(() => result.current.next());
+    expect(result.current.session?.track).toBe(fresh);
+    expect(result.current.canPrevious).toBe(false);
+    expect(result.current.session?.queue).toEqual([fresh]);
+  });
+
+  it("移除非当前项时保留正在播放的曲目，释放跨作品引用，撤销随机不会复活已移除项", () => {
+    const { result } = renderHook(() => usePlaybackSession());
+    const a = media("01.mp3"), b = media("02.mp3"), c = media("03.mp3");
+    const first = work([a,b,c]);
+    act(() => result.current.start({work:first, track:b}));
+    act(() => result.current.queueActions.remove!(1));
+    expect(result.current.session?.queue).toEqual([a,b,c]);
+    act(() => result.current.queueActions.remove!(0));
+    expect(result.current.session).toMatchObject({queue:[b,c],queueIndex:0,track:b});
+    const d = media("other.mp3");
+    act(() => result.current.enqueue({...work([d]), id:"other"}, d, "next"));
+    act(() => result.current.queueActions.shuffle!());
+    const index = result.current.session!.queue.findIndex(row => row === d);
+    act(() => result.current.queueActions.remove!(index));
+    expect(Array.from(result.current.session?.owners?.keys() ?? [])).not.toContain(d);
+    act(() => result.current.queueActions.restore!());
+    expect(result.current.session).toMatchObject({queue:[b,c],queueIndex:0,track:b});
+  });
+
+  it("加入队列不自动播放，跨作品按指定位置移动，切换时使用对应作品", () => {
+    const { result } = renderHook(() => usePlaybackSession());
+    const a = media("01.wav"), b = media("02.wav"), c = media("03.wav");
+    const first = work([a, b, c]);
+    const video = { ...media("01.wav", "video"), path: "/other/01.mp4", url: "file:///other/01.mp4" };
+    const other = { ...work([video]), id: "work-2" };
+    act(() => result.current.enqueue(first, b, "end"));
+    expect(result.current.session).toMatchObject({ queue: [b], waitingForPlay: true });
+    act(() => result.current.markPlaying());
+    act(() => result.current.enqueue(first, a, "end"));
+    act(() => result.current.enqueue(first, c, "next"));
+    act(() => result.current.enqueue(first, c, "end"));
+    expect(result.current.session?.queue).toEqual([b, a, c]);
+    act(() => result.current.enqueue(other, video, "next"));
+    act(() => result.current.enqueue(first, b, "end"));
+    expect(result.current.session?.queue).toEqual([b, video, a, c]);
+    expect(result.current.session?.track).toBe(b);
+    act(() => result.current.next());
+    expect(result.current.session?.work).toBe(other);
+    expect(result.current.session?.track).toBe(video);
+    const changed = { ...video, url: "file:///other/updated.mp4" };
+    act(() => result.current.reconcileWorks([{ ...other, mediaFiles: [changed] }]));
+    expect(result.current.session?.queue).toEqual([b, changed, a, c]);
+    act(() => result.current.playAt(3));
+    expect(result.current.session?.work).toBe(first);
+    act(() => result.current.previous());
+    expect(result.current.session?.track).toBe(a);
+    act(() => result.current.previous());
+    expect(result.current.session?.track).toBe(changed);
+  });
+
+  it("现有队列的前后移动保留当前项及顺序，取消随机也保留插入结果", () => {
+    const { result } = renderHook(() => usePlaybackSession());
+    const a = media("a.wav"), b = media("b.wav"), c = media("c.wav");
+    const album = work([a, b, c]);
+    act(() => result.current.start({ work: album, track: b }));
+    act(() => result.current.enqueue(album, a, "next"));
+    expect(result.current.session).toMatchObject({ queueIndex: 0, queue: [b, a, c], track: b });
+    act(() => result.current.queueActions.shuffle!());
+    act(() => result.current.enqueue(album, a, "end"));
+    expect(result.current.session?.queue).toEqual([b, c, a]);
+    act(() => result.current.queueActions.restore!());
+    expect(result.current.session?.queue).toEqual([b, c, a]);
+  });
+
+
+  it("切换作品并重启后按原样恢复随机顺序、当前项、循环模式与随机前手动排序", () => {
+    const files = ["01.wav", "02.wav", "03.wav", "01.mp3", "04.wav"].map(name => media(name));
+    const album = work(files);
+    const first = renderHook(() => usePlaybackSession());
+    act(() => first.result.current.start({ work: album, track: files[1] }));
+    act(() => first.result.current.queueActions.move(4, 0));
+    act(() => first.result.current.queueActions.shuffle!());
+    act(() => first.result.current.queueActions.move(0, 2));
+    act(() => first.result.current.queueActions.cycleRepeat!());
+    const order = first.result.current.session!.queue.map(track => track.relativePath);
+    expect(order).toHaveLength(4);
+    const other = { ...album, id: "another" };
+    act(() => first.result.current.start({ work: other, track: files[0] }));
+    expect(first.result.current.queueActions.restore).toBeUndefined();
+    expect(first.result.current.queueActions.repeatMode).toBe("off");
+    first.unmount();
+    expect(JSON.stringify(localStorage)).not.toContain("/library/");
+    const fresh = files.map((file, i) => ({ ...file, id: "new-" + i, path: "/fresh/" + i, url: "https://fresh/" + i }));
+    const updated = work(fresh);
+    const target = resumeTarget(updated);
+    expect(target).toEqual({ label: "从第 2 轨继续", track: fresh[1] });
+    const { result } = renderHook(() => usePlaybackSession());
+    act(() => result.current.start({ work: updated, track: target!.track }));
+    expect(result.current.session?.queue.map(track => track.relativePath)).toEqual(order);
+    expect(result.current.session?.queueIndex).toBe(2);
+    expect(result.current.session?.track).toBe(fresh[1]);
+    expect(result.current.queueActions.repeatMode).toBe("all");
+    act(() => result.current.next());
+    expect(result.current.session?.track.relativePath).toBe(order[3]);
+    act(() => result.current.queueActions.restore!());
+    expect(result.current.session?.queue).toEqual([fresh[4], ...fresh.slice(0, 4)]);
+    act(() => result.current.stop());
+    act(() => result.current.start({ work: updated, track: fresh[0] }));
+    expect(result.current.queueActions.restore).toBeUndefined();
+    expect(result.current.session?.queue).toEqual([fresh[4], ...fresh.slice(0, 4)]);
+    expect(result.current.session?.track).toBe(fresh[0]);
+  });
+
+  it("恢复时跳过已删除的文件，当前音轨消失后不再套用旧队列", () => {
+    const files = ["A.mp3", "B.mp3", "C.mp3"].map(name => media(name));
+    const { result } = renderHook(() => usePlaybackSession());
+    act(() => result.current.start({ work: work(files), track: files[1] }));
+    act(() => result.current.queueActions.shuffle!());
+    act(() => result.current.stop());
+    const shorter = work(files.slice(0, 2));
+    act(() => result.current.start({ work: shorter, track: resumeTarget(shorter)!.track }));
+    expect(result.current.session?.queue).toEqual([files[1], files[0]]);
+    act(() => result.current.stop());
+    const replaced = work([files[0], files[2]]);
+    expect(resumeTarget(replaced)).toBeNull();
+    act(() => result.current.start({ work: replaced, track: files[0] }));
+    expect(result.current.queueActions.restore).toBeUndefined();
+    expect(result.current.session?.queue).toEqual(replaced.mediaFiles);
+  });
+
+  it("重复文件名按目录中的实际条目恢复，取消随机后仍跟随新增音轨", () => {
+    const first = media("同名.wav");
+    const second = { ...first, path: "/other/同名.wav" };
+    const files = [first, second, media("03.wav")];
+    const { result } = renderHook(() => usePlaybackSession());
+    act(() => result.current.start({ work: work(files), track: second }));
+    act(() => result.current.queueActions.shuffle!());
+    act(() => result.current.stop());
+    const updated = work([...files, media("04.wav")]);
+    const target = resumeTarget(updated)!;
+    expect(target.track).toBe(second);
+    act(() => result.current.start({ work: updated, track: target.track }));
+    expect(result.current.session?.queue).toHaveLength(3);
+    expect(result.current.session?.track).toBe(second);
+    act(() => result.current.queueActions.restore!());
+    expect(result.current.session?.queue).toEqual(updated.mediaFiles);
+    expect(result.current.session?.queueIndex).toBe(1);
+  });
+
+  it("列表循环沿用去重和手动调整后的顺序，切换循环模式不改变队列", () => {
+    const files = ["01.wav", "02.wav", "03.wav", "01.mp3", "02.mp3"].map((name) => media(name));
+    const album = work(files);
+    const { result } = renderHook(() => usePlaybackSession());
+    act(() => result.current.start({ work: album, track: files[0] }));
+    expect(result.current.queueActions.repeatMode).toBe("off");
+    act(() => result.current.queueActions.cycleRepeat!());
+    act(() => result.current.queueActions.shuffle!());
+    act(() => result.current.queueActions.move(0, 2));
+    const order = result.current.session!.queue;
+    expect(order).toHaveLength(3);
+    expect(result.current.queueActions.repeatMode).toBe("all");
+    expect(result.current.canNext).toBe(true);
+    act(() => result.current.next());
+    expect(result.current.session?.track).toBe(order[0]);
+    expect(result.current.session?.queue).toBe(order);
+    expect(result.current.canPrevious).toBe(true);
+    act(() => result.current.previous());
+    expect(result.current.session?.track).toBe(files[0]);
+    act(() => result.current.queueActions.cycleRepeat!());
+    expect(result.current.queueActions.repeatMode).toBe("one");
+    act(() => result.current.next());
+    expect(result.current.session?.track).toBe(order[0]);
+    act(() => result.current.reconcileWorks([album]));
+    act(() => result.current.queueActions.restore!());
+    expect(result.current.queueActions.repeatMode).toBe("one");
+    expect(result.current.session?.track).toBe(order[0]);
+    act(() => result.current.queueActions.cycleRepeat!());
+    act(() => result.current.playAt(files.length - 1));
+    expect(result.current.queueActions.repeatMode).toBe("off");
+    expect(result.current.canNext).toBe(false);
+  });
+
+  it("循环模式仅保留在当前作品，单条队列不启用切歌", () => {
+    const track = media("01.wav");
+    const album = work([track]);
+    const { result } = renderHook(() => usePlaybackSession());
+    act(() => result.current.start({ work: album, track }));
+    act(() => result.current.queueActions.cycleRepeat!());
+    act(() => result.current.start({ work: album, track }));
+    expect(result.current.queueActions.repeatMode).toBe("all");
+    expect(result.current.canPrevious).toBe(false);
+    expect(result.current.canNext).toBe(false);
+    act(() => result.current.start({ work: { ...album, id: "another-work" }, track }));
+    expect(result.current.queueActions.repeatMode).toBe("off");
+    act(() => result.current.queueActions.cycleRepeat!());
+    act(() => result.current.stop());
+    expect(result.current.queueActions.cycleRepeat).toBeUndefined();
+    expect(result.current.queueActions.repeatMode).toBe("off");
+  });
+
+  it("随机播放优先当前格式，保留不同篇章和独有音轨，按可见顺序切歌", () => {
+    const current = media("音声数据/ＷＡＶ/说明.wav");
+    const first = media("音声数据/WAV/梅花篇/玩法1.WAV");
+    const second = media("音声数据/WAV/方块篇/玩法1.wav");
+    const extra = media("音声数据/MP3/特典.mp3");
+    const files = [
+      media("音声数据/MP3/说明.mp3"), media("音声数据\\mp3版\\梅花篇\\玩法1.mp3"),
+      media("音声数据（MP3）/方块篇/玩法1 [MP3].mp3"), current, first, second, extra,
+      media("movie.mp4", "video"), media("cover.jpg", "image"),
+    ];
+    const album = work(files.slice());
+    const { result } = renderHook(() => usePlaybackSession());
+    act(() => result.current.start({ work: album, track: current }));
+    const random = vi.spyOn(Math, "random").mockReturnValue(0);
+    try {
+      act(() => result.current.queueActions.shuffle!());
+    } finally {
+      random.mockRestore();
+    }
+    expect(result.current.session?.queue).toEqual([current, second, extra, first]);
+    expect(result.current.session?.track).toBe(current);
+    expect(result.current.canPrevious).toBe(false);
+    act(() => result.current.next());
+    expect(result.current.session?.track).toBe(second);
+    act(() => result.current.previous());
+    expect(result.current.session?.track).toBe(current);
+    act(() => result.current.start({ work: album, track: first }));
+    expect(result.current.session?.queue).toEqual([current, second, extra, first]);
+    expect(result.current.session?.queueIndex).toBe(3);
+    act(() => result.current.queueActions.restore!());
+    expect(result.current.session?.queue).toEqual(files.slice(0, -1));
+    expect(result.current.session?.track).toBe(first);
+    expect(album.mediaFiles).toEqual(files);
+  });
+
+  it("手动调整后可反复打乱，刷新远程地址不会丢失当前顺序或还原顺序", () => {
+    const tracks = ["01.wav", "02.wav", "01.mp3", "02.mp3", "03.mp3"].map((name, index) => ({
+      ...media(name), path: "https://old/stream/" + index,
+    }));
+    const { result } = renderHook(() => usePlaybackSession());
+    act(() => result.current.start({ work: work(tracks), track: tracks[3] }));
+    act(() => result.current.queueActions.move(4, 0));
+    expect(result.current.session?.queueIndex).toBe(4);
+    act(() => result.current.queueActions.shuffle!());
+    expect(result.current.session?.queue[0]).toBe(tracks[3]);
+    expect(new Set(result.current.session?.queue)).toEqual(new Set(tracks.slice(2)));
+    act(() => result.current.queueActions.shuffle!());
+    act(() => result.current.queueActions.move(0, 1));
+    const order = result.current.session!.queue.map((item) => item.relativePath);
+    const refreshed = tracks.map((track, index) => ({ ...track, path: "https://new/" + index, id: "new-" + index }));
+    act(() => result.current.reconcileWorks([work(refreshed)]));
+    expect(result.current.session?.queue.map((item) => item.relativePath)).toEqual(order);
+    expect(result.current.session?.queueIndex).toBe(1);
+    expect(result.current.session?.track).toBe(refreshed[3]);
+    act(() => result.current.queueActions.restore!());
+    expect(result.current.session?.queue).toEqual([refreshed[4], ...refreshed.slice(0, 4)]);
+    expect(result.current.session?.queueIndex).toBe(4);
+    expect(result.current.session?.track).toBe(refreshed[3]);
+    expect(result.current.canNext).toBe(false);
+  });
+
+  it("只有同一音轨的多个版本时仍能还原，换作品后不带入旧队列", () => {
+    const tracks = [media("01.mp3"), media("01.wav")];
+    const { result } = renderHook(() => usePlaybackSession());
+    act(() => result.current.start({ work: work(tracks), track: tracks[0] }));
+    act(() => result.current.queueActions.shuffle!());
+    expect(result.current.session?.queue).toEqual([tracks[0]]);
+    expect(result.current.queueActions.shuffle).toBeUndefined();
+    expect(result.current.queueActions.restore).toBeDefined();
+    const video = media("电影.mp4", "video");
+    act(() => result.current.start({ work: { ...work([video]), id: "other" }, track: video }));
+    expect(result.current.session?.queue).toEqual([video]);
+    expect(result.current.queueActions.restore).toBeUndefined();
+    expect(result.current.queueActions.shuffle).toBeUndefined();
+  });
+
+  it("builds an audio-video queue, excludes images, and moves within its boundaries", () => {
+    const first = media("01.mp3");
+    const cover = media("cover.jpg", "image");
+    const second = media("02.mp4", "video");
+    const third = media("03.mp3");
+    const currentWork = work([first, cover, second, third]);
+    const { result } = renderHook(() => usePlaybackSession());
+
+    act(() => result.current.start({ work: currentWork, track: second }));
+
+    expect(result.current.session).toMatchObject({
+      work: currentWork,
+      track: second,
+      queue: [first, second, third],
+      queueIndex: 1,
+    });
+    expect(result.current.canPrevious).toBe(true);
+    expect(result.current.canNext).toBe(true);
+
+    act(() => result.current.previous());
+    expect(result.current.session?.track).toBe(first);
+    expect(result.current.session?.queueIndex).toBe(0);
+    expect(result.current.canPrevious).toBe(false);
+    expect(result.current.canNext).toBe(true);
+
+    const firstBoundarySession = result.current.session;
+    act(() => result.current.previous());
+    expect(result.current.session).toBe(firstBoundarySession);
+
+    act(() => result.current.next());
+    expect(result.current.session?.track).toBe(second);
+    expect(result.current.session?.queueIndex).toBe(1);
+
+    act(() => result.current.next());
+    expect(result.current.session?.track).toBe(third);
+    expect(result.current.session?.queueIndex).toBe(2);
+
+    const lastBoundarySession = result.current.session;
+    act(() => result.current.next());
+    expect(result.current.session).toBe(lastBoundarySession);
+  });
+
+  it("ignores attempts to start playback with a non-playable item", () => {
+    const first = media("01.mp3");
+    const cover = media("cover.jpg", "image");
+    const currentWork = work([first, cover]);
+    const { result } = renderHook(() => usePlaybackSession());
+
+    act(() => result.current.start({ work: currentWork, track: first }));
+    const currentSession = result.current.session;
+    act(() => result.current.start({ work: currentWork, track: cover }));
+
+    expect(result.current.session).toBe(currentSession);
+    expect(result.current.session?.queue).toEqual([first]);
+  });
+
+  it("stops the active media session explicitly", () => {
+    const video = media("movie.mp4", "video");
+    const currentWork = work([video]);
+    const { result } = renderHook(() => usePlaybackSession());
+
+    act(() => result.current.start({ work: currentWork, track: video }));
+    expect(result.current.session?.track).toBe(video);
+
+    act(() => result.current.stop());
+    expect(result.current.session).toBeNull();
+    expect(result.current.canPrevious).toBe(false);
+    expect(result.current.canNext).toBe(false);
+  });
+
+  it("keeps the queue invariant when the selected track is a cloned item", () => {
+    const first = media("01.mp3");
+    const queuedSecond = media("02.mp3");
+    const selectedClone = { ...queuedSecond };
+    const currentWork = work([first, queuedSecond]);
+    const { result } = renderHook(() => usePlaybackSession());
+
+    act(() => result.current.start({ work: currentWork, track: selectedClone }));
+
+    expect(result.current.session?.queueIndex).toBe(1);
+    expect(result.current.session?.track).toBe(queuedSecond);
+    expect(result.current.session?.track).toBe(result.current.session?.queue[1]);
+  });
+
+  it("prefers exact queue identity when duplicate external ids are encountered", () => {
+    const first = media("duplicate.mp3");
+    const second = { ...media("duplicate.mp3"), path: "/other/duplicate.mp3", url: "file:///other/duplicate.mp3" };
+    const currentWork = work([first, second]);
+    const { result } = renderHook(() => usePlaybackSession());
+
+    act(() => result.current.start({ work: currentWork, track: second }));
+
+    expect(result.current.session?.queueIndex).toBe(1);
+    expect(result.current.session?.track).toBe(second);
+  });
+
+  it("preserves the active work and queue across page rerenders", () => {
+    const first = media("01.mp3");
+    const second = media("02.mp3");
+    const currentWork = work([first, second]);
+    const { result, rerender } = renderHook(
+      ({ page }: { page: string }) => ({ page, playback: usePlaybackSession() }),
+      { initialProps: { page: "work-detail" } },
+    );
+
+    act(() => result.current.playback.start({ work: currentWork, track: first }));
+    rerender({ page: "kikoeru-library" });
+
+    expect(result.current.page).toBe("kikoeru-library");
+    expect(result.current.playback.session).toMatchObject({
+      work: currentWork,
+      track: first,
+      queue: [first, second],
+      queueIndex: 0,
+    });
+    expect(result.current.playback.canNext).toBe(true);
+  });
+
+  it("reconciles the active queue after a NAS mount point changes", () => {
+    const oldTrack = media("movie.mp4", "video");
+    const currentWork = work([oldTrack]);
+    const refreshedTrack = {
+      ...oldTrack,
+      path: "/Volumes/NAS 1/work-1/movie.mp4",
+      url: "file:///Volumes/NAS%201/work-1/movie.mp4",
+    };
+    const refreshedWork = { ...currentWork, mediaFiles: [refreshedTrack] };
+    const { result } = renderHook(() => usePlaybackSession());
+
+    act(() => result.current.start({ work: currentWork, track: oldTrack }));
+    act(() => result.current.reconcileWorks([refreshedWork]));
+
+    expect(result.current.session).toEqual(expect.objectContaining({
+      work: refreshedWork,
+      track: refreshedTrack,
+      queue: [refreshedTrack],
+      queueIndex: 0,
+    }));
+  });
+
+  it("ignores invalid direct queue indexes", () => {
+    const first = media("01.mp3");
+    const currentWork = work([first]);
+    const { result } = renderHook(() => usePlaybackSession());
+
+    act(() => result.current.start({ work: currentWork, track: first }));
+    const currentSession = result.current.session;
+    act(() => result.current.playAt(-1));
+    act(() => result.current.playAt(1));
+
+    expect(result.current.session).toBe(currentSession);
+  });
+
+  it("keeps an explicitly selected video queue after catalog and history refreshes", () => {
+    const first = media("original.mp4", "video");
+    const selected = media("translated.mp4", "video");
+    const currentWork = work([first, selected]);
+    const { result } = renderHook(() => usePlaybackSession());
+    act(() => result.current.start({ work: currentWork, track: selected, queue: [selected] }));
+    const refreshed = { ...selected, url: "voice-comic://media/test/translated" };
+    const refreshedWork = { ...currentWork, mediaFiles: [first, refreshed], lastPlayedAt: "2026-11-08T00:00:00Z" };
+    act(() => result.current.reconcileWorks([refreshedWork]));
+    expect(result.current.session?.work.mediaFiles).toHaveLength(2);
+    expect(result.current.session?.queue).toEqual([refreshed]);
+    expect(result.current.session?.track).toBe(refreshed);
+    expect(result.current.canNext).toBe(false);
+    expect(result.current.canPrevious).toBe(false);
+    act(() => result.current.next());
+    expect(result.current.session?.track).toBe(refreshed);
+  });
+});

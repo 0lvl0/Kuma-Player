@@ -1,0 +1,39 @@
+name: kuma-voice-comic-web
+services:
+  web:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "${VOICE_COMIC_WEB_BIND_ADDRESS:?设置 NAS 局域网 IPv4}:${VOICE_COMIC_WEB_PORT:-8081}:${VOICE_COMIC_WEB_PORT:-8081}"
+    environment:
+      VOICE_COMIC_WEB_DIST: /app/dist-voice-comic-web
+      VOICE_COMIC_WEB_HOST: 0.0.0.0
+      VOICE_COMIC_WEB_PORT: "${VOICE_COMIC_WEB_PORT:-8081}"
+      VOICE_COMIC_WEB_USERNAME: ${VOICE_COMIC_WEB_USERNAME:?设置网页用户名}
+      VOICE_COMIC_WEB_LAN_CIDR: ${VOICE_COMIC_WEB_LAN_CIDR:?设置局域网 IPv4 网段}
+      VOICE_COMIC_WEB_LAN_PUBLIC_ADDRESS: ${VOICE_COMIC_WEB_BIND_ADDRESS:?设置 NAS 局域网 IPv4}
+      VOICE_COMIC_WEB_UPSTREAM_URL: ${VOICE_COMIC_WEB_UPSTREAM_URL:?设置现有漫画服务的地址}
+      VOICE_COMIC_WEB_NAS_TOKEN_FILE: /run/secrets/voice-comic-nas-token
+      VOICE_COMIC_WEB_PASSWORD_FILE: /run/secrets/voice-comic-web-password
+    volumes:
+      - type: bind
+        source: ${VOICE_COMIC_WEB_NAS_TOKEN_PATH:?设置现有漫画服务的令牌文件路径}
+        target: /run/secrets/voice-comic-nas-token
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./private/web-password
+        target: /run/secrets/voice-comic-web-password
+        read_only: true
+        bind:
+          create_host_path: false
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 192m
+    healthcheck:
+      test: [CMD, node, -e, "const socket=require('node:net').connect(Number(process.env.VOICE_COMIC_WEB_PORT),'127.0.0.1'); socket.on('connect',()=>socket.end()); socket.on('error',()=>process.exit(1));"]
+      interval: 30s
+      timeout: 5s
+      retries: 3

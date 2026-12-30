@@ -1,0 +1,1058 @@
+import { useLibraryPageSize } from "../hooks/useLibraryPageSize";
+import type { SearchMatches } from "../hooks/useLibrarySearch";
+import { readPreference, rememberPreference } from "../uiPreferences";
+import { type ReactNode, startTransition, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
+import { useWorkAction } from "../hooks/useWorkAction";
+import { useCatalogSnapshot } from "../hooks/useCatalogSnapshot";
+import { ScrollFeedEnd } from "../hooks/useScrollFeed";
+import libraryArt from "../assets/kuma-cloud-library.webp";
+import { ArrowsClockwise, ClockCounterClockwise, FolderOpen, Heart, MagnifyingGlass, Playlist, Plus, X } from "@phosphor-icons/react";
+import { LibraryPageHeader, LibrarySearch } from "./LibraryPageHeader";
+import { LibraryPlaceholder } from "./LibraryPlaceholder";
+import { CatalogGrid } from "./CatalogGrid";
+import { Pagination } from "./Pagination";
+import { WorkCard } from "./WorkCard";
+import type { CollectionSummary, WorkSummary } from "./types";
+import { isWorkMetadataPending, normalizeWorkMetadata } from "./workMetadata";
+import type { LibraryRootSummary } from "../../shared/types";
+import "./library-grid.css";
+
+const emptyCollectionIds: number[] = [];
+const emptyCollections: CollectionSummary[] = [];
+const emptyRoots: LibraryRootSummary[] = [];
+
+const metadataFilterStorageKey = "library.metadataFilter";
+type SortMode = "title-asc" | "rj-desc" | "rj-asc" | "media-desc";
+type MetadataFilter = "all" | "synced" | "missing";
+type FacetKind = "tag" | "circle" | "voice";
+type LibraryMode = "library" | "dlsite" | "kikoeru" | "recent" | "favorites" | "offline";
+
+const pageTitles: Record<LibraryMode, string> = {
+  library: "本地文件夹",
+  dlsite: "DLsite",
+  kikoeru: "Kikoeru",
+  recent: "最近播放",
+  favorites: "我喜欢的",
+  offline: "离线下载",
+};
+
+interface MetadataFacet {
+  value: string;
+  count: number;
+}
+
+interface MetadataFacets {
+  tags: MetadataFacet[];
+  circles: MetadataFacet[];
+  voices: MetadataFacet[];
+}
+
+interface MetadataStatusCounts {
+  all: number;
+  synced: number;
+  missing: number;
+}
+
+interface PathTreeNode {
+  label: string;
+  path: string;
+  count: number;
+  children: PathTreeNode[];
+  workIds: Set<string>;
+}
+
+function sortModeStorageKey(mode: LibraryMode): string {
+  return `library.sortMode.${mode}`;
+}
+
+function isValidSortMode(value: string | null, mode: LibraryMode): value is SortMode {
+  if (value === "title-asc" || value === "media-desc") return true;
+  return mode === "dlsite" && (value === "rj-desc" || value === "rj-asc");
+}
+
+function readSortMode(mode: LibraryMode): SortMode {
+  const stored = readPreference(sortModeStorageKey(mode));
+  return isValidSortMode(stored, mode) ? stored : "title-asc";
+}
+
+function readMetadataFilter(): MetadataFilter {
+  const stored = readPreference(metadataFilterStorageKey);
+  return stored === "all" || stored === "synced" || stored === "missing" ? stored : "all";
+}
+
+interface LibraryGridProps {
+  works: WorkSummary[];
+  onBack?: () => void;
+  offline?: {
+    summary: string;
+    empty: ReactNode;
+    status: ReactNode;
+    footer: (work: WorkSummary, manage: () => void) => ReactNode;
+    onManage: (work: WorkSummary) => void;
+  };
+  returnPosition?: RefObject<{ id: string; top: number; path?: string | null; loadedCount?: number } | null>;
+  mode?: LibraryMode;
+  recentEmpty?: ReactNode;
+  recentActions?: ReactNode;
+  loading?: boolean;
+  isScanning?: boolean;
+  isScanPaused?: boolean;
+  libraryRoot?: string | null;
+  libraryRoots?: LibraryRootSummary[];
+  scanMessage?: string | null;
+  collectionMessage?: string | null;
+  refreshingCollection?: boolean;
+  onAddLibrary?: () => void;
+  onRescan?: () => void;
+  onRescanRoot?: (root: LibraryRootSummary) => void;
+  onReconnectRoot?: (root: LibraryRootSummary) => void;
+  onClearRootIndex?: (root: LibraryRootSummary) => void;
+  onClearPendingMetadataWorks?: (count: number) => void;
+  pendingMetadataWorkCount?: number;
+  isClearingPendingMetadata?: boolean;
+  reconnectingRootId?: number | null;
+  onScanPause?: () => void;
+  onScanResume?: () => void;
+  onScanStop?: () => void;
+  onSelectWork: (work: WorkSummary) => void;
+  collections?: CollectionSummary[];
+  activeCollectionId?: number | null;
+  onManageCollection?: (collection: CollectionSummary) => void;
+  onAddToCollection?: (collectionId: number, work: WorkSummary) => void;
+  onRemoveFromCollection?: (collectionId: number, work: WorkSummary) => void;
+  onAddAllToCollection?: (collectionId: number, works: WorkSummary[]) => void;
+  searchQuery: string;
+  searchMatches?: SearchMatches;
+  searchingFiles?: boolean;
+  searchFailed?: boolean;
+  onSearchQueryChange: (query: string) => void;
+}
+
+export function LibraryGrid({
+  works,
+  onBack,
+  offline,
+  mode = "library",
+  recentEmpty,
+  recentActions,
+  loading = false,
+  isScanning = false,
+  isScanPaused = false,
+  libraryRoot = null,
+  libraryRoots = emptyRoots,
+  scanMessage = null,
+  collectionMessage = null,
+  refreshingCollection = false,
+  onAddLibrary,
+  onRescan,
+  onRescanRoot,
+  onReconnectRoot,
+  onClearRootIndex,
+  onClearPendingMetadataWorks,
+  pendingMetadataWorkCount,
+  isClearingPendingMetadata = false,
+  reconnectingRootId = null,
+  onScanPause,
+  onScanResume,
+  onScanStop,
+  onSelectWork,
+  collections = emptyCollections,
+  activeCollectionId = null,
+  onManageCollection,
+  onAddToCollection,
+  onRemoveFromCollection,
+  onAddAllToCollection,
+  searchQuery,
+  searchMatches,
+  searchingFiles,
+  searchFailed,
+  onSearchQueryChange,
+  returnPosition,
+}: LibraryGridProps) {
+  const pageSize = useLibraryPageSize();
+  const continuous = !!window.dlsitePlayer?.isTauri;
+  const [sortMode, setSortMode] = useState<SortMode>(() => readSortMode(mode));
+  // A search-specific override must not replace the saved library order.
+  const [searchSort, setSearchSort] = useState<SortMode | "relevance">("relevance");
+  const order = searchMatches ? searchSort : sortMode;
+  useEffect(() => setSearchSort("relevance"), [mode, activeCollectionId, !!searchMatches]);
+  const mobile = window.dlsitePlayer?.isMobile;
+  const isDlsiteMode = mode === "dlsite" || mode === "kikoeru";
+  const [metadataFilter, setMetadataFilter] = useState<MetadataFilter>(() => isDlsiteMode ? readMetadataFilter() : "all");
+  const offlineRoots = useMemo(
+    () => libraryRoots.filter((root) => root.status === "unreachable"),
+    [libraryRoots],
+  );
+  const [selectedPath, setSelectedPath] = useState(() => returnPosition?.current?.path ?? null);
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const favorites = mode === "favorites";
+  const isTimeline = mode === "recent" || favorites || mode === "offline";
+  const localPathTree = useMemo(
+    () => mobile || isDlsiteMode || isTimeline ? [] : buildPathTree(libraryRoots, works),
+    [mobile, isDlsiteMode, isTimeline, libraryRoots, works],
+  );
+
+  const displayedWorks = useMemo(() => {
+    if (isTimeline && !searchMatches) return works;
+    const filtered = works.filter((work) => {
+      if (isTimeline) return true;
+      if (!isDlsiteMode) {
+        return selectedPath ? workBelongsToPath(work, selectedPath) : true;
+      }
+      if (metadataFilter === "synced") return Boolean(work.metadataJson);
+      if (metadataFilter === "missing") return work.sourceType !== "kikoeru" && Boolean(work.rjCode) && !work.metadataJson;
+      return true;
+    });
+
+    return filtered.sort((a, b) => {
+      if (order !== "relevance") return compareWorks(a, b, order);
+      const left = searchMatches!.get(a.id)!;
+      const right = searchMatches!.get(b.id)!;
+      // Stable ties retain playback/favorite order, or the user's library sort.
+      return Number(right.exactCode) - Number(left.exactCode) || right.score - left.score
+        || (isTimeline ? 0 : compareWorks(a, b, sortMode));
+    });
+  }, [isDlsiteMode, isTimeline, metadataFilter, selectedPath, sortMode, order, searchMatches, works]);
+
+  const metadataFacets = useMemo(() => buildMetadataFacets(isDlsiteMode ? works : []), [works, isDlsiteMode]);
+  const clearablePendingCount = useMemo(() => pendingMetadataWorkCount
+    ?? (onClearPendingMetadataWorks ? countMetadataStatuses(works).missing : 0),
+    [works, pendingMetadataWorkCount, onClearPendingMetadataWorks]);
+  const hasMetadataFacets = isDlsiteMode &&
+    (metadataFacets.tags.length > 0 || metadataFacets.circles.length > 0 || metadataFacets.voices.length > 0);
+
+  // collectionIds is rebuilt per card on every render otherwise, which defeats WorkCard's memo
+  // and re-renders every card on each App-level state tick (e.g. playback time updates).
+  const collectionIdsByWorkId = useMemo(() => {
+    const map = new Map<string, number[]>();
+    for (const collection of collections) {
+      for (const workId of collection.workIds) {
+        const ids = map.get(workId);
+        if (ids) ids.push(collection.id);
+        else map.set(workId, [collection.id]);
+      }
+    }
+    return map;
+  }, [collections]);
+
+  const totalPages = Math.max(1, Math.ceil(displayedWorks.length / pageSize));
+  const feedKey = JSON.stringify([metadataFilter, searchQuery, selectedPath, order, mode, activeCollectionId, pageSize]);
+  // The local index is in memory. Each page extends the visible range.
+  const [cursor, setCursor] = useState(() => {
+    const target = returnPosition?.current;
+    const index = target ? displayedWorks.findIndex(work => work.id === target.id) : -1;
+    const count = index < 0 ? 1 : Math.max(index + 1, continuous ? target?.loadedCount ?? 0 : 0);
+    return { key: feedKey, page: Math.ceil(count / pageSize) };
+  });
+  // Reset before rendering a new filter so it never briefly mounts the
+  // previous feed's entire accumulated range of cards.
+  const currentPage = cursor.key === feedKey ? Math.min(cursor.page, totalPages) : 1;
+  useLayoutEffect(() => {
+    if (cursor.key !== feedKey && viewportRef.current) viewportRef.current.scrollTop = 0;
+    if (cursor.key !== feedKey || cursor.page !== currentPage) setCursor({ key: feedKey, page: currentPage });
+  }, [feedKey, currentPage, cursor]);
+  const visibleWorks = useMemo(() => displayedWorks.slice(
+    continuous ? 0 : (currentPage - 1) * pageSize, currentPage * pageSize,
+  ), [continuous, displayedWorks, currentPage, pageSize]);
+  useCatalogSnapshot(viewportRef, ".work-card-main", returnPosition, visibleWorks, selectedPath);
+  const savePosition = useWorkAction(work => {
+    if (returnPosition) returnPosition.current = {
+      id: work.id, top: viewportRef.current?.scrollTop ?? 0, path: selectedPath,
+      loadedCount: continuous ? visibleWorks.length : undefined,
+    };
+  });
+  const selectWork = useWorkAction(work => {
+    savePosition(work);
+    onSelectWork(work);
+  });
+  const manageOffline = useWorkAction(work => {
+    savePosition(work);
+    offline?.onManage(work);
+  });
+  const footer = offline?.footer;
+
+  useLayoutEffect(() => {
+    const target = returnPosition?.current;
+    if (!target || !returnPosition || !viewportRef.current) return;
+    const index = displayedWorks.findIndex(work => work.id === target.id);
+    const page = Math.floor(index / pageSize) + 1;
+    if (page > 0 && (continuous ? page > currentPage : page !== currentPage)) {
+      setCursor({ key: feedKey, page });
+      return;
+    }
+    returnPosition.current = null;
+    if (index < 0) return;
+    viewportRef.current.scrollTop = target.top;
+    const card = continuous && mobile
+      ? viewportRef.current.querySelector<HTMLButtonElement>(`[data-work-index="${index}"] .work-card-main`)
+      : viewportRef.current.querySelectorAll<HTMLButtonElement>(".work-card-main")[continuous ? index : index % pageSize];
+    card?.focus({ preventScroll: true });
+  }, [displayedWorks, pageSize, currentPage, returnPosition, continuous, mobile, feedKey]);
+
+  useEffect(() => {
+    setSortMode(readSortMode(mode));
+    if (isDlsiteMode || isTimeline) {
+      setSelectedPath(null);
+    }
+    if (!isDlsiteMode || isTimeline) {
+      setMetadataFilter("all");
+    }
+  }, [isDlsiteMode, isTimeline, mode]);
+
+  useEffect(() => {
+    if (!searchMatches && selectedPath && !pathExistsInTree(localPathTree, selectedPath)) {
+      setSelectedPath(null);
+    }
+  }, [localPathTree, selectedPath, searchMatches]);
+
+  // Playback ticks should not walk a long feed of already mounted cards.
+  const grid = useMemo(() => {
+    const renderCard = (work: WorkSummary, index: number) => {
+      const card = <WorkCard
+        eagerCover={index < 8}
+        activeCollectionId={activeCollectionId}
+        collectionIds={collectionIdsByWorkId.get(work.id) ?? emptyCollectionIds}
+        collections={collections}
+        key={work.id}
+        onAddToCollection={onAddToCollection}
+        onMetadataFilter={onSearchQueryChange}
+        onRemoveFromCollection={onRemoveFromCollection}
+        onSelect={selectWork}
+        showProgress={mode === "recent" || mode === "offline"}
+        footer={footer?.(work, () => manageOffline(work))}
+        matchedAudio={searchMatches?.get(work.id)?.audio}
+        work={work}
+      />;
+      // CatalogGrid measures its immediate child. Include both the cover
+      // button and the metadata below it when calculating a mobile row.
+      return continuous && mobile
+        ? <div className="library-feed-item" data-work-index={index} key={work.id}>{card}</div>
+        : card;
+    };
+    return continuous && mobile
+      ? <CatalogGrid key={feedKey} className="work-grid" items={visibleWorks} restore={returnPosition?.current ?? undefined}>
+          {renderCard}
+        </CatalogGrid>
+      : <div className="work-grid-viewport">
+          <div className="work-grid">{visibleWorks.map(renderCard)}</div>
+        </div>;
+  }, [activeCollectionId, collectionIdsByWorkId, collections, continuous, feedKey, mobile, mode, onAddToCollection,
+    onRemoveFromCollection, onSearchQueryChange, returnPosition, selectWork, visibleWorks, searchMatches, footer, manageOffline]);
+
+  const handlePageChange = (page: number) => {
+    setCursor({ key: feedKey, page });
+    if (viewportRef.current) viewportRef.current.scrollTop = 0;
+  };
+
+  const handleSortModeChange = (nextSortMode: SortMode | "relevance") => {
+    if (searchMatches) return setSearchSort(nextSortMode);
+    if (nextSortMode === "relevance") return;
+    setSortMode(nextSortMode);
+    rememberPreference(sortModeStorageKey(mode), nextSortMode);
+  };
+
+  const handleMetadataFilterChange = (nextMetadataFilter: MetadataFilter) => {
+    setMetadataFilter(nextMetadataFilter);
+    rememberPreference(metadataFilterStorageKey, nextMetadataFilter);
+  };
+
+  const activeCollection = collections.find((collection) => collection.id === activeCollectionId);
+  const title = activeCollection?.name ?? (mobile && mode === "library" ? "本机文件" : pageTitles[mode]);
+  const hasFilter = Boolean(searchQuery.trim() || selectedPath || metadataFilter !== "all");
+  const pending = (((mobile || offline) && loading) || searchingFiles) && !works.length;
+  const firstImport = mode === "library" && !activeCollection && !hasFilter && !isScanning
+    && !works.length && libraryRoots.length === 0;
+  const EmptyIcon = hasFilter ? MagnifyingGlass : favorites ? Heart : isTimeline ? ClockCounterClockwise : Playlist;
+  const showStart = mode === "recent" && !hasFilter && !works.length && !!recentEmpty;
+  let emptyMessage = libraryRoot
+    ? "未发现作品，请确认资料库目录内有音声文件。"
+    : "添加本地音声资料库目录后，作品会自动识别并显示在这里。";
+  if (mobile) emptyMessage = "从本机导入音频或视频，随时离线播放。";
+  if (hasFilter) emptyMessage = "没有匹配的作品。";
+  else if (favorites) emptyMessage = collectionMessage ?? "点击作品封面左上角的爱心，就能把作品收藏到这里。";
+  else if (isTimeline) emptyMessage = "暂无最近播放。播放一部当前可用的作品后会出现在这里。";
+  else if (activeCollection) emptyMessage = collectionMessage ?? "这个列表还没有作品。";
+
+  return (
+    <section aria-label={isTimeline ? title : "作品库"} className="local-library-page catalog-page">
+      <LibraryPageHeader
+        title={title}
+        onBack={onBack}
+        meta={!showStart && !pending && (
+          <>
+            <span>{displayedWorks.length} {hasFilter ? "部匹配作品" : "部作品"}{offline && !hasFilter && offline.summary}</span>
+            {searchingFiles ? <span role="status">正在搜索文件…</span>
+              : isTimeline && searchMatches ? <span>按相关度排列</span>
+              : favorites ? <span>按收藏时间排列</span> : mode === "recent" ? <span>按最后播放时间排列</span> : null}
+          </>
+        )}
+        notice={offline?.status}
+        actions={mode === "recent" ? recentActions : favorites || offline ? (
+          <button className="library-header-action" disabled={refreshingCollection} onClick={onRescan} type="button">
+            <ArrowsClockwise aria-hidden="true" className={refreshingCollection ? "fs-spin" : undefined} size={16} />
+            刷新
+          </button>
+        ) : (
+          <>
+            {mobile && !activeCollection && !firstImport && <button type="button" className="library-header-action" aria-label="导入文件"
+              onClick={onAddLibrary} disabled={isScanning || isClearingPendingMetadata || reconnectingRootId !== null}>
+              <Plus aria-hidden="true" size={20} />导入
+            </button>}
+            {!activeCollection && (!mobile || libraryRoots.length > 0) && <LibrarySourcePanel
+              isScanning={isScanning || isClearingPendingMetadata}
+              onAddLibrary={onAddLibrary}
+              onClearRootIndex={onClearRootIndex}
+              onReconnectRoot={onReconnectRoot}
+              onRescanRoot={onRescanRoot}
+              reconnectingRootId={reconnectingRootId}
+              roots={libraryRoots.filter((root) => root.status !== "removed")}
+            />}
+            {activeCollection && onManageCollection ? (
+              <button className="library-header-action" disabled={refreshingCollection}
+                onClick={() => onManageCollection(activeCollection)} type="button">
+                <Playlist aria-hidden="true" size={16} />
+                管理列表
+              </button>
+            ) : null}
+            {!firstImport && (!mobile || activeCollection) && <button
+              className="library-header-action"
+              disabled={isScanning || isClearingPendingMetadata || refreshingCollection}
+              title={activeCollection ? "刷新列表及作品资料" : "重新扫描全部本地来源"}
+              onClick={onRescan}
+              type="button"
+            >
+              <ArrowsClockwise aria-hidden="true" size={16} />
+              {refreshingCollection && activeCollection ? "刷新中…" : "刷新"}
+            </button>}
+            {isScanning ? (
+              <button className="library-header-action" onClick={isScanPaused ? onScanResume : onScanPause} type="button">
+                {isScanPaused ? "继续" : "暂停"}
+              </button>
+            ) : null}
+            {isScanning && onScanStop ? (
+              <button className="library-header-action" onClick={onScanStop} type="button">停止</button>
+            ) : null}
+            {collections.length > 0 && onAddAllToCollection && displayedWorks.length > 0 ? (
+              <BatchAddToCollectionButton
+                collections={collections}
+                displayedWorks={displayedWorks}
+                onAddAllToCollection={onAddAllToCollection}
+              />
+            ) : null}
+            {onClearPendingMetadataWorks && clearablePendingCount > 0 ? (
+              <button
+                aria-label={`清除待同步作品（${clearablePendingCount}）`}
+                className="library-header-action clear-pending-metadata-button"
+                disabled={isScanning || isClearingPendingMetadata}
+                onClick={() => onClearPendingMetadataWorks(clearablePendingCount)}
+                title="仅清除资料库索引，不删除磁盘或 NAS 上的文件"
+                type="button"
+              >
+                {isClearingPendingMetadata ? "清除中..." : "清除待同步作品"}
+                <span>{clearablePendingCount}</span>
+              </button>
+            ) : null}
+          </>
+        )}
+        search={!firstImport && !showStart && (!offline || hasFilter || works.length > 0) && (
+          <LibrarySearch
+            label="搜索作品"
+            placeholder="搜作品、声优、标签或音轨，空格分词"
+            value={searchQuery}
+            onChange={onSearchQueryChange}
+          />
+        )}
+        controls={!firstImport && !isTimeline && (
+          <select
+            aria-label="排序"
+            title="排序"
+            onChange={(event) => handleSortModeChange(event.target.value as SortMode | "relevance")}
+            value={order}
+          >
+            {searchMatches && <option value="relevance">相关度</option>}
+            {isDlsiteMode ? <option value="rj-desc">RJ号降序</option> : null}
+            {isDlsiteMode ? <option value="rj-asc">RJ号升序</option> : null}
+            <option value="title-asc">标题升序</option>
+            <option value="media-desc">媒体数量</option>
+          </select>
+        )}
+      />
+      <div className="local-library-body" ref={viewportRef}>
+        {searchFailed && <div className="library-status" role="alert">无法搜索文件索引，部分作品可能未显示。</div>}
+        {!isTimeline && offlineRoots.length > 0 ? (
+          <div className="offline-source-notice" role="status">
+            <span>
+              {offlineRoots.length === 1
+                ? `${offlineRoots[0].name} 当前离线，仍显示上次保存的 ${offlineRoots[0].workCount} 个作品。`
+                : `${offlineRoots.length} 个来源当前离线，仍显示上次保存的作品索引。`}
+            </span>
+            <button
+              disabled={reconnectingRootId !== null || isScanning}
+              onClick={() => onReconnectRoot?.(offlineRoots[0])}
+              type="button"
+            >
+              {reconnectingRootId === offlineRoots[0].id ? "正在连接..." : "连接 NAS"}
+            </button>
+          </div>
+        ) : null}
+        {!isDlsiteMode && !isTimeline && localPathTree.length > 0 ? (
+          <PathTreeFilter
+            nodes={localPathTree}
+            selectedPath={selectedPath}
+            totalCount={works.length}
+            onSelect={setSelectedPath}
+          />
+        ) : null}
+        {!isTimeline && scanMessage ? <div className="library-status"><span>{scanMessage}</span></div> : null}
+        {collectionMessage && (displayedWorks.length > 0 || hasFilter) ? (
+          <div className="library-status" role="status">{collectionMessage}</div>
+        ) : null}
+        {!isTimeline && isScanning ? (
+          <div aria-label="资料库扫描进度" className="scan-progress" role="progressbar">
+            <span />
+          </div>
+        ) : null}
+        {hasMetadataFacets ? (
+          <div aria-label="元数据快捷筛选" className="metadata-facets">
+            <FacetGroup
+              ariaPrefix="按热门标签筛选"
+              facets={metadataFacets.tags}
+              kind="tag"
+              onSelect={onSearchQueryChange}
+              title="热门标签"
+            />
+            <FacetGroup
+              ariaPrefix="按社团筛选"
+              facets={metadataFacets.circles}
+              kind="circle"
+              onSelect={onSearchQueryChange}
+              title="社团"
+            />
+            <FacetGroup
+              ariaPrefix="按声优筛选"
+              facets={metadataFacets.voices}
+              kind="voice"
+              onSelect={onSearchQueryChange}
+              title="声优"
+            />
+          </div>
+        ) : null}
+        {showStart ? recentEmpty : pending ? <LibraryPlaceholder label={searchingFiles ? "正在搜索文件…" : "正在读取作品…"} />
+          : offline && !hasFilter && !displayedWorks.length ? offline.empty
+          : displayedWorks.length === 0 && (!isScanning || isTimeline) ? (
+          <div className="empty-state">
+            {firstImport ? (
+              <>
+                <img alt="" src={libraryArt} />
+                <h2>开始整理你的音声</h2>
+              </>
+            ) : <EmptyIcon aria-hidden="true" size={40} weight="duotone" />}
+            <p>{emptyMessage}</p>
+            {activeCollection && !hasFilter && !collectionMessage && <small>在{mobile ? "" : "本地文件夹或"}最近播放中，点击作品旁的列表图标即可添加。</small>}
+            {!isTimeline && !activeCollection && !hasFilter && onAddLibrary && (
+              <button type="button" onClick={onAddLibrary} disabled={isClearingPendingMetadata || reconnectingRootId !== null}>
+                <FolderOpen aria-hidden="true" size={18} />{mobile ? "导入文件" : "添加文件夹"}
+              </button>
+            )}
+            {hasFilter && <button type="button" onClick={() => {
+              onSearchQueryChange("");
+              setSelectedPath(null);
+              if (isDlsiteMode) handleMetadataFilterChange("all");
+            }}>清除筛选</button>}
+          </div>
+        ) : (
+          <>
+            {grid}
+            {continuous ? visibleWorks.length > 0 && <ScrollFeedEnd loaded={visibleWorks.length} feed={{
+              resetKey: feedKey,
+              hasMore: currentPage < totalPages,
+              loading: false,
+              error: null,
+              loadMore: () => startTransition(() => setCursor({ key: feedKey, page: currentPage + 1 })),
+            }} /> : <Pagination
+              currentPage={currentPage}
+              totalPages={totalPages}
+              onPageChange={handlePageChange}
+            />}
+          </>
+        )}
+      </div>
+    </section>
+  );
+}
+
+function PathTreeFilter({
+  nodes,
+  selectedPath,
+  totalCount,
+  onSelect,
+}: {
+  nodes: PathTreeNode[];
+  selectedPath: string | null;
+  totalCount: number;
+  onSelect: (path: string | null) => void;
+}) {
+  return (
+    <div aria-label="本地路径筛选" className="path-tree-filter" role="tree">
+      <button
+        aria-label="显示全部本地路径"
+        aria-pressed={selectedPath === null}
+        className={selectedPath === null ? "active" : ""}
+        onClick={() => onSelect(null)}
+        type="button"
+      >
+        全部
+        {" "}
+        <strong>{totalCount}</strong>
+      </button>
+      {nodes.map((node) => (
+        <PathTreeNodeButton
+          key={node.path}
+          node={node}
+          selectedPath={selectedPath}
+          onSelect={onSelect}
+        />
+      ))}
+    </div>
+  );
+}
+
+function PathTreeNodeButton({
+  node,
+  selectedPath,
+  onSelect,
+  depth = 0,
+}: {
+  node: PathTreeNode;
+  selectedPath: string | null;
+  onSelect: (path: string) => void;
+  depth?: number;
+}) {
+  return (
+    <>
+      <button
+        aria-label={`筛选目录 ${node.label}`}
+        aria-pressed={selectedPath === node.path}
+        className={selectedPath === node.path ? "active" : ""}
+        onClick={() => onSelect(node.path)}
+        style={{ paddingLeft: `${8 + depth * 18}px` }}
+        type="button"
+      >
+        <span>{node.label}</span>
+        {" "}
+        <strong>{node.count}</strong>
+      </button>
+      {node.children.map((child) => (
+        <PathTreeNodeButton
+          depth={depth + 1}
+          key={child.path}
+          node={child}
+          selectedPath={selectedPath}
+          onSelect={onSelect}
+        />
+      ))}
+    </>
+  );
+}
+
+function useLibraryMenu() {
+  const [open, setOpen] = useState(false);
+  const menu = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const outside = (event: Event) => {
+      if (event.target instanceof Node && !menu.current?.contains(event.target)) setOpen(false);
+    };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
+      event.preventDefault();
+      setOpen(false);
+      menu.current?.querySelector("button")?.focus();
+    };
+    document.addEventListener("pointerdown", outside);
+    document.addEventListener("focusin", outside);
+    document.addEventListener("keydown", escape);
+    return () => {
+      document.removeEventListener("pointerdown", outside);
+      document.removeEventListener("focusin", outside);
+      document.removeEventListener("keydown", escape);
+    };
+  }, [open]);
+  return { open, setOpen, menu };
+}
+
+function LibrarySourcePanel({
+  isScanning,
+  onAddLibrary,
+  onClearRootIndex,
+  onReconnectRoot,
+  onRescanRoot,
+  reconnectingRootId,
+  roots,
+}: {
+  isScanning: boolean;
+  onAddLibrary?: () => void;
+  onClearRootIndex?: (root: LibraryRootSummary) => void;
+  onReconnectRoot?: (root: LibraryRootSummary) => void;
+  onRescanRoot?: (root: LibraryRootSummary) => void;
+  reconnectingRootId?: number | null;
+  roots: LibraryRootSummary[];
+}) {
+  const { open, setOpen, menu } = useLibraryMenu();
+
+  return (
+    <div ref={menu} className="source-panel-wrapper">
+      <button
+        aria-expanded={open}
+        className="library-header-action"
+        onClick={() => setOpen(!open)}
+        type="button"
+      >
+        <FolderOpen aria-hidden="true" size={16} />
+        来源 ({roots.length})
+      </button>
+      {open ? (
+        <div className="source-panel-popup">
+          <div className="source-panel-header">
+            <strong>资料库来源</strong>
+            <button
+              aria-label="添加来源"
+              disabled={isScanning || reconnectingRootId !== null}
+              onClick={() => { onAddLibrary?.(); setOpen(false); }}
+              type="button"
+            >
+              <Plus aria-hidden="true" size={16} />
+            </button>
+          </div>
+          {roots.length === 0 ? (
+            <p className="source-panel-empty">暂无来源</p>
+          ) : (
+            <ul className="source-panel-list">
+              {roots.map((root) => (
+                <li className="source-panel-item" key={root.id}>
+                  <span className={`status-dot ${root.status}`} title={root.status === "available" ? "可达" : "不可达"} />
+                  <span className="source-panel-name" title={root.path}>{root.name}</span>
+                  {root.type === "local" || root.type === "dlsite" ? (
+                    <span
+                      className="source-panel-depth"
+                      title={root.workDirectoryDepth === 0
+                        ? "所选文件夹本身是一部作品"
+                        : "所选文件夹内的每个子文件夹是一部作品"}
+                    >
+                      {root.workDirectoryDepth === 0 ? "单作品" : "主目录"}
+                    </span>
+                  ) : null}
+                  <span className="source-panel-count">{root.workCount}</span>
+                  {root.status === "unreachable" ? (
+                    <button
+                      aria-label={`连接 ${root.name}`}
+                      disabled={isScanning || reconnectingRootId !== null}
+                      onClick={() => onReconnectRoot?.(root)}
+                      title="重新连接 NAS 或网络磁盘"
+                      type="button"
+                    >
+                      {reconnectingRootId === root.id ? "连接中" : "连接"}
+                    </button>
+                  ) : null}
+                  <button
+                    aria-label={`刷新 ${root.name}`}
+                    disabled={isScanning || reconnectingRootId !== null}
+                    onClick={() => onRescanRoot?.(root)}
+                    title="刷新"
+                    type="button"
+                  >
+                    <ArrowsClockwise aria-hidden="true" size={15} />
+                  </button>
+                  <button
+                    aria-label={`移除 ${root.name}`}
+                    disabled={isScanning || reconnectingRootId !== null}
+                    onClick={() => onClearRootIndex?.(root)}
+                    title="移除"
+                    type="button"
+                  >
+                    <X aria-hidden="true" size={15} />
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function buildPathTree(roots: LibraryRootSummary[], works: WorkSummary[]): PathTreeNode[] {
+  const nodesByPath = new Map<string, PathTreeNode>();
+  const rootNodes: PathTreeNode[] = [];
+  const activeRoots = roots.filter((item) => item.status !== "removed");
+  const showSourceRoots = activeRoots.length > 1;
+
+  const ensureNode = (
+    label: string,
+    nodePath: string,
+    parent?: PathTreeNode,
+    visibleAtRoot = !parent,
+  ): PathTreeNode => {
+    const normalizedPath = normalizeLibraryPath(nodePath);
+    const existing = nodesByPath.get(normalizedPath);
+    if (existing) return existing;
+
+    const node: PathTreeNode = {
+      label,
+      path: normalizedPath,
+      count: 0,
+      children: [],
+      workIds: new Set<string>(),
+    };
+    nodesByPath.set(normalizedPath, node);
+    if (parent) {
+      parent.children.push(node);
+    } else if (visibleAtRoot) {
+      rootNodes.push(node);
+    }
+    return node;
+  };
+
+  const sourceNodes = activeRoots.map((root) => {
+    const rootPath = normalizeLibraryPath(root.path);
+    return ensureNode(
+      root.name || lastPathSegment(rootPath),
+      rootPath,
+      undefined,
+      showSourceRoots,
+    );
+  });
+
+  for (const work of works) {
+    const workPaths = work.rootPaths ?? [];
+    for (const rawWorkPath of workPaths) {
+      const workPath = normalizeLibraryPath(rawWorkPath);
+      const root = findBestRoot(workPath, sourceNodes);
+      if (!root) continue;
+
+      if (showSourceRoots) root.workIds.add(work.id);
+      let parent = showSourceRoots ? root : undefined;
+      let currentPath = root.path;
+      // rootPaths points at the work directory (or a standalone media file).
+      // The final segment is therefore a work leaf, not a useful category.
+      const categorySegments = relativeSegments(root.path, workPath).slice(0, -1);
+      for (const segment of categorySegments) {
+        currentPath = joinLibraryPath(currentPath, segment);
+        parent = ensureNode(segment, currentPath, parent);
+        parent.workIds.add(work.id);
+      }
+    }
+  }
+
+  for (const node of nodesByPath.values()) {
+    node.count = node.workIds.size;
+  }
+  sortPathNodes(rootNodes);
+  return rootNodes;
+}
+
+function sortPathNodes(nodes: PathTreeNode[]): void {
+  nodes.sort((a, b) => a.label.localeCompare(b.label));
+  for (const node of nodes) sortPathNodes(node.children);
+}
+
+function findBestRoot(workPath: string, roots: PathTreeNode[]): PathTreeNode | null {
+  return roots
+    .filter((root) => pathIncludes(workPath, root.path))
+    .sort((a, b) => b.path.length - a.path.length)[0] ?? null;
+}
+
+function pathExistsInTree(nodes: PathTreeNode[], selectedPath: string): boolean {
+  return nodes.some((node) => node.path === selectedPath || pathExistsInTree(node.children, selectedPath));
+}
+
+function workBelongsToPath(work: WorkSummary, selectedPath: string): boolean {
+  return (work.rootPaths ?? []).some((workPath) => pathIncludes(normalizeLibraryPath(workPath), selectedPath));
+}
+
+function pathIncludes(candidatePath: string, parentPath: string): boolean {
+  const candidate = normalizeLibraryPath(candidatePath);
+  const parent = normalizeLibraryPath(parentPath);
+  return candidate === parent || candidate.startsWith(`${parent}/`);
+}
+
+function normalizeLibraryPath(value: string): string {
+  return value.normalize("NFC").replace(/\\/g, "/").replace(/\/+/g, "/").replace(/\/$/, "");
+}
+
+function relativeSegments(rootPath: string, workPath: string): string[] {
+  const root = normalizeLibraryPath(rootPath);
+  const work = normalizeLibraryPath(workPath);
+  if (!pathIncludes(work, root) || work === root) return [];
+  return work.slice(root.length + 1).split("/").filter(Boolean);
+}
+
+function joinLibraryPath(parent: string, segment: string): string {
+  return `${normalizeLibraryPath(parent)}/${segment}`;
+}
+
+function lastPathSegment(value: string): string {
+  return normalizeLibraryPath(value).split("/").filter(Boolean).pop() ?? value;
+}
+
+function FacetGroup({
+  ariaPrefix,
+  facets,
+  kind,
+  onSelect,
+  title,
+}: {
+  ariaPrefix: string;
+  facets: MetadataFacet[];
+  kind: FacetKind;
+  onSelect: (query: string) => void;
+  title: string;
+}) {
+  if (facets.length === 0) return null;
+
+  return (
+    <div className="metadata-facet-group" data-kind={kind}>
+      <span className="metadata-facet-title">{title}</span>
+      <div className="metadata-facet-list">
+        {facets.map((facet) => (
+          <button
+            aria-label={`${ariaPrefix} ${facet.value}`}
+            className="metadata-facet-chip"
+            key={facet.value}
+            onClick={() => onSelect(facet.value)}
+            type="button"
+          >
+            <span>{facet.value}</span>
+            {" "}
+            <span className="metadata-facet-count">{facet.count}</span>
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+const titleOrder = new Intl.Collator("zh-Hans");
+const codeOrder = new Intl.Collator("en");
+
+function compareWorks(a: WorkSummary, b: WorkSummary, sortMode: SortMode): number {
+  if (sortMode === "title-asc") {
+    return titleOrder.compare(displayTitle(a), displayTitle(b));
+  }
+
+  if (sortMode === "rj-asc") {
+    return codeOrder.compare(displayCode(a), displayCode(b));
+  }
+
+  if (sortMode === "media-desc") {
+    return mediaCount(b) - mediaCount(a) || titleOrder.compare(displayTitle(a), displayTitle(b));
+  }
+
+  return codeOrder.compare(displayCode(b), displayCode(a));
+}
+
+function displayTitle(work: WorkSummary): string {
+  return work.title ?? work.rjCode ?? work.externalId ?? work.id;
+}
+
+function displayCode(work: WorkSummary): string {
+  return work.rjCode ?? work.externalId ?? work.id;
+}
+
+function mediaCount(work: WorkSummary): number {
+  return work.audioCount + work.imageCount + work.videoCount;
+}
+
+function buildMetadataFacets(works: WorkSummary[]): MetadataFacets {
+  const tags = new Map<string, number>();
+  const circles = new Map<string, number>();
+  const voices = new Map<string, number>();
+
+  for (const work of works) {
+    const metadata = normalizeWorkMetadata(work);
+    if (metadata.circle) {
+      increment(circles, metadata.circle);
+    }
+    for (const voice of metadata.voiceActors) {
+      increment(voices, voice);
+    }
+    for (const genre of metadata.genres) {
+      increment(tags, genre);
+    }
+  }
+
+  return {
+    tags: rankFacets(tags, 8),
+    circles: rankFacets(circles, 6),
+    voices: rankFacets(voices, 6),
+  };
+}
+
+function increment(map: Map<string, number>, value: string) {
+  const normalized = value.trim();
+  if (!normalized) return;
+  map.set(normalized, (map.get(normalized) ?? 0) + 1);
+}
+
+function rankFacets(map: Map<string, number>, limit: number): MetadataFacet[] {
+  return Array.from(map, ([value, count]) => ({ value, count }))
+    .sort((a, b) => b.count - a.count || a.value.localeCompare(b.value, "zh-Hans"))
+    .slice(0, limit);
+}
+
+function countMetadataStatuses(works: WorkSummary[]): MetadataStatusCounts {
+  let synced = 0;
+  let missing = 0;
+
+  for (const work of works) {
+    if (work.metadataJson) {
+      synced += 1;
+    } else if (isWorkMetadataPending(work)) {
+      missing += 1;
+    }
+  }
+
+  return {
+    all: works.length,
+    synced,
+    missing,
+  };
+}
+
+function BatchAddToCollectionButton({
+  collections,
+  displayedWorks,
+  onAddAllToCollection,
+}: {
+  collections: CollectionSummary[];
+  displayedWorks: WorkSummary[];
+  onAddAllToCollection: (collectionId: number, works: WorkSummary[]) => void;
+}) {
+  const { open, setOpen, menu } = useLibraryMenu();
+
+  return (
+    <div ref={menu} className="batch-collection-dropdown">
+      <button aria-expanded={open} className="library-header-action" onClick={() => setOpen(!open)} type="button">
+        批量收藏 ({displayedWorks.length})
+      </button>
+      {open ? (
+        <ul className="dropdown-menu">
+          {collections.map((col) => (
+            <li key={col.id}>
+              <button
+                onClick={() => {
+                  onAddAllToCollection(col.id, displayedWorks);
+                  setOpen(false);
+                }}
+                type="button"
+              >
+                {col.name}
+              </button>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </div>
+  );
+}

@@ -1,0 +1,278 @@
+// Run with node tests/mobile/player-gestures.mjs and an installed Playwright Chromium.
+// Drive real touch input rather than dispatching pointer events from JavaScript:
+// implicit capture, compatibility clicks and the native scroll surface matter here.
+import assert from "node:assert/strict";
+import { build } from "esbuild";
+import { chromium } from "playwright";
+import { fileURLToPath } from "node:url";
+
+const root = fileURLToPath(new URL("../../", import.meta.url));
+const bundle = await build({
+  bundle: true, write: false, minify: true, jsx: "automatic",
+  define: { "process.env.NODE_ENV": '"production"' },
+  outdir: "memory", loader: { ".jpg": "dataurl", ".png": "dataurl", ".webp": "dataurl" },
+  stdin: { resolveDir: root, loader: "tsx", contents: `
+    import { createRoot } from "react-dom/client";
+    import { createRef } from "react";
+    import { MobileNowPlaying } from "./src/renderer/mobile/MobilePlayer";
+    import "./src/renderer/styles.css";
+    import "./src/renderer/focused-shell.css";
+    import "./src/renderer/transport.css";
+    import "./src/renderer/tauri/mobile.css";
+    window.dlsitePlayer = { isTauri: true, isMobile: true };
+    const root = createRoot(document.querySelector("#root"));
+    const videoRef = createRef();
+    const album = length => ({ id: "album", title: "测试图集", mediaFiles: Array.from({ length }, (_, i) => ({
+      type: "image", url: "data:image/svg+xml," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="320" height="300"><text x="40" y="80">' + i + '</text></svg>'),
+    })) });
+    let work = album(6);
+    window.largeAlbum = () => { work = album(10000); window.draw(); };
+    const queue = ["起点", "林间", "海边"].map(relativePath => ({relativePath, path: relativePath}));
+    const fail = () => { throw Error("Unexpected fallback close or tap"); };
+    window.events = [];
+    window.seeks = [];
+    window.draw = (mode = 'audio', queueIndex = 0) => {
+      const docked = mode === 'dock';
+      root.render(<main className="app-shell" data-tauri-shell="true">
+        <section className="workspace">
+          <MobileNowPlaying key={mode === 'audio' ? 'audio' : 'video'} work={work}
+            mediaType={mode === 'audio' ? 'audio' : 'video'} mediaUrl="local" videoDocked={docked}
+            videoRef={videoRef} trackName="测试轨道" currentTimeSeconds={10} durationSeconds={120}
+            onSeekTo={seconds => window.seeks.push(seconds)}
+            onBack={fail} onSeekBy={fail} onTogglePlay={fail} onPlayerPull={phase => window.events.push(phase)}
+            cues={[]} queue={queue} queueIndex={queueIndex} availableSubtitles={[]} subtitleFontScale="medium" />
+        </section>
+        <span className="player-video-slot" style={{position:"fixed", left:14, bottom:50, width:44, height:44}} />
+      </main>);
+    };
+    window.draw();
+  ` },
+});
+
+const browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH });
+try {
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+  page.setDefaultTimeout(3000);
+  const errors = [];
+  page.on("pageerror", error => errors.push(error.message));
+  await page.setContent('<html class="mobile-app"><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body><div id="root"></div></body></html>');
+  await page.addStyleTag({ content: bundle.outputFiles.find(f => f.path.endsWith(".css")).text });
+  await page.addScriptTag({ content: bundle.outputFiles.find(f => f.path.endsWith(".js")).text });
+  const cdp = await page.context().newCDPSession(page);
+  const send = (type, x, y) => cdp.send("Input.dispatchTouchEvent", {
+    type, touchPoints: x == null ? [] : [{ x, y, id: 1 }],
+  });
+  const down = (x, y) => send("touchStart", x, y);
+  const move = (x, y) => send("touchMove", x, y);
+  const up = () => send("touchEnd");
+  const frame = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => resolve())));
+  const phases = () => page.evaluate(() => window.events);
+  const last = phase => page.waitForFunction(value => window.events.at(-1) === value, phase);
+  const top = () => page.locator(".mobile-player, .mobile-video").evaluate(el => el.getBoundingClientRect().top);
+  const left = () => page.locator(".mobile-reel").evaluate(el => el.scrollLeft);
+  const player = page.locator(".mobile-player");
+  await player.waitFor();
+  await player.evaluate(el => Promise.all(el.getAnimations().map(a => a.finished)));
+  const hint = page.locator(".mobile-queue-preview span:last-child");
+  const original = await hint.elementHandle();
+  await page.evaluate(() => window.draw("audio", 1));
+  await page.waitForFunction(() => document.querySelector(".mobile-queue-preview span:last-child")?.textContent.includes("海边"));
+  assert.ok(await original.evaluate(node => node.isConnected && node.getAnimations().length === 1),
+    "the queue hint should replay on the existing element");
+
+  // A drag starts at the playback clock regardless of where the finger lands.
+  const slider = page.getByRole("slider", { name: "播放进度" });
+  const seeks = () => page.evaluate(() => window.seeks);
+  const preview = async (seconds, speed) => {
+    await frame();
+    const value = Number(await slider.inputValue());
+    assert.ok(Math.abs(value - seconds) < .5, "expected preview at " + seconds + ", got " + value);
+    const label = await page.locator(".mobile-scrub-position").textContent();
+    if (speed) assert.ok(label.includes(speed), "expected " + speed + " in " + label);
+    else assert.equal(label, await slider.getAttribute("aria-valuetext"));
+  };
+  const bar = await slider.boundingBox();
+  const x = fraction => bar.x + bar.width * fraction;
+  const y = bar.y + bar.height / 2;
+  await down(x(.4), y);
+  await preview(10);
+  await move(x(.4) + 3, y - 30);
+  await preview(10);
+  await move(x(.6), y - 45);
+  await preview(34);
+  await move(x(.5), y + 40);
+  await preview(22);
+  assert.deepEqual(await seeks(), []);
+  await up();
+  assert.deepEqual((await seeks()).map(Math.round), [22]);
+
+  // Switching speeds alone must never turn into a tap, even back at the starting point.
+  await down(x(.9), y);
+  await move(x(.9), y - 80);
+  await preview(10, "2×");
+  await move(x(.9), y + 80);
+  await preview(10, "0.25×");
+  await move(x(.9), y);
+  await up();
+  assert.deepEqual((await seeks()).map(Math.round), [22]);
+  assert.equal(await slider.inputValue(), "10");
+  assert.equal(await page.locator(".mobile-scrub-position").count(), 0);
+  // A quick tap still seeks to the absolute position on release.
+  await down(x(.5), y);
+  await up();
+  assert.deepEqual((await seeks()).map(Math.round), [22, 60]);
+
+  // Moving up speeds up scrubbing and moving down slows it, without time jumps.
+  await down(x(.5), y);
+  await move(x(.5), y - 80);
+  await preview(10, "2×");
+  await move(x(.6), y - 80);
+  await preview(34, "2×");
+  await move(x(.6), y + 80);
+  await preview(34, "0.25×");
+  await move(x(.7), y + 80);
+  await preview(37, "0.25×");
+  await move(x(.7), y);
+  await preview(37);
+  await move(x(.6), y);
+  await preview(25);
+  await send("touchCancel");
+  assert.equal(await slider.inputValue(), "10");
+  assert.equal(await page.locator(".mobile-scrub-position").count(), 0);
+  assert.deepEqual((await seeks()).map(Math.round), [22, 60]);
+
+  // Start mostly horizontal. A later downward drift must never start a pull.
+  // Count the flicks before and after the wrap point separately. A whole
+  // gallery's worth of dropped input must not yield a false positive.
+  for (const [flicks, expected] of [[5, 6], [2, 2]]) {
+    for (let i = 0; i < flicks; i++) {
+      await down(300, 206);
+      await move(265, i ? 254 : 231);
+      await move(180, 335);
+      await move(120, 474);
+      await up();
+    }
+    await page.waitForSelector(".mobile-reel[data-panning]", { state: "detached" });
+    assert.equal(await page.locator(".mobile-pages [aria-current]").getAttribute("aria-label"), "查看第 " + expected + " 张图片");
+  }
+  assert.equal(await page.locator(".mobile-art-viewer").count(), 0);
+  assert.deepEqual(await phases(), []);
+  const aligned = await left();
+
+  // A vertical lock must follow the entire stroke even when it arcs sideways.
+  await down(230, 155);
+  await move(228, 199);
+  await move(48, 268);
+  await move(70, 655);
+  await frame();
+  assert.ok(Math.abs(await top() - 500) < 2, "finger and player diverged");
+  assert.equal(await left(), aligned);
+  await move(210, 183);
+  await up();
+  await last("cancel");
+  assert.equal(await top(), 0);
+  assert.deepEqual(await phases(), ["start", "cancel"]);
+
+  // Interrupt a return animation, then cancel the second contact.
+  await down(185, 170);
+  await move(185, 210);
+  await up();
+  await down(185, 210);
+  await move(185, 292);
+  await frame();
+  assert.ok(await top() >= 82 && await top() <= 122);
+  await send("touchCancel");
+  await last("cancel");
+  assert.equal(await top(), 0);
+
+  // Delay the actual shell commit. The player must stay below the viewport
+  // even if React doesn't flush the new page in the same animation frame.
+  await down(160, 150);
+  await move(160, 210);
+  await move(160, 560);
+  await up();
+  await last("commit");
+  await frame();
+  assert.ok(await top() >= 844);
+  assert.deepEqual((await phases()).slice(-2), ["start", "commit"]);
+
+  await page.evaluate(() => { window.events = []; window.draw("video"); });
+  const video = await page.waitForSelector("video");
+  await page.getByRole("button", { name: "旋转视频" }).tap();
+  const rotated = await slider.boundingBox();
+  const center = rotated.x + rotated.width / 2;
+  await down(center, rotated.y + rotated.height * .25);
+  await preview(10);
+  await move(center, rotated.y + rotated.height * .75);
+  await preview(70);
+  await up();
+  assert.deepEqual((await seeks()).map(Math.round), [22, 60, 70]);
+  await page.getByRole("button", { name: "恢复屏幕方向" }).tap();
+  await down(171, 246);
+  await move(170, 312);
+  await move(185, 645);
+  await frame();
+  assert.ok(Math.abs(await top() - 399) < 2);
+  await up();
+  await last("commit");
+  assert.ok(await top() >= 844);
+  await page.evaluate(() => window.draw("dock"));
+  await page.waitForSelector(".player-video-dock");
+  assert.equal(await video.evaluate(el => el === document.querySelector("video")), true);
+  const dock = page.locator(".player-video-dock");
+  assert.equal(await dock.evaluate(el => el.getAnimations().length), 0);
+  assert.equal(await top(), 750);
+
+  // The physical track stays the same size while distant slide nodes are
+  // discarded. Exercise wrap, interrupted flicks, rotation and fullscreen.
+  await page.evaluate(() => window.largeAlbum());
+  const checkSlide = async n => {
+    await page.waitForFunction(pageNumber => {
+      const reel = document.querySelector(".mobile-reel");
+      const slide = reel?.querySelector(".mobile-slide[data-current=true]");
+      const text = document.querySelector(".mobile-pages span, .mobile-art-viewer output")?.textContent;
+      return slide?.querySelector("img[data-ready]") && !reel.hasAttribute("data-panning")
+        && Math.abs(reel.scrollLeft - slide.offsetLeft) < 1.5 && text === pageNumber + " / 10000";
+    }, n);
+    assert.ok(await page.locator(".mobile-slide").count() <= 15);
+  };
+  await checkSlide(1);
+  await player.evaluate(el => Promise.all(el.getAnimations().map(a => a.finished)));
+  const width = await page.locator(".mobile-reel").evaluate(reel => reel.scrollWidth);
+  await down(70, 206);
+  await move(225, 246);
+  await up();
+  await checkSlide(10000);
+  for (let i = 0; i < 12; i++) {
+    await down(300, 206);
+    await move(230, 223);
+    await move(80, 268);
+    await up();
+  }
+  await checkSlide(12);
+  assert.equal(await page.locator(".mobile-reel").evaluate(reel => reel.scrollWidth), width);
+  await page.setViewportSize({width: 834, height: 1194});
+  await page.locator(".mobile-player[data-tablet]").waitFor();
+  await checkSlide(12);
+  await page.locator(".mobile-reel").click();
+  await page.locator(".mobile-art-viewer").waitFor();
+  await checkSlide(12);
+  await page.getByRole("button", { name: "关闭图片查看" }).click();
+  await page.setViewportSize({width:390,height:844});
+  await page.locator(".mobile-player:not([data-tablet])").waitFor();
+  await checkSlide(12);
+
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.evaluate(() => { window.events = []; window.draw(); });
+  assert.equal(await hint.evaluate(el => el.getAnimations().length), 0);
+  await player.waitFor();
+  await down(180, 150);
+  await move(180, 350);
+  await up();
+  assert.deepEqual(await phases(), ["start", "commit"]);
+  assert.equal(await player.evaluate(el => el.getAnimations().length), 0);
+  assert.deepEqual(errors, []);
+  console.log("Passed: touch scrubbing, rotated video, diagonal and repeated paging, long pull, reversal, cancellation, handoff, video dock, reduced motion.");
+} finally {
+  await browser.close();
+}

@@ -1,0 +1,251 @@
+import { isAsmrServerUrl, kikoeruImageUrl } from "../../shared/kikoeruProvider";
+import { FavoriteButton } from "./WorkFavorites";
+import { memo, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
+import { ClosedCaptioning, MusicNotes, Playlist } from "@phosphor-icons/react";
+import type { WorkSummary } from "./types";
+import type { CollectionSummary } from "./types";
+import { isWorkMetadataPending, normalizeWorkMetadata } from "./workMetadata";
+import { WorkCoverBadges } from "./WorkCoverBadges";
+import { isVoiceComicWork } from "../voiceComicAppCatalog";
+import { CardArtwork, localCardPreview } from "./CardArtwork";
+import { ComicCover } from "./ComicCover";
+
+interface WorkCardProps {
+  footer?: ReactNode;
+  work: WorkSummary;
+  matchedAudio?: string;
+  showProgress?: boolean;
+  eagerCover?: boolean;
+  onSelect: (work: WorkSummary) => void;
+  onMetadataFilter?: (query: string) => void;
+  collections?: CollectionSummary[];
+  collectionIds?: number[];
+  activeCollectionId?: number | null;
+  onAddToCollection?: (collectionId: number, work: WorkSummary) => void;
+  onRemoveFromCollection?: (collectionId: number, work: WorkSummary) => void;
+}
+
+// Use the private preview endpoint only for card artwork. Keep the original
+// path on the work itself for the player, gallery, and detail views.
+function gridArtwork(work: WorkSummary, full: string) {
+  return work.sourceType === "local" ? localCardPreview(full) : kikoeruImageUrl(work.id, full);
+}
+
+function normalizeProgress(value: number): number {
+  if (!Number.isFinite(value) || value <= 0) return 0;
+  return Math.min(100, value <= 1 ? value * 100 : value);
+}
+
+export const WorkCard = memo(function WorkCard({
+  footer,
+  work,
+  matchedAudio,
+  showProgress = false,
+  eagerCover = false,
+  onSelect,
+  onMetadataFilter,
+  collections = [],
+  collectionIds = [],
+  activeCollectionId = null,
+  onAddToCollection,
+  onRemoveFromCollection,
+}: WorkCardProps) {
+  const popupId = useId();
+  const [anchor, setAnchor] = useState<HTMLButtonElement | null>(null);
+  const menu = useRef<HTMLDivElement>(null);
+  const [collectionId, setCollectionId] = useState("");
+  const displayId = work.rjCode ?? work.externalId ?? sourceTypeLabel(work.sourceType);
+  const title = work.title ?? displayId;
+  const progress = showProgress ? normalizeProgress(work.progress) : 0;
+  const progressLabel = progress > 0 ? `播放进度 ${Math.round(progress)}%` : undefined;
+  const progressLine = progress > 0 ? (
+    <span aria-hidden="true" className="recent-cover-progress" style={{ width: `${progress}%` }} />
+  ) : null;
+  const metadata = normalizeWorkMetadata(work);
+  const circle = metadata.circle ?? work.creator;
+  const visibleGenres = window.dlsitePlayer?.isMobile ? [] : metadata.genres.slice(0, 6);
+  // Desktop tags wrap to different heights. Keep the rows in flow and
+  // release only the offscreen artwork, including comics in local lists.
+  const recycle = window.dlsitePlayer?.isTauri && window.dlsitePlayer.platform === "darwin";
+  // Keep the current page lightweight even with hundreds of saved lists.
+  const availableCollections = anchor ? collections.filter(c => !collectionIds.includes(c.id)) : [];
+  const hasCollections = collections.length > 0;
+  const closeMenu = () => {
+    setAnchor(null);
+    anchor?.focus({ preventScroll: true });
+  };
+  useLayoutEffect(() => {
+    if (!anchor) return;
+    const popup = menu.current;
+    if (!popup || !hasCollections) { setAnchor(null); return; }
+    const place = () => {
+      const rect = anchor.getBoundingClientRect();
+      const { offsetWidth: width, offsetHeight: height } = popup;
+      const left = Math.min(rect.right - width, window.innerWidth - width - 8);
+      const top = rect.bottom + 6 + height < window.innerHeight - 8 ? rect.bottom + 6 : rect.top - height - 6;
+      popup.style.left = `${Math.max(8, left)}px`;
+      popup.style.top = `${Math.max(8, top)}px`;
+    };
+    const outside = ({ target }: PointerEvent | FocusEvent) => {
+      if (target instanceof Node && !popup.contains(target) && !anchor.contains(target)) setAnchor(null);
+    };
+    place();
+    (popup.querySelector<HTMLElement>("select, button:enabled") ?? popup).focus({ preventScroll: true });
+    const listeners = new AbortController();
+    const { signal } = listeners;
+    document.addEventListener("pointerdown", outside, { signal });
+    document.addEventListener("focusin", outside, { signal });
+    window.addEventListener("resize", place, { signal });
+    window.addEventListener("scroll", place, { signal, capture: true });
+    return () => listeners.abort();
+  }, [anchor, hasCollections, activeCollectionId]);
+  const voiceComic = isVoiceComicWork(work);
+  const asmr = work.sourceType === "kikoeru" && work.rootPaths?.some(isAsmrServerUrl);
+  const comicEdition = voiceComic ? voiceComicEditionLabel(work) : null;
+
+  return (
+    <article
+      style={recycle ? { contain: "layout style" } : undefined}
+      className="work-card" data-context-menu="作品操作" data-context-copy={title} data-context-copy-label="复制标题"
+      onClick={(event) => {
+        if (event.target instanceof Element && !event.target.closest("button, select, [popover]")) {
+          onSelect(work);
+        }
+      }}
+    >
+      <button aria-label={`打开作品 ${title}`} aria-description={progressLabel} className="work-card-main" data-context-action="details" onClick={() => onSelect(work)} type="button">
+        <div className="cover">
+          {voiceComic && work.coverPath ? <ComicCover key={work.coverPath} url={work.coverPath} title={title} layout="fill" fit="cover" recycle={recycle} />
+            : work.coverPath
+              ? <CardArtwork alt="" eager={eagerCover} url={gridArtwork(work, work.coverPath)} recycle={recycle} />
+              : <span className="work-art-placeholder"><MusicNotes aria-hidden="true" size={46} weight="duotone" />无封面</span>}
+          {work.hasSubtitles && <span className="fs-caption-badge" aria-label="有字幕" title={window.dlsitePlayer?.isTauri ? undefined : "有字幕"}>
+            <ClosedCaptioning aria-hidden="true" size={17} weight="fill" />
+          </span>}
+          <WorkCoverBadges work={work} />
+          {progressLine}
+        </div>
+      </button>
+      <FavoriteButton work={work} />
+      <div className="work-card-body">
+        <div className="work-card-title-row">
+          <strong title={title}>{title}</strong>
+          {collections.length > 0 && (
+            <button type="button" className="work-collection-trigger" data-context-action="lists"
+              aria-controls={anchor ? popupId : undefined} aria-expanded={!!anchor} aria-haspopup="dialog"
+              onClick={event => setAnchor(anchor ? null : event.currentTarget)}
+              aria-label={`管理列表 ${title}`} title="管理列表">
+              <Playlist size={17} weight={collectionIds.length ? "fill" : "regular"} aria-hidden="true" />
+            </button>
+          )}
+        </div>
+        {matchedAudio ? <small title={matchedAudio}>音轨 · {matchedAudio}</small> : <small>
+          {voiceComic ? "音声漫画" : asmr ? "ASMR.ONE" : sourceTypeLabel(work.sourceType)}
+          {voiceComic ? comicEdition ? ` · ${comicEdition}` : "" : ` · ${languageLabel(work.language)}`}
+          {circle ? ` · ${circle}` : ""}
+        </small>}
+        {footer}
+        {isWorkMetadataPending(work) ? (
+          <span aria-label={`${title}元数据状态`} className="work-metadata-status missing">待同步</span>
+        ) : null}
+        {visibleGenres.length > 0 ? (
+          <div className="work-tag-list" aria-label="作品标签">
+            {visibleGenres.map((genre) => (
+              <button
+                aria-label={`按标签筛选 ${genre}`}
+                className="work-tag-chip"
+                key={genre}
+                onClick={() => onMetadataFilter?.(genre)}
+                type="button"
+              >
+                {genre}
+              </button>
+            ))}
+          </div>
+        ) : null}
+        {anchor && hasCollections ? createPortal(
+          <div ref={menu} id={popupId} role="dialog" tabIndex={-1}
+            className="work-collection-controls" aria-label={`${title} 列表操作`}
+            onClick={event => event.stopPropagation()}
+            onKeyDown={event => {
+              if (event.key === "Escape" && !event.nativeEvent.isComposing) {
+                event.preventDefault();
+                event.stopPropagation();
+                closeMenu();
+              }
+            }}>
+            <b title={title}>管理列表 · {title}</b>
+            {availableCollections.length > 0 ? (
+              <div>
+                <select aria-label={`${title} 加入列表`} value={collectionId} onChange={(event) => setCollectionId(event.target.value)}>
+                  <option value="" disabled>选择列表</option>
+                  {availableCollections.map((collection) => (
+                    <option key={collection.id} value={collection.id}>{collection.name}</option>
+                  ))}
+                </select>
+                <button
+                  aria-label={`将 ${title} 加入所选列表`}
+                  disabled={!availableCollections.some((collection) => String(collection.id) === collectionId)}
+                  onClick={() => {
+                    onAddToCollection?.(Number(collectionId), work);
+                    setCollectionId("");
+                    closeMenu();
+                  }}
+                  type="button"
+                >
+                  加入
+                </button>
+              </div>
+            ) : (
+              <small>已加入全部列表</small>
+            )}
+            {activeCollectionId && (
+              <button
+                className="remove-collection-item"
+                aria-label={`从当前列表移除 ${title}`}
+                onClick={() => { closeMenu(); onRemoveFromCollection?.(activeCollectionId, work); }}
+                type="button"
+              >
+                从当前列表移除
+              </button>
+            )}
+          </div>,
+          anchor.closest(".app-shell") ?? document.body,
+        ) : null}
+      </div>
+    </article>
+  );
+});
+
+function voiceComicEditionLabel(work: WorkSummary): string | null {
+  const mediaId = work.metadataJson?.voiceComicLastPlayedMediaId;
+  if (typeof mediaId !== "string" || !mediaId) return null;
+  const editions = work.metadataJson?.voiceComicEditions;
+  const translated = editions !== null && typeof editions === "object" && !Array.isArray(editions)
+    && Object.prototype.hasOwnProperty.call(editions, mediaId) && (editions as Record<string, unknown>)[mediaId] === "translated";
+  return translated ? "汉化版" : "日文原版";
+}
+
+function sourceTypeLabel(sourceType: WorkSummary["sourceType"]): string {
+  const labels = {
+    local: "本地",
+    dlsite: "DLsite",
+    kikoeru: "Kikoeru",
+    generic_folder: "普通文件夹",
+    single_file: "单文件",
+    manual: "手动",
+  };
+  return labels[sourceType];
+}
+
+function languageLabel(language: string): string {
+  const labels: Record<string, string> = {
+    ja: "日文",
+    zh: "中文",
+    en: "英文",
+    mixed: "多语言",
+    unknown: "未知语言",
+  };
+  return labels[language] ?? language;
+}

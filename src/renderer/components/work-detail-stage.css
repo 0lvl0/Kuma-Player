@@ -1,0 +1,152 @@
+/* Both sets of controls share a grid row so the artwork can keep its ratio
+   even when the title or the tag list expands. */
+.app-shell .work-detail .work-detail-hero[data-tauri-stage] {
+  --detail-button-height: 40px;
+  grid-template-columns: 34% minmax(0, 1fr);
+  gap: 14px clamp(20px, 2.2vw, 32px);
+}
+
+.app-shell [data-tauri-stage] > .work-detail-cover-frame {
+  grid-area: 1 / 1;
+  width: 100%;
+  min-width: 0;
+  aspect-ratio: 4 / 3;
+}
+
+.app-shell [data-tauri-stage] > .work-detail-hero-copy {
+  grid-area: 1 / 2;
+  gap: 13px;
+  padding-top: 0;
+}
+
+.app-shell [data-tauri-stage] .work-detail-stage-title {
+  min-width: 0;
+  flex: 1;
+}
+
+.app-shell [data-tauri-stage] .work-detail-stage-title h1 {
+  margin: 0;
+  font-size: clamp(22px, 2.1vw, 30px);
+  line-height: 1.32;
+  -webkit-line-clamp: 3;
+}
+
+.app-shell [data-tauri-stage] .work-detail-stage-title h1[data-expanded] {
+  display: block;
+  overflow: visible;
+  -webkit-line-clamp: unset;
+}
+
+.app-shell [data-tauri-stage] .work-detail-title-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 24px;
+  margin-top: 3px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--fs-accent);
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.app-shell [data-tauri-stage] .work-detail-title-toggle[aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}
+
+.app-shell [data-tauri-stage] .work-detail-title-toggle:hover {
+  color: var(--fs-accent-hover);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.app-shell [data-tauri-stage] .work-detail-byline,
+.app-shell [data-tauri-stage] .work-detail-creator,
+.app-shell [data-tauri-stage] .work-detail-metadata,
+.app-shell [data-tauri-stage] .work-detail-chip-list .metadata-chip {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.app-shell [data-tauri-stage] .work-detail-metadata {
+  gap: 10px;
+}
+
+.app-shell [data-tauri-stage] > .work-detail-code-actions {
+  grid-area: 2 / 1;
+  place-self: end center;
+  max-width: 100%;
+  min-height: var(--detail-button-height);
+  gap: clamp(8px, 1.4vw, 18px);
+}
+
+.app-shell [data-tauri-stage] > .work-detail-actions {
+  grid-area: 2 / 2;
+  align-self: end;
+  min-width: 0;
+  margin-top: 0;
+  gap: 10px;
+  /* Keep playback aligned with the code if video or NAS needs another row. */
+  flex-wrap: wrap-reverse;
+}
+
+.app-shell [data-tauri-stage] > .work-detail-actions:empty {
+  display: none;
+}
+
+.app-shell [data-tauri-stage] .work-detail-primary-action,
+.app-shell [data-tauri-stage] .work-detail-collection-button {
+  min-height: var(--detail-button-height);
+  max-width: 100%;
+  border-radius: var(--fs-radius-md);
+}
+
+.app-shell [data-tauri-stage] .work-detail-actions > button {
+  flex: none;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.app-shell [data-tauri-stage] .work-detail-primary-action:not(.secondary) {
+  min-width: min(112px, 100%);
+  padding-inline: 18px;
+  font-size: 14px;
+}
+
+.app-shell [data-tauri-stage] .work-detail-collection-button {
+  padding-inline: 14px;
+  color: var(--fs-text);
+  line-height: 1.3;
+}
+
+.app-shell [data-tauri-stage] button:focus-visible {
+  outline: 2px solid var(--fs-accent);
+  outline-offset: 3px;
+}
+
+@media (max-width: 780px) {
+  .app-shell .work-detail .work-detail-hero[data-tauri-stage] {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .app-shell [data-tauri-stage] > .work-detail-cover-frame {
+    justify-self: center;
+    max-width: 320px;
+  }
+  .app-shell [data-tauri-stage] > .work-detail-hero-copy {
+    grid-area: 3 / 1;
+  }
+  .app-shell [data-tauri-stage] > .work-detail-actions {
+    grid-area: 4 / 1;
+    flex-wrap: wrap;
+  }
+}
+
+/* Keep vertical scrolling native. The detail owns horizontal movement only
+   after direction lock. Nested scrollable controls keep their own pan. */
+.detail-stack:has(.work-detail-library) { touch-action: pan-y pinch-zoom; }
+.work-detail-viewport { overflow: clip; }
+.work-detail-strip { position: relative; }
+.work-detail-strip[data-turning] { pointer-events: none; }

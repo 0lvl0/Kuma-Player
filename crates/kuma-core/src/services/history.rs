@@ -1,0 +1,218 @@
+use super::Profile;
+use crate::Core;
+use chrono::{SecondsFormat, Utc};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+
+const UNAVAILABLE: &str = "无法读写音声漫画历史。";
+const INVALID: &str = "漫画作品或版本不属于当前资料库，请刷新后重试。";
+
+fn scoped(work: &Value, p: &Profile) -> bool {
+    let prefix = format!("voice-comic:{}:", p.id);
+    work["id"]
+        .as_str()
+        .is_some_and(|s| s.starts_with(&format!("{prefix}work:")))
+        && work["mediaFiles"].as_array().is_some_and(|files| {
+            files.iter().all(|f| {
+                f["id"] == f["path"]
+                    && f["id"]
+                        .as_str()
+                        .is_some_and(|s| s.starts_with(&format!("{prefix}media:")))
+            })
+        })
+}
+
+fn playable(file: &Value) -> bool {
+    matches!(file["type"].as_str(), Some("audio" | "video"))
+}
+
+pub(super) fn remember(
+    core: &Core,
+    p: &Profile,
+    input: &Value,
+    catalog: &HashMap<String, Value>,
+) -> Result<Value, String> {
+    let work_id = input["workId"].as_str().ok_or(INVALID)?;
+    let media_id = input["mediaId"].as_str().ok_or(INVALID)?;
+    let db = core.db.lock().map_err(|_| UNAVAILABLE)?;
+    let snapshot =
+        match catalog.get(work_id) {
+            Some(work) => work.clone(),
+            None => {
+                let text = db.query_row(
+                "SELECT snapshot_json FROM voice_comic_history WHERE source_id=? AND work_id=?",
+                params![p.id, work_id], |row| row.get::<_, String>(0),
+            ).map_err(|_| INVALID)?;
+                serde_json::from_str(&text).map_err(|_| INVALID)?
+            }
+        };
+    if snapshot["id"] != work_id
+        || !scoped(&snapshot, p)
+        || !snapshot["mediaFiles"]
+            .as_array()
+            .is_some_and(|files| files.iter().any(|f| playable(f) && f["id"] == media_id))
+    {
+        return Err(INVALID.into());
+    }
+    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+    db.execute(
+        "INSERT INTO voice_comic_history(source_id,work_id,snapshot_json,last_media_id,last_played_at)
+         VALUES(?,?,?,?,?) ON CONFLICT(source_id,work_id) DO UPDATE SET
+         snapshot_json=excluded.snapshot_json,last_media_id=excluded.last_media_id,last_played_at=excluded.last_played_at",
+        params![p.id, work_id, snapshot.to_string(), media_id, now],
+    ).map_err(|_| UNAVAILABLE)?;
+    Ok(json!({"lastPlayedAt":now}))
+}
+
+struct Position {
+    position: u64,
+    duration: Option<u64>,
+    updated: String,
+}
+
+fn position(db: &Connection, file: &Value) -> rusqlite::Result<Option<Position>> {
+    db.prepare_cached(
+        "SELECT position_ms, duration_ms, updated_at FROM playback_positions WHERE file_path=?",
+    )?
+    .query_row([file["path"].as_str().unwrap_or_default()], |row| {
+        Ok(Position {
+            position: row.get(0)?,
+            duration: row.get(1)?,
+            updated: row.get(2)?,
+        })
+    })
+    .optional()
+}
+
+fn apply(
+    work: &mut Value,
+    last_id: &str,
+    mut played: String,
+    lookup: impl Fn(&Value) -> rusqlite::Result<Option<Position>>,
+) -> Result<(), String> {
+    let files = work["mediaFiles"].as_array().ok_or(INVALID)?;
+    let mut selected = files.iter().find(|f| playable(f) && f["id"] == last_id);
+    // A late pause from another edition may have a newer timestamp. Only
+    // choose by timestamp if the explicitly selected edition disappeared.
+    let mut state = None;
+    if let Some(file) = selected {
+        state = lookup(file).map_err(|_| UNAVAILABLE)?;
+    } else {
+        for file in files.iter().filter(|f| playable(f)) {
+            selected.get_or_insert(file);
+            if let Some(next) = lookup(file).map_err(|_| UNAVAILABLE)? {
+                if state.as_ref().is_none_or(|s| next.updated > s.updated) {
+                    selected = Some(file);
+                    state = Some(next);
+                }
+            }
+        }
+    }
+    let id = selected.map(|f| f["id"].clone()).unwrap_or_default();
+    let elapsed = state.as_ref().map_or(0, |s| s.position);
+    let duration = state
+        .as_ref()
+        .and_then(|s| s.duration)
+        .filter(|n| *n > 0)
+        .map(|n| n as f64)
+        .or_else(|| selected.and_then(|f| f["durationMs"].as_f64()))
+        .unwrap_or(0.);
+    if let Some(position) = state {
+        played = played.max(position.updated);
+    }
+    work["progress"] = json!(if duration > 0. {
+        (elapsed as f64 / duration).min(1.)
+    } else {
+        0.
+    });
+    work["lastPlayedAt"] = json!(played);
+    work["metadataJson"]["voiceComicLastPlayedMediaId"] = id;
+    work["metadataJson"]["voiceComicLastPositionMs"] = json!(elapsed);
+    Ok(())
+}
+
+pub(super) fn recent(core: &Core, p: &Profile) -> Result<Vec<Value>, String> {
+    let db = core.db.lock().map_err(|_| UNAVAILABLE)?;
+    let mut query = db.prepare(
+        "SELECT work_id,snapshot_json,last_media_id,last_played_at FROM voice_comic_history WHERE source_id=?"
+    ).map_err(|_| UNAVAILABLE)?;
+    let mut rows = query.query([&p.id]).map_err(|_| UNAVAILABLE)?;
+    let mut result = Vec::new();
+    while let Some(row) = rows.next().map_err(|_| UNAVAILABLE)? {
+        let snapshot = row
+            .get_ref(1)
+            .map_err(|_| UNAVAILABLE)?
+            .as_str()
+            .map_err(|_| UNAVAILABLE)?;
+        let Ok(mut work) = serde_json::from_str::<Value>(snapshot) else {
+            continue;
+        };
+        if work["id"] != row.get::<_, String>(0).map_err(|_| UNAVAILABLE)?
+            || !scoped(&work, p)
+            || !work["metadataJson"].is_object()
+        {
+            continue;
+        }
+        let id = row.get::<_, String>(2).map_err(|_| UNAVAILABLE)?;
+        apply(
+            &mut work,
+            &id,
+            row.get(3).map_err(|_| UNAVAILABLE)?,
+            |file| position(&db, file),
+        )?;
+        result.push(work);
+    }
+    result.sort_by(|a, b| b["lastPlayedAt"].as_str().cmp(&a["lastPlayedAt"].as_str()));
+    Ok(result)
+}
+
+pub(super) fn merge(core: &Core, p: &Profile, works: &mut [Value]) -> Result<(), String> {
+    if works.is_empty() {
+        return Ok(());
+    }
+    let ids = works
+        .iter()
+        .map(|w| w["id"].as_str().ok_or(INVALID))
+        .collect::<Result<Vec<_>, _>>()?;
+    let batch = serde_json::to_string(&ids).map_err(|_| INVALID)?;
+    let db = core.db.lock().map_err(|_| UNAVAILABLE)?;
+    // Walk the requested IDs in json_each, probing the composite primary key.
+    // Its array index maps each hit directly back to the caller's ordering.
+    let mut query = db
+        .prepare_cached(
+            "SELECT batch.key,h.last_media_id,h.last_played_at,
+                pos.position_ms,pos.duration_ms,pos.updated_at
+           FROM json_each(?2) AS batch
+           CROSS JOIN voice_comic_history AS h
+           LEFT JOIN playback_positions AS pos ON pos.file_path=h.last_media_id
+          WHERE h.source_id=?1 AND h.work_id=batch.value",
+        )
+        .map_err(|_| UNAVAILABLE)?;
+    let mut rows = query.query(params![p.id, batch]).map_err(|_| UNAVAILABLE)?;
+    while let Some(row) = rows.next().map_err(|_| UNAVAILABLE)? {
+        let index = row.get::<_, usize>(0).map_err(|_| UNAVAILABLE)?;
+        let work = works.get_mut(index).ok_or(INVALID)?;
+        let last_id = row.get::<_, String>(1).map_err(|_| UNAVAILABLE)?;
+        apply(
+            work,
+            &last_id,
+            row.get(2).map_err(|_| UNAVAILABLE)?,
+            |file| {
+                // Only a removed edition needs to probe its alternative files.
+                if file["id"] != last_id {
+                    return position(&db, file);
+                }
+                let Some(position) = row.get::<_, Option<u64>>(3)? else {
+                    return Ok(None);
+                };
+                Ok(Some(Position {
+                    position,
+                    duration: row.get(4)?,
+                    updated: row.get(5)?,
+                }))
+            },
+        )?;
+    }
+    Ok(())
+}

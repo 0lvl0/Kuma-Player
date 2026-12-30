@@ -1,0 +1,91 @@
+package org.kumaplayer.mobile
+
+import android.os.Bundle
+import android.view.View
+import android.view.WindowManager
+import android.webkit.WebView
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.enableEdgeToEdge
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import java.util.concurrent.CompletableFuture
+
+class MainActivity : TauriActivity() {
+    // Keep our callback separate from the file picker's permission listener.
+    private var networkResult: CompletableFuture<Boolean>? = null
+    private val networkPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+        networkResult?.complete(it)
+        networkResult = null
+    }
+
+    fun requestNetworkAccess(permission: String, reply: CompletableFuture<Boolean>) {
+        if (isFinishing || isDestroyed || networkResult != null || reply.isDone) {
+            reply.complete(false)
+            return
+        }
+        networkResult = reply
+        try {
+            networkPermission.launch(permission)
+        } catch (_: RuntimeException) {
+            networkResult = null
+            reply.complete(false)
+        }
+    }
+
+    override fun onDestroy() {
+        networkResult?.complete(false)
+        networkResult = null
+        super.onDestroy()
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()
+        super.onCreate(savedInstanceState)
+        // WebView versions differ in how they expose CSS safe-area-inset-*.
+        // Apply and consume insets at the parent once, also covering older
+        // WebViews on devices with three-button navigation.
+        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        val content = findViewById<View>(android.R.id.content)
+        ViewCompat.setOnApplyWindowInsetsListener(content) { view, insets ->
+            val safe = insets.getInsets(WindowInsetsCompat.Type.systemBars() or
+                WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.ime())
+            view.setPadding(safe.left, safe.top, safe.right, safe.bottom)
+            WindowInsetsCompat.CONSUMED
+        }
+        ViewCompat.requestApplyInsets(content)
+    }
+
+    override fun onWebViewCreate(webView: WebView) {
+        super.onWebViewCreate(webView)
+        // Route hardware Back and the system edge gesture through the same
+        // dismiss/navigation handler as the mobile player. At the root, defer
+        // to Android's default back behavior.
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                val dispatch = "window.dispatchEvent(new Event('kuma:android-back',{cancelable:true}))"
+                webView.evaluateJavascript(dispatch) { unhandled ->
+                    if (unhandled != "false" && !isFinishing && !isDestroyed) {
+                        isEnabled = false
+                        try {
+                            onBackPressedDispatcher.onBackPressed()
+                        } finally {
+                            isEnabled = true
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    override fun onResume() {
+        super.onResume()
+        (application as KumaApplication).foreground = this
+    }
+
+    override fun onPause() {
+        val app = application as KumaApplication
+        if (app.foreground === this) app.foreground = null
+        super.onPause()
+    }
+}

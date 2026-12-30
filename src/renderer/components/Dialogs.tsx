@@ -1,0 +1,225 @@
+import { useRef, useState } from "react";
+import type { LibraryRootSummary, LibraryWorkDirectoryDepth } from "../../shared/types";
+import { ModalDialog } from "./ModalDialog";
+
+export type CollectionChange = { action: "rename"; name: string } | { action: "delete" };
+
+export function ManageCollectionDialog({ name, initialDelete = false, onCancel, onSubmit }: {
+  initialDelete?: boolean;
+  name: string;
+  onCancel: () => void;
+  onSubmit: (change: CollectionChange) => Promise<void>;
+}) {
+  const [value, setValue] = useState(name);
+  const [confirmDelete, setConfirmDelete] = useState(initialDelete);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const canRename = !busy && value.trim() && value.trim() !== name;
+  const submit = async (change: CollectionChange) => {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      await onSubmit(change);
+      onCancel();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "列表更新失败，请重试。");
+      setBusy(false);
+    }
+  };
+
+  return confirmDelete ? (
+    <ModalDialog key="delete" role="alertdialog" onClose={() => { if (!busy) onCancel(); }}
+      titleId="delete-collection-title" descriptionId="delete-collection-description">
+      <h3 id="delete-collection-title">删除列表「{name}」？</h3>
+      <p className="dialog-description" id="delete-collection-description">
+        将永久删除此列表及其中的全部关联，包括当前未显示的作品。作品文件、播放进度和其他列表均会保留。
+      </p>
+      {error && <p role="alert">{error}</p>}
+      <div className="dialog-actions">
+        <button disabled={busy} onClick={onCancel} type="button">取消</button>
+        <button disabled={busy} className="danger-button" onClick={() => void submit({ action: "delete" })} type="button">
+          {busy ? "删除中…" : "确认删除"}
+        </button>
+      </div>
+    </ModalDialog>
+  ) : (
+    <ModalDialog key="manage" onClose={() => { if (!busy) onCancel(); }} titleId="manage-collection-title">
+      <h3 id="manage-collection-title">管理列表</h3>
+      <input aria-label="列表名称" value={value} disabled={busy} onChange={(event) => setValue(event.target.value)}
+        onKeyDown={(event) => {
+          if (event.key === "Enter" && !event.nativeEvent.isComposing && canRename) {
+            void submit({ action: "rename", name: value.trim() });
+          }
+        }}
+      />
+      {error && <p role="alert">{error}</p>}
+      <div className="dialog-actions">
+        <button disabled={busy} onClick={() => { setError(""); setConfirmDelete(true); }} type="button">删除列表</button>
+        <button disabled={busy} onClick={onCancel} type="button">取消</button>
+        <button disabled={!canRename} onClick={() => void submit({ action: "rename", name: value.trim() })} type="button">
+          {busy ? "保存中…" : "重命名"}
+        </button>
+      </div>
+    </ModalDialog>
+  );
+}
+
+export function LibraryDepthDialog({
+  onCancel,
+  onSubmit,
+}: {
+  onCancel: () => void;
+  onSubmit: (workDirectoryDepth: LibraryWorkDirectoryDepth) => void;
+}) {
+  const [workDirectoryDepth, setWorkDirectoryDepth] = useState<LibraryWorkDirectoryDepth>(1);
+
+  return (
+    <ModalDialog className="library-depth-dialog" onClose={onCancel} titleId="library-depth-dialog-title">
+      <h3 id="library-depth-dialog-title">这个文件夹是什么？</h3>
+      <p className="dialog-description">选择与文件夹结构匹配的类型，再选取路径。</p>
+      <div className="library-depth-options">
+        <label className={workDirectoryDepth === 1 ? "selected" : ""}>
+          <input
+            checked={workDirectoryDepth === 1}
+            name="work-directory-depth"
+            onChange={() => setWorkDirectoryDepth(1)}
+            type="radio"
+            value="1"
+          />
+          <span>
+            <strong>主资料库：里面的每个子文件夹是一部作品</strong>
+            <small>适合按作品分文件夹存放的音声，每部作品会单独显示。</small>
+          </span>
+        </label>
+        <label className={workDirectoryDepth === 0 ? "selected" : ""}>
+          <input
+            checked={workDirectoryDepth === 0}
+            name="work-directory-depth"
+            onChange={() => setWorkDirectoryDepth(0)}
+            type="radio"
+            value="0"
+          />
+          <span>
+            <strong>单部作品：选中的文件夹本身就是一部作品</strong>
+            <small>文件夹内的音轨、图片和子目录会归到同一部作品。</small>
+          </span>
+        </label>
+      </div>
+      <div className="dialog-actions">
+        <button onClick={onCancel} type="button">取消</button>
+        <button onClick={() => onSubmit(workDirectoryDepth)} type="button">选择文件夹</button>
+      </div>
+    </ModalDialog>
+  );
+}
+
+export function UrlInputDialog({
+  description,
+  initialValue = "http://",
+  placeholder = "http://nas.local:8888",
+  title,
+  onCancel,
+  onSubmit,
+}: {
+  description?: string;
+  initialValue?: string;
+  placeholder?: string;
+  title: string;
+  onCancel: () => void;
+  onSubmit: (url: string) => void;
+}) {
+  const [value, setValue] = useState(initialValue);
+
+  return (
+    <ModalDialog
+      descriptionId={description ? "url-input-dialog-description" : undefined}
+      onClose={onCancel}
+      titleId="url-input-dialog-title"
+    >
+      <h3 id="url-input-dialog-title">{title}</h3>
+      {description ? (
+        <p className="dialog-description" id="url-input-dialog-description">{description}</p>
+      ) : null}
+      <input
+        autoFocus
+        onChange={(e) => setValue(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" && !e.nativeEvent.isComposing && value.trim()) onSubmit(value.trim());
+        }}
+        placeholder={placeholder}
+        type="url"
+        value={value}
+      />
+      <div className="dialog-actions">
+        <button onClick={onCancel} type="button">取消</button>
+        <button disabled={!value.trim()} onClick={() => onSubmit(value.trim())} type="button">确定</button>
+      </div>
+    </ModalDialog>
+  );
+}
+
+export function ClearRootIndexDialog({
+  root,
+  onCancel,
+  onConfirm,
+}: {
+  root: LibraryRootSummary;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  const cancelButtonRef = useRef<HTMLButtonElement | null>(null);
+
+  return (
+    <ModalDialog
+      descriptionId="clear-root-index-dialog-description"
+      initialFocusRef={cancelButtonRef}
+      onClose={onCancel}
+      role="alertdialog"
+      titleId="clear-root-index-dialog-title"
+    >
+      <h3 id="clear-root-index-dialog-title">移除来源「{root.name}」的索引？</h3>
+      <p className="dialog-description" id="clear-root-index-dialog-description">
+        将移除该来源的 {root.workCount} 个作品索引及本地编辑的资料，不会删除磁盘或 NAS 上的文件。
+        自建列表中的这些作品会暂时隐藏。保留列表归属和播放进度，按原路径重新添加并扫描后可恢复。
+      </p>
+      <div className="dialog-actions">
+        <button onClick={onCancel} ref={cancelButtonRef} type="button">取消</button>
+        <button className="danger-button" onClick={onConfirm} type="button">移除索引</button>
+      </div>
+    </ModalDialog>
+  );
+}
+
+export function ClearPendingMetadataWorksDialog({
+  count,
+  onCancel,
+  onConfirm,
+}: {
+  count: number;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  const cancelButtonRef = useRef<HTMLButtonElement | null>(null);
+
+  return (
+    <ModalDialog
+      descriptionId="clear-pending-metadata-dialog-description"
+      initialFocusRef={cancelButtonRef}
+      onClose={onCancel}
+      role="alertdialog"
+      titleId="clear-pending-metadata-dialog-title"
+    >
+      <h3 id="clear-pending-metadata-dialog-title">清除 {count} 个待同步作品？</h3>
+      <p className="dialog-description" id="clear-pending-metadata-dialog-description">
+        {window.dlsitePlayer?.isTauri && "正在同步的作品会等本次请求结束，仍在排队的作品将取消同步。已同步或手动编辑的作品会保留。"}
+        只会从资料库索引中移除这些作品，不会删除磁盘或 NAS 上的文件。
+        自建列表中的这些作品会暂时隐藏。保留列表归属和播放进度，按原路径重新扫描后可恢复。
+      </p>
+      <div className="dialog-actions">
+        <button onClick={onCancel} ref={cancelButtonRef} type="button">取消</button>
+        <button className="danger-button" onClick={onConfirm} type="button">清除作品</button>
+      </div>
+    </ModalDialog>
+  );
+}

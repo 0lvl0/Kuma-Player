@@ -1,0 +1,358 @@
+//! Subtitle text is never interpreted as HTML.
+use crate::{library, media, Core};
+use regex::Regex;
+use serde_json::{json, Value};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    sync::{Arc, LazyLock},
+};
+
+const MAX_BYTES: usize = 16 * 1024 * 1024;
+pub async fn load(core: &Arc<Core>, v: &Value) -> Result<Value, String> {
+    let raw = v["path"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or("缺少字幕路径。")?;
+    let raw = raw.to_owned();
+    let path = core
+        .blocking(move |core| Ok(core.durable_url(&raw).unwrap_or(raw)))
+        .await?;
+    let mut data = vec![];
+    if path.starts_with("http://") || path.starts_with("https://") {
+        data = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            media::subtitle_bytes(core, &path, MAX_BYTES),
+        )
+        .await
+        .map_err(|_| "读取字幕超时，请检查连接。")??;
+    } else {
+        use tokio::io::AsyncReadExt;
+        let local = path.clone();
+        let allowed = core
+            .blocking(move |core| {
+                let owned = matches!(extension(&local).as_str(), "lrc" | "srt" | "ass" | "vtt")
+                    && library::owns_file(&*core.db.lock().map_err(|_| "资料库繁忙")?, &local);
+                Ok(owned && library::is_bound_path(Path::new(&local)))
+            })
+            .await?;
+        if !allowed {
+            return Err("此字幕不在当前资料库中。".into());
+        }
+        let file = tokio::fs::File::open(&path)
+            .await
+            .map_err(|_| "找不到字幕文件。")?;
+        file.take((MAX_BYTES + 1) as u64)
+            .read_to_end(&mut data)
+            .await
+            .map_err(|_| "读取字幕失败。")?;
+        if data.len() > MAX_BYTES {
+            return Err("字幕文件过大。".into());
+        }
+    }
+    tokio::task::spawn_blocking(move || parse(&path, &decode(&data)))
+        .await
+        .map_err(|_| "解析字幕失败。".to_owned())?
+}
+
+// Never reinterpret valid UTF-8. Old Chinese and Japanese lyric packs often
+// lack a byte-order mark. Detect only the fallback, with bounded sampling.
+fn decode(data: &[u8]) -> std::borrow::Cow<'_, str> {
+    if let Some((encoding, _)) = encoding_rs::Encoding::for_bom(data) {
+        return encoding.decode(data).0;
+    }
+    // Bare UTF-16 can look like UTF-8 with embedded NULs. Subtitle timestamps
+    // provide a useful run of ASCII digits even for non-Latin text.
+    if data.len().is_multiple_of(2) {
+        let pairs = data.as_chunks::<2>().0;
+        for side in [0, 1] {
+            if pairs
+                .iter()
+                .take(128)
+                .filter(|b| b[side] == 0 && b[1 - side].is_ascii_graphic())
+                .count()
+                >= 8
+            {
+                let enc = if side == 0 {
+                    encoding_rs::UTF_16BE
+                } else {
+                    encoding_rs::UTF_16LE
+                };
+                return enc.decode(data).0;
+            }
+        }
+    }
+    if let Ok(text) = std::str::from_utf8(data) {
+        return text.into();
+    }
+    let mut detector = chardetng::EncodingDetector::new(chardetng::Iso2022JpDetection::Deny);
+    let sample = &data[..data.len().min(128 * 1024)];
+    detector.feed(sample, sample.len() == data.len());
+    detector
+        .guess(None, chardetng::Utf8Detection::Deny)
+        .decode(data)
+        .0
+}
+
+fn extension(path: &str) -> String {
+    let filename = if path.starts_with("http://") || path.starts_with("https://") {
+        path.split(['?', '#']).next().unwrap_or(path)
+    } else {
+        path
+    };
+    Path::new(filename)
+        .extension()
+        .and_then(|v| v.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+fn millis(s: &str) -> Option<u64> {
+    let time = s.split_whitespace().next()?.replace(',', ".");
+    let mut parts = time.split(':').rev();
+    let sec = parts.next()?.parse::<f64>().ok()?;
+    let min = parts.next()?.parse::<u64>().ok()?;
+    let hour = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    if parts.next().is_some()
+        || !sec.is_finite()
+        || sec < 0.0
+        || sec > 60.0
+        || min > 100000
+        || hour > 10000
+    {
+        return None;
+    }
+    Some((hour * 3600 + min * 60) * 1000 + (sec * 1000.0).round() as u64)
+}
+fn cue(start: u64, end: u64, text: &str) -> Value {
+    json!({"startMs":start,"endMs":end.max(start),"sourceText":text,"translatedText":null,"editedText":null})
+}
+
+// Some packs put the translation in a second record, sometimes after all
+// originals. Keep source order, including for overlaps with different ends.
+#[derive(Default)]
+struct CueGroups {
+    slots: HashMap<(u64, u64), usize>,
+    rows: Vec<(u64, u64, Vec<String>)>,
+}
+
+impl CueGroups {
+    fn push(&mut self, start: u64, end: u64, text: String) {
+        let index = *self.slots.entry((start, end)).or_insert_with(|| {
+            self.rows.push((start, end, Vec::new()));
+            self.rows.len() - 1
+        });
+        self.rows[index].2.push(text);
+    }
+
+    fn finish(self) -> Value {
+        let mut cues = Vec::with_capacity(self.rows.len());
+        for (start, end, rows) in self.rows {
+            if rows.len() == 1 && !rows[0].contains('\n') {
+                cues.push(cue(start, end, &rows[0]));
+                continue;
+            }
+            let mut seen = HashSet::new();
+            let mut source = Vec::new();
+            let mut extra = Vec::new();
+            for (index, row) in rows.iter().enumerate() {
+                let lines = if index == 0 { &mut source } else { &mut extra };
+                for line in row.lines().map(str::trim) {
+                    if !line.is_empty() && seen.insert(line) {
+                        lines.push(line);
+                    }
+                }
+            }
+            let mut merged = cue(start, end, &source.join("\n"));
+            if !extra.is_empty() {
+                merged["translatedText"] = Value::String(extra.join("\n"));
+            }
+            cues.push(merged);
+        }
+        Value::Array(cues)
+    }
+}
+
+fn parse(path: &str, text: &str) -> Result<Value, String> {
+    let clean = text.trim_start_matches('\u{feff}').replace('\r', "");
+    let ext = extension(path);
+    // Only infer the format for opaque downloads. A lyric may literally
+    // contain a timing arrow or an ASS dialogue marker.
+    let infer = !matches!(ext.as_str(), "lrc" | "srt" | "vtt" | "ass");
+    let mut cues = CueGroups::default();
+    if ext == "ass" || (infer && clean.lines().any(|l| l.starts_with("Dialogue:"))) {
+        static STYLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\{[^}]*\}").unwrap());
+        for line in clean.lines().filter_map(|s| s.strip_prefix("Dialogue:")) {
+            let f: Vec<_> = line.splitn(10, ',').collect();
+            if f.len() != 10 {
+                continue;
+            }
+            if let (Some(a), Some(b)) = (millis(f[1]), millis(f[2])) {
+                let body = STYLE.replace_all(f[9], "").replace("\\N", "\n");
+                if !body.trim().is_empty() {
+                    cues.push(a, b, body.trim().to_owned())
+                }
+            }
+        }
+    } else if matches!(ext.as_str(), "srt" | "vtt") || (infer && clean.contains("-->")) {
+        for block in clean.split("\n\n") {
+            let mut lines = block.lines().map(str::trim).filter(|s| !s.is_empty());
+            let Some((from, to)) = lines.find_map(|l| l.split_once("-->")) else {
+                continue;
+            };
+            if let (Some(a), Some(b)) = (millis(from), millis(to)) {
+                let body = lines.collect::<Vec<_>>().join("\n");
+                if !body.is_empty() {
+                    cues.push(a, b, body)
+                }
+            }
+        }
+    } else {
+        static STAMP: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"^\[((?:\d{1,3}:)?\d{1,3}:\d\d(?:\.\d{1,3})?)\]").unwrap()
+        });
+        let mut starts = vec![];
+        for mut line in clean.lines() {
+            let mut times = vec![];
+            while let Some(m) = STAMP.captures(line) {
+                if let Some(t) = millis(&m[1]) {
+                    times.push(t)
+                }
+                line = &line[m[0].len()..];
+            }
+            if !line.trim().is_empty() {
+                starts.extend(times.into_iter().map(|t| (t, line.trim())))
+            }
+        }
+        if starts.is_empty() && ext != "lrc" {
+            return Err("无法识别字幕格式。".into());
+        }
+        starts.sort_by_key(|p| p.0);
+        // Equal timestamps share the next distinct start. Otherwise the
+        // original line would have zero duration and only the last line plays.
+        let mut groups = starts.chunk_by(|a, b| a.0 == b.0).peekable();
+        while let Some(group) = groups.next() {
+            let start = group[0].0;
+            let end = groups.peek().map(|next| next[0].0).unwrap_or(start + 5000);
+            for (_, line) in group {
+                cues.push(start, end, (*line).to_owned());
+            }
+        }
+    }
+    Ok(cues.finish())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn lrc_merges_matching_starts_before_computing_durations() {
+        let rows = parse(
+            "lyrics.lrc",
+            "[00:01][00:03]おはよう\n[00:03]早安\n[00:01.00]早安\n[00:01]早安",
+        )
+        .unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 2);
+        for (index, start, end) in [(0, 1000, 3000), (1, 3000, 8000)] {
+            assert_eq!(rows[index]["startMs"], start);
+            assert_eq!(rows[index]["endMs"], end);
+            assert_eq!(rows[index]["sourceText"], "おはよう");
+            assert_eq!(rows[index]["translatedText"], "早安");
+        }
+    }
+
+    #[test]
+    fn only_identical_ranges_merge_even_when_records_are_not_adjacent() {
+        for ext in ["srt", "vtt", "ass"] {
+            let dialogue = |end: u8, text: &str| match ext {
+                "ass" => format!(
+                    "Dialogue: 0,0:00:01.00,0:00:0{end}.00,,0,0,0,0,,{}",
+                    text.replace('\n', "\\N")
+                ),
+                _ => format!("00:00:01.000 --> 00:00:0{end}.000\n{text}\n"),
+            };
+            let text = [
+                dialogue(3, "おはよう"),
+                dialogue(4, "重叠"),
+                dialogue(3, "おはよう\n早安"),
+                dialogue(3, "早安"),
+            ]
+            .join("\n");
+            let rows = parse(&format!("track.{ext}"), &text).unwrap();
+            assert_eq!(rows.as_array().unwrap().len(), 2, "{ext}");
+            assert_eq!(rows[0]["sourceText"], "おはよう");
+            assert_eq!(rows[0]["translatedText"], "早安");
+            assert_eq!(rows[0]["endMs"], 3000);
+            assert_eq!(rows[1], cue(1000, 4000, "重叠"));
+        }
+    }
+
+    #[test]
+    fn late_east_asian_lyric_packs_and_unicode() {
+        for (enc, line) in [
+            (encoding_rs::GB18030, "简体中文字幕，尝试播放第一段。"),
+            (encoding_rs::BIG5, "繁體中文字幕，播放第一段。"),
+            (
+                encoding_rs::SHIFT_JIS,
+                "こんにちは、音声ファイルのテストです。",
+            ),
+            (encoding_rs::UTF_8, "Unchanged · 星と雨と海 🌙"),
+        ] {
+            let text = format!("[00:01.00]{line}\n[00:03.00]{line}");
+            let bytes = enc.encode(&text).0;
+            assert_eq!(decode(&bytes), text, "{}", enc.name());
+            let le: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let be: Vec<u8> = text.encode_utf16().flat_map(u16::to_be_bytes).collect();
+            assert_eq!(decode(&le), text);
+            assert_eq!(decode(&be), text);
+            assert_eq!(decode(&[&[255u8, 254][..], &le].concat()), text);
+        }
+    }
+
+    #[test]
+    fn known_extensions_take_precedence_over_format_markers_in_lyrics() {
+        let line = "[00:01.00]左 --> 右";
+        assert_eq!(
+            parse("track.LRC", line).unwrap()[0],
+            cue(1000, 6000, "左 --> 右")
+        );
+        let srt = "1\n00:00:01,000 --> 00:00:03,500\nDialogue: hello";
+        assert_eq!(
+            parse("track.srt", srt).unwrap()[0],
+            cue(1000, 3500, "Dialogue: hello")
+        );
+        let opaque = "https://example.org/api/download/42";
+        assert_eq!(
+            parse(opaque, "[00:01]歌词").unwrap()[0],
+            cue(1000, 6000, "歌词")
+        );
+        assert_eq!(
+            parse(opaque, "00:01.0 --> 00:02.0\n歌词").unwrap()[0],
+            cue(1000, 2000, "歌词")
+        );
+    }
+
+    #[test]
+    fn formats() {
+        assert_eq!(
+            parse("a.lrc", "[01:02:03.25]长音轨").unwrap()[0]["startMs"],
+            3_723_250
+        );
+        assert_eq!(
+            parse("a.srt", "00:00:04,000 --> 00:00:02,000\n字幕").unwrap()[0]["endMs"],
+            4000
+        );
+        assert_eq!(extension("/音声/第 #01 话/问题?.srt"), "srt");
+        assert_eq!(extension("https://example.test/file.vtt?a=1#cue"), "vtt");
+        for (ext, text) in [
+            ("srt", "1\r\n00:00:01,200 --> 00:00:02,900\r\n字幕"),
+            ("vtt", "WEBVTT\n\n00:01.2 --> 00:02.9 align:end\n字幕"),
+            (
+                "ass",
+                "Dialogue: 0,0:00:01.20,0:00:02.90,,0,0,0,0,,{\\an8}字幕",
+            ),
+            ("lrc", "[00:02.9]结束\n[00:01.2]字幕"),
+        ] {
+            let value = parse(&format!("track.{ext}"), text).unwrap();
+            assert_eq!(value[0], cue(1200, 2900, "字幕"), "{ext}");
+        }
+    }
+}

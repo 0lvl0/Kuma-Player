@@ -1,0 +1,154 @@
+import { Database, PlugsConnected } from "@phosphor-icons/react";
+import { useEffect, useRef, useState } from "react";
+import { channels } from "../../main/ipc/channels";
+import type { NasDownloadConfig, NasDownloadConfigureInput, NasDownloadStatus } from "../../shared/nasDownload";
+import { api } from "../api/client";
+import { nasDownloadError, useNasDownloadJobs } from "../hooks/useNasDownloadJobs";
+import { readNasDownloadPreference, saveNasDownloadPreference } from "../nasDownloadPreference";
+import { formatNasBytes, NasDownloadJobs } from "./NasDownloadJobs";
+import { ServiceConnectionForm } from "./ServiceConnectionForm";
+import { nasNextStep } from "./ServiceAddress";
+import { SettingsHelp } from "./SettingsHelp";
+import "./nas-download.css";
+
+export function NasDownloadSettings({ onSaved, quickSetup, kikoeru }: {
+  onSaved?: () => void;
+  quickSetup?: boolean;
+  kikoeru?: string;
+}) {
+  const [starting, setStarting] = useState(Boolean(quickSetup));
+  const card = useRef<HTMLElement>(null);
+  const [preference, setPreference] = useState(readNasDownloadPreference);
+  const disabled = preference === false && !starting;
+  const [config, setConfig] = useState<NasDownloadConfig | null>(null);
+  const [status, setStatus] = useState<NasDownloadStatus | null>(null);
+  const [busy, setBusy] = useState<"load" | "save" | "test" | null>(disabled ? null : "load");
+  const [error, setError] = useState<string | null>(null);
+  const [preferenceError, setPreferenceError] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const mounted = useRef(false);
+  const enabled = preference === true;
+  const showJobs = enabled && config?.serviceUrl && config.hasToken;
+  const jobs = useNasDownloadJobs(Boolean(showJobs), config?.serviceUrl ?? "");
+
+  useEffect(() => {
+    if (disabled) return;
+    mounted.current = true;
+    let cancelled = false;
+    setBusy("load");
+    setError(null);
+    void api.invoke<NasDownloadConfig>(channels.nasDownloadConfig).then((saved) => {
+      if (cancelled) return;
+      // A fresh, unconfigured profile disables this effect as soon as preference changes.
+      setBusy(null);
+      setConfig(saved);
+      setPreference(current => current ?? Boolean(saved.serviceUrl && saved.hasToken));
+    }).catch((cause: unknown) => {
+      if (cancelled) return;
+      setBusy(null);
+      setError(nasDownloadError("读取 NAS 配置失败", cause));
+    });
+    return () => { cancelled = true; mounted.current = false; };
+  }, [attempt, disabled]);
+
+  useEffect(() => {
+    if (starting && config) card.current?.scrollIntoView?.({ block: "center" });
+  }, [starting, config]);
+
+  const toggle = (next: boolean) => {
+    try {
+      saveNasDownloadPreference(next);
+    } catch {
+      setPreferenceError(true);
+      return;
+    }
+    setPreferenceError(false);
+    setPreference(next);
+    setStarting(false);
+    onSaved?.();
+    setStatus(null);
+    setError(null);
+    if (!next) setConfig(null);
+  };
+
+  const inspect = async () => {
+    const next = await api.invoke<NasDownloadStatus>(channels.nasDownloadStatus);
+    if (mounted.current) setStatus(next);
+  };
+  const save = async (input: NasDownloadConfigureInput) => {
+    setBusy("save"); setError(null); setStatus(null);
+    try {
+      const saved = await api.invoke<NasDownloadConfig & { status?: NasDownloadStatus }>(channels.nasDownloadConfigure, input);
+      if (!mounted.current) return;
+      setConfig(saved);
+      if (saved.serviceUrl && saved.hasToken && !enabled) toggle(true);
+      if (saved.serviceUrl && saved.serviceUrl === config?.serviceUrl) jobs.refresh();
+      if (saved.status) setStatus(saved.status);
+      else if (saved.serviceUrl && saved.hasToken) {
+        await inspect().catch(cause => {
+          if (mounted.current) setError(nasDownloadError("检测 NAS 连接失败", cause));
+        });
+      }
+    } catch (cause) {
+      throw new Error(nasDownloadError("保存或连接 NAS 失败", cause));
+    } finally { if (mounted.current) setBusy(null); }
+  };
+  const test = async () => {
+    if (busy) return;
+    setBusy("test"); setError(null); setStatus(null);
+    try {
+      await inspect();
+      if (mounted.current && jobs.error) jobs.refresh();
+    }
+    catch (cause) { if (mounted.current) setError(nasDownloadError("检测 NAS 连接失败", cause)); }
+    finally { if (mounted.current) setBusy(null); }
+  };
+  const heading = <div className="settings-service-heading">
+    <h2 className="settings-card-title" id="nas-download-heading">
+      <Database aria-hidden="true" size={20} weight="duotone" />NAS 下载
+    </h2>
+    <SettingsHelp label="了解 NAS 下载">
+      将 ASMR.ONE 的作品直接下载到 NAS，并加入你自建的 Kikoeru 资料库。需先在 NAS 上部署下载服务，再在这里添加连接。
+    </SettingsHelp>
+    <label className="settings-toggle-field">
+      <input type="checkbox" role="switch" className="visually-hidden" aria-label="启用 NAS 下载"
+        checked={enabled} disabled={busy !== null || jobs.busyIds.length > 0}
+        onChange={event => toggle(event.target.checked)} />
+      <span className="settings-toggle-state" aria-hidden="true" />
+    </label>
+  </div>;
+  return (
+    <div className="settings-section">
+      <section ref={card} className="settings-card settings-connection-card" aria-labelledby="nas-download-heading">
+        {config && (enabled || (starting && !config.serviceUrl)) ? <ServiceConnectionForm service="NAS" heading={heading} settings={config}
+          startAdding={starting} enableOnSave={!enabled} kikoeru={kikoeru}
+          onSetup={save} disabled={busy !== null || jobs.busyIds.length > 0}
+          onEdit={() => { setStatus(null); setError(null); }}>
+          {config.hasToken && <button className="settings-secondary-button" type="button" disabled={busy !== null}
+            aria-label="检测 NAS 连接" onClick={() => void test()}>
+            <PlugsConnected aria-hidden="true" size={16} />{busy === "test" ? "检测中…" : "检测"}
+          </button>}
+        </ServiceConnectionForm> : <div className="settings-connection-row">
+          {heading}
+          <span className="settings-field-hint">{busy === "load" ? "正在读取 NAS 设置…" : config?.serviceUrl ? "已有连接，开启即可使用" : "将 ASMR.ONE 作品保存到 NAS，需先部署下载服务"}</span>
+        </div>}
+        {preferenceError && <p className="settings-error" role="alert">NAS 下载开关保存失败，请重试。</p>}
+        {error ? <p className="nas-download-error" role="alert">{error}</p> : null}
+        {!disabled && config === null && busy === null ? <button className="nas-download-secondary" type="button" onClick={() => setAttempt((value) => value + 1)}>重新读取 NAS 设置</button> : null}
+        {status ? <div className="nas-download-status" aria-label="NAS 下载服务状态">
+          <dl>
+            <div><dt>独立代理</dt><dd data-ok={status.proxyConfigured && status.proxyOnline}>{!status.proxyConfigured ? "未配置" : status.proxyOnline ? "正常" : "不可用"}</dd></div>
+            <div><dt>ASMR.ONE</dt><dd data-ok={status.sourceOnline}>{status.sourceOnline ? "可访问" : "不可访问"}</dd></div>
+            <div><dt>Kikoeru</dt><dd data-ok={status.kikoeruOnline}>{status.kikoeruOnline ? "已连接" : "未连接"}</dd></div>
+            <div><dt>作品目录</dt><dd data-ok={status.libraryWritable}>{status.libraryWritable ? "可写入" : "不可写入"}</dd></div>
+            <div><dt>剩余空间</dt><dd>{formatNasBytes(status.freeBytes)}</dd></div>
+          </dl>
+          <p className="settings-field-hint">{nasNextStep(status)}</p>
+          {status.message ? <p className="nas-download-muted">{status.message}</p> : null}
+        </div> : null}
+      </section>
+      {showJobs && <NasDownloadJobs key={config.serviceUrl}
+        serviceUrl={config.serviceUrl} controller={jobs} switching={busy === "save"} />}
+    </div>
+  );
+}

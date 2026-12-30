@@ -1,0 +1,85 @@
+name: Services and web checks
+
+on:
+  workflow_dispatch:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  downloader:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Exercise setup and Linux publication with temporary data
+        run: |
+          python -m unittest discover -s tests -p test_deploy_setup.py
+          cd nas-downloader
+          python -m pip install -r requirements.txt
+          python -m unittest discover -s tests
+
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Build and test the renderer and comic web app
+        run: |
+          npm ci --ignore-scripts
+          npm run build:tauri-ui
+          npm run build:voice-comic-web
+          npm test
+          npm run test:voice-comic-web
+          node --test tests/desktop-build.test.mjs tests/mobile-build.test.mjs tests/package-cleanup.test.mjs tests/voice-comic-import.test.mjs
+
+      - name: Scan and stream a synthetic comic through Docker
+        shell: bash
+        env:
+          COMPOSE_FILE: deploy/voice-comic/compose.yaml
+          COMPOSE_PROJECT_NAME: public-checks
+          VOICE_COMIC_BIND_IP: 127.0.0.1
+          VOICE_COMIC_PORT: '0'
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d "${RUNNER_TEMP}/comic-ci.XXXXXX")
+          export VOICE_COMIC_SOURCE="$tmp/library"
+          trap 'docker compose down --volumes --remove-orphans; rm -rf -- "$tmp"' EXIT
+          work="$VOICE_COMIC_SOURCE/Sample"
+          mkdir -p "$work"
+          chmod 755 "$VOICE_COMIC_SOURCE" "$work"
+          docker compose build
+          ffmpeg=(docker compose run --rm -T --no-deps --entrypoint ffmpeg voice-comic -hide_banner -loglevel error -f lavfi -i color=s=32x32)
+          "${ffmpeg[@]}" -t 0.2 -c:v mpeg4 -movflags frag_keyframe+empty_moov -f mp4 pipe:1 > "$work/sample.mp4"
+          "${ffmpeg[@]}" -frames:v 1 -c:v png -f image2pipe pipe:1 > "$work/cover.png"
+          chmod 644 "$work/sample.mp4" "$work/cover.png"
+          docker compose up -d --wait --wait-timeout 120
+          base="http://$(docker compose port voice-comic 8080)"
+          test "$(curl -sS -o /dev/null -w '%{http_code}' "$base/api/works")" = 401
+          umask 077
+          docker compose exec -T voice-comic cat /data/api-token | sed 's/^/Authorization: Bearer /' > "$tmp/auth"
+          get=(curl --fail --silent --show-error -H "@$tmp/auth")
+          "${get[@]}" -X POST "$base/api/admin/scan" | jq -e '.accepted == true' > /dev/null
+          for attempt in {1..60}; do
+            if "${get[@]}" "$base/api/admin/scan/status" | jq -e '.running == false and .lastCompletedAt and (.lastError == null)' > /dev/null; then break; fi
+            sleep 1
+          done
+          "${get[@]}" "$base/api/library/summary" | jq -e '.libraryKind == "voice-comic" and .workCount == 1' > /dev/null
+          "${get[@]}" "$base/api/works" > "$tmp/catalog.json"
+          cover=$(jq -er '.items[0].coverPath | select(startswith("/api/assets/"))' "$tmp/catalog.json")
+          media=$(jq -er '.items[0].mediaFiles[] | select(.type == "video") | .url | select(startswith("/api/media/"))' "$tmp/catalog.json")
+          "${get[@]}" "$base$cover" | cmp - "$work/cover.png"
+          test "$("${get[@]}" --range 0-15 -o "$tmp/range" -w '%{http_code}' "$base$media")" = 206
+          head -c 16 "$work/sample.mp4" | cmp - "$tmp/range"

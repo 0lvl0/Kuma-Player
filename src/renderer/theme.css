@@ -1,0 +1,143 @@
+/* The two palettes share interaction roles. Iris is for navigation and actions;
+   the apricot on the headphones is reserved for playback and progress. */
+:root {
+  color-scheme: dark;
+  --fs-bg: #151927;
+  --fs-sidebar: #101421;
+  --fs-surface: #1c2133;
+  --fs-surface-raised: #242a40;
+  --fs-surface-soft: #2c3249;
+  --fs-control: #23293d;
+  --fs-control-hover: #303750;
+  --fs-border: rgb(210 216 255 / 14%);
+  --fs-border-strong: rgb(210 216 255 / 26%);
+  --fs-text: #faf8f6;
+  --fs-text-muted: #bcc2d8;
+  --fs-text-faint: #a0a9c5;
+  --fs-ink: #dce0f1;
+  --fs-accent: #babaff;
+  --fs-accent-hover: #d5d4ff;
+  --fs-on-accent: #1c1e3e;
+  --fs-accent-soft: rgb(162 161 255 / 16%);
+  --fs-nav-current: #d4d5ff;
+  --fs-nav-fill: #333a5e;
+  --fs-chip: #2a3046;
+  --fs-chip-text: #cdd1e5;
+  --fs-play: #ffba7a;
+  --fs-play-hover: #ffcb99;
+  --fs-on-play: #271e2d;
+  --fs-progress: #ffba7a;
+  --fs-track: #565c71;
+  --fs-thumb: #fff9f4;
+  --fs-dock: #21273b;
+  --fs-dock-start: #2a3049;
+  --fs-gold: #f6c584;
+  --fs-online: #80ddb7;
+  --fs-danger: #ffacb2;
+  --fs-heart: #ff819f;
+  --fs-error-bg: #422834;
+  --fs-overlay: rgb(5 8 20 / 62%);
+  --fs-elevation: rgb(3 6 18 / 46%);
+  --fs-shadow: rgb(3 6 18 / 23%);
+  --fs-horizon: #252d49;
+  --fs-toolbar: linear-gradient(100deg, #252b45, #191e30);
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --fs-bg: #fbf8f4;
+  --fs-sidebar: #f3efe9;
+  --fs-surface: #fffdfa;
+  --fs-surface-raised: #fffefd;
+  --fs-surface-soft: #efedf3;
+  --fs-control: #f7f6fa;
+  --fs-control-hover: #eae8f3;
+  --fs-border: rgb(61 59 96 / 14%);
+  --fs-border-strong: rgb(61 59 96 / 25%);
+  --fs-text: #23253c;
+  --fs-text-muted: #60637c;
+  --fs-text-faint: #666980;
+  --fs-ink: #464961;
+  --fs-accent: #574bb0;
+  --fs-accent-hover: #443997;
+  --fs-on-accent: #fff;
+  --fs-accent-soft: rgb(102 88 209 / 12%);
+  --fs-nav-current: #403893;
+  --fs-nav-fill: #dddaf6;
+  --fs-chip: #ebe9f1;
+  --fs-chip-text: #535772;
+  --fs-play: #ffb572;
+  --fs-play-hover: #ffa560;
+  --fs-progress: #c55e1c;
+  --fs-track: #dadce8;
+  --fs-thumb: #fff;
+  --fs-dock: #fffdfb;
+  --fs-dock-start: #f5f2ff;
+  --fs-gold: #89500e;
+  --fs-online: #137353;
+  --fs-danger: #ae3647;
+  --fs-heart: #be2a56;
+  --fs-error-bg: #fff0ef;
+  --fs-overlay: rgb(31 29 56 / 32%);
+  --fs-elevation: rgb(37 32 76 / 19%);
+  --fs-shadow: rgb(56 44 78 / 11%);
+  --fs-toolbar: linear-gradient(100deg, #eeeafa, #f8f5fa);
+}
+
+:root {
+  --fs-blue: var(--fs-accent);
+  --fs-blue-soft: var(--fs-accent-soft);
+  --fs-header-wash: radial-gradient(ellipse 72% 180px at 12% 0%, var(--fs-horizon), transparent 96%);
+  --fs-panel-shadow: 0 12px 36px var(--fs-elevation), 0 2px 6px var(--fs-shadow);
+  accent-color: var(--fs-accent);
+  color: var(--fs-text);
+  background: var(--fs-bg);
+}
+
+:root[data-theme="light"] {
+  --fs-header-wash: linear-gradient(110deg, #fff1e380, #f1edfb66);
+}
+
+:root.changing-theme :is(button, input, select, a, .settings-toggle-state, .now-playing-lyrics p) {
+  transition-duration: 0s !important;
+}
+
+/* Tauri's light audio player inherits the same rail, controls and native
+   color scheme as the library. Video stays dark. */
+:where(:root:not(.mobile-app)) .app-shell.player-expanded:not([data-cream-player]) {
+  color-scheme: dark;
+  --fs-bg: #101116;
+  --fs-sidebar: #0d0e13;
+  --fs-dock: #191a22;
+  --fs-dock-start: var(--fs-dock);
+  --fs-ink: #cccbd8;
+  --fs-nav-current: var(--fs-accent);
+  --fs-nav-fill: var(--fs-accent-soft);
+  --fs-heart: #ff8199;
+  --fs-surface: #15161d;
+  --fs-surface-raised: #1b1c24;
+  --fs-surface-soft: #242630;
+  --fs-border: rgb(232 230 255 / 10%);
+  --fs-border-strong: rgb(232 230 255 / 20%);
+  --fs-text: #f6f5fa;
+  --fs-text-muted: #b0afbf;
+  --fs-text-faint: #9392a4;
+  --fs-accent: #ffbd8d;
+  --fs-accent-hover: #ffd1af;
+  --fs-on-accent: #24151b;
+  --fs-accent-soft: rgb(255 189 141 / 13%);
+  --fs-blue: var(--fs-accent);
+  --fs-blue-soft: var(--fs-accent-soft);
+  --fs-gold: #f5c16a;
+  --fs-online: #6adea4;
+  --fs-danger: #ff928d;
+  --fs-control: #1d1e26;
+  --fs-control-hover: #292a35;
+  --fs-play: var(--fs-accent);
+  --fs-play-hover: var(--fs-accent-hover);
+  --fs-on-play: var(--fs-on-accent);
+  --fs-progress: var(--fs-accent);
+  --fs-track: rgb(255 255 255 / 25%);
+  --fs-thumb: var(--fs-text);
+  accent-color: var(--fs-accent);
+}

@@ -1,0 +1,96 @@
+.app-shell .work-detail button.work-detail-group-heading {
+  width: 100%;
+  min-height: 46px;
+  padding: 9px;
+  gap: 10px;
+  border: 0;
+  border-bottom: 1px solid var(--fs-border);
+  color: var(--fs-text);
+  background: transparent;
+  text-align: start;
+  touch-action: manipulation;
+}
+.app-shell .work-detail-group-heading > span:first-child { flex: 1; }
+.app-shell .work-detail-group-heading bdi {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.4;
+}
+.app-shell .work-detail-group-heading .work-detail-group-current { flex: none; }
+.app-shell .work-detail-group-heading .work-detail-group-caret { color: var(--fs-text-muted); }
+.work-detail-group-heading[aria-expanded="true"] .work-detail-group-caret { transform: rotate(90deg); }
+.app-shell .work-detail button.work-detail-group-heading:is(:active, :focus-visible) {
+  background: var(--fs-blue-soft);
+}
+@media (hover: hover) {
+  .app-shell .work-detail button.work-detail-group-heading:hover { background: var(--fs-control-hover); }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .work-detail-group-caret { transition: transform 140ms var(--fs-ease); }
+}
+
+.work-detail-track-list[data-track-actions] > li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 44px;
+  align-items: stretch;
+}
+.app-shell .work-detail [data-track-actions] .work-detail-track-row {
+  min-width: 0;
+  gap: 6px;
+  padding-inline: 2px;
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.app-shell .work-detail .mobile-track-more {
+  display: grid;
+  place-items: center;
+  min-height: 44px;
+  color: var(--fs-text-muted);
+  border-radius: var(--fs-radius-sm);
+  background: transparent;
+  border: 0;
+  padding: 0;
+}
+.app-shell .work-detail .mobile-track-more::before {
+  content: "";
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: currentColor;
+  box-shadow: -7px 0 currentColor, 7px 0 currentColor;
+}
+.app-shell .work-detail .mobile-track-more:is(:active, :focus-visible) {
+  background: var(--fs-blue-soft);
+  color: var(--fs-accent);
+}
+.mobile-app .mobile-track-actions header { margin-bottom: 5px; border-bottom: 1px solid var(--fs-border); }
+.mobile-app .mobile-track-actions header h2 {
+  font-size: 16px;
+  line-height: 1.4;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow-wrap: anywhere;
+  overflow: hidden;
+  padding-block: 9px;
+}
+.mobile-app .mobile-track-actions header button { flex: none; justify-content: end; }
+
+.mobile-app .detail-stack:has(.mobile-track-window) { overflow-anchor: none; }
+.mobile-track-window { position: relative; }
+.mobile-track-window :is(.work-detail-group-heading, .work-detail-track-list > li) {
+  position: absolute;
+  inset-inline: 0;
+}
+.app-shell .mobile-track-window .work-detail-track-list li:not([aria-posinset="1"]) {
+  border-top: 1px solid var(--fs-border);
+}
+.app-shell .mobile-track-window[data-wide-numbers] .work-detail-track-row {
+  grid-template-columns: 39px 28px minmax(0, 1fr) auto;
+}
+.app-shell .mobile-track-window .work-detail-track-number { white-space: nowrap; }
+.app-shell .work-detail-tree-node[aria-current="true"] {
+  color: var(--fs-accent);
+  background: var(--fs-accent-soft);
+}

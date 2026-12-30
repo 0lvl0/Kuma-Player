@@ -1,0 +1,82 @@
+/* Back gestures move only the screen that is leaving. Keep the decoder and
+   the mini controls outside this stacking context. */
+.mobile-app, .mobile-app body, .mobile-app #root, .mobile-app .detail-stack {
+  overscroll-behavior: none;
+}
+/* The cover and tab strip handle horizontal gestures separately. */
+.mobile-app :is(.work-detail-hero-copy, .work-detail-actions, .work-detail-code-actions) {
+  touch-action: pan-y pinch-zoom;
+}
+.mobile-app .app-shell .work-detail-title-row h1 {
+  overflow: clip;
+}
+.mobile-pages-stack { position: relative; height: 100%; isolation: isolate; overflow: hidden; }
+.mobile-page { position: absolute; inset: 0; background: var(--fs-bg); }
+.mobile-page[inert] { visibility: hidden; pointer-events: none; }
+.mobile-page[data-revealed] { visibility: visible; }
+.mobile-pages-stack[data-preview] > .mobile-page:last-child,
+.mobile-pages-stack[data-preview] > .mobile-page:has(+ [data-detail-viewport]:empty) { visibility: visible; }
+.mobile-page[data-departing] { box-shadow: -8px 0 26px #15112422; pointer-events: none; }
+.mobile-app .app-shell .workspace > :is(.mobile-player, .mobile-video.video-immersive) {
+  position: fixed;
+  inset: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
+  height: auto;
+  width: auto;
+  z-index: 36;
+}
+/* The mini bar hides while expanded. Reserve its row so a scroller at its
+   bottom is never clamped to a shorter offset just by opening the player. */
+.mobile-app .app-shell[data-tauri-shell].player-expanded {
+  grid-template-rows: minmax(0, 1fr) var(--mini-height, 62px) auto;
+}
+.mobile-app .player-expanded:not([data-preview]) .mobile-tabs { visibility: hidden; }
+.mobile-app .app-shell[data-preview] > :is(.mobile-tabs, .mobile-mini) { pointer-events: none; }
+.mobile-app .app-shell[data-preview] .workspace { grid-row: 1; }
+.mobile-app .app-shell[data-preview] .mobile-pages-stack { pointer-events: none; }
+.mobile-app .app-shell[data-preview] :is(.mobile-player, .mobile-video.video-immersive) {
+  box-shadow: 0 -14px 44px #14102238;
+  border-radius: 18px;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .mobile-app .mobile-page:is([data-page="detail"], [data-page="preference"], [data-page="playlist"]):not([data-detail-viewport]),
+  .mobile-app [data-detail-viewport] > .work-detail {
+    animation: mobile-page-in 265ms cubic-bezier(.18,.78,.18,1);
+  }
+  .mobile-app .mobile-page .detail-stack { animation: none; }
+  @keyframes mobile-page-in { from { transform: translateX(40%); opacity: .45; } }
+}
+
+/* Keep the iOS pan target in place. Only its contents enter and leave.
+   The surrounding stack clips the animation without adding a scroll port. */
+.mobile-pages-stack:has(> [data-detail-viewport]) { overflow: clip; }
+.mobile-app .app-shell [data-detail-viewport] {
+  position: absolute;
+  inset: 0;
+  overflow: hidden scroll;
+}
+.mobile-app [data-detail-viewport]:empty { pointer-events: none; }
+.mobile-app .app-shell [data-detail-viewport].detail-stack { animation: none; }
+
+/* Let the audio tint and the rounded corners travel through the safe areas
+   with the sheet. Keep every control within the usable viewport. */
+.mobile-app .app-shell[data-tauri-shell] .workspace > .mobile-player {
+  inset: 0;
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+}
+@media (prefers-color-scheme: light) {
+  /* The status bar tint must not replace the lyrics contrast layer. */
+  .mobile-app .mobile-player .mobile-halo {
+    --status-tint: linear-gradient(#f8eff3c9, #f8eff388 calc(var(--safe-top) * .47), #f8eff324 calc(var(--safe-top) * .9), transparent calc(var(--safe-top) * 1.26));
+  }
+}
+
+/* Desktop touchscreens use the same slide within the workspace. */
+.workspace > .detail-stack[inert][data-revealed] { visibility: visible; }
+.workspace > .detail-stack[data-departing] {
+  position: relative;
+  pointer-events: none;
+  box-shadow: -8px 0 26px #15112422;
+}

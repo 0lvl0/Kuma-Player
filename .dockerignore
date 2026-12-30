@@ -1,0 +1,8 @@
+**
+!package.json
+!package-lock.json
+!tsconfig.json
+!src/shared/mediaTypes.ts
+!src/shared/types.ts
+!server/*.ts
+!server/voiceComics/*.ts

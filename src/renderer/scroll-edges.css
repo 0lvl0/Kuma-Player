@@ -1,0 +1,59 @@
+/* Put the fades outside the catalog scrollport. The header can scroll
+   independently on a phone, and the grid needs its full native extent. */
+.app-shell { --list-fade: 16px; }
+@media (max-width: 519px) {
+  .mobile-app .app-shell { --list-fade: 12px; }
+}
+@media (max-width: 740px), (max-height: 520px) and (max-width: 960px) {
+  .mobile-app .asmr-playlists-view.catalog-page { --list-fade: 10px; }
+}
+
+.app-shell :where(.catalog-page, .settings-view, .offline-manage-actions)::before,
+.app-shell :where(.catalog-page, .settings-view, .detail-stack:not(:empty), .work-detail-toolbar)::after {
+  content: "";
+  display: block;
+  flex: none;
+  z-index: 2;
+  pointer-events: none;
+  height: var(--list-fade);
+  background: linear-gradient(var(--fade-direction, to bottom), var(--fs-bg) 1px, transparent);
+  -webkit-backdrop-filter: blur(4px);
+  backdrop-filter: blur(4px);
+  --fade-mask: linear-gradient(var(--fade-direction, to bottom), black 15%, transparent);
+  -webkit-mask-image: var(--fade-mask);
+  mask-image: var(--fade-mask);
+}
+
+/* The negative margins keep the original list height and row positions. */
+.app-shell :is(.catalog-page, .settings-view)::before {
+  margin-bottom: calc(-1 * var(--list-fade));
+}
+.app-shell :is(.catalog-page, .settings-view, .detail-stack)::after {
+  --fade-direction: to top;
+  margin-top: calc(-1 * var(--list-fade));
+}
+
+/* Flex catalogs place the top strip after the header. The online grid
+   stacks both strips over the results row, below any active filters. */
+.app-shell .catalog-page > .library-page-header { order: -1; }
+.app-shell .catalog-page::before,
+.app-shell .catalog-page::after { margin-inline-end: var(--desktop-scrollbar-size, 0px); }
+.app-shell .fs-library-view::before { grid-area: 4 / 1; align-self: start; }
+.app-shell .fs-library-view::after { grid-area: 4 / 1; align-self: end; }
+
+.app-shell .settings-view::before { position: sticky; top: 0; }
+.app-shell :is(.settings-view, .detail-stack)::after { position: sticky; bottom: 0; }
+
+.app-shell .work-detail-toolbar::after,
+.app-shell .offline-manage-actions::before {
+  position: absolute;
+  inset-inline: 0;
+  height: 10px;
+}
+.app-shell .work-detail-toolbar::after { top: 100%; }
+.app-shell .offline-manage-actions::before { bottom: 100%; --fade-direction: to top; }
+
+/* The tab strip scrolls horizontally and clips its own descendants. */
+.app-shell .work-detail-tabs {
+  box-shadow: 0 3px 3px -1px var(--fs-bg), 0 8px 10px -5px var(--fs-bg);
+}

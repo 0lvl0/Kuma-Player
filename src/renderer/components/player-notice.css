@@ -1,0 +1,87 @@
+.notice-message {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+.notice-message > svg { flex: none; }
+[data-dismissible], .notice-detail { cursor: pointer; }
+.app-shell .app-notice[data-dismissible]:hover,
+.notice-detail:hover { border-color: currentColor; }
+.notice-retry {
+  flex: none;
+  padding: 5px 9px;
+  border: 0;
+  border-radius: 14px;
+  color: var(--fs-accent-hover);
+  background: var(--fs-accent-soft);
+  font-size: 12px;
+  font-weight: 600;
+}
+.notice-retry:hover { background: var(--fs-control-hover); }
+
+.app-shell .app-notice[data-fading] {
+  transition: opacity 240ms ease-out;
+  opacity: 0;
+}
+
+.notice-reminder {
+  position: absolute;
+  right: 16px;
+  bottom: 16px;
+  z-index: 40;
+}
+.notice-reminder .notice-confirm {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid var(--fs-border);
+  border-radius: 7px;
+  color: var(--fs-on-play);
+  background: var(--fs-play);
+  box-shadow: 0 2px 8px var(--fs-shadow);
+}
+.notice-confirm:is(:hover, :focus-visible) { background: var(--fs-play-hover); }
+.notice-detail:not([hidden]) {
+  position: absolute;
+  right: calc(100% + 8px);
+  bottom: 0;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: max-content;
+  max-width: min(440px, 55vw);
+  padding: 10px 14px;
+  border-radius: var(--fs-radius-md);
+  color: var(--fs-text);
+  border: 1px solid var(--fs-border);
+  background: var(--fs-surface-raised);
+  box-shadow: var(--fs-panel-shadow);
+  font-size: 13px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+/* Keep the pointer inside when crossing the gap to a retry action. */
+.notice-detail::after { content: ""; position: absolute; inset: 0 -9px 0 100%; }
+.notice-detail .notice-message span { max-height: 38vh; overflow-y: auto; }
+.workspace > :is(.app-notice, .notice-reminder) ~ .fs-library-view :is(.fs-catalog-popup, .notice-reminder) {
+  display: none;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .notice-reminder, .notice-detail:not([hidden]) { animation: notice-appear 150ms ease-out; }
+}
+@keyframes notice-appear { from { opacity: 0; } to { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) {
+  .app-shell .app-notice[data-fading] { transition: none; }
+}

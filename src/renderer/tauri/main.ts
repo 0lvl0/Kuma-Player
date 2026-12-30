@@ -1,0 +1,97 @@
+import { listen } from "@tauri-apps/api/event";
+import { isIpcEventChannel, isIpcInvokeChannel } from "../../main/ipc/channels";
+import type { RendererApi } from "../../shared/rendererApi";
+import { markTransientFailure, watchGateway } from "./mediaRecovery";
+import { nativeTransport, queueHistoryTransport, request, subscribe } from "./transport";
+
+const host = (window as Window & { __KUMA_PLATFORM__?: string }).__KUMA_PLATFORM__;
+const mobile = host === "ios" || host === "android" ? host : undefined;
+if (mobile) document.documentElement.classList.add("mobile-app");
+const platform = mobile ?? (navigator.platform.startsWith("Mac") ? "darwin"
+  : navigator.platform.startsWith("Win") ? "win32" : "linux");
+const bridge: RendererApi = {
+  queueHistory: queueHistoryTransport(),
+  offline: {
+    list: workId => request("library:offline", { op: "list", workId }),
+    download: input => request("library:offline", { op: "download", ...input }),
+    progress: () => request("library:offline", { op: "progress" }),
+    cancel: workId => request("library:offline", { op: "cancel", workId }),
+    remove: (id, paths) => request("library:offline", { op: "remove", id, paths }),
+  },
+  routes: {
+    get: source => request("routes:get", source),
+    save: change => request("routes:save", change),
+    check: source => request("routes:check", source),
+    onChange: callback => subscribe("routes:changed", callback),
+  },
+  nativeAudio: mobile ? nativeTransport() : undefined,
+  setWindowAppearance: mobile === "ios" ? appearance => request("window:appearance", appearance) : undefined,
+  sleepTimer: mobile ? {
+    read: () => request("audio:command", { op: "sleepTimer" }),
+    set: choice => request("audio:command", choice === "track" ? { op: "sleepTimer", track: true }
+      : { op: "sleepTimer", minutes: choice }),
+    onExpired: listener => subscribe("audio:sleepTimerExpired", listener),
+    onTrackCleared: listener => subscribe("audio:sleepTrackCleared", listener),
+  } : undefined,
+  recoverGateway: resetRoutes => request("mediaCache:recoverGateway", { resetRoutes }),
+  planPlayback: snapshot => request("playback:plan", snapshot),
+  shuffleQueue: input => request("playback:shuffle", input),
+  prefetchAudio: media => request("mediaCache:prefetchAudio", media),
+  diagnostics: {
+    resources: () => request("diagnostics:resources"),
+    record: event => request("diagnostics:record", event),
+    list: () => request("diagnostics:list"),
+    clear: () => request("diagnostics:clear"),
+  },
+  isTauri: true, isMobile: Boolean(mobile),
+  platform, supportsMediaCache: true, supportsNasDownload: true, supportsVoiceComics: true,
+  addCollectionWorks: (collectionId, workIds) => request("collection:addWorks", { collectionId, workIds }),
+  invoke(channel, payload) {
+    if (!isIpcInvokeChannel(channel)) return Promise.reject(new Error("未知的播放器操作。"));
+    return request(channel, payload);
+  },
+  on(channel, listener) {
+    if (!isIpcEventChannel(channel)) throw new Error("未知的播放器事件。");
+    return subscribe(channel, listener);
+  },
+};
+window.dlsitePlayer = bridge;
+function publishVisibility() {
+  void request("audio:command", { op: "visible", value: !document.hidden }).catch(() => {});
+}
+if (mobile) {
+  publishVisibility();
+  document.addEventListener("visibilitychange", publishVisibility);
+}
+const gateway = watchGateway();
+const unlistenResume = mobile ? subscribe("kuma:resumed", gateway.resume) : undefined;
+const unlistenMedia = subscribe("mediaCache:transientFailure", markTransientFailure);
+const unlistenSession = mobile === "ios"
+  ? subscribe("kuma:ios-playback", gateway.deviceEvent) : undefined;
+if (import.meta.hot) import.meta.hot.dispose(() => {
+  document.removeEventListener("visibilitychange", publishVisibility);
+  gateway.dispose();
+  unlistenResume?.();
+  unlistenMedia();
+  unlistenSession?.();
+});
+async function connectGallerySwipes() {
+  if (!await request<boolean>("window:gallerySwipes")) return;
+  // AppKit measures points from the bottom left of the window's content area.
+  // Route only to artwork, preserving the reel's existing drag guard.
+  await listen<[number, number, number, number]>("gallery:swipe", ({ payload: [x, y, deltaX, deltaMode] }) => {
+    const target = document.elementFromPoint(x, window.innerHeight - y);
+    if (target?.closest(".work-detail-cover-frame, .now-playing-gallery-stage")) {
+      target.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaX, deltaMode }));
+    }
+  });
+  bridge.nativeGallerySwipes = true;
+}
+if (platform === "darwin") void connectGallerySwipes().catch(() => { /* Use DOM wheel events. */ });
+if (platform === "win32") {
+  document.addEventListener("mousedown", event => {
+    if (event.button !== 0 || !(event.target instanceof Element)
+      || !event.target.closest(".window-titlebar") || event.target.closest("button")) return;
+    void request(event.detail === 2 ? "window:toggleMaximize" : "window:drag").catch(() => {});
+  });
+}

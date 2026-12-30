@@ -1,0 +1,85 @@
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
+import { SettingsView } from "../../../src/renderer/components/SettingsView";
+import { ServiceConnectionForm } from "../../../src/renderer/components/ServiceConnectionForm";
+import type { RouteService, RouteStatus, ServiceRoutes } from "../../../src/shared/serviceRoutes";
+
+vi.mock("../../../src/renderer/components/MediaCacheSettings", () => ({ MediaCacheSettings: () => null }));
+const primary = "https://nas.example.net/mount";
+const lan = "http://192.168.1.9:8888";
+const initial: RouteStatus = { primary, mode: "auto", active: primary, local: false, alternate: "", choices: [] };
+
+function bridge(info: RouteStatus, mobile = false) {
+  let listener: Parameters<ServiceRoutes["onChange"]>[0] | undefined;
+  const routes: ServiceRoutes = {
+    get: vi.fn(async () => info),
+    save: vi.fn(async change => info = { ...info, mode: change.mode, alternate: change.alternate, active: null }),
+    check: vi.fn(async () => info = { ...info, active: info.mode === "primary" ? primary : lan, local: info.mode !== "primary" }),
+    onChange: vi.fn(callback => { listener = callback; return () => { listener = undefined; }; }),
+  };
+  vi.stubGlobal("dlsitePlayer", { routes, isTauri: true, isMobile: mobile, invoke: vi.fn(async () => []), on: vi.fn() });
+  const notify = async (service: RouteService | null, next: RouteStatus) => {
+    info = next;
+    await act(async () => listener?.(service));
+  };
+  return { routes, notify };
+}
+
+afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+
+it("为桌面 Kikoeru 添加独立验证的备用线路，实际选线更新不切换账号或来源", async () => {
+  const { routes, notify } = bridge({ ...initial, username: "listener" });
+  const onConnect = vi.fn();
+  render(<SettingsView kikoeruServerUrl={primary} onConnectKikoeru={onConnect} />);
+  fireEvent.click(await screen.findByText("添加备用线路"));
+  fireEvent.change(screen.getByLabelText("备用地址"), { target: { value: "192.168.1.9:8888" } });
+  const password = screen.getByLabelText(/备用地址密码/);
+  fireEvent.change(password, { target: { value: "entered-for-new-address" } });
+  fireEvent.click(screen.getByText("保存线路"));
+  expect(await screen.findByText(/局域网 · http/)).toBeVisible();
+  expect(routes.save).toHaveBeenCalledWith({ service:"kikoeru", primary, alternate:lan, mode:"auto",
+    username:"listener", password:"entered-for-new-address" });
+  expect(password).not.toBeInTheDocument();
+  await notify("kikoeru", { ...initial, alternate: lan });
+  expect(screen.getByText(/远程 · https/)).toBeVisible();
+  expect(screen.getByLabelText("已保存的Kikoeru 服务器")).toHaveValue(primary);
+  fireEvent.click(screen.getByText("线路设置"));
+  fireEvent.change(screen.getByLabelText("选线方式"), {target:{value:"primary"}});
+  fireEvent.click(screen.getByText("保存线路"));
+  expect(await screen.findByText("手动线路")).toBeVisible();
+  expect(routes.save).toHaveBeenLastCalledWith({service:"kikoeru",primary,alternate:lan,mode:"primary"});
+  expect(onConnect).not.toHaveBeenCalled();
+});
+
+it("手机端漫画在网络变化时重测，失败后恢复，不清空编辑中的选择", async () => {
+  const { routes, notify } = bridge({ ...initial, alternate:lan, choices:[lan] }, true);
+  const onSetup = vi.fn();
+  render(<ServiceConnectionForm service="音声漫画" settings={{serviceUrl:primary}}
+    heading="音声漫画" onSetup={onSetup} />);
+  expect(await screen.findByText(/远程 · https/)).toBeVisible();
+  vi.mocked(routes.check).mockRejectedValueOnce(new Error("当前离线"));
+  await notify(null, { ...initial, alternate: lan, active:null });
+  expect(await screen.findByRole("alert")).toHaveTextContent("当前离线");
+  fireEvent.click(screen.getByText("线路设置"));
+  fireEvent.change(screen.getByLabelText("选线方式"), {target:{value:"alternate"}});
+  await notify("comic", { ...initial, alternate:lan, active:lan, local:true });
+  expect(screen.getByLabelText("选线方式")).toHaveValue("alternate");
+  fireEvent.click(screen.getByText("取消"));
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.getByText(/局域网 · http/)).toBeVisible();
+  expect(onSetup).not.toHaveBeenCalled();
+});
+
+it("保存失败保留旧线路，选择已验证的地址无需再次提交令牌", async () => {
+  const { routes } = bridge({ ...initial, choices:[lan] });
+  vi.mocked(routes.save).mockRejectedValueOnce(new Error("服务不匹配"));
+  render(<ServiceConnectionForm service="NAS" settings={{serviceUrl:primary}}
+    heading="NAS 下载" onSetup={vi.fn()} />);
+  fireEvent.click(await screen.findByText("添加备用线路"));
+  fireEvent.change(screen.getByLabelText("备用线路"), {target:{value:lan}});
+  fireEvent.click(screen.getByText("保存线路"));
+  await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("服务不匹配"));
+  expect(screen.getByText(/远程 · https/)).toBeVisible();
+  expect(routes.save).toHaveBeenCalledWith({service:"nas",primary,alternate:lan,mode:"auto"});
+  expect(routes.check).not.toHaveBeenCalled();
+});

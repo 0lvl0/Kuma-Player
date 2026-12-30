@@ -1,0 +1,56 @@
+.dialog-box.detail-collection-dialog {
+  width: min(420px, 88vw);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  padding: 22px;
+}
+.detail-collection-dialog :is(header, button, form) {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.detail-collection-dialog header { justify-content: space-between; }
+.detail-collection-dialog :is(h3, p) { margin: 0; }
+.detail-collection-dialog .dialog-description {
+  display: -webkit-box;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+.detail-collection-dialog button {
+  border: 0;
+  background: transparent;
+  color: var(--fs-ink);
+  border-radius: var(--fs-radius-sm);
+  padding: 6px;
+}
+.detail-collection-dialog button:enabled:hover { background: var(--fs-control-hover); }
+.detail-collection-choices {
+  overflow-y: auto;
+  max-height: min(36vh, 330px);
+  border-block: 1px solid var(--fs-border);
+  padding-block: 6px;
+}
+.detail-collection-choices button {
+  width: 100%;
+  min-height: 42px;
+  padding-inline: 10px;
+  text-align: left;
+  outline-offset: -2px;
+}
+.detail-collection-choices button:disabled { color: var(--fs-text-muted); }
+.detail-collection-choices span { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.detail-collection-choices button svg:last-child { color: var(--fs-accent); }
+.detail-collection-dialog form input { flex: 1; min-width: 0; height: 38px; font-size: 14px; }
+.detail-collection-dialog form button {
+  min-height: 38px;
+  padding-inline: 14px;
+  color: var(--fs-on-accent);
+  background: var(--fs-accent);
+  font-size: 14px;
+}
+.detail-collection-dialog form button:enabled:hover { background: var(--fs-accent-hover); }
+.detail-collection-dialog form button:disabled { opacity: .5; }
+.detail-collection-dialog [role="alert"] { color: var(--fs-danger); font-size: 13px; }

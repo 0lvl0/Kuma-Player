@@ -1,0 +1,718 @@
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import App from "../../../src/renderer/App";
+import { resolveFavorites } from "../../../src/renderer/components/WorkFavorites";
+import { channels } from "../../../src/main/ipc/channels";
+import { asmrAutoSelectSettingKey } from "../../../src/shared/asmrServers";
+import type { NativeAudio, NativeAudioState } from "../../../src/shared/nativeAudio";
+import type { LibraryRootSummary, LibraryWorkSummary } from "../../../src/shared/types";
+
+vi.mock("../../../src/renderer/components/MediaCacheSettings", () => ({ MediaCacheSettings: () => null }));
+
+function root(id: number, path: string): LibraryRootSummary {
+  return { id, path, type: "kikoeru", name: id === 31 ? "NAS" : "ASMR.ONE", status: "available",
+    workDirectoryDepth: 1, workCount: 1, lastScannedAt: null, lastSeenAt: null, lastError: null };
+}
+
+function work(id: string, title: string, mediaType: "audio" | "video", serverUrl = "voice-comic://media/test"): LibraryWorkSummary {
+  const file = { id: `${id}:media:1`, type: mediaType, path: `${serverUrl}/track`, relativePath: `${title}.${mediaType === "audio" ? "mp3" : "mp4"}`, url: `${serverUrl}/track` };
+  return { id, title, sourceType: id.startsWith("kikoeru:") ? "kikoeru" : "manual", externalId: "100001", rjCode: "RJ01000001",
+    workKind: "folder", language: "ja", creator: null, coverPath: null, rootPaths: serverUrl.startsWith("http") ? [serverUrl] : [],
+    audioCount: mediaType === "audio" ? 1 : 0, videoCount: mediaType === "video" ? 1 : 0, imageCount: 0, hasSubtitles: true,
+    progress: 0, lastPlayedAt: "2026-11-08T00:00:00Z", subtitleFiles: [], mediaFiles: [file],
+    metadataJson: { provider: id.startsWith("kikoeru:") ? "kikoeru" : "voice-comic", kikoeruWorkId: "100001", lyric_status: "complete", work_name: title,
+      voiceComicEditions: { [file.id]: "original" } } };
+}
+
+function installBridge({ savedRoots = true, loggedIn = true, autoSelect = false } = {}) {
+  const nas = root(31, "http://nas.fixture:8080"), asmr = root(32, "https://api.asmr-200.com");
+  const nasWork = work("kikoeru:root-31:100001", "NAS 作品", "audio", nas.path);
+  const asmrWork = work("kikoeru:root-32:100001", "ASMR 作品", "audio", asmr.path);
+  const comic = work("voice-comic:test:work:100001", "漫画作品", "video");
+  const roots = savedRoots ? [nas, asmr] : [];
+  const remoteHistory = new Map([nasWork, asmrWork].map((item) => [item.id, item]));
+  let accountAvailable = loggedIn;
+  const snapshot = { username: "listener", syncedAt: "2026-11-08T00:00:00Z", playlists: [
+    { id: "list-1", name: "收藏列表", description: null, workCount: 1, owned: false, liked: true },
+  ] };
+  const invoke = vi.fn(async (channel: string, payload?: unknown) => {
+    const request = payload as Record<string, unknown> | undefined;
+    if (channel === channels.voiceComicGetConfig) return { configured: true, sourceId: "test", serviceUrl: "", hasToken: true };
+    if (channel === channels.voiceComicListWorks) return [comic];
+    if (channel === channels.voiceComicRecentWorks) return [comic];
+    if (channel === channels.voiceComicRememberWork) return { lastPlayedAt: "2026-11-08T01:00:00Z" };
+    if (channel === channels.libraryListRoots) return [...roots];
+    if (channel === channels.libraryListWorks) return [...remoteHistory.values()];
+    if (channel === channels.collectionList) return [];
+    if (channel === channels.favoriteList) return [];
+    if (channel === channels.favoriteSet) return { ok: true };
+    if (channel === channels.settingsGet) return payload === asmrAutoSelectSettingKey ? autoSelect : payload === "voiceComic.enabled" ? true : null;
+    if (channel === channels.settingsUpdate) return { ok: true };
+    if (channel === channels.kikoeruAccounts) return accountAvailable ? [{ serverUrl: asmr.path, username: "listener", hasSavedPassword: true }] : [];
+    if (channel === channels.kikoeruListWorks || channel === channels.kikoeruGetWork) {
+      const item = request?.rootId === nas.id ? nasWork : asmrWork;
+      return channel === channels.kikoeruGetWork ? item
+        : { items: [item], currentPage: request?.page ?? 1, pageSize: 50, totalCount: 1, totalPages: 1 };
+    }
+    if (channel === channels.kikoeruGetTracks) {
+      const item = request?.rootId === nas.id ? nasWork : asmrWork;
+      return { mediaFiles: item.mediaFiles, subtitleFiles: [], audioCount: item.audioCount, imageCount: 0, videoCount: item.videoCount, hasSubtitles: false };
+    }
+    if (channel === channels.kikoeruConnect) {
+      const selected = String(request?.serverUrl).includes("asmr") ? asmr : nas;
+      if (request?.username) accountAvailable = true;
+      const connected = { ...selected, path: String(request?.serverUrl) };
+      const index = roots.findIndex((item) => item.id === selected.id);
+      if (index < 0) roots.push(connected); else roots[index] = connected;
+      return { root: connected, probe: { online: true, version: "test" } };
+    }
+    if (channel === channels.playbackRememberWork) {
+      const remembered = { ...(request!.work as LibraryWorkSummary), lastPlayedAt: "2026-11-08T02:00:00Z" };
+      remoteHistory.set(remembered.id, remembered);
+      return { ok: true, lastPlayedAt: remembered.lastPlayedAt };
+    }
+    if (channel === channels.asmrPlaylistsGet || channel === channels.asmrPlaylistsSync) return snapshot;
+    if (channel === channels.asmrPlaylistsWorks) return { items: [asmrWork], currentPage: 1, pageSize: 48, totalCount: 1, totalPages: 1 };
+    if (channel === channels.kikoeruAsmrProbe) return [];
+    if (channel === channels.playbackGetState) return { positionMs: 0 };
+    if (channel === channels.mediaCacheResolve) return "http://127.0.0.1:45000/kuma/test/file." + (request?.type === "video" ? "mp4" : "mp3");
+    return null;
+  });
+  window.dlsitePlayer = { supportsVoiceComics: true,
+    invoke: invoke as Window["dlsitePlayer"]["invoke"], on: vi.fn(() => vi.fn()) };
+  return { invoke, nas, asmr, nasWork, asmrWork, comic };
+}
+
+function openAsmrPlaylists() {
+  const catalog = within(screen.getByRole("region", { name: "ASMR.ONE 作品库" }));
+  const button = catalog.getByRole("button", { name: "ASMR.ONE 列表" });
+  expect(button.closest("header")).not.toBeNull();
+  fireEvent.click(button);
+  const nav = within(screen.getByLabelText("资料库导航"));
+  expect(nav.queryByRole("button", { name: "ASMR.ONE 列表" })).toBeNull();
+  expect(nav.getByRole("button", { name: "ASMR.ONE" })).toHaveAttribute("aria-current", "page");
+  return within(screen.getByRole("region", { name: "ASMR.ONE 播放列表" }));
+}
+
+beforeEach(() => {
+  vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
+  vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(function (this: HTMLMediaElement) {
+    Object.defineProperty(this, "paused", { configurable: true, value: true });
+  });
+  vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(function (this: HTMLMediaElement) {
+    Object.defineProperty(this, "paused", { configurable: true, value: false });
+    this.dispatchEvent(new Event("play")); return Promise.resolve();
+  });
+});
+afterEach(() => { vi.restoreAllMocks(); localStorage.clear(); sessionStorage.clear(); });
+
+describe("ASMR.ONE 详情中的自建版本", () => {
+  function mount({ mobile = false, downloader = false, state = "found" } = {}) {
+    const { nas, nasWork, asmrWork, invoke } = installBridge();
+    const original = invoke.getMockImplementation()!;
+    const inventory = vi.fn(async () => ({
+      workId: asmrWork.rjCode, state: "exists", inLibrary: true, indexed: state === "found",
+      kikoeru: state === "found" ? { state, work: nasWork } : { state },
+    }));
+    const bridge = vi.fn(async (channel: string, payload?: unknown) => {
+      if (channel === channels.nasDownloadInventory) return inventory();
+      if (channel === channels.nasDownloadConfig) return { serviceUrl: "http://download.fixture", hasToken: true };
+      if (channel === channels.nasDownloadJobs) return [];
+      if (channel === channels.favoriteList) return [{ id: "asmr.one:100001", remote: asmrWork }];
+      return original(channel, payload);
+    });
+    Object.assign(window.dlsitePlayer, {
+      isTauri: true, isMobile: mobile, platform: mobile ? "ios" : "darwin",
+      supportsNasDownload: downloader, invoke: bridge,
+    });
+    render(<App />);
+    return { nas, bridge, inventory };
+  }
+
+  it.each(["最近播放", "我喜欢的", "ASMR.ONE", "歌单"])("从%s打开后由用户自行切换，返回原列表且不触发播放", async origin => {
+    const { nas, bridge } = mount();
+    await screen.findByText("ASMR 作品");
+    const nav = within(screen.getByLabelText("资料库导航"));
+    if (origin !== "最近播放") fireEvent.click(nav.getByRole("button", { name: origin === "歌单" ? "ASMR.ONE" : origin }));
+    if (origin === "歌单") {
+      const lists = openAsmrPlaylists();
+      fireEvent.click(await lists.findByRole("button", { name: /收藏列表/ }));
+    }
+    const open = origin === "最近播放" || origin === "我喜欢的" ? "打开作品 ASMR 作品" : "选择作品 ASMR 作品";
+    fireEvent.click(await screen.findByRole("button", { name: open }));
+    const button = await screen.findByRole("button", { name: "打开自建版本" });
+    expect(bridge).toHaveBeenCalledWith(channels.nasDownloadInventory, {
+      workId: "RJ01000001", kikoeruRootId: nas.id, includeDownloader: false,
+    });
+    expect(screen.getByRole("heading", { name: "ASMR 作品" })).toBeVisible();
+    expect(bridge).not.toHaveBeenCalledWith(channels.kikoeruGetTracks, expect.objectContaining({ rootId: nas.id }));
+    fireEvent.click(button);
+    expect(await screen.findByRole("heading", { name: "NAS 作品" })).toBeVisible();
+    await waitFor(() => expect(bridge).toHaveBeenCalledWith(channels.kikoeruGetTracks,
+      expect.objectContaining({ rootId: nas.id })));
+    expect(screen.queryByRole("button", { name: "打开自建版本" })).toBeNull();
+    expect(HTMLMediaElement.prototype.play).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "返回作品库" }));
+    expect(await screen.findByRole("button", { name: open })).toBeVisible();
+    if (origin === "歌单") expect(screen.getByRole("button", { name: "全部播放列表" })).toBeVisible();
+    else expect(nav.getByRole("button", { name: origin })).toHaveAttribute("aria-current", "page");
+  });
+
+  it("手机与下载按钮共用一次库存检查，继续在线只收起提示", async () => {
+    const { inventory } = mount({ mobile: true, downloader: true });
+    fireEvent.click(await screen.findByRole("button", { name: "打开作品 ASMR 作品" }));
+    expect(await screen.findByRole("button", { name: "已在 NAS 库中" })).toBeDisabled();
+    expect(await screen.findByText("Kikoeru 已收录")).toBeVisible();
+    expect(inventory).toHaveBeenCalledOnce();
+    fireEvent.click(screen.getByRole("button", { name: "继续在线" }));
+    expect(screen.queryByText("Kikoeru 已收录")).toBeNull();
+    expect(screen.getByRole("heading", { name: "ASMR 作品" })).toBeVisible();
+    expect(HTMLMediaElement.prototype.play).not.toHaveBeenCalled();
+  });
+
+  it("用户重新检查后提示与下载按钮同时反映新收录状态", async () => {
+    const { inventory } = mount({ downloader: true });
+    inventory.mockResolvedValueOnce({
+      workId: "RJ01000001", state: "exists", inLibrary: true, indexed: false, kikoeru: { state: "missing" },
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "打开作品 ASMR 作品" }));
+    expect(await screen.findByRole("button", { name: "NAS 已有文件" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "重新检查" }));
+    expect(await screen.findByRole("button", { name: "打开自建版本" })).toBeVisible();
+    expect(await screen.findByRole("button", { name: "已在 NAS 库中" })).toBeDisabled();
+    expect(inventory).toHaveBeenCalledTimes(2);
+  });
+
+  it("隐藏 Kikoeru 后不再查询来源，在线作品继续可用", async () => {
+    localStorage.setItem("sidebar.showKikoeru", "false");
+    const { inventory } = mount();
+    fireEvent.click(await screen.findByRole("button", { name: "打开作品 ASMR 作品" }));
+    expect(await screen.findByRole("heading", { name: "ASMR 作品" })).toBeVisible();
+    expect(inventory).not.toHaveBeenCalled();
+  });
+
+  it("播放在线音轨期间打开自建版本，不暂停、换曲或写入自建历史", async () => {
+    const { bridge, nas } = mount();
+    const nav = within(screen.getByLabelText("资料库导航"));
+    fireEvent.click(nav.getByRole("button", { name: "ASMR.ONE" }));
+    fireEvent.click(await screen.findByRole("button", { name: "播放作品 ASMR 作品" }));
+    await waitFor(() => expect(HTMLMediaElement.prototype.play).toHaveBeenCalledOnce());
+    const audio = document.querySelector("audio")!;
+    const pauses = vi.mocked(HTMLMediaElement.prototype.pause).mock.calls.length;
+    audio.currentTime = 23;
+    fireEvent.click(screen.getByRole("button", { name: "选择作品 ASMR 作品" }));
+    fireEvent.click(await screen.findByRole("button", { name: "打开自建版本" }));
+    await screen.findByRole("heading", { name: "NAS 作品" });
+    expect(document.querySelector("audio")).toBe(audio);
+    expect(audio.currentTime).toBe(23);
+    expect(HTMLMediaElement.prototype.pause).toHaveBeenCalledTimes(pauses);
+    expect(HTMLMediaElement.prototype.play).toHaveBeenCalledOnce();
+    expect(bridge).not.toHaveBeenCalledWith(channels.playbackRememberWork, expect.objectContaining({ rootId: nas.id }));
+  });
+
+  it.each([["missing", /NAS 已有文件/], ["conflict", /编号匹配不唯一/], ["unavailable", /暂时无法连接 Kikoeru/]] as const)(
+    "%s 不据此跳转，允许重试", async (state, message) => {
+      const { inventory } = mount({ state });
+      fireEvent.click(await screen.findByRole("button", { name: "打开作品 ASMR 作品" }));
+      expect(await screen.findByText(message)).toBeVisible();
+      expect(screen.queryByRole("button", { name: "打开自建版本" })).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "重新检查" }));
+      await waitFor(() => expect(inventory).toHaveBeenCalledTimes(2));
+    });
+});
+
+describe("移动端资料库导航", () => {
+  function installMobileBridge() {
+    const { invoke } = installBridge();
+    Object.assign(window.dlsitePlayer, {
+      platform: "ios", isMobile: true, isTauri: true,
+      nativeAudio: { command: async () => null, onState: () => () => {} },
+    });
+    return invoke;
+  }
+
+  const tabs = () => within(screen.getByRole("navigation", { name: "资料库导航" }));
+  const localTab = () => tabs().queryByRole("button", { name: "本机" });
+  const localSwitch = () => {
+    fireEvent.click(tabs().getByRole("button", { name: "设置" }));
+    return screen.getByRole("switch", { name: "在底栏显示「本机」" });
+  };
+
+  it("本机默认隐藏，切换后立即更新底栏，进入本机时才读取完整索引", async () => {
+    const invoke = installMobileBridge();
+    render(<App />);
+    await screen.findByText("NAS 作品", {}, { timeout: 3000 });
+    expect(localTab()).toBeNull();
+    const toggle = localSwitch();
+    expect(toggle).not.toBeChecked();
+    fireEvent.click(toggle);
+    expect(toggle).toBeChecked();
+    const history = () => invoke.mock.calls.filter(([channel]) => channel === channels.libraryListWorks);
+    expect(history()).toEqual([[channels.libraryListWorks, { recentOnly: true }]]);
+    fireEvent.click(tabs().getByRole("button", { name: "本机" }));
+    await waitFor(() => expect(history()).toHaveLength(2));
+    expect(history()[1][1]).toBeUndefined();
+  });
+
+  it("重启后保留上次开启或关闭本机入口的选择", async () => {
+    installMobileBridge();
+    const app = render(<App />);
+    await screen.findByText("NAS 作品");
+    fireEvent.click(localSwitch());
+    app.rerender(<App key="enabled" />);
+    await screen.findByText("NAS 作品");
+    expect(localTab()).toBeVisible();
+    const toggle = localSwitch();
+    expect(toggle).toBeChecked();
+    fireEvent.click(toggle);
+    expect(localTab()).toBeNull();
+    app.rerender(<App key="disabled" />);
+    await screen.findByText("NAS 作品");
+    expect(localTab()).toBeNull();
+    expect(localSwitch()).not.toBeChecked();
+  });
+
+  it.each(["我喜欢的", "夜间歌单"])("从「Kuma 播放列表」进入%s，可从页头返回最近播放", async name => {
+    const invoke = installMobileBridge();
+    Object.assign(window.dlsitePlayer, {
+      invoke: async (channel: string, payload?: unknown) => channel === channels.collectionList
+        ? [{ id: 9, name: "夜间歌单", workIds: [] }] : invoke(channel, payload),
+    });
+    render(<App />);
+    await screen.findByText("NAS 作品");
+    const recent = within(screen.getByRole("region", { name: "最近播放" }));
+    fireEvent.click(recent.getByRole("button", { name: "Kuma 播放列表" }));
+    const lists = within(screen.getByRole("dialog", { name: "Kuma 播放列表" }));
+    fireEvent.click(lists.getByRole("button", { name: new RegExp("^" + name) }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(await screen.findByRole("heading", { name })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "返回最近播放" }));
+    expect(await screen.findByRole("region", { name: "最近播放" })).toBeVisible();
+  });
+
+  it("从服务设置重按设置标签直接返回开关所在的概览", async () => {
+    installMobileBridge();
+    render(<App />);
+    await screen.findByText("NAS 作品");
+    localSwitch();
+    const services = within(screen.getByRole("navigation", { name: "服务和存储" }));
+    fireEvent.click(services.getByRole("button", { name: "Kikoeru" }));
+    expect(screen.getByRole("switch", { name: "显示 Kikoeru 入口" })).toBeVisible();
+    expect(tabs().getByRole("button", { current: "page" })).toHaveTextContent("设置");
+    expect(localSwitch()).not.toBeChecked();
+    expect(screen.queryByRole("button", { name: "返回设置" })).toBeNull();
+  });
+
+  it("从服务详情页头退回设置概览，保留当前标签", async () => {
+    installMobileBridge();
+    render(<App />);
+    await screen.findByText("NAS 作品");
+    fireEvent.click(tabs().getByRole("button", { name: "设置" }));
+    const services = within(screen.getByRole("navigation", { name: "服务和存储" }));
+    fireEvent.click(services.getByRole("button", { name: "Kikoeru" }));
+    fireEvent.click(screen.getByRole("button", { name: "返回设置" }));
+    expect(await screen.findByRole("navigation", { name: "服务和存储" })).toBeVisible();
+    expect(tabs().getByRole("button", { current: "page" })).toHaveTextContent("设置");
+    expect(screen.queryByRole("button", { name: "返回设置" })).toBeNull();
+  });
+
+  it("作品和歌单页头可逐层返回 ASMR.ONE 作品库，底栏只保留导航标签", async () => {
+    installMobileBridge();
+    render(<App />);
+    await screen.findByText("ASMR 作品");
+    fireEvent.click(tabs().getByRole("button", { name: "ASMR.ONE" }));
+    await screen.findByRole("button", { name: "选择作品 ASMR 作品" });
+    const entries = () => tabs().getAllByRole("button").map(button => button.textContent);
+    const catalogTabs = entries();
+    const lists = openAsmrPlaylists();
+    fireEvent.click(await lists.findByRole("button", { name: /收藏列表/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "选择作品 ASMR 作品" }));
+    expect(await screen.findByRole("region", { name: "作品详情" })).toBeVisible();
+    expect(tabs().queryByRole("button", { name: /返回/ })).toBeNull();
+    expect(entries()).toEqual(catalogTabs);
+    fireEvent.click(screen.getByRole("button", { name: "返回作品库" }));
+    fireEvent.click(await screen.findByRole("button", { name: "全部播放列表" }));
+    expect(await screen.findByRole("button", { name: /收藏列表/ })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "返回 ASMR.ONE" }));
+    expect(await screen.findByRole("region", { name: "ASMR.ONE 作品库" })).toBeVisible();
+  });
+
+  it.each(["ios", "android"])("%s 只有收到明确交接才由网页通过网关续播，下一首沿用原队列回到系统播放器", async platform => {
+    const { invoke, nasWork } = installBridge();
+    const first = nasWork.mediaFiles[0];
+    const next = { ...first, id: "second", path: first.path + "2", url: first.url + "2", relativePath: "第二首.wav" };
+    const video = { ...first, id: "third", path: first.path + "3", url: first.url + "3", relativePath: "视频.mp4", type: "video" as const };
+    nasWork.mediaFiles.push(next, video);
+    nasWork.audioCount = 2;
+    nasWork.videoCount = 1;
+    const command = vi.fn<NativeAudio["command"]>(async () => null);
+    const loads = () => command.mock.calls.map(([action]) => action).filter(action => action.op === "set");
+    let publish!: (state: NativeAudioState) => void;
+    const nativeAudio: NativeAudio = { command, onState(fn) { publish = fn; return () => {}; } };
+    Object.assign(window.dlsitePlayer, { platform, isMobile: true, isTauri: true, supportsMediaCache: true, nativeAudio });
+    const { container, unmount } = render(<App />);
+    fireEvent.click(tabs().getByRole("button", { name: "Kikoeru" }));
+    fireEvent.click(await screen.findByRole("button", { name: "播放作品 NAS 作品" }));
+    await waitFor(() => expect(loads()).toHaveLength(1));
+    const initial = loads()[0];
+    expect(initial).toMatchObject({ index: 0, tracks: [{ url: first.url }, { url: next.url }, { url: video.url }] });
+    const state = { revision: initial.revision, serial: 1, id: 1, index: 0, queueLength: 3, volume: .32,
+      positionMs: 12345, durationMs: 60000, canNext: true, canPrevious: false, autoplay: true };
+    let sequence = 0;
+    for (const code of ["permission", "network", "other"] as const) {
+      act(() => publish({ ...state, sequence: ++sequence, phase: "error", code, autoplay: false }));
+      expect(container.querySelector("audio")).toBeNull();
+    }
+    expect(invoke.mock.calls.some(([channel]) => channel === channels.mediaCacheResolve)).toBe(false);
+    act(() => publish({ ...state, sequence: ++sequence, phase: "web", code: "decode" }));
+    await waitFor(() => expect(HTMLMediaElement.prototype.play).toHaveBeenCalledOnce());
+    expect(command).toHaveBeenCalledWith({ op: "stop", revision: initial.revision });
+    expect(invoke).toHaveBeenCalledWith(channels.mediaCacheResolve, expect.objectContaining({ workId: nasWork.id, url: first.url }));
+    const audio = container.querySelector("audio")!;
+    expect(audio.src).toBe("http://127.0.0.1:45000/kuma/test/file.mp3");
+    expect(audio.volume).toBe(.32);
+    Object.defineProperty(audio, "duration", { configurable: true, value: 60 });
+    fireEvent.loadedMetadata(audio);
+    expect(audio.currentTime).toBe(12.345);
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "下一项" })); });
+    expect(loads()[1]).toMatchObject({ tracks: initial.tracks, index: 1, volume: .32, autoplay: true });
+    expect(container.querySelector("audio")).toBeNull();
+    expect(audio.hasAttribute("src")).toBe(false);
+    const selected = { ...state, revision: loads()[1].revision, index: 2, canNext: false, canPrevious: true };
+    await act(async () => publish({ ...selected, sequence: ++sequence, phase: "error", code: "permission", autoplay: false }));
+    expect(container.querySelector("video[src]")).toBeNull();
+    expect(invoke).not.toHaveBeenCalledWith(channels.mediaCacheResolve, expect.objectContaining({ url: video.url }));
+    expect(HTMLMediaElement.prototype.play).toHaveBeenCalledOnce();
+    expect(command).not.toHaveBeenCalledWith({ op: "stop", revision: selected.revision });
+    expect(screen.getByText(/已无法访问/)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "播放" }));
+    expect(command).toHaveBeenCalledWith({ op: "toggle", revision: selected.revision });
+    await act(async () => publish({ ...selected, sequence: ++sequence, phase: "web" }));
+    expect(container.querySelector("video")?.src).toContain("file.mp4");
+    expect(HTMLMediaElement.prototype.play).toHaveBeenCalledTimes(2);
+    unmount();
+  });
+});
+
+describe("desktop multi-library integration", () => {
+  it("ASMR.ONE 收藏跨节点复用，卡片摘要不保存音轨，个人播放列表同步显示爱心", async () => {
+    const { invoke, asmrWork } = installBridge();
+    render(<App />);
+    const nav = within(screen.getByLabelText("资料库导航"));
+    fireEvent.click(nav.getByRole("button", { name: "ASMR.ONE" }));
+    fireEvent.click(await screen.findByRole("button", { name: "加入我喜欢的 ASMR 作品" }));
+    await screen.findByRole("button", { name: "取消喜欢 ASMR 作品" });
+    expect(invoke).toHaveBeenCalledWith(channels.favoriteSet, expect.objectContaining({
+      liked: true, id: "asmr.one:100001", remote: expect.objectContaining({ mediaFiles: [], subtitleFiles: [], progress: 0 }),
+    }));
+    expect(invoke.mock.calls.some(([channel]) => channel === channels.playbackRememberWork)).toBe(false);
+    const playlists = openAsmrPlaylists();
+    fireEvent.click(await playlists.findByRole("button", { name: /收藏列表/ }));
+    expect(await screen.findByRole("button", { name: "取消喜欢 ASMR 作品" })).toHaveAttribute("aria-pressed", "true");
+    const current = root(88, "https://api.asmr-300.com");
+    const [rebound] = resolveFavorites([{ id: "asmr.one:100001", remote: asmrWork }], [], current);
+    expect(rebound).toMatchObject({ id: "kikoeru:root-88:100001", rootPaths: [current.path] });
+    expect(rebound.coverPath).toContain(current.path);
+  });
+
+  it("keeps the comic entry while restoring both saved remote roots without default cloud connections", async () => {
+    const { invoke, nas, asmr } = installBridge();
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "音声漫画" }));
+    await screen.findByRole("button", { name: "查看作品 漫画作品" });
+    await waitFor(() => {
+      expect(invoke).toHaveBeenCalledWith(channels.kikoeruListWorks, expect.objectContaining({ rootId: nas.id }));
+      expect(invoke).toHaveBeenCalledWith(channels.kikoeruListWorks, expect.objectContaining({ rootId: asmr.id }));
+    });
+    expect(within(screen.getByLabelText("资料库导航")).getByRole("button", { name: "音声漫画" })).toHaveClass("active");
+    expect(invoke.mock.calls.some(([channel]) => channel === channels.kikoeruConnect)).toBe(false);
+  });
+
+  it("restores subtitle browsing, ASMR browsing and personal playlists", async () => {
+    const { invoke, nas, asmr } = installBridge();
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "音声漫画" }));
+    await screen.findByRole("button", { name: "查看作品 漫画作品" });
+    const nav = within(screen.getByLabelText("资料库导航"));
+    fireEvent.click(nav.getByRole("button", { name: "Kikoeru" }));
+    await screen.findByRole("button", { name: "选择作品 NAS 作品" });
+    expect(screen.queryByRole("button", { name: "ASMR.ONE 列表" })).toBeNull();
+    fireEvent.change(screen.getByRole("combobox", { name: "字幕筛选" }), { target: { value: "with" } });
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith(channels.kikoeruListWorks, expect.objectContaining({ rootId: nas.id, subtitle: "with" })));
+    fireEvent.click(nav.getByRole("button", { name: "ASMR.ONE" }));
+    await screen.findByRole("button", { name: "选择作品 ASMR 作品" });
+    const playlists = openAsmrPlaylists();
+    fireEvent.click(await playlists.findByRole("button", { name: /收藏列表/ }));
+    await screen.findByRole("button", { name: "选择作品 ASMR 作品" });
+    expect(invoke).toHaveBeenCalledWith(channels.asmrPlaylistsGet, { rootId: asmr.id, username: "listener" });
+    expect(invoke).toHaveBeenCalledWith(channels.asmrPlaylistsWorks, expect.objectContaining({ rootId: asmr.id, playlistId: "list-1" }));
+    fireEvent.click(screen.getByRole("button", { name: "全部播放列表" }));
+    fireEvent.click(screen.getByRole("button", { name: "返回 ASMR.ONE" }));
+    expect(screen.getByRole("region", { name: "ASMR.ONE 作品库" })).toBeVisible();
+    expect(screen.queryByRole("region", { name: "ASMR.ONE 播放列表" })).toBeNull();
+    expect(nav.getByRole("button", { name: "ASMR.ONE" })).toHaveClass("active");
+  });
+
+  it("honors saved ASMR auto selection without replacing the selected comic library", async () => {
+    const { invoke, asmr } = installBridge({ autoSelect: true });
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "音声漫画" }));
+    await screen.findByRole("button", { name: "查看作品 漫画作品" });
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith(channels.kikoeruConnect, { rootId: asmr.id, serverUrl: asmr.path }));
+    expect(within(screen.getByLabelText("资料库导航")).getByRole("button", { name: "音声漫画" })).toHaveClass("active");
+  });
+
+  it("preserves source ownership while playing remote audio, switching to comics, and merging recent history", async () => {
+    const { invoke, nas, nasWork, comic } = installBridge();
+    const { container } = render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "音声漫画" }));
+    await screen.findByRole("button", { name: "查看作品 漫画作品" });
+    const nav = within(screen.getByLabelText("资料库导航"));
+    fireEvent.click(nav.getByRole("button", { name: "Kikoeru" }));
+    await screen.findByRole("button", { name: "选择作品 NAS 作品" });
+    fireEvent.click(screen.getByRole("button", { name: "播放作品 NAS 作品" }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith(channels.playbackRememberWork, {
+      rootId: nas.id, work: expect.objectContaining({ id: nasWork.id }),
+    }));
+    const audio = container.querySelector("audio")!;
+    const pauseCount = vi.mocked(HTMLMediaElement.prototype.pause).mock.calls.length;
+    fireEvent.click(nav.getByRole("button", { name: "ASMR.ONE" }));
+    await screen.findByRole("button", { name: "选择作品 ASMR 作品" });
+    expect(container.querySelector("audio")).toBe(audio);
+    expect(HTMLMediaElement.prototype.pause).toHaveBeenCalledTimes(pauseCount);
+    fireEvent.click(nav.getByRole("button", { name: "音声漫画" }));
+    fireEvent.click(await screen.findByRole("button", { name: "查看作品 漫画作品" }));
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "播放所选版本" }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith(channels.voiceComicRememberWork, { workId: comic.id, mediaId: comic.mediaFiles[0].id }));
+    expect(invoke.mock.calls.filter(([channel, payload]) => channel === channels.playbackRememberWork
+      && (payload as { work?: LibraryWorkSummary })?.work?.id === comic.id)).toEqual([]);
+    fireEvent.click(nav.getByRole("button", { name: "最近播放" }));
+    const recent = within(await screen.findByRole("region", { name: "最近播放" }));
+    await recent.findByRole("button", { name: "打开作品 NAS 作品" });
+    expect(recent.getByRole("button", { name: "打开作品 ASMR 作品" })).toBeVisible();
+    expect(recent.getByRole("button", { name: "打开作品 漫画作品" })).toBeVisible();
+    expect(invoke).toHaveBeenCalledWith(channels.voiceComicRecentWorks);
+    expect(invoke.mock.calls.filter(([channel]) => channel === channels.libraryListWorks).length).toBeGreaterThan(1);
+  });
+
+  it("does not auto connect an empty profile and allows deliberate server setup", async () => {
+    const { invoke, nas } = installBridge({ savedRoots: false });
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "音声漫画" }));
+    await screen.findByRole("button", { name: "查看作品 漫画作品" });
+    await act(async () => {});
+    expect(invoke.mock.calls.some(([channel]) => channel === channels.kikoeruConnect)).toBe(false);
+    fireEvent.click(within(screen.getByLabelText("资料库导航")).getByRole("button", { name: "Kikoeru" }));
+    fireEvent.click(await screen.findByRole("button", { name: "服务器设置" }));
+    fireEvent.change(await screen.findByLabelText("服务器地址"), { target: { value: nas.path } });
+    fireEvent.click(screen.getByRole("button", { name: "保存并连接" }));
+    await screen.findByRole("button", { name: "选择作品 NAS 作品" });
+    expect(invoke).toHaveBeenCalledWith(channels.kikoeruConnect, { serverUrl: nas.path });
+    expect(invoke.mock.calls.filter(([channel]) => channel === channels.kikoeruConnect)).toHaveLength(1);
+  });
+
+  it("lets a disconnected user visit the playlist gate and return without connecting", async () => {
+    const { invoke } = installBridge({ savedRoots: false, loggedIn: false });
+    render(<App />);
+    await screen.findByRole("button", { name: "音声漫画" });
+    const nav = within(screen.getByLabelText("资料库导航"));
+    fireEvent.click(nav.getByRole("button", { name: "ASMR.ONE" }));
+    const playlists = openAsmrPlaylists();
+    expect(playlists.getByRole("button", { name: "连接 ASMR.ONE" })).toBeVisible();
+    fireEvent.click(playlists.getByRole("button", { name: "返回 ASMR.ONE" }));
+    expect(screen.getByRole("region", { name: "ASMR.ONE 作品库" })).toBeVisible();
+    expect(invoke.mock.calls.some(([channel]) => channel === channels.kikoeruConnect || channel === channels.asmrPlaylistsGet)).toBe(false);
+  });
+
+  it("allows ASMR login from the playlist gate", async () => {
+    const { invoke, asmr } = installBridge({ loggedIn: false });
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "音声漫画" }));
+    await screen.findByRole("button", { name: "查看作品 漫画作品" });
+    const nav = within(screen.getByLabelText("资料库导航"));
+    fireEvent.click(nav.getByRole("button", { name: "ASMR.ONE" }));
+    const playlists = openAsmrPlaylists();
+    expect(playlists.getByRole("button", { name: "返回 ASMR.ONE" })).toBeVisible();
+    fireEvent.click(playlists.getByRole("button", { name: "登录 ASMR.ONE" }));
+    fireEvent.change(await screen.findByLabelText("ASMR.ONE 用户名"), { target: { value: "listener" } });
+    fireEvent.change(screen.getByLabelText("ASMR.ONE 密码"), { target: { value: "fictional-test-password" } });
+    fireEvent.click(screen.getByRole("button", { name: "登录并连接 ASMR.ONE" }));
+    await screen.findByRole("button", { name: /收藏列表/ });
+    expect(nav.getByRole("button", { name: "ASMR.ONE" })).toHaveAttribute("aria-current", "page");
+    expect(invoke).toHaveBeenCalledWith(channels.kikoeruConnect, { rootId: asmr.id, serverUrl: asmr.path,
+      username: "listener", password: "fictional-test-password" });
+  });
+});
+
+function renderOfflineApp(mobile: boolean, withSavedAlbums = false) {
+  const { invoke, nasWork } = installBridge();
+  const id = "local:offline:album";
+  const sourceFile = nasWork.mediaFiles[0];
+  nasWork.mediaFiles.push({ ...sourceFile, id: "second", relativePath: "另一音轨.wav",
+    path: sourceFile.path + "-2", url: sourceFile.url + "-2" });
+  nasWork.audioCount = 2;
+  const file = { relativePath: sourceFile.relativePath, type: "audio", sizeBytes: 9000 };
+  const work: LibraryWorkSummary = { ...nasWork, id, title: "离线副本", sourceType: "local", rootPaths: ["/offline"],
+    filesDeferred: true, audioCount: 1, lastPlayedAt: null, metadataJson: {}, mediaFiles: [] };
+  const second = { ...work, id: "local:offline:rain", title: "雨夜", rjCode: "RJ01000002", externalId: null };
+  const albums = withSavedAlbums ? [
+    { work, files: [file] },
+    { work: second, files: [{ ...file, relativePath: "雨夜.mp3" }] },
+  ] : [];
+  const original = invoke.getMockImplementation()!;
+  const download = vi.fn(async () => {
+    albums.push({ work, files: [file] });
+    return { id, added: 1, cancelled: false };
+  });
+  const remove = vi.fn(async (workId: string, paths: string[]) => {
+    const index = albums.findIndex(album => album.work.id === workId);
+    if (index >= 0 && paths.includes(file.relativePath)) albums.splice(index, 1);
+  });
+  const store = {
+    list: vi.fn(async () => ({ albums: [...albums], availableBytes: 2 ** 30 })),
+    download, remove, progress: vi.fn(async () => null), cancel: vi.fn(),
+  };
+  const bridge = vi.fn(async (channel: string, payload?: unknown) => {
+    if (channel === channels.librarySearchMedia) return [];
+    if (channel === channels.libraryWorkFiles && payload === id) return {
+      mediaFiles: [{ ...file, path: "/offline/file.mp3", url: "http://127.0.0.1:4554/offline.mp3" }], subtitleFiles: [],
+    };
+    return original(channel, payload);
+  });
+  Object.assign(window.dlsitePlayer, { isTauri: true, isMobile: mobile, platform: mobile ? "ios" : "darwin",
+    offline: store, invoke: bridge });
+  render(<App />);
+  return { bridge, store, id, file, nasWork, sourceFile };
+}
+
+async function openOfflinePage(mobile: boolean) {
+  const nav = within(screen.getByLabelText("资料库导航"));
+  if (mobile) {
+    expect(nav.queryByRole("button", { name: "本机" })).toBeNull();
+    expect(nav.queryByRole("button", { name: "离线下载" })).toBeNull();
+    fireEvent.click(await screen.findByRole("button", { name: "Kuma 播放列表" }));
+    const lists = within(screen.getByRole("dialog", { name: "Kuma 播放列表" }));
+    fireEvent.click(lists.getByRole("button", { name: "离线下载" }));
+    expect(screen.queryByRole("dialog", { name: "Kuma 播放列表" })).toBeNull();
+  } else {
+    const entry = nav.getByRole("button", { name: "离线下载" });
+    expect(entry).not.toHaveAttribute("aria-haspopup", "dialog");
+    fireEvent.click(entry);
+    expect(nav.getByRole("button", { name: "离线下载", current: "page" })).toBeVisible();
+  }
+  const page = within(await screen.findByRole("region", { name: "离线下载" }));
+  expect(page.getByRole("heading", { level: 1, name: "离线下载" })).toBeVisible();
+  if (mobile) expect(page.getByRole("button", { name: "返回最近播放" })).toHaveTextContent("返回");
+  else expect(page.queryByRole("button", { name: "返回最近播放" })).toBeNull();
+  expect(screen.queryByRole("dialog")).toBeNull();
+  return page;
+}
+
+it.each([
+  ["打开作品 离线副本", "作品详情"],
+  ["管理离线文件 离线副本", "管理离线文件"],
+])("手机页头返回逐层退出「%s」，先回离线下载再回最近播放", async (action, section) => {
+  const { store } = renderOfflineApp(true, true);
+  await screen.findByRole("button", { name: "打开作品 NAS 作品" });
+  const page = await openOfflinePage(true);
+  fireEvent.click(await page.findByRole("button", { name: action }));
+  const nested = within(await screen.findByRole("region", { name: section }));
+  if (section === "管理离线文件") fireEvent.click(nested.getByRole("checkbox", { name: /NAS 作品/ }));
+  else await nested.findByRole("button", { name: /播放音轨 NAS 作品/ });
+  fireEvent.click(nested.getByRole("button", { name: section === "管理离线文件" ? "返回离线下载" : "返回作品库" }));
+  const offline = within(await screen.findByRole("region", { name: "离线下载" }));
+  expect(await offline.findByRole("button", { name: action })).toBeVisible();
+  expect(screen.queryByRole("region", { name: section })).toBeNull();
+  expect(screen.queryByRole("region", { name: "最近播放" })).toBeNull();
+  fireEvent.click(offline.getByRole("button", { name: "返回最近播放" }));
+  expect(await screen.findByRole("region", { name: "最近播放" })).toBeVisible();
+  expect(screen.queryByRole("region", { name: "离线下载" })).toBeNull();
+  expect(store.remove).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("离线下载空态可直接切换回最近播放，移动端 %s", async mobile => {
+  const { store } = renderOfflineApp(mobile);
+  await screen.findByText("NAS 作品");
+  const page = await openOfflinePage(mobile);
+  expect(await page.findByText("暂无离线作品")).toBeVisible();
+  expect(page.queryByRole("button", { name: /打开作品/ })).toBeNull();
+  const nav = within(screen.getByLabelText("资料库导航"));
+  fireEvent.click(mobile ? page.getByRole("button", { name: "返回最近播放" })
+    : nav.getByRole("button", { name: "最近播放" }));
+  expect(await screen.findByRole("button", { name: "打开作品 NAS 作品" })).toBeVisible();
+  expect(screen.queryByRole("region", { name: "离线下载" })).toBeNull();
+  expect(store.download).not.toHaveBeenCalled();
+  expect(store.remove).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("离线下载从详情、文件管理返回保留搜索词和作品范围，移动端 %s", async mobile => {
+  const { store } = renderOfflineApp(mobile, true);
+  await screen.findByText("NAS 作品");
+  const page = await openOfflinePage(mobile);
+  const first = await page.findByRole("button", { name: "打开作品 离线副本" });
+  expect(first.closest("article")).toHaveClass("work-card");
+  expect(page.getByRole("button", { name: "打开作品 雨夜" })).toBeVisible();
+  expect(page.queryByRole("button", { name: "打开作品 NAS 作品" })).toBeNull();
+  const filtered = async () => {
+    const results = within(await screen.findByRole("region", { name: "离线下载" }));
+    expect(await results.findByRole("searchbox", { name: "搜索作品" })).toHaveValue("副本");
+    expect(await results.findByRole("button", { name: "打开作品 离线副本" })).toBeVisible();
+    expect(results.queryByRole("button", { name: "打开作品 雨夜" })).toBeNull();
+    return results;
+  };
+  fireEvent.change(page.getByRole("searchbox", { name: "搜索作品" }), { target: { value: "副本" } });
+  fireEvent.click((await filtered()).getByRole("button", { name: "打开作品 离线副本" }));
+  await screen.findByRole("button", { name: /播放音轨 NAS 作品/ });
+  fireEvent.click(screen.getByRole("button", { name: "返回作品库" }));
+  fireEvent.click((await filtered()).getByRole("button", { name: "管理离线文件 离线副本" }));
+  const manager = within(await screen.findByRole("region", { name: "管理离线文件" }));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  fireEvent.click(manager.getByRole("checkbox", { name: /NAS 作品/ }));
+  fireEvent.click(manager.getByRole("button", { name: "返回离线下载" }));
+  const returned = await filtered();
+  expect(store.remove).not.toHaveBeenCalled();
+  fireEvent.click(returned.getByRole("button", { name: "清空搜索" }));
+  expect(await returned.findByRole("button", { name: "打开作品 雨夜" })).toBeVisible();
+});
+
+it.each([false, true])("按需离线只提交所选，从离线作品详情返回同一页面并逐项移除，移动端 %s", async mobile => {
+  const { bridge, store: { download, remove }, id, file, nasWork, sourceFile } = renderOfflineApp(mobile);
+  const click = async (name: string | RegExp) => fireEvent.click(await screen.findByRole("button", { name }));
+  await click("打开作品 NAS 作品");
+  await click("下载到本机");
+  const chooser = within(await screen.findByRole("dialog", { name: "下载到本机" }));
+  const checkbox = await chooser.findByRole("checkbox", { name: "选择 " + sourceFile.relativePath });
+  expect(checkbox).not.toBeChecked();
+  fireEvent.click(checkbox);
+  expect(chooser.getByRole("checkbox", { name: "选择 另一音轨.wav" })).not.toBeChecked();
+  await click("下载所选文件");
+  await screen.findByRole("button", { name: /打开已下载/ });
+  expect(download).toHaveBeenCalledWith(expect.objectContaining({
+    workId: nasWork.id, upstreamId: "100001",
+    selected: [{ id: sourceFile.id, relativePath: sourceFile.relativePath }],
+  }));
+  await click("关闭离线下载");
+  await click("返回作品库");
+  const page = await openOfflinePage(mobile);
+  bridge.mockClear();
+  fireEvent.click(await page.findByRole("button", { name: "打开作品 离线副本" }));
+  expect(await screen.findByRole("heading", { name: "离线副本" })).toBeVisible();
+  await screen.findByRole("button", { name: /播放音轨 NAS 作品/ });
+  expect(bridge).toHaveBeenCalledWith(channels.libraryWorkFiles, id);
+  expect(bridge.mock.calls.some(([channel]) => channel === channels.kikoeruGetTracks)).toBe(false);
+  expect(screen.queryByRole("button", { name: "下载到本机" })).toBeNull();
+  await click("返回作品库");
+  const returned = within(await screen.findByRole("region", { name: "离线下载" }));
+  expect(await returned.findByRole("button", { name: "打开作品 离线副本" })).toBeVisible();
+  fireEvent.click(returned.getByRole("button", { name: "管理离线文件 离线副本" }));
+  fireEvent.click(await screen.findByRole("checkbox", { name: /NAS 作品/ }));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  await click(/移除所选/);
+  expect(remove).not.toHaveBeenCalled();
+  await click(/确认移除/);
+  await waitFor(() => expect(remove).toHaveBeenCalledWith(id, [file.relativePath]));
+  const empty = within(await screen.findByRole("region", { name: "离线下载" }));
+  expect(await empty.findByText("暂无离线作品")).toBeVisible();
+  expect(empty.queryByRole("button", { name: "打开作品 离线副本" })).toBeNull();
+  expect(screen.queryByRole("dialog")).toBeNull();
+});

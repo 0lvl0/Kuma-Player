@@ -1,0 +1,169 @@
+[data-tauri-gallery] .now-playing-gallery-controls {
+  display: grid;
+  grid-template-columns: clamp(60px, 16%, 90px) minmax(0, 1fr) clamp(60px, 16%, 90px);
+  column-gap: 6px;
+  align-items: center;
+}
+
+.now-playing-gallery-track {
+  grid-column: 2;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  text-align: center;
+  color: var(--fs-text);
+  font-size: clamp(13px, 1.1vw, 16px);
+  font-weight: 500;
+  line-height: 1.5;
+}
+
+.now-playing-gallery-track:only-child { grid-column: 1 / -1; }
+
+[data-tauri-gallery] .now-playing-gallery-counter {
+  grid-column: 3;
+  justify-self: end;
+  white-space: nowrap;
+  text-align: right;
+}
+
+.app-shell .now-playing-gallery-thumbnail:has(> img[data-artwork=loading]) {
+  background-color: color-mix(in srgb, var(--fs-text-faint) 20%, var(--fs-surface-soft));
+}
+
+/* Each image occupies one full page, so both move by the same distance
+   regardless of aspect ratio. Soften the outer edges only during movement. */
+.artwork-viewer > .gallery-reel {
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  width: 100%;
+  height: 100%;
+  touch-action: pan-y pinch-zoom;
+  overflow: hidden;
+  isolation: isolate;
+}
+
+/* Decide the axis once for multi-image details. Native pan-y would cancel
+   diagonal pointer streams in WebKit before the reel can finish the turn. */
+.mobile-app .work-detail-cover-view:not([aria-modal]) > .gallery-reel[data-paged] {
+  touch-action: none;
+  touch-action: pinch-zoom;
+}
+
+.gallery-reel[data-moving] {
+  --feather: min(9%, max(var(--reel-shift), calc(-1 * var(--reel-shift))));
+  --edges: linear-gradient(to right, transparent, black var(--feather), black calc(100% - var(--feather)), transparent);
+  -webkit-mask-image: var(--edges);
+  mask-image: var(--edges);
+}
+
+.work-detail-cover-view .gallery-reel img { object-fit: cover; }
+.artwork-viewer .gallery-reel > [hidden] { display: none; }
+
+.artwork-viewer .gallery-reel > img,
+.app-shell .audio-now-playing .gallery-reel .now-playing-gallery-image,
+.app-shell .audio-now-playing .gallery-reel .now-playing-gallery-placeholder {
+  grid-area: 1 / 1;
+  width: 100%;
+  height: 100%;
+  border-radius: 0;
+  box-shadow: none;
+  pointer-events: none;
+  -webkit-user-drag: none;
+}
+
+.gallery-reel [data-waiting] { visibility: hidden; }
+.app-shell .now-playing-gallery-stage:has(.gallery-reel:active) .now-playing-gallery-navigation {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.now-playing-gallery[data-pointer-focus]:focus { outline: none; }
+
+/* Older WebViews without the top layer need an unconstrained fixed viewport. */
+@supports not selector(:popover-open) {
+  .now-playing-gallery-stage:has(.artwork-viewer[aria-modal]) { container-type: normal; }
+  .app-shell .audio-now-playing:has(.artwork-viewer[aria-modal]) { z-index: 1000; }
+}
+/* Keep :has() on the shell itself. A descendant selector here invalidates
+   thousands of unrelated buttons and labels when a catalog row changes. */
+.app-shell:has(.artwork-viewer[aria-modal]:not([data-zooming])) {
+  --gallery-chrome: hidden;
+}
+.app-shell > :is(.sidebar, .player-bar) {
+  visibility: var(--gallery-chrome, inherit);
+}
+.now-playing-gallery-stage:has(.artwork-viewer[aria-modal]) .now-playing-gallery-navigation { visibility: hidden; }
+.artwork-viewer:not([aria-modal]) > .gallery-reel { cursor: zoom-in; }
+.artwork-viewer[aria-modal] > .gallery-reel { touch-action: none; cursor: zoom-out; }
+.artwork-viewer > .gallery-reel[data-paged]:active { cursor: grabbing; }
+
+.artwork-viewer {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+
+/* Leave the frame in the grid and expand its contents without reloading them. */
+.artwork-viewer[aria-modal] {
+  position: fixed;
+  inset: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  outline: none;
+  max-width: none;
+  max-height: none;
+  background: #090a0e;
+  z-index: 1000;
+  cursor: zoom-out;
+  touch-action: none;
+  user-select: none;
+  overscroll-behavior: contain;
+}
+
+.artwork-viewer[aria-modal][data-zooming] { background: transparent; }
+.artwork-viewer::backdrop { background: transparent; }
+
+.artwork-shade {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background: #090a0e;
+  pointer-events: none;
+}
+
+.app-shell .detail-stack:has(.artwork-viewer[aria-modal]) {
+  overflow: hidden;
+  --detail-gutter: 0px;
+}
+.artwork-viewer[aria-modal] .work-detail-cover-position { bottom: 16px; right: 16px; }
+.artwork-viewer[aria-modal] .work-detail-cover-position:not([aria-hidden]) { visibility: visible; }
+.artwork-viewer[aria-modal] .work-detail-cover-position[aria-hidden] {
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 180ms ease-out, visibility 0s linear 180ms;
+}
+.gallery-reel > .artwork-placeholder {
+  grid-area: 1 / 1;
+  position: relative;
+  height: 100%;
+  width: 100%;
+}
+.gallery-reel img:not([data-ready]) { opacity: 0; }
+.gallery-wait {
+  grid-area: 1 / 1;
+  z-index: 1;
+  place-self: end start;
+  margin: 8px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  color: white;
+  background: #141424bd;
+  pointer-events: none;
+  font-size: 12px;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .gallery-wait { animation: artwork-reveal .16s ease-out .32s backwards; }
+}

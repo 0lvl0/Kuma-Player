@@ -1,0 +1,198 @@
+import { ArrowsClockwise, CheckCircle, DownloadSimple, SpinnerGap, WarningCircle } from "@phosphor-icons/react";
+import { useEffect, useRef, useState } from "react";
+import { channels } from "../../main/ipc/channels";
+import { isAsmrServerUrl } from "../../shared/kikoeruProvider";
+import { normalizeNasWorkId, type NasDownloadConfig, type NasDownloadSource, type NasDownloadPreview, type NasWorkInventory } from "../../shared/nasDownload";
+import { api } from "../api/client";
+import { nasDownloadError, useNasDownloadJobs } from "../hooks/useNasDownloadJobs";
+import { readNasDownloadPreference } from "../nasDownloadPreference";
+import { canRetryNasJob, nasDownloadStateLabels, nasRetryLabel } from "./NasDownloadJobs";
+import type { WorkSummary } from "./types";
+import { getWorkDisplayCode } from "./workMetadata";
+import type { KikoeruSource } from "./KikoeruSourceHint";
+import { NasDownloadSelectionDialog } from "./NasDownloadSelectionDialog";
+import "./nas-download.css";
+
+export function getNasDownloadSource(work: WorkSummary): NasDownloadSource | null {
+  if (work.sourceType !== "kikoeru") return null;
+  const sourceUrl = work.rootPaths?.find(isAsmrServerUrl);
+  const workId = normalizeNasWorkId(getWorkDisplayCode(work));
+  if (!sourceUrl || !workId) return null;
+  return { workId, sourceUrl };
+}
+
+export function NasSaveButton({ work, lookup }: { work: WorkSummary; lookup?: KikoeruSource }) {
+  const source = getNasDownloadSource(work);
+  if (!window.dlsitePlayer?.supportsNasDownload || !source || readNasDownloadPreference() === false) return null;
+  return <NasSaveControl key={`${source.sourceUrl}:${source.workId}`} source={source} lookup={lookup} />;
+}
+
+function NasSaveControl({ source, lookup }: { source: NasDownloadSource; lookup?: KikoeruSource }) {
+  const [config, setConfig] = useState<NasDownloadConfig | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [configError, setConfigError] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  const [localInventory, setInventory] = useState<NasWorkInventory | null>(null);
+  const [localChecking, setChecking] = useState(true);
+  const inventory = lookup ? lookup.inventory : localInventory;
+  const checking = lookup ? lookup.checking : localChecking;
+  const [recheckingJobs, setRecheckingJobs] = useState(false);
+  const [localError, setInventoryError] = useState<string | null>(null);
+  const inventoryError = lookup ? lookup.error && nasDownloadError("检查 NAS 库存失败", lookup.error) : localError;
+  const [dialogOpen, setDialogOpen] = useState(false);
+  const [preview, setPreview] = useState<NasDownloadPreview | null>(null);
+  const [preparing, setPreparing] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [selectionError, setSelectionError] = useState<string | null>(null);
+  const mounted = useRef(false);
+  const previewRequest = useRef(0);
+  const inventoryRequest = useRef(0);
+  const pending = useRef(false);
+  const configured = Boolean(config?.serviceUrl && config.hasToken);
+  const controller = useNasDownloadJobs(configured, config?.serviceUrl ?? "");
+  const job = controller.jobs?.find((candidate) => normalizeNasWorkId(candidate.workId) === source.workId) ?? inventory?.job;
+  const busy = controller.busyIds.includes(job?.id ?? source.workId) || controller.busyIds.includes(source.workId);
+  const pendingScan = job?.state === "scan_pending" && inventory?.indexed !== true;
+  const finished = inventory?.state === "exists" && !pendingScan;
+  const filesOnly = finished && inventory?.inLibrary === true && inventory.indexed !== true;
+  const historical = job?.state === "completed" || job?.state === "exists";
+  const retryable = job && canRetryNasJob(job);
+  const active = job && !finished && !historical && !retryable;
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; previewRequest.current++; };
+  }, []);
+
+  const checkInventory = async () => {
+    if (lookup) return lookup.check().catch(() => null);
+    const request = ++inventoryRequest.current;
+    setChecking(true); setInventoryError(null);
+    try {
+      const result = await api.invoke<NasWorkInventory>(channels.nasDownloadInventory, { workId: source.workId });
+      if (mounted.current && inventoryRequest.current === request) setInventory(result);
+      return result;
+    } catch (cause) {
+      if (mounted.current && inventoryRequest.current === request) {
+        setInventory(null);
+        setInventoryError(nasDownloadError("检查 NAS 库存失败", cause));
+      }
+      return null;
+    } finally { if (mounted.current && inventoryRequest.current === request) setChecking(false); }
+  };
+
+  useEffect(() => { if (configured && !lookup) void checkInventory(); }, [configured]);
+  useEffect(() => {
+    if (configured && historical && (!lookup || inventory?.job?.state !== job?.state)) void checkInventory();
+  }, [configured, job?.id, job?.state]);
+
+  // Only a user-initiated refresh should keep the spinner up during a jobs poll.
+  useEffect(() => {
+    if (!checking && !controller.refreshing) setRecheckingJobs(false);
+  }, [checking, controller.refreshing]);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    void api.invoke<NasDownloadConfig>(channels.nasDownloadConfig).then((saved) => {
+      if (!cancelled) { setConfig(saved); setConfigError(null); }
+    }).catch((cause: unknown) => {
+      if (!cancelled) setConfigError(nasDownloadError("读取 NAS 配置失败", cause));
+    }).finally(() => { if (!cancelled) setLoading(false); });
+    return () => { cancelled = true; };
+  }, [attempt]);
+
+  if (!configured && !configError) return null;
+
+  const prepare = async () => {
+    if (pending.current || loading || busy || !configured) return;
+    pending.current = true;
+    const request = ++previewRequest.current;
+    setDialogOpen(true); setPreparing(true); setPreview(null); setSelectionError(null);
+    try {
+      const checked = await checkInventory();
+      if (!mounted.current || request !== previewRequest.current) return;
+      if (checked?.state === "exists") { setDialogOpen(false); return; }
+      if (checked?.state !== "missing") throw new Error(checked?.message || "暂时无法确认 NAS 库存，请稍后重试。");
+      const result = await api.invoke<NasDownloadPreview>(channels.nasDownloadPreview, source);
+      if (mounted.current && request === previewRequest.current) setPreview(result);
+    } catch (cause) {
+      if (mounted.current && request === previewRequest.current) setSelectionError(nasDownloadError("读取下载内容失败", cause));
+    } finally {
+      if (request === previewRequest.current) {
+        pending.current = false;
+        if (mounted.current) setPreparing(false);
+      }
+    }
+  };
+  const confirm = async (selectedPaths: string[]) => {
+    if (!preview || !selectedPaths.length || pending.current || busy) return;
+    pending.current = true; setSubmitting(true); setSelectionError(null);
+    try {
+      const checked = await checkInventory();
+      if (!mounted.current) return;
+      if (checked?.state === "exists") { setDialogOpen(false); return; }
+      if (checked?.state !== "missing") throw new Error(checked?.message || "暂时无法确认 NAS 库存，请稍后重试。");
+      const result = await controller.perform("enqueue", { ...source, manifestId: preview.manifestId, selectedPaths });
+      if (mounted.current && result) setDialogOpen(false);
+    } catch (cause) {
+      if (mounted.current) setSelectionError(nasDownloadError("提交 NAS 下载失败", cause));
+    } finally {
+      pending.current = false;
+      if (mounted.current) setSubmitting(false);
+    }
+  };
+  const inspecting = loading || recheckingJobs || (configured && checking);
+  const inventoryIssue = inventoryError || (inventory?.state === "unknown" ? inventory.message || "暂时无法确认 NAS 库存。"
+    : historical && !finished ? "历史任务已结束，但当前库存未确认存在这部作品。" : null);
+  const jobsIssue = !dialogOpen && controller.error;
+  const recheck = Boolean(inventoryIssue || jobsIssue);
+  const warning = Boolean(configError || recheck || (!finished && (job?.error || job?.state === "failed")));
+  const canSave = configured && !finished && (job ? retryable : inventory?.state === "missing");
+  const label = inspecting ? "正在检查 NAS 库存…" : busy ? "正在提交…" : configError ? "重新读取 NAS 设置"
+    : recheck ? "重新检查库存" : filesOnly ? "NAS 已有文件" : finished ? "已在 NAS 库中"
+    : retryable ? nasRetryLabel(job) : active ? nasDownloadStateLabels[job.state] : "保存到 NAS";
+  const progress = job && !finished && !historical && job.totalFiles > 0 ? `${job.completedFiles}/${job.totalFiles}` : null;
+  const detail = inspecting || busy ? "" : [
+    configError, inventoryIssue, jobsIssue, !finished && job?.error,
+    filesOnly && "文件已保存，尚未确认 Kikoeru 收录。",
+    retryable && !finished && nasDownloadStateLabels[job.state], progress && `${progress} 个文件`,
+  ].filter(Boolean).join("\n");
+  const activate = () => {
+    if (configError) setAttempt((value) => value + 1);
+    else if (recheck) {
+      if (jobsIssue) { setRecheckingJobs(true); controller.refresh(); }
+      void checkInventory();
+    } else if (retryable) void controller.perform("retry", { jobId: job.id });
+    else void prepare();
+  };
+  const spinning = inspecting || busy || (active && !warning);
+  const iconSize = 17;
+  return (
+    <>
+      <div className="nas-save-actions">
+        <button className="work-detail-primary-action secondary nas-save-button" type="button" onClick={activate}
+          aria-label={label} aria-description={detail || undefined} title={detail ? `${label}\n${detail}` : label}
+          data-saved={(finished && !warning) || undefined}
+          data-progress={warning || inspecting || busy ? undefined : progress}
+          disabled={inspecting || busy || !(configError || recheck || canSave)}>
+          {spinning ? <SpinnerGap aria-hidden="true" className="work-detail-spin" size={iconSize} />
+            : warning ? <WarningCircle aria-hidden="true" className="nas-save-warning" weight="fill" size={iconSize} />
+            : finished ? <CheckCircle aria-hidden="true" size={iconSize} />
+            : retryable ? <ArrowsClockwise aria-hidden="true" size={iconSize} />
+            : <DownloadSimple aria-hidden="true" size={iconSize} />}
+          NAS
+        </button>
+        {(filesOnly || pendingScan) && !recheck && !configError ? (
+          <button className="work-detail-primary-action secondary nas-recheck" type="button" aria-label="重新检查库存"
+            title="重新检查库存" disabled={inspecting || busy} onClick={() => void checkInventory()}>
+            <ArrowsClockwise aria-hidden="true" size={16} />
+          </button>
+        ) : null}
+      </div>
+      {dialogOpen ? <NasDownloadSelectionDialog preview={preview} preparing={preparing} submitting={submitting || busy}
+        error={selectionError || controller.error} onRetry={() => void prepare()} onConfirm={(paths) => void confirm(paths)}
+        onClose={() => { if (!submitting && !busy) { previewRequest.current++; pending.current = false; setPreparing(false); setDialogOpen(false); } }} /> : null}
+    </>
+  );
+}

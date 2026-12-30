@@ -1,0 +1,94 @@
+.dialog-box.offline-dialog {
+  width: min(680px, calc(100vw - 28px));
+  padding: clamp(14px, 3vw, 24px);
+  max-height: calc(100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 36px);
+  overscroll-behavior: contain;
+}
+.offline-dialog .nas-selection-heading h3 { margin-right: auto; }
+.offline-dialog .offline-caption { margin: 0; font-size: 13px; color: var(--fs-text-muted); line-height: 1.6; overflow-wrap: anywhere; }
+.offline-album, .offline-progress, .offline-files label, .offline-album > button:first-child {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 12px;
+  font-size: 14px;
+}
+.offline-album { border-top: 1px solid var(--fs-border); padding-top: 10px; }
+.offline-album > button:first-child {
+  flex: 1;
+  min-height: 44px;
+  background: transparent;
+  border: 0;
+  color: var(--fs-text);
+  text-align: left;
+  padding: 0;
+  cursor: pointer;
+}
+.offline-album > button:first-child:hover { color: var(--fs-accent); }
+.offline-album span, .offline-progress > div, .offline-files label span {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.offline-album strong, .offline-progress :is(strong,span) {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-height: 1.45;
+}
+.offline-dialog small { display: block; color: var(--fs-text-muted); font-size: 12px; margin-top: 4px; }
+.offline-progress { width: 100%; padding: 12px; background: var(--fs-accent-soft); border-radius: var(--fs-radius-md); }
+.offline-progress small { color: var(--fs-text-muted); }
+.offline-progress span { overflow-wrap: anywhere; }
+.app-shell .offline-empty { min-height: 100%; gap: 12px; padding-bottom: clamp(22px, 12vh, 110px); }
+.offline-empty p { max-width: 32em; text-wrap: balance; }
+.offline-empty > div { display: flex; justify-content: center; flex-wrap: wrap; gap: 10px; }
+.app-shell .offline-empty button + button { background: var(--fs-control); border: 1px solid var(--fs-border); color: var(--fs-text); }
+.app-shell .offline-empty button + button:hover { background: var(--fs-control-hover); }
+.offline-card-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-width: 0;
+  gap: 6px;
+  border-top: 1px solid var(--fs-border);
+  margin-top: 3px;
+}
+.offline-card-footer small { flex: 1; min-width: 0; font-variant-numeric: tabular-nums; }
+.app-shell .offline-card-footer button {
+  min-height: 34px;
+  padding: 0 4px;
+  border: none;
+  background: transparent;
+  color: var(--fs-accent);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.offline-card-footer button:hover { text-decoration: underline; }
+.offline-manager-content { max-width: 960px; margin: 0 auto; padding-top: 22px; }
+.offline-manager-content h1 { margin: 0 0 8px; font-size: clamp(18px, 2.1vw, 26px); line-height: 1.45; overflow-wrap: anywhere; }
+.offline-manager-content .offline-caption { margin: 0 0 20px; font-size: 14px; color: var(--fs-text-muted); }
+.offline-files label { min-height: 52px; padding: 9px 4px; cursor: pointer; border-top: 1px solid var(--fs-border); }
+.offline-files label:hover { background: var(--fs-control-hover); }
+.offline-files label:has(:checked) { background: var(--fs-accent-soft); }
+.offline-files label small { color: var(--fs-text-muted); font-variant-numeric: tabular-nums; }
+.offline-files input[type="checkbox"] { flex: none; width: 18px; height: 18px; accent-color: var(--fs-accent); }
+.offline-manage-actions {
+  position: sticky;
+  bottom: 0;
+  flex-wrap: wrap;
+  background: var(--fs-bg);
+  padding-block: 14px;
+  gap: 10px;
+}
+.offline-manager .offline-delete { color: var(--fs-danger); }
+.mobile-app .app-shell :is(.offline-card-footer, .offline-manage-actions, .offline-empty) button { min-height: 44px; min-width: 44px; }
+.mobile-app .offline-manage-actions p { order: -1; flex-basis: 100%; }
+.offline-dialog .nas-selection-footer { flex-wrap: wrap; }
+@media (pointer: coarse), (max-width: 740px) {
+  .offline-dialog button { min-height: 44px; }
+  .offline-dialog .nas-selection-heading { gap: 8px; }
+  .offline-dialog .nas-selection-heading h3 { font-size: 19px; }
+}

@@ -1,0 +1,654 @@
+import { focusManager } from "@tanstack/react-query";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import App from "../../../src/renderer/App";
+import { channels } from "../../../src/main/ipc/channels";
+import type { LibraryWorkSummary } from "../../../src/shared/types";
+import type { VoiceComicConnectionSettings, VoiceComicScanStatus } from "../../../src/shared/voiceComics";
+
+vi.mock("../../../src/renderer/components/MediaCacheSettings", () => ({ MediaCacheSettings: () => null }));
+
+const idleScan: VoiceComicScanStatus = { running: false, lastStartedAt: null, lastCompletedAt: null, lastError: null };
+
+function comic(): LibraryWorkSummary {
+  const original = "voice-comic:test:original", translated = "voice-comic:test:translated";
+  return {
+    id: "voice-comic:test:work-1", sourceType: "manual", externalId: null, rjCode: "RJ01234567",
+    workKind: "folder", language: "ja", creator: "测试社团", title: "RJ01234567", coverPath: null,
+    rootPaths: ["voice-comic:test"], audioCount: 0, imageCount: 0, videoCount: 2, hasSubtitles: false,
+    progress: 0, lastPlayedAt: null, subtitleFiles: [],
+    mediaFiles: [
+      { id: original, type: "video", path: original, relativePath: "原版/RJ01234567.mp4", url: "voice-comic://media/test/original", durationMs: 200_000 },
+      { id: translated, type: "video", path: translated, relativePath: "汉化/RJ01234567.mp4", url: "voice-comic://media/test/translated", durationMs: 200_000 },
+    ],
+    metadataJson: { provider: "voice-comic", sourceId: "test", work_name: "海辺からの手紙", voiceComicEditions: { [original]: "unknown", [translated]: "translated" } },
+  };
+}
+
+function installBridge({ supportsVoiceComics = true, enabled = true, offline = false, empty = false, remembered = false, configured = true, staleHistory = false, historyError = false, collected = false } = {}) {
+  const work = comic();
+  let lastMediaId = remembered ? work.mediaFiles[1].id : null;
+  let connection: VoiceComicConnectionSettings = {
+    configured, needsSetup: !configured, serviceUrl: configured ? "https://comic.example.test" : "",
+  };
+  const positions = new Map<string, number>(work.mediaFiles.map((file, index) => [file.path, index === 1 ? 42_000 : 7000]));
+  const history = (): LibraryWorkSummary[] => lastMediaId ? [{
+    ...work, progress: 0.21, lastPlayedAt: "2026-11-08T00:01:00.000Z",
+    ...(staleHistory ? { mediaFiles: [work.mediaFiles[0]], videoCount: 1 } : {}),
+    metadataJson: { ...work.metadataJson, voiceComicLastPlayedMediaId: lastMediaId },
+  }] : [];
+  const invoke = vi.fn(async (channel: string, payload?: unknown): Promise<unknown> => {
+    if (channel === channels.settingsGet && payload === "voiceComic.enabled") return enabled;
+    if (channel === channels.settingsUpdate && (payload as { key?: string })?.key === "voiceComic.enabled") {
+      enabled = (payload as { value: boolean }).value;
+      return { ok: true };
+    }
+    if (channel === channels.voiceComicGetConfig) return {
+      configured: connection.configured, sourceId: connection.configured ? "test" : null, serviceUrl: "", hasToken: connection.configured,
+    };
+    if (channel === channels.voiceComicGetConnection) return connection;
+    if (channel === channels.voiceComicGetScanStatus) return idleScan;
+    if (channel === channels.voiceComicSetup) {
+      connection = { ...connection, configured: true, needsSetup: false, serviceUrl: (payload as { serviceUrl: string }).serviceUrl };
+      return { connection };
+    }
+    if (channel === channels.voiceComicDlsiteTags) return [{ original: "癒し", label: "治愈" }];
+    if (channel === channels.voiceComicListWorks) {
+      if (offline) throw new Error("backend unavailable");
+      return empty ? [] : [work];
+    }
+    if (channel === channels.voiceComicRecentWorks) {
+      if (historyError) throw new Error("history unavailable");
+      return history();
+    }
+    if (channel === channels.voiceComicRememberWork) {
+      lastMediaId = (payload as { mediaId: string }).mediaId;
+      return { lastPlayedAt: "2026-11-08T00:01:00.000Z" };
+    }
+    if (channel === channels.playbackGetState) return { positionMs: positions.get(String(payload)) ?? 0 };
+    if (channel === channels.playbackSaveState) {
+      const state = payload as { filePath: string; positionMs: number };
+      positions.set(state.filePath, state.positionMs);
+      return { ok: true };
+    }
+    if (channel === channels.subtitleWindowUpdate) return undefined;
+    if (channel === channels.collectionList && collected) return [{ id: 5, name: "周末看", workIds: [work.id] }];
+    if (channel === channels.libraryListRoots || channel === channels.libraryListWorks || channel === channels.collectionList || channel === channels.kikoeruAccounts) return [];
+    return null;
+  });
+  window.dlsitePlayer = {
+    supportsVoiceComics,
+    invoke: invoke as Window["dlsitePlayer"]["invoke"],
+    on: vi.fn(() => vi.fn()),
+  };
+  return { invoke, work, positions };
+}
+
+const remoteCatalogChannels = new Set<string>([
+  channels.kikoeruConnect, channels.kikoeruListWorks, channels.kikoeruGetWork, channels.kikoeruGetTracks,
+  channels.kikoeruAsmrProbe, channels.asmrPlaylistsSync,
+  "library:syncRemote", "library:syncKikoeru", channels.libraryScan,
+  channels.playbackRememberWork,
+]);
+
+beforeEach(() => {
+  vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(function (this: HTMLMediaElement) {
+    Object.defineProperty(this, "paused", { configurable: true, value: false });
+    this.dispatchEvent(new Event("play"));
+    return Promise.resolve();
+  });
+  vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(function (this: HTMLMediaElement) {
+    Object.defineProperty(this, "paused", { configurable: true, value: true });
+  });
+  vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
+});
+afterEach(() => { localStorage.clear(); vi.restoreAllMocks(); });
+
+describe("App voice-comic playback", () => {
+  function pagedComics(mobile: boolean) {
+    const { invoke, work } = installBridge();
+    window.dlsitePlayer = { ...window.dlsitePlayer, isTauri: true, isMobile: mobile, platform: mobile ? "ios" : "darwin" };
+    const original = invoke.getMockImplementation()!;
+    invoke.mockImplementation(async (name, payload) => {
+      if (name === channels.voiceComicListWorks) {
+        const request = payload as { mode: string };
+        return request.mode === "page" ? { items: [work], totalCount: 1, nextCursor: null } : [work];
+      }
+      if (name === channels.collectionList) return [{ id: 5, name: "周末看", workIds: [] }];
+      if (name === channels.collectionAddWork) return { added: true, collectionId: "newName" in (payload as object) ? 6 : 5 };
+      if (name === channels.favoriteList) return [];
+      return original(name, payload);
+    });
+    const { unmount } = render(<App />);
+    const open = async () => {
+      fireEvent.click(await screen.findByRole("button", { name: mobile ? "漫画" : "音声漫画" }));
+      const card = await screen.findByRole("button", { name: "查看作品 海辺からの手紙" });
+      card.closest(".voice-comic-library")!.scrollTop = 340;
+      fireEvent.click(card);
+      return within(await screen.findByRole("region", { name: "音声漫画详情" }));
+    };
+    return { invoke, work, open, unmount };
+  }
+
+  it.each([false, true])("Tauri 漫画详情直接播放指定版本，不提供队列菜单（移动端 %s）", async mobile => {
+    const { invoke, work, open, unmount } = pagedComics(mobile);
+    const detail = await open();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(detail.queryByRole("radio")).toBeNull();
+    expect(detail.getByRole("link", { name: "在 DLsite 打开 RJ01234567" })).toBeVisible();
+    expect(invoke).not.toHaveBeenCalledWith(channels.voiceComicRememberWork, expect.anything());
+    const play = detail.getByRole("button", { name: /^播放汉化版/ });
+    fireEvent.contextMenu(play);
+    expect(screen.queryByText("下一首播放")).toBeNull();
+    expect(play).not.toHaveAttribute("data-queue-item");
+    fireEvent.click(play);
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith(channels.voiceComicRememberWork,
+      { workId: work.id, mediaId: work.mediaFiles[1].id }));
+    expect(invoke.mock.calls.filter(([name]) => name === channels.voiceComicRememberWork)).toHaveLength(1);
+    fireEvent.click(await screen.findByRole("button", { name: "返回" }));
+    const returned = await screen.findByRole("region", { name: "音声漫画详情" });
+    expect(within(returned).getByText("上次播放")).toBeVisible();
+    unmount();
+    await act(async () => {});
+  });
+
+  it.each([false, true])("漫画可加到已有或新建列表，不写入播放历史，返回时保留滚动位置（移动端 %s）", async mobile => {
+    const { invoke, work, open } = pagedComics(mobile);
+    const detail = await open();
+    const add = detail.getByRole("button", { name: "添加到 Kuma 播放列表" });
+    fireEvent.click(add);
+    fireEvent.click(screen.getByRole("button", { name: "加入 周末看" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(invoke).toHaveBeenCalledWith(channels.collectionAddWork, { collectionId: 5, workId: work.id });
+    fireEvent.click(add);
+    expect(screen.getByRole("button", { name: "已加入 周末看" })).toBeDisabled();
+    fireEvent.change(screen.getByRole("textbox", { name: "新列表名称" }), { target: { value: "睡前" } });
+    fireEvent.click(screen.getByRole("button", { name: "新建并添加" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(invoke).toHaveBeenCalledWith(channels.collectionAddWork, { newName: "睡前", workId: work.id });
+    expect(invoke).not.toHaveBeenCalledWith(channels.voiceComicRememberWork, expect.anything());
+    fireEvent.click(detail.getByRole("button", { name: "返回音声漫画" }));
+    const card = await screen.findByRole("button", { name: "查看作品 海辺からの手紙" });
+    expect(card.closest(".voice-comic-library")!.scrollTop).toBe(340);
+    if (!mobile) expect(card).toHaveFocus();
+  });
+
+  it("漫画独立详情的译名标签可回到全库筛选", async () => {
+    const { open, invoke } = pagedComics(true);
+    const detail = await open();
+    fireEvent.click(await detail.findByRole("button", { name: "按标签筛选 治愈" }));
+    await screen.findByRole("button", { name: "清除标签筛选 治愈" });
+    expect(screen.queryByRole("region", { name: "音声漫画详情" })).toBeNull();
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith(channels.voiceComicListWorks,
+      expect.objectContaining({ mode: "selection", ids: [comic().id] })));
+  });
+
+  it.each([true, false])("冷启动直达漫画列表，优先使用本机播放记录 (%s)", async (remembered) => {
+    const { invoke, work } = installBridge({ remembered, offline: remembered, collected: true });
+    render(<App />);
+    const list = await screen.findByRole("button", { name: "周末看" });
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith(channels.voiceComicRecentWorks));
+    fireEvent.click(list);
+    const card = await screen.findByRole("button", { name: "打开作品 海辺からの手紙" });
+    expect(list).toHaveTextContent("周末看1");
+    expect(invoke).toHaveBeenCalledWith(channels.voiceComicRecentWorks);
+    expect(invoke.mock.calls.some(([channel]) => channel === channels.voiceComicListWorks)).toBe(!remembered);
+    if (remembered) {
+      fireEvent.click(card);
+      expect(await screen.findByLabelText("正在播放视频")).toHaveAttribute("src", work.mediaFiles[1].url);
+    }
+  });
+
+  it.each([true, false])("区分列表内漫画暂不可用和当前库缺失 (%s)", async (offline) => {
+    installBridge({ collected: true, offline, empty: true });
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "周末看" }));
+    expect(await screen.findByText(offline ? /1 部音声漫画暂时无法读取/ : /1 部音声漫画不在当前资料库中/)).toBeVisible();
+    expect(screen.queryByText("这个列表还没有作品。")).toBeNull();
+  });
+
+  it("关闭漫画后不计入自建列表也不访问漫画接口", async () => {
+    const { invoke } = installBridge({ collected: true, enabled: false, remembered: true });
+    render(<App />);
+    const list = await screen.findByRole("button", { name: "周末看" });
+    fireEvent.click(list);
+    expect(list).toHaveTextContent("周末看0");
+    expect(invoke.mock.calls.some(([channel]) => channel.startsWith("voiceComic:"))).toBe(false);
+  });
+
+  it("纯漫画列表刷新成员和作品，不触发本地扫描", async () => {
+    const { invoke } = installBridge({ collected: true, remembered: true });
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "周末看" }));
+    await screen.findByRole("button", { name: "打开作品 海辺からの手紙" });
+    expect(screen.queryByRole("button", { name: /^来源/ })).toBeNull();
+    invoke.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+    expect(await screen.findByText("列表已刷新。")).toBeVisible();
+    expect(invoke).toHaveBeenCalledWith(channels.collectionList);
+    expect(invoke).toHaveBeenCalledWith(channels.libraryListWorks);
+    expect(invoke).toHaveBeenCalledWith(channels.voiceComicRecentWorks);
+    expect(invoke.mock.calls.some(([channel]) => channel === channels.libraryScan)).toBe(false);
+  });
+
+  it("loads the enabled comic catalog without connecting another server", async () => {
+    const { invoke } = installBridge();
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "音声漫画" }));
+    expect(await screen.findByRole("button", { name: "查看作品 海辺からの手紙" })).toBeVisible();
+    expect(within(screen.getByLabelText("资料库导航")).getByRole("button", { name: "音声漫画" })).toHaveClass("active");
+    expect(screen.queryByText(/版本待确认|示例作品/)).toBeNull();
+    expect(invoke.mock.calls.filter(([channel]) => remoteCatalogChannels.has(channel))).toEqual([]);
+    expect(invoke).toHaveBeenCalledWith(channels.voiceComicGetConfig);
+    expect(invoke).toHaveBeenCalledWith(channels.voiceComicListWorks);
+  });
+
+  it("音声漫画展开和收起时隐藏字幕入口，并关闭已有的桌面浮窗", async () => {
+    const { invoke } = installBridge({ remembered: true });
+    const original = invoke.getMockImplementation()!;
+    const audio = { ...comic(), id: "local-audio", title: "普通音频", audioCount: 1, videoCount: 0,
+      rootPaths: ["/library"], lastPlayedAt: "2026-10-01T00:00:00Z", metadataJson: null,
+      mediaFiles: [{ type: "audio", id: "track", path: "/library/1.wav", url: "file:///library/1.wav", relativePath: "1.wav" }] };
+    invoke.mockImplementation((name, payload) => name === channels.libraryListWorks
+      ? Promise.resolve([audio]) : original(name, payload));
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "打开作品 普通音频" }));
+    fireEvent.click(await screen.findByRole("button", { name: "播放音轨 1.wav" }));
+    fireEvent.click(await screen.findByRole("button", { name: "桌面字幕浮窗" }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith(channels.subtitleWindowShow));
+    fireEvent.click(screen.getByRole("button", { name: "最近播放" }));
+    fireEvent.click(await screen.findByRole("button", { name: "打开作品 海辺からの手紙" }));
+    await screen.findByLabelText("正在播放视频");
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith(channels.subtitleWindowHide));
+    expect(screen.queryByLabelText("桌面字幕浮窗")).toBeNull();
+    expect(screen.queryByLabelText("字幕设置")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "返回" }));
+    await screen.findByLabelText("正在播放视频缩略图");
+    expect(screen.queryByLabelText("桌面字幕浮窗")).toBeNull();
+    expect(invoke.mock.calls.filter(([name]) => name === channels.subtitleWindowShow)).toHaveLength(1);
+  });
+
+  it("沉浸视频错误在全屏容器里显示，可关闭且恢复播放后自动清除", async () => {
+    installBridge({ remembered: true });
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "最近播放" }));
+    fireEvent.click(await screen.findByRole("button", { name: "打开作品 海辺からの手紙" }));
+    const video = await screen.findByLabelText("正在播放视频");
+    Object.defineProperty(video, "error", { value: { code: 2 }, configurable: true });
+    const stage = within(video.parentElement!);
+    fireEvent.error(video);
+    expect(await stage.findByRole("alert")).toHaveTextContent("读取文件失败");
+    fireEvent.click(stage.getByText(/读取文件失败/));
+    expect(stage.queryByRole("alert")).toBeNull();
+    fireEvent.error(video);
+    expect(stage.getByRole("alert")).toBeVisible();
+    fireEvent.playing(video);
+    expect(stage.queryByRole("alert")).toBeNull();
+  });
+
+  it("plays the selected version in the existing immersive player and restores its unique position", async () => {
+    const { invoke, work } = installBridge();
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "音声漫画" }));
+    fireEvent.click(await screen.findByRole("button", { name: "查看作品 海辺からの手紙" }));
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("radio", { name: /汉化版/ }));
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "播放所选版本" }));
+    const video = await screen.findByLabelText("正在播放视频") as HTMLVideoElement;
+    await waitFor(() => expect(HTMLMediaElement.prototype.play).toHaveBeenCalled());
+    Object.defineProperty(video, "duration", { configurable: true, value: 200 });
+    fireEvent.loadedMetadata(video);
+    await waitFor(() => expect(video.currentTime).toBe(42));
+    expect(video).toHaveAttribute("src", work.mediaFiles[1].url);
+    expect(screen.getByRole("heading", { name: "海辺からの手紙" })).toBeVisible();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByLabelText("当前队列位置")).toHaveTextContent("1 / 1");
+    expect(within(screen.getByRole("region", { name: "正在播放详情" })).getByRole("button", { name: "下一项" })).toBeDisabled();
+    expect(invoke).toHaveBeenCalledWith(channels.playbackGetState, work.mediaFiles[1].path);
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith(channels.voiceComicRememberWork, { workId: work.id, mediaId: work.mediaFiles[1].id }));
+    video.currentTime = 53;
+    fireEvent.pause(video);
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith(channels.playbackSaveState, expect.objectContaining({ filePath: work.mediaFiles[1].path, positionMs: 53_000 })));
+    fireEvent.ended(video);
+    expect(video).toHaveAttribute("src", work.mediaFiles[1].url);
+    expect(screen.getByLabelText("当前队列位置")).toHaveTextContent("1 / 1");
+    expect(invoke.mock.calls.filter(([channel]) => remoteCatalogChannels.has(channel))).toEqual([]);
+  });
+
+  it("dismisses the recent history warning and shows it again on a new failure", async () => {
+    installBridge({ historyError: true });
+    render(<App />);
+    const recent = () => within(screen.getByLabelText("资料库导航")).getByRole("button", { name: "最近播放" });
+    await screen.findByRole("button", { name: "音声漫画" });
+    fireEvent.click(recent());
+    const warning = "音声漫画最近播放暂时无法读取，请重试。";
+    await screen.findByText(warning);
+    fireEvent.click(screen.getByText(warning));
+    expect(screen.queryByText(warning)).toBeNull();
+    fireEvent.click(recent());
+    await screen.findByText(warning);
+  });
+
+  it("loads independent recent history and resumes the last version without a subtitle category", async () => {
+    const { invoke, work } = installBridge({ remembered: true });
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "音声漫画" }));
+    await screen.findByRole("button", { name: "查看作品 海辺からの手紙" });
+    fireEvent.click(within(screen.getByLabelText("资料库导航")).getByRole("button", { name: "最近播放" }));
+    const recent = await screen.findByRole("region", { name: "最近播放" });
+    const card = await within(recent).findByRole("button", { name: "打开作品 海辺からの手紙" });
+    expect(within(recent).queryByText(/有字幕|无字幕/)).toBeNull();
+    fireEvent.click(card);
+    expect(await screen.findByLabelText("正在播放视频")).toHaveAttribute("src", work.mediaFiles[1].url);
+    expect(invoke).toHaveBeenCalledWith(channels.voiceComicRecentWorks);
+    expect(invoke).toHaveBeenCalledWith(channels.playbackGetState, work.mediaFiles[1].path);
+  });
+
+  it("Tauri 刷新漫画历史后保留同一视频的播放地址和进度，点作品时从暂停处继续", async () => {
+    const { invoke, work } = installBridge({ remembered: true });
+    window.dlsitePlayer = { ...window.dlsitePlayer, isTauri: true };
+    const original = invoke.getMockImplementation()!;
+    invoke.mockImplementation((name, payload) => name === channels.voiceComicListWorks
+      ? Promise.resolve({ items: [], nextCursor: null }) : original(name, payload));
+    const route = (digest: string, envelope: string) =>
+      `http://127.0.0.1:45678/kuma/${"a".repeat(32)}/${digest.repeat(64)}.${envelope.repeat(96)}/file.mp4`;
+    const initial = route("b", "A");
+    work.mediaFiles[1].url = initial;
+    const { unmount } = render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "打开作品 海辺からの手紙" }));
+    const video = await screen.findByLabelText("正在播放视频") as HTMLVideoElement;
+    await waitFor(() => expect(video.paused).toBe(false));
+    Object.defineProperty(video, "duration", { configurable: true, value: 200 });
+    fireEvent.loadedMetadata(video);
+    await waitFor(() => expect(video.currentTime).toBe(42));
+    video.currentTime = 76;
+    video.pause();
+    fireEvent.pause(video);
+    fireEvent.click(screen.getByRole("button", { name: "返回" }));
+    const refresh = (title: string, url: string) => {
+      work.metadataJson = { ...work.metadataJson, work_name: title };
+      work.mediaFiles = [work.mediaFiles[0], { ...work.mediaFiles[1], url }];
+      fireEvent.click(screen.getByRole("button", { name: "最近播放" }));
+      return screen.findByRole("button", { name: "打开作品 " + title });
+    };
+    const card = await refresh("重签后", route("b", "B"));
+    expect(video).toHaveAttribute("src", initial);
+    expect(video.paused).toBe(true);
+    fireEvent.click(card);
+    await waitFor(() => expect(video.paused).toBe(false));
+    expect(video.currentTime).toBe(76);
+    expect(video).toHaveAttribute("src", initial);
+    expect(invoke.mock.calls.filter(([channel]) => channel === channels.playbackGetState)).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "返回" }));
+    const changed = route("c", "C");
+    await refresh("授权更新", changed);
+    await waitFor(() => expect(video).toHaveAttribute("src", changed));
+    unmount();
+    await act(async () => {});
+  });
+
+  it("收起漫画后更新最近播放的选中版本进度，不用重新进入列表", async () => {
+    const { invoke } = installBridge({ remembered: true });
+    render(<App />);
+    await screen.findByRole("button", { name: "音声漫画" });
+    fireEvent.click(within(screen.getByLabelText("资料库导航")).getByRole("button", { name: "最近播放" }));
+    const card = () => screen.findByRole("button", { name: "打开作品 海辺からの手紙" });
+    expect(await card()).toHaveAccessibleDescription("播放进度 21%");
+    const reads = () => invoke.mock.calls.filter(([key]) => key === channels.voiceComicRecentWorks).length;
+    const before = reads();
+    fireEvent.click(await card());
+    const video = await screen.findByLabelText("正在播放视频") as HTMLVideoElement;
+    await waitFor(() => expect(HTMLMediaElement.prototype.play).toHaveBeenCalled());
+    Object.defineProperty(video, "duration", { configurable: true, value: 200 });
+    fireEvent.loadedMetadata(video);
+    await waitFor(() => expect(video.currentTime).toBe(42));
+    video.currentTime = 7.68;
+    fireEvent.click(screen.getByRole("button", { name: "返回" }));
+    const returned = await card();
+    await waitFor(() => expect(returned).toHaveAccessibleDescription("播放进度 4%"));
+    video.currentTime = 116;
+    fireEvent.pause(video);
+    await waitFor(() => expect(returned).toHaveAccessibleDescription("播放进度 58%"));
+    expect(reads()).toBe(before);
+  });
+
+  it("keeps offline recent records usable while the remote catalog is unavailable", async () => {
+    const { invoke, work } = installBridge({ offline: true, remembered: true });
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "音声漫画" }));
+    await screen.findByRole("heading", { name: "音声漫画资料库暂不可用" });
+    fireEvent.click(within(screen.getByLabelText("资料库导航")).getByRole("button", { name: "最近播放" }));
+    fireEvent.click(await screen.findByRole("button", { name: "打开作品 海辺からの手紙" }));
+    expect(await screen.findByLabelText("正在播放视频")).toHaveAttribute("src", work.mediaFiles[1].url);
+    expect(invoke.mock.calls.filter(([channel]) => remoteCatalogChannels.has(channel))).toEqual([]);
+  });
+
+  it("preserves newly scanned versions when an older recent snapshot is loaded", async () => {
+    const { work } = installBridge({ remembered: true, staleHistory: true });
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "音声漫画" }));
+    await screen.findByRole("button", { name: "查看作品 海辺からの手紙" });
+    const navigation = within(screen.getByLabelText("资料库导航"));
+    fireEvent.click(navigation.getByRole("button", { name: "最近播放" }));
+    await screen.findByRole("button", { name: "打开作品 海辺からの手紙" });
+    fireEvent.click(navigation.getByRole("button", { name: "音声漫画" }));
+    fireEvent.click(await screen.findByRole("button", { name: "查看作品 海辺からの手紙" }));
+    const dialog = within(screen.getByRole("dialog"));
+    expect(dialog.getAllByRole("radio")).toHaveLength(2);
+    fireEvent.click(dialog.getByRole("radio", { name: /汉化版/ }));
+    fireEvent.click(dialog.getByRole("button", { name: "播放所选版本" }));
+    expect(await screen.findByLabelText("正在播放视频")).toHaveAttribute("src", work.mediaFiles[1].url);
+    expect(screen.queryByText(/暂无可播放的视频版本/)).toBeNull();
+  });
+
+  it.each([{ empty: true, configured: true, title: "音声漫画资料库暂无作品" }, { empty: false, configured: false, title: "尚未配置音声漫画资料库" }])("shows a clear state for $title without scans", async ({ title, ...options }) => {
+    const { invoke } = installBridge(options);
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "音声漫画" }));
+    await screen.findByRole("heading", { name: title });
+    expect(invoke.mock.calls.filter(([channel]) => remoteCatalogChannels.has(channel))).toEqual([]);
+    expect(screen.queryByText(/示例作品/)).toBeNull();
+  });
+
+  it("does not query comic IPC without a supporting desktop bridge", async () => {
+    const { invoke } = installBridge({ supportsVoiceComics: false });
+    render(<App />);
+    expect(screen.queryByRole("button", { name: "音声漫画" })).toBeNull();
+    await act(async () => {});
+    expect(invoke.mock.calls.some(([channel]) => channel.startsWith("voiceComic:"))).toBe(false);
+  });
+});
+
+describe("App regular voice-comic integration", () => {
+  it("asks the desktop to load official tags only after opening a coded work", async () => {
+    const { invoke } = installBridge();
+    render(<App />);
+    fireEvent.click(await within(screen.getByLabelText("资料库导航")).findByRole("button", { name: "音声漫画" }));
+    const work = await screen.findByRole("button", { name: "查看作品 海辺からの手紙" });
+    expect(invoke).not.toHaveBeenCalledWith(channels.voiceComicDlsiteTags, expect.anything());
+    fireEvent.click(work);
+    expect(await within(screen.getByRole("dialog")).findByRole("button", { name: "按标签筛选 治愈" })).toBeVisible();
+    expect(invoke).toHaveBeenCalledWith(channels.voiceComicDlsiteTags, "RJ01234567");
+  });
+
+  it("resumes persisted comic history and then loads the full catalog from the sidebar", async () => {
+    const { invoke, work } = installBridge({ remembered: true });
+    render(<App />);
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith(channels.libraryListRoots, { checkReachability: false }));
+    expect(invoke).not.toHaveBeenCalledWith(channels.voiceComicGetConfig);
+    expect(invoke).not.toHaveBeenCalledWith(channels.voiceComicListWorks);
+
+    const navigation = within(screen.getByLabelText("资料库导航"));
+    fireEvent.click(navigation.getByRole("button", { name: "最近播放" }));
+    fireEvent.click(await screen.findByRole("button", { name: "打开作品 海辺からの手紙" }));
+    expect(await screen.findByLabelText("正在播放视频")).toHaveAttribute("src", work.mediaFiles[1].url);
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith(channels.voiceComicRememberWork, {
+      workId: work.id, mediaId: work.mediaFiles[1].id,
+    }));
+
+    fireEvent.click(screen.getByRole("button", { name: "返回" }));
+    fireEvent.click(await within(screen.getByLabelText("资料库导航")).findByRole("button", { name: "音声漫画" }));
+    fireEvent.click(await screen.findByRole("button", { name: "查看作品 海辺からの手紙" }));
+    expect(invoke).toHaveBeenCalledWith(channels.voiceComicGetConfig);
+    expect(invoke).toHaveBeenCalledWith(channels.voiceComicListWorks);
+    const details = within(screen.getByRole("dialog"));
+    expect(details.getAllByRole("radio")).toHaveLength(2);
+    fireEvent.click(details.getByRole("radio", { name: /日文原版/ }));
+    fireEvent.click(details.getByRole("button", { name: "播放所选版本" }));
+    expect(await screen.findByLabelText("正在播放视频")).toHaveAttribute("src", work.mediaFiles[0].url);
+  });
+
+  it("opens first-time setup from the regular comic library and loads works after saving", async () => {
+    const { invoke } = installBridge({ configured: false });
+    render(<App />);
+    fireEvent.click(await within(screen.getByLabelText("资料库导航")).findByRole("button", { name: "音声漫画" }));
+    expect(await screen.findByRole("heading", { name: "尚未配置音声漫画资料库" })).toBeVisible();
+    expect(invoke).toHaveBeenCalledWith(channels.voiceComicGetConfig);
+    expect(invoke).not.toHaveBeenCalledWith(channels.voiceComicListWorks);
+    expect(invoke).not.toHaveBeenCalledWith(channels.voiceComicGetScanStatus);
+    expect(screen.queryByRole("button", { name: "扫描 NAS 目录" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "打开音声漫画设置" }));
+    const form = within(await screen.findByRole("form", { name: "音声漫画连接" }));
+    expect(form.getByRole("heading", { name: "音声漫画" })).toBeVisible();
+    expect(form.getByLabelText("音声漫画服务地址")).toHaveValue("");
+    fireEvent.change(form.getByLabelText("音声漫画服务地址"), { target: { value: "https://comic.example.test/prefix" } });
+    const token = "fixture-comic-token-123456789012345678901234";
+    fireEvent.change(form.getByLabelText("音声漫画访问密钥"), { target: { value: token } });
+    fireEvent.click(form.getByRole("button", { name: "保存并连接音声漫画" }));
+    expect(await screen.findByRole("region", { name: "音声漫画作品库" })).toBeVisible();
+    expect(screen.queryByLabelText("音声漫画访问密钥")).toBeNull();
+    expect(invoke).toHaveBeenCalledWith(channels.voiceComicSetup, { serviceUrl: "https://comic.example.test/prefix", token });
+    expect(await screen.findByRole("button", { name: "查看作品 海辺からの手紙" })).toBeVisible();
+  });
+
+  it.each([true, false])("finishes one manual scan and refreshes the selected catalog with window focus %s", async (focused) => {
+    const { invoke, work } = installBridge({ empty: true });
+    const invokeDefault = invoke.getMockImplementation()!;
+    const startedAt = "2026-11-18T02:00:00.000Z";
+    let status = idleScan;
+    invoke.mockImplementation(async (channel, payload) => {
+      if (channel === channels.voiceComicGetScanStatus) return status;
+      if (channel === channels.voiceComicStartScan) {
+        status = { ...idleScan, running: true, lastStartedAt: startedAt };
+        return { accepted: true, status };
+      }
+      if (channel === channels.voiceComicListWorks && status.lastCompletedAt) return [work];
+      return invokeDefault(channel, payload);
+    });
+
+    render(<App />);
+    fireEvent.click(await within(screen.getByLabelText("资料库导航")).findByRole("button", { name: "音声漫画" }));
+    await screen.findByRole("heading", { name: "音声漫画资料库暂无作品" });
+    const scanButton = screen.getByRole("button", { name: "扫描 NAS 目录" });
+    await waitFor(() => expect(scanButton).toBeEnabled());
+    expect(invoke).not.toHaveBeenCalledWith(channels.voiceComicStartScan);
+    fireEvent.click(scanButton);
+    fireEvent.click(scanButton);
+    expect(await screen.findByText("正在扫描 NAS 目录…")).toBeVisible();
+    expect(scanButton).toBeDisabled();
+    expect(invoke.mock.calls.filter(([channel]) => channel === channels.voiceComicStartScan)).toHaveLength(1);
+
+    focusManager.setFocused(focused);
+    try {
+      status = { ...status, running: false, lastCompletedAt: "2026-11-18T02:00:05.000Z" };
+      expect(await screen.findByRole("button", { name: "查看作品 海辺からの手紙" }, { timeout: 4000 })).toBeVisible();
+      expect(screen.getByText("NAS 目录扫描已完成。")).toBeVisible();
+      expect(scanButton).toBeEnabled();
+      expect(invoke.mock.calls.filter(([channel]) => channel === channels.voiceComicStartScan)).toHaveLength(1);
+    } finally { focusManager.setFocused(undefined); }
+  });
+
+  it("resumes monitoring a NAS scan after navigating and preserves the catalog when scanning fails", async () => {
+    const { invoke } = installBridge();
+    const invokeDefault = invoke.getMockImplementation()!;
+    let status: VoiceComicScanStatus = { ...idleScan, running: true, lastStartedAt: "2026-11-18T02:00:00.000Z" };
+    invoke.mockImplementation(async (channel, payload) => channel === channels.voiceComicGetScanStatus ? status : invokeDefault(channel, payload));
+
+    render(<App />);
+    const nav = within(screen.getByLabelText("资料库导航"));
+    fireEvent.click(await nav.findByRole("button", { name: "音声漫画" }));
+    expect(await screen.findByText("正在扫描 NAS 目录…")).toBeVisible();
+    expect(screen.getByRole("button", { name: "扫描 NAS 目录" })).toBeDisabled();
+    fireEvent.click(nav.getByRole("button", { name: "设置" }));
+    fireEvent.click(await nav.findByRole("button", { name: "音声漫画" }));
+    expect(await screen.findByText("正在扫描 NAS 目录…")).toBeVisible();
+
+    status = { ...status, running: false, lastError: "/private/test-directory" };
+    expect(await screen.findByText("NAS 目录扫描未完成，原列表已保留。请检查作品目录后重试。", {}, { timeout: 4000 })).toBeVisible();
+    expect(screen.queryByText(/private\/test-directory/)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "查看作品 海辺からの手紙" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "扫描 NAS 目录" })).toBeEnabled();
+    expect(invoke).not.toHaveBeenCalledWith(channels.voiceComicStartScan);
+  });
+
+  it("restricts only scanning on the remote route and enables it again on LAN", async () => {
+    const { invoke, work } = installBridge();
+    const invokeDefault = invoke.getMockImplementation()!;
+    let status: VoiceComicScanStatus | null = null;
+    invoke.mockImplementation(async (channel, payload) =>
+      channel === channels.voiceComicGetScanStatus ? status : invokeDefault(channel, payload));
+
+    render(<App />);
+    fireEvent.click(await within(screen.getByLabelText("资料库导航")).findByRole("button", { name: "音声漫画" }));
+    const scan = await screen.findByRole("button", { name: "扫描 NAS 目录（服务未开放）" });
+    expect(scan).toBeDisabled();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    fireEvent.click(scan);
+    fireEvent.click(screen.getByRole("button", { name: "查看作品 海辺からの手紙" }));
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "播放所选版本" }));
+    expect(await screen.findByLabelText("正在播放视频")).toHaveAttribute("src", work.mediaFiles[0].url);
+    expect(invoke).not.toHaveBeenCalledWith(channels.voiceComicStartScan);
+
+    fireEvent.click(screen.getByRole("button", { name: "返回" }));
+    fireEvent(window, new Event("offline"));
+    status = idleScan;
+    fireEvent(window, new Event("online"));
+    await waitFor(() => expect(screen.getByRole("button", { name: "扫描 NAS 目录" })).toBeEnabled());
+  });
+
+  it("shows a scan-specific error when the scan status request fails", async () => {
+    const { invoke } = installBridge();
+    const invokeDefault = invoke.getMockImplementation()!;
+    invoke.mockImplementation(async (channel, payload) => {
+      if (channel === channels.voiceComicGetScanStatus) throw new Error("backend unavailable");
+      return invokeDefault(channel, payload);
+    });
+    render(<App />);
+    fireEvent.click(await within(screen.getByLabelText("资料库导航")).findByRole("button", { name: "音声漫画" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("暂时无法读取扫描状态");
+    expect(screen.getByRole("button", { name: "扫描 NAS 目录" })).toBeEnabled();
+  });
+
+  it("hides comics and avoids comic IPC until enabled, and stops comic playback when disabled", async () => {
+    const { invoke } = installBridge({ enabled: false, remembered: true });
+    const app = render(<App />);
+    const nav = within(screen.getByLabelText("资料库导航"));
+    fireEvent.click(nav.getByRole("button", { name: "最近播放" }));
+    expect(nav.queryByRole("button", { name: "音声漫画" })).toBeNull();
+    fireEvent.click(nav.getByRole("button", { name: "设置" }));
+    const toggle = await screen.findByRole("switch", { name: "启用音声漫画" });
+    await waitFor(() => expect(toggle).toBeEnabled());
+    expect(screen.queryByRole("form", { name: "音声漫画连接" })).toBeNull();
+    expect(invoke.mock.calls.some(([channel]) => channel.startsWith("voiceComic:"))).toBe(false);
+
+    fireEvent.click(toggle);
+    fireEvent.click(await nav.findByRole("button", { name: "音声漫画" }));
+    fireEvent.click(await screen.findByRole("button", { name: "查看作品 海辺からの手紙" }));
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "播放所选版本" }));
+    await screen.findByLabelText("正在播放视频");
+    fireEvent.click(screen.getByRole("button", { name: "返回" }));
+    fireEvent.click(nav.getByRole("button", { name: "设置" }));
+    fireEvent.click(screen.getByRole("switch", { name: "启用音声漫画" }));
+    await waitFor(() => expect(nav.queryByRole("button", { name: "音声漫画" })).toBeNull());
+    expect(screen.queryByLabelText("正在播放视频缩略图")).toBeNull();
+    fireEvent.click(nav.getByRole("button", { name: "最近播放" }));
+    expect(screen.queryByRole("button", { name: "打开作品 海辺からの手紙" })).toBeNull();
+
+    app.unmount();
+    invoke.mockClear();
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "设置" }));
+    await waitFor(() => expect(screen.getByRole("switch", { name: "启用音声漫画" })).toBeEnabled());
+    expect(screen.getByRole("switch", { name: "启用音声漫画" })).not.toBeChecked();
+    expect(invoke.mock.calls.some(([channel]) => channel.startsWith("voiceComic:"))).toBe(false);
+  });
+});

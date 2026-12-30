@@ -1,0 +1,88 @@
+import { act, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { WorkCard } from "../../../src/renderer/components/WorkCard";
+import { ComicCover } from "../../../src/renderer/components/ComicCover";
+import type { LibraryWorkSummary } from "../../../src/shared/types";
+
+const work: LibraryWorkSummary = {
+  id: "voice-comic:test:work-1", sourceType: "manual", externalId: null, rjCode: null,
+  workKind: "folder", language: "unknown", creator: null, title: "测试漫画", coverPath: null,
+  audioCount: 0, videoCount: 2, imageCount: 0, hasSubtitles: false, progress: 0,
+  mediaFiles: [], subtitleFiles: [], metadataJson: null,
+};
+afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
+
+describe("recent voice-comic card labels", () => {
+  it.each([
+    { edition: "translated", label: "汉化版" },
+    { edition: "original", label: "日文原版" },
+    { edition: "unknown", label: "日文原版" },
+    { edition: undefined, label: "日文原版" },
+  ])("shows the last played version as $label for $edition", ({ edition, label }) => {
+    render(<WorkCard work={{ ...work, metadataJson: {
+      voiceComicLastPlayedMediaId: "last-video", voiceComicEditions: { "last-video": edition },
+    } }} onSelect={vi.fn()} />);
+    expect(screen.getByText(`音声漫画 · ${label}`)).toBeVisible();
+    expect(screen.queryByText("已同步")).toBeNull();
+    expect(screen.queryByText(/手动|未知|有字幕|无字幕/)).toBeNull();
+  });
+
+  it("omits a version label when no last played version was recorded", () => {
+    render(<WorkCard work={{ ...work, metadataJson: { voiceComicEditions: { first: "translated", second: "original" } } }} onSelect={vi.fn()} />);
+    expect(screen.getByText("音声漫画")).toBeVisible();
+    expect(screen.queryByText(/手动|未知|有字幕|无字幕/)).toBeNull();
+  });
+
+  it("preserves source and language and shows the caption badge only for subtitled works", () => {
+    const audio = { ...work, id: "manual:work-1" };
+    const { rerender } = render(<WorkCard work={audio} onSelect={vi.fn()} />);
+    expect(screen.getByText("手动 · 未知语言")).toBeVisible();
+    expect(screen.queryByTitle("有字幕")).toBeNull();
+    expect(screen.queryByText("音声漫画")).toBeNull();
+    rerender(<WorkCard work={{ ...audio, hasSubtitles: true }} onSelect={vi.fn()} />);
+    expect(screen.getByTitle("有字幕")).toBeVisible();
+  });
+
+  it("recovers a recent comic card when the same URL succeeds on another surface", async () => {
+    vi.useFakeTimers();
+    const recentWork = { ...work, coverPath: "/covers/recent-comic.jpg" };
+    const card = <div className="work-grid-viewport"><WorkCard work={recentWork} onSelect={vi.fn()} /></div>;
+    const { container, rerender } = render(<>{card}</>);
+    const frame = container.querySelector(".work-card .cover")!;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      fireEvent.error(frame.querySelector("img")!);
+      if (attempt < 2) await act(async () => { await vi.advanceTimersByTimeAsync(attempt === 0 ? 700 : 1800); });
+    }
+    expect(screen.getByText("封面暂不可用")).toBeInTheDocument();
+    rerender(<>{card}<div id="detail-cover"><ComicCover url={recentWork.coverPath} title={work.title!} immediate /></div></>);
+    await act(async () => { fireEvent.load(container.querySelector("#detail-cover img")!); });
+    const recovered = frame.querySelector("img")!;
+    expect(recovered).toHaveAttribute("src", recentWork.coverPath);
+    expect(recovered).toHaveAttribute("data-ready", "false");
+    await act(async () => { fireEvent.load(recovered); });
+    expect(recovered).toHaveAttribute("data-ready", "true");
+    expect(screen.queryByText("封面暂不可用")).toBeNull();
+    expect(container.querySelector("button button")).toBeNull();
+  });
+
+  it("只在本地 JPEG 卡片请求缩略图，打开详情仍传原图", () => {
+    const base = "http://127.0.0.1:34861/kuma/123abc/987def/";
+    const local = { ...work, id: "local:sample", sourceType: "local" as const, coverPath: base + "file.JPEG" };
+    const onSelect = vi.fn();
+    const { container, rerender } = render(<WorkCard work={local} onSelect={onSelect} />);
+    expect(container.querySelector(".cover img")).toHaveAttribute("src", base + "preview.jpg");
+    fireEvent.click(screen.getByRole("button", { name: "打开作品 测试漫画" }));
+    expect(onSelect).toHaveBeenCalledWith(local);
+    expect(local.coverPath).toBe(base + "file.JPEG");
+    rerender(<WorkCard work={{ ...local, coverPath: base + "file.gif" }} onSelect={onSelect} />);
+    expect(container.querySelector(".cover img")).toHaveAttribute("src", base + "file.gif");
+  });
+
+  it("retains the native image path for ordinary audio cards", () => {
+    const { container } = render(<WorkCard work={{ ...work, id: "local:work-1", coverPath: "/audio-cover.jpg" }} onSelect={vi.fn()} />);
+    const image = container.querySelector(".cover img")!;
+    expect(image).toHaveAttribute("src", "/audio-cover.jpg");
+    expect(image).toHaveAttribute("loading", "lazy");
+    expect(image).not.toHaveAttribute("data-ready");
+  });
+});

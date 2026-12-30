@@ -1,0 +1,587 @@
+/* The side columns stay equal so the transport has one center at every window size. */
+.app-shell .player-bar {
+  --volume-width: clamp(64px, 7vw, 96px);
+  --player-side-min-width: calc(150px + var(--volume-width));
+  --cover-size: 58px;
+  grid-template-columns: minmax(var(--player-side-min-width), 1fr) minmax(242px, 1.5fr) minmax(var(--player-side-min-width), 1fr);
+  min-height: 90px;
+  padding: 10px clamp(14px, 1.6vw, 28px);
+  gap: clamp(12px, 1.4vw, 24px);
+  background: linear-gradient(106deg, var(--fs-dock-start), var(--fs-dock) 55%);
+  border-color: var(--fs-border-strong);
+}
+
+.app-shell:not(.player-expanded) .player-bar { box-shadow: 0 -3px 14px var(--fs-shadow); }
+
+.player-bar[data-toggle-player] { cursor: pointer; user-select: none; }
+.player-bar :is([role="dialog"], [role="menu"], .playback-scrubber, .player-volume) { cursor: default; }
+
+/* Desktop swaps only the workspace. Keep the old page opaque beneath the
+   new one so neither the background nor the live transport flashes through. */
+:root[data-player-motion] { view-transition-name: none; }
+:root[data-player-motion] .app-shell .workspace { view-transition-name: player-page; }
+:root[data-player-motion]::view-transition { pointer-events: none; }
+::view-transition-group(player-page),
+::view-transition-old(player-page) { animation: none; }
+::view-transition-old(player-page),
+::view-transition-new(player-page) { mix-blend-mode: normal; }
+::view-transition-new(player-page) { animation: player-page-in 160ms ease-out both; }
+@keyframes player-page-in { from { opacity: 0; } }
+
+.player-bar .player-info {
+  position: relative;
+  grid-template-columns: var(--cover-size) minmax(0, 1fr);
+  gap: 14px;
+  border-radius: var(--fs-radius-sm);
+}
+
+.player-info .player-cover,
+.player-expand {
+  width: var(--cover-size);
+  height: var(--cover-size);
+  border-radius: var(--fs-radius-sm);
+}
+
+.player-bar .player-info:not(:disabled):hover .player-cover { box-shadow: none; }
+.player-bar .player-info:disabled { opacity: 1; }
+.player-bar .player-track-info { gap: 4px; }
+.player-bar .player-track-sub { font-size: 13px; }
+
+.player-expand {
+  position: absolute;
+  display: grid;
+  place-items: center;
+  opacity: 0;
+  color: white;
+  background: rgb(0 0 0 / 48%);
+}
+
+.player-video-dock .player-expand { inset: 0; width: auto; height: auto; }
+.player-info:is(:hover, :focus-visible) .player-expand,
+.app-shell:has(.player-info:is(:hover, :focus-visible)) .player-video-dock .player-expand { opacity: 1; }
+.player-info:is(:hover, :focus-visible) .player-work-title { color: var(--fs-accent-hover); }
+.player-bar .player-center { gap: 4px; max-width: 680px; }
+.player-bar .player-controls { gap: clamp(8px, 3vw - 22px, 20px); }
+
+.player-bar .player-controls button {
+  width: 36px;
+  height: 36px;
+  color: var(--fs-text);
+}
+
+.player-bar .player-controls button:disabled { cursor: default; opacity: .38; }
+.player-bar .player-controls button:disabled:not(.player-primary-control) { background: none; }
+.player-bar .player-controls .player-primary-control:disabled { opacity: .58; }
+.player-bar .player-controls .player-primary-control { width: 42px; height: 42px; }
+.player-bar .player-controls .player-primary-control,
+.app-shell .now-playing-video-controls .now-playing-controls .now-playing-primary-control {
+  color: var(--fs-on-play);
+  background: var(--fs-play);
+}
+
+.player-bar .player-controls .player-primary-control:hover:enabled,
+.app-shell .now-playing-video-controls .now-playing-controls .now-playing-primary-control:hover:enabled {
+  color: var(--fs-on-play);
+  background: var(--fs-play-hover);
+}
+
+.playback-skip > * { grid-area: 1 / 1; }
+.playback-skip svg { transform: rotate(45deg); }
+.playback-skip ~ .playback-skip svg { transform: rotate(-45deg); }
+.playback-skip span {
+  font-size: 9px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -.4px;
+}
+
+/* Equal side slots keep play centered as the mode buttons change. */
+.playback-modes,
+.playback-stop { display: flex; align-items: center; gap: 4px; flex: 1 0 0; }
+.playback-modes { justify-content: flex-end; }
+.playback-modes::after { margin-left: 6px; }
+.playback-stop::before { margin-right: 6px; }
+.playback-modes::after,
+.playback-stop::before {
+  content: "";
+  height: 18px;
+  border-inline-start: 1px solid var(--fs-border-strong);
+}
+.player-bar .playback-modes button[aria-pressed="true"],
+.app-shell .playback-modes .playback-repeat:not([data-repeat="off"]) {
+  color: var(--fs-accent);
+  background: var(--fs-accent-soft);
+}
+.playback-repeat { position: relative; }
+.app-shell .playback-modes .playback-repeat[data-repeat="all"]::after {
+  content: "";
+  position: absolute;
+  bottom: 3px;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: currentColor;
+}
+@media (max-width: 1130px) {
+  .player-bar .player-controls { gap: clamp(2px, 8vw - 78px, 10px); }
+  .player-bar .player-controls button:not(.player-primary-control) { width: 32px; min-width: 32px; height: 32px; }
+  .player-bar .playback-modes { gap: 2px; }
+}
+
+.now-playing-video-control-row { column-gap: 12px; }
+.now-playing-video-options { max-width: 100%; }
+.now-playing-video-options .now-playing-volume { min-width: 0; }
+.player-bar .player-progress,
+.app-shell .now-playing-video-controls .now-playing-progress {
+  grid-template-columns: max-content minmax(0, 1fr) max-content;
+  gap: 12px;
+}
+
+.player-bar .player-time,
+.app-shell .now-playing-video-controls .now-playing-progress .player-time {
+  font-size: 12px;
+  text-align: left;
+}
+
+.player-bar .player-time:first-child { text-align: right; }
+.playback-scrubber { position: relative; min-width: 0; }
+.playback-preview {
+  position: absolute;
+  bottom: calc(100% + 2px);
+  transform: translateX(-50%);
+  border-radius: var(--fs-radius-sm);
+  border: 1px solid var(--fs-border-strong);
+  padding: 4px 8px;
+  background: var(--fs-surface-raised);
+  box-shadow: var(--fs-panel-shadow);
+  color: var(--fs-text);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
+
+.app-shell .playback-scrubber .playback-range[type="range"],
+.app-shell .player-volume input.playback-range[type="range"],
+.app-shell .now-playing-volume input.playback-range {
+  display: block;
+  min-width: 0;
+  height: 22px;
+  margin: 0;
+  padding: 0;
+  cursor: pointer;
+  accent-color: var(--fs-progress);
+}
+
+.app-shell .playback-scrubber .playback-range:disabled { cursor: default; opacity: .55; }
+.app-shell .player-volume input.playback-range[type="range"] { width: var(--volume-width); }
+
+@media (forced-colors: none) {
+  .playback-range { appearance: none; background: transparent; }
+  .playback-range::-webkit-slider-runnable-track {
+    height: 4px;
+    border-radius: 4px;
+    background: linear-gradient(to right, var(--fs-progress) var(--range-fill), var(--fs-track) var(--range-fill));
+  }
+  .playback-range::-webkit-slider-thumb {
+    appearance: none;
+    width: 12px;
+    height: 12px;
+    margin-top: -4px;
+    border: 1px solid var(--fs-progress);
+    border-radius: 50%;
+    background: var(--fs-thumb);
+    box-shadow: 0 1px 4px rgb(0 0 0 / 25%);
+  }
+  .playback-range:disabled::-webkit-slider-thumb { opacity: 0; }
+  .playback-range:is(:hover, :focus-visible)::-webkit-slider-thumb { box-shadow: 0 0 0 4px var(--fs-accent-soft); }
+}
+
+.player-bar .player-extra { gap: 8px; }
+.player-bar .player-volume-panel { gap: 4px; }
+.player-extra .player-extra-divider { height: 18px; }
+.app-shell .player-extra .player-icon-button,
+.app-shell .player-volume .player-volume-trigger,
+.app-shell .player-volume .player-volume-button { color: var(--fs-text); }
+.app-shell .player-extra .player-icon-button.active,
+.app-shell .player-volume .player-volume-trigger[aria-expanded="true"],
+.app-shell .now-playing-toolbar-actions .text-button.active {
+  color: var(--fs-accent);
+  background: var(--fs-accent-soft);
+}
+.app-shell .player-volume .player-volume-button[aria-pressed="true"] { color: var(--fs-accent); }
+.app-shell .player-extra :is(.player-icon-button, .player-volume-button, .player-volume-trigger):is(.active, [aria-pressed="true"], [aria-expanded="true"]):is(:hover, :focus-visible) {
+  color: var(--fs-accent-hover);
+  background: var(--fs-control-hover);
+  box-shadow: inset 0 0 0 1px var(--fs-accent-soft);
+}
+
+@media (min-width: 1001px) {
+  .app-shell .player-volume .player-volume-trigger { display: none; }
+  .player-volume-panel { display: flex; }
+}
+
+@media (max-width: 1000px) {
+  .app-shell .player-bar { --player-side-min-width: 226px; --cover-size: 52px; }
+  .app-shell .player-volume.is-open input.playback-range[type="range"] { width: 120px; }
+}
+
+.player-bar .player-queue-popover {
+  right: 0;
+  bottom: 70px;
+  box-shadow: var(--fs-panel-shadow);
+}
+
+/* Only the list scrolls. A content-sized grid row let scrollIntoView move the
+   clipped popover instead, leaving no scroll range for wheel events. */
+.app-shell .player-queue-popover {
+  display: flex;
+  flex-direction: column;
+  overflow: clip;
+  width: min(380px, calc(100vw - 48px));
+  padding: 0;
+  gap: 0;
+}
+.app-shell .player-queue-heading {
+  flex: none;
+  gap: 9px;
+  padding: 10px 14px;
+  justify-content: flex-start;
+}
+.app-shell .player-queue-heading strong { font-size: 15px; }
+.app-shell .player-queue-heading span { font-size: 12px; margin-right: auto; }
+.app-shell .player-queue-heading button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  width: auto;
+  min-height: 30px;
+  padding: 4px 8px;
+  font-size: 13px;
+  color: var(--fs-text-muted);
+  border: 0;
+  border-radius: var(--fs-radius-sm);
+  background: transparent;
+}
+.app-shell .player-queue-heading .queue-shuffle { color: var(--fs-accent); background: var(--fs-accent-soft); }
+.app-shell .player-queue-heading button:hover { color: var(--fs-text); background: var(--fs-control-hover); }
+.app-shell .player-queue-list {
+  grid-template-columns: minmax(0, 1fr);
+  overscroll-behavior: contain;
+  overflow: hidden auto;
+  padding: 7px;
+}
+.app-shell .player-queue-list li { display: flex; align-items: stretch; }
+.player-queue-list .dragging { opacity: .5; }
+.player-queue-list .drop-before { box-shadow: 0 -2px var(--fs-accent); }
+.player-queue-list .drop-after { box-shadow: 0 2px var(--fs-accent); }
+.queue-grip {
+  display: grid;
+  place-items: center;
+  flex: 0 0 24px;
+  color: var(--fs-text-faint);
+  cursor: grab;
+  user-select: none;
+}
+.queue-grip:hover { color: var(--fs-accent); }
+.queue-grip:active { cursor: grabbing; }
+.queue-grip svg { pointer-events: none; }
+.app-shell .player-queue-list li[data-menu-open] button:not(.active) { background: var(--fs-control-hover); color: var(--fs-text); }
+.context-menu {
+  position: fixed;
+  /* Keep the fixed fallback above dialogs on WebViews without showPopover. */
+  z-index: 1001;
+  max-height: calc(100vh - 12px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  inset: auto;
+  margin: 0;
+  padding: 5px;
+  border: 1px solid var(--fs-border-strong);
+  border-radius: var(--fs-radius-md);
+  color: var(--fs-text);
+  background: var(--fs-surface-soft);
+  box-shadow: var(--fs-panel-shadow);
+}
+.app-shell .context-menu button {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  min-width: 132px;
+  padding: 8px 12px;
+  border: 0;
+  border-radius: var(--fs-radius-sm);
+  color: inherit;
+  background: transparent;
+  font-size: 13px;
+}
+.app-shell .context-menu button:enabled:is(:hover, :focus-visible) {
+  color: var(--fs-accent-hover);
+  background: var(--fs-accent-soft);
+  outline: none;
+}
+.app-shell .context-menu:has(button:hover) button:focus-visible:not(:hover) {
+  color: inherit;
+  background: transparent;
+}
+.app-shell .context-menu .context-delete {
+  color: var(--fs-danger);
+  border-top: 1px solid var(--fs-border);
+}
+.app-shell .context-menu .context-delete:enabled:is(:hover, :focus-visible) {
+  color: var(--fs-danger);
+  background: var(--fs-error-bg);
+}
+.collection-nav-item[data-menu-open]:not(.active) { background: var(--fs-control-hover); }
+.app-shell .context-menu button:disabled { color: var(--fs-text-faint); opacity: .6; cursor: default; }
+.app-shell .player-queue-list button { min-height: 40px; border: 0; }
+.app-shell .player-queue-list button:focus-visible { outline-offset: -2px; }
+.app-shell .player-queue-list button.active { color: var(--fs-accent); border: 0; }
+.app-shell .player-queue-list button > strong { font-size: 13px; }
+.app-shell .player-queue-list button :is(span, small) { font-size: 12px; color: inherit; }
+.app-shell .player-queue-list button .queue-track-detail {
+  display: block;
+  overflow: hidden;
+  margin-top: 3px;
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--fs-text-muted);
+  text-overflow: ellipsis;
+}
+
+/* Audio uses two reading columns. Video retains the full black stage and auto-hiding controls. */
+.app-shell .audio-now-playing {
+  position: relative;
+  isolation: isolate;
+  padding: 18px clamp(20px, 3vw, 56px) 26px;
+  background: radial-gradient(ellipse at 25% 48%, var(--fs-accent-soft), transparent 60%), var(--fs-bg);
+}
+.now-playing-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+}
+.now-playing-backdrop canvas,
+.now-playing-backdrop::after {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+.now-playing-backdrop canvas[data-css-saturate] { filter: saturate(1.35); }
+/* Keep the reading column legible even over a white cover. */
+.now-playing-backdrop::after {
+  content: "";
+  background:
+    linear-gradient(90deg, transparent 22%, rgb(16 17 22 / 74%) 51%),
+    linear-gradient(0deg, rgb(16 17 22 / 65%) 15%, transparent 38%),
+    linear-gradient(165deg, rgb(16 17 22 / 48%), rgb(16 17 22 / 30%) 30%, rgb(16 17 22 / 78%));
+}
+@media (prefers-reduced-motion: no-preference) {
+  .now-playing-backdrop canvas + canvas { transition: opacity 320ms ease-in-out; }
+}
+.app-shell .audio-now-playing .now-playing-layout {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: clamp(28px, 4vw, 76px);
+  max-width: 1500px;
+  margin-inline: auto;
+}
+.app-shell .audio-now-playing .now-playing-gallery-art {
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  place-items: center;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  overflow: visible;
+}
+.app-shell .audio-now-playing .now-playing-gallery-image {
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  max-height: 100%;
+  border-radius: var(--fs-radius-lg);
+  box-shadow: 0 18px 46px rgb(0 0 0 / 25%);
+}
+.now-playing-gallery-art[data-paged] {
+  cursor: grab;
+  user-select: none;
+  touch-action: pan-y pinch-zoom;
+}
+.now-playing-gallery-art[data-paged]:active { cursor: grabbing; }
+@media (prefers-reduced-motion: no-preference) {
+  .now-playing-gallery-art[data-paged]:not(.gallery-reel) img {
+    translate: var(--gallery-drag, 0);
+    transition: translate 140ms ease-out;
+  }
+  .now-playing-gallery-art:active img { transition: none; }
+}
+.app-shell .now-playing-gallery-navigation { width: 40px; height: 40px; border-radius: 50%; }
+.app-shell .now-playing-gallery-thumbnail[aria-current="true"] { border-color: var(--fs-accent); }
+.app-shell .audio-now-playing .now-playing-heading { text-align: left; gap: 9px; }
+.app-shell .audio-now-playing .now-playing-heading .eyebrow { color: var(--fs-accent); font-size: 13px; }
+.app-shell .audio-now-playing .now-playing-heading > p:last-child { font-size: 14px; }
+
+/* The title gets the full reading width. Its intrinsic length must not
+   contribute to the grid size, even for a single unbroken filename. */
+.app-shell .audio-now-playing[data-wide-title] {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto auto minmax(0, 1fr);
+  gap: clamp(10px, 1.8vh, 18px);
+}
+.now-playing-work-title {
+  min-width: 0;
+  width: 100%;
+  max-width: 1500px;
+  justify-self: center;
+}
+.now-playing-work-title .overflow-title {
+  margin: 0;
+  font-size: clamp(21px, 2.1vw, 30px);
+  line-height: 1.42;
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-align: center;
+}
+.app-shell .audio-now-playing[data-wide-title] .now-playing-panel {
+  grid-template-rows: minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr);
+}
+@media (prefers-reduced-motion: reduce) {
+  .now-playing-work-title .overflow-title[data-overflow="true"] { overflow-x: auto; }
+}
+
+/* One fixed reading area. Both layers keep their scroll boxes during a crossfade. */
+.now-playing-content {
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  min-width: 0;
+  min-height: 0;
+  isolation: isolate;
+}
+.now-playing-content > * { grid-area: 1 / 1; }
+.now-playing-content > [inert] {
+  visibility: hidden;
+  opacity: 0;
+  pointer-events: none;
+}
+.now-playing-inline-queue {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
+  min-height: 0;
+  border-top: 1px solid var(--fs-border);
+  border-image: linear-gradient(to right, var(--fs-border-strong), var(--fs-border) 65%, transparent) 1;
+}
+.app-shell .now-playing-inline-queue .player-queue-heading { padding-inline: 0 10px; border: 0; }
+.now-playing-inline-queue .player-queue-list { align-content: start; padding: 0 4px 0 0; scroll-padding-block: 16px; }
+.now-playing-inline-queue li:hover .queue-grip { color: var(--fs-accent); }
+.app-shell .now-playing-inline-queue .player-queue-list button { min-height: 44px; padding-inline: 14px; }
+.app-shell .now-playing-inline-queue .player-queue-list button > strong { font-size: 14px; }
+.app-shell .audio-now-playing .now-playing-lyrics { padding-inline: 4px; }
+.app-shell .audio-now-playing .now-playing-lyrics > p:not(.active) { color: var(--fs-text-muted); }
+.app-shell .audio-now-playing .now-playing-lyrics > p.active { color: var(--fs-accent-hover); }
+.app-shell .audio-now-playing .now-playing-lyrics .empty-lyrics { font-size: 15px; color: var(--fs-text-muted); }
+.app-shell .now-playing-cue:focus-visible { background: var(--fs-accent-soft); }
+
+/* Keep the artwork tint around the cover. The reading column, toolbar
+   and thumbnails need a light surface even when the source image is black. */
+.app-shell[data-cream-player] .audio-now-playing {
+  background:
+    radial-gradient(ellipse at 21% 47%, #f8e6d7, transparent 48%),
+    linear-gradient(135deg, #f1eef9, var(--fs-bg) 62%);
+}
+[data-cream-player] .now-playing-backdrop::after {
+  background:
+    linear-gradient(90deg, transparent 19%, rgb(251 248 244 / 91%) 52%, rgb(251 248 244 / 94%)),
+    linear-gradient(180deg, rgb(251 248 244 / 94%), transparent 28%, transparent 68%, rgb(251 248 244 / 94%) 88%),
+    rgb(255 249 242 / 66%);
+}
+.app-shell[data-cream-player] .now-playing-gallery-image {
+  box-shadow: 0 16px 38px rgb(62 42 60 / 15%), 0 2px 7px rgb(62 42 60 / 8%);
+}
+.app-shell[data-cream-player] .now-playing-gallery-navigation {
+  color: var(--fs-text);
+  border-color: rgb(255 255 255 / 65%);
+  background: rgb(255 253 250 / 87%);
+  box-shadow: 0 3px 14px var(--fs-elevation);
+}
+.app-shell[data-cream-player] .now-playing-gallery-navigation:hover {
+  background: var(--fs-surface-raised);
+  color: var(--fs-accent-hover);
+}
+.app-shell[data-cream-player] .now-playing-gallery-thumbnail[aria-current="true"] {
+  background: var(--fs-surface-raised);
+  box-shadow: 0 0 0 2px var(--fs-accent-soft);
+}
+.app-shell[data-cream-player] .now-playing-toolbar .text-button {
+  border-radius: var(--fs-radius-sm);
+  box-shadow: 0 1px 3px rgb(37 32 76 / 5%);
+}
+.app-shell[data-cream-player] .now-playing-toolbar .text-button[aria-expanded="true"] {
+  color: var(--fs-accent-hover);
+  border-color: var(--fs-accent-soft);
+  background: var(--fs-nav-fill);
+}
+.app-shell[data-cream-player] .player-queue-list button:not(.active):hover {
+  background: var(--fs-control-hover);
+  color: var(--fs-accent-hover);
+}
+.app-shell[data-cream-player] .player-bar { box-shadow: 0 -3px 14px var(--fs-shadow); }
+.app-shell[data-cream-player] .nav-item.active { box-shadow: inset 0 0 0 1px var(--fs-accent-soft); }
+
+@media (prefers-reduced-motion: no-preference) {
+  /* Leave room for the text to grow without scaling its click target or scroll anchor. */
+  .audio-now-playing .now-playing-cue { padding-inline: 2%; }
+  .audio-now-playing .now-playing-cue > span {
+    transform-origin: center;
+    transition: transform 240ms var(--fs-ease);
+  }
+  .audio-now-playing .now-playing-cue[aria-current] > span { transform: scale(1.04); }
+  .now-playing-content > * {
+    transition: opacity 180ms ease-out 80ms, transform 250ms var(--fs-ease) 40ms;
+  }
+  .now-playing-content > [inert] {
+    transform: translateX(-10px);
+    transition: opacity 140ms ease-out, transform 165ms ease-in, visibility 0s linear 140ms;
+  }
+  .now-playing-inline-queue[inert] { transform: translateX(10px); }
+  .now-playing-inline-queue .queue-grip { transition: color 140ms ease; }
+  /* Soften clipped rows only where there is more to scroll. */
+  @supports (animation-timeline: scroll(self block)) {
+    .app-shell :is(.sidebar-scroll, .player-queue-list, .work-detail-video-list, .nas-download-job-list),
+    .dialog-overlay :is(.fs-tag-grid, .asmr-editor-choices, .detail-collection-choices, .nas-selection-tree),
+    .mobile-player-sheet .mobile-sheet-body,
+    .audio-now-playing .now-playing-lyrics {
+      --edge: 10px;
+      mask: linear-gradient(transparent, black var(--edge), black calc(100% - var(--edge)), transparent)
+        center / 100% calc(100% + 2 * var(--edge)) no-repeat;
+      animation: reading-edges linear both;
+      animation-timeline: scroll(self block);
+      /* Keep the timeline just short of finished. Chromium otherwise holds
+         the top fade when filtering a list at its end removes overflow. */
+      animation-range-end: calc(100% + 0.1px);
+    }
+    .now-playing-inline-queue .player-queue-list { --edge: 16px; }
+    .audio-now-playing .now-playing-lyrics { --edge: clamp(24px, 6vh, 64px); }
+    @keyframes reading-edges {
+      from { mask-size: 100% calc(100% + var(--edge)); mask-position: bottom; }
+      1%, 99% { mask-size: 100% 100%; }
+      to { mask-size: 100% calc(100% + var(--edge)); mask-position: top; }
+    }
+  }
+  .player-expand, .player-work-title, .player-controls button, .now-playing-controls button,
+  .player-extra :is(.player-icon-button, .player-volume-button, .player-volume-trigger) {
+    transition: color 140ms ease, background-color 140ms ease, opacity 140ms ease, transform 140ms ease;
+  }
+  .player-controls button:active:enabled, .now-playing-controls button:active:enabled,
+  .player-extra :is(.player-icon-button, .player-volume-button, .player-volume-trigger):active:enabled { transform: scale(.94); }
+  .player-queue-popover, .now-playing-subtitle-popover {
+    animation: player-reveal 140ms var(--fs-ease);
+  }
+}
+@keyframes player-reveal {
+  from { opacity: 0; transform: translateY(4px); }
+}

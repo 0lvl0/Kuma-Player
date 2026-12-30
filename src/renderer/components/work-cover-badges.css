@@ -1,0 +1,96 @@
+.work-card, .voice-comic-work { position: relative; min-width: 0; }
+.voice-comic-work > .voice-comic-card { width: 100%; }
+.work-favorite {
+  position: absolute;
+  z-index: 1;
+  top: 7px;
+  left: 7px;
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 1px solid rgb(255 255 255 / 20%);
+  border-radius: 50%;
+  color: white;
+  background: rgb(12 15 18 / 65%);
+  box-shadow: 0 1px 5px rgb(0 0 0 / 22%);
+  cursor: pointer;
+}
+.work-favorite:hover { background: rgb(12 15 18 / 90%); color: #ffb2bf; }
+.work-favorite[aria-pressed="true"] { color: #ff8199; background: #301823e6; }
+.work-favorite:focus-visible { outline: 2px solid white; outline-offset: 2px; }
+.work-favorite:disabled { cursor: wait; }
+.favorites-nav-item .nav-icon { color: var(--fs-heart); }
+
+.work-cover-badge {
+  min-width: 0;
+  max-width: 100%;
+  padding: 2px 6px;
+  border: 1px solid rgb(255 255 255 / 16%);
+  border-radius: 4px;
+  color: #fff;
+  background: rgb(12 15 18 / 82%);
+  box-shadow: 0 1px 5px rgb(0 0 0 / 24%);
+  font-size: 11px;
+  overflow: hidden;
+  font-weight: 550;
+  font-variant-numeric: tabular-nums;
+  line-height: 16px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  pointer-events: none;
+}
+
+.work-voice-badge {
+  grid-column: 1 / -1;
+  pointer-events: auto;
+}
+
+.work-voice-badge::before {
+  content: "CV";
+  margin-right: 5px;
+  color: #c3c2ff;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.work-code-badge { font-weight: 650; }
+
+.work-cover-facts {
+  position: absolute;
+  z-index: 1;
+  right: 7px;
+  bottom: 7px;
+  left: 7px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  justify-items: start;
+  gap: 4px;
+  pointer-events: none;
+}
+
+.work-duration-badge {
+  grid-column: 2;
+}
+
+/* Metadata overlays stay available on pointer, keyboard and touch. */
+@media (hover: hover) and (pointer: fine) {
+  :where(.fs-grid .fs-cover-frame, .work-grid .cover) .work-cover-badge {
+    opacity: 0;
+    transition: opacity 140ms;
+  }
+  :is(.fs-work-card, .work-card):is(:hover, :focus-within) .work-cover-badge { opacity: 1; }
+}
+
+.recent-cover-progress {
+  position: absolute;
+  inset: auto auto 0 0;
+  z-index: 1;
+  height: 3px;
+  /* Keep the first few seconds visible past the rounded cover corner. */
+  min-width: min(16px, 12%);
+  box-shadow: 0 0 0 1px rgb(0 0 0 / 45%);
+  background: var(--fs-play);
+  pointer-events: none;
+}

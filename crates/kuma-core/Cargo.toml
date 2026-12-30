@@ -1,0 +1,52 @@
+[package]
+name = "kuma-core"
+version = "0.2.9"
+edition = "2021"
+license = "AGPL-3.0-only"
+publish = false
+
+[dependencies]
+rusqlite = { version = "0.37", features = ["bundled", "functions"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "gzip"] }
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4"] }
+sha2 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+regex = "1"
+url = "2"
+futures-util = "0.3"
+axum = "0.8"
+tokio-util = { version = "0.7", features = ["io"] }
+mime_guess = "2"
+encoding_rs = "0.8"
+chardetng = "1"
+aes-gcm = "0.10"
+zeroize = "1"
+rand = "0.8"
+unicode-normalization = "0.1"
+jpeg-decoder = { version="0.3", default-features=false }
+image = { version = "0.25", default-features = false, features = ["jpeg","png","gif","webp"] }
+async-stream = "0.3"
+percent-encoding = "2"
+tempfile = "3"
+
+[dev-dependencies]
+symphonia = { version = "0.6.1", default-features = false, features = ["ogg", "vorbis"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+
+[target.'cfg(target_os = "ios")'.dependencies]
+symphonia = { version = "0.6.1", default-features = false, features = ["ogg", "vorbis"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+matroska-demuxer = "0.8"
+mp4 = "0.14"
+bytes = "1"

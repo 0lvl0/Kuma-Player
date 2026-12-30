@@ -1,0 +1,55 @@
+/* Virtual rows use the first card's height. Short names reserve two lines too. */
+.app-shell :is(.fs-work-card-copy > strong, .work-card-title-row > strong, .voice-comic-card-title, .asmr-playlist-card > strong) {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  min-width: 0;
+  height: 2.8em;
+  line-height: 1.4;
+}
+.app-shell .work-card-title-row { align-items: start; }
+.app-shell .fs-work-card-copy { grid-template-columns: minmax(0, 1fr); }
+.mobile-app .fs-work-card .fs-work-card-copy {
+  align-content: start;
+  min-height: var(--catalog-copy-height);
+}
+/* Without an in-flow grid item WebKit omits the column gaps from its width
+   calculation once every card is absolutely positioned. */
+[data-fixed-cells]::before {
+  content: "";
+  grid-column: 1 / -1;
+  height: 0;
+}
+
+/* Keep the frame aligned with its neighbours and its separate favourite button. */
+:root:not(.mobile-app) .app-shell .voice-comic-card:hover { transform: none; }
+
+/* Only the desktop scroll surface gets this marker. Keyboard controls remain
+   available, and image loads can finish without replaying the entrance. */
+.app-shell .workspace [data-catalog-scrolling] :is(.fs-work-cover, .cover img, .work-detail-image-preview img) {
+  transform: none;
+  transition: none;
+}
+[data-catalog-scrolling] .fs-work-card:not(:focus-within) .fs-quick-play {
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(5px);
+  transition: none;
+}
+.app-shell .workspace [data-catalog-scrolling] .fs-work-card:not(:focus-within) .fs-caption-badge {
+  opacity: 1;
+  transition: none;
+}
+[data-catalog-scrolling] .work-detail-image-card:not(:focus-visible) .work-detail-image-overlay {
+  opacity: 0;
+  transition: none;
+}
+@media (hover: hover) and (pointer: fine) {
+  [data-catalog-scrolling] :is(.fs-work-card, .work-card):not(:focus-within) .work-cover-badge {
+    opacity: 0;
+    transition: none;
+  }
+}

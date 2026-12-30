@@ -1,0 +1,12 @@
+/* Keep the measured card at its natural height when the phone changes
+   width. A pending-metadata badge shares the source line, never a new row. */
+.library-feed-item { min-width: 0; align-self: start; }
+.library-feed-item .work-card-title-row {
+  grid-column: 1 / -1;
+  min-height: calc(var(--catalog-title-size, 14px) * 2.8);
+}
+.library-feed-item .work-card-body:has(.work-metadata-status) {
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+}
+.library-feed-item .work-metadata-status { line-height: 1.2; padding: 2px 4px; }

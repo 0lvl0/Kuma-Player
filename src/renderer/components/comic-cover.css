@@ -1,0 +1,33 @@
+.comic-cover-frame { position: relative; display: block; min-width: 0; overflow: hidden; }
+.comic-cover-fill { position: absolute; inset: 0; width: 100%; height: 100%; }
+.comic-cover-image { position: absolute; inset: 0; display: block; width: 100%; height: 100%; visibility: hidden; }
+.comic-cover-image[data-ready="true"] { visibility: visible; }
+.comic-cover-placeholder { display: flex; align-items: center; justify-content: center; flex-direction: column; gap: 9px; width: 100%; height: 100%; color: var(--fs-text-faint, #71777e); font-size: 12px; }
+.comic-cover-placeholder svg { opacity: .7; }
+
+.card-artwork, .artwork-placeholder {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  border-radius: inherit;
+  pointer-events: none;
+}
+img[data-artwork=loading] { opacity: 0; }
+.artwork-placeholder, .comic-cover-placeholder[aria-hidden=true] {
+  color: var(--fs-text-faint);
+  background: linear-gradient(125deg, var(--fs-surface-soft), var(--fs-accent-soft));
+}
+.artwork-placeholder > svg { opacity: .52; }
+.artwork-placeholder[data-failed] { background: var(--fs-surface-soft); }
+@media (prefers-reduced-motion: no-preference) {
+  .artwork-placeholder:not([data-failed]) > svg, .comic-cover-placeholder[aria-hidden=true] > svg {
+    animation: artwork-breathe 1.5s ease-in-out .18s infinite;
+  }
+  img[data-artwork=ready], .comic-cover-image[data-ready=true] {
+    animation: artwork-reveal 160ms ease-out;
+  }
+  @keyframes artwork-breathe { 50% { opacity: .24; } }
+  @keyframes artwork-reveal { from { opacity: 0; } }
+}

@@ -1,0 +1,73 @@
+{
+  "name": "kuma-player",
+  "productName": "Kuma Player",
+  "version": "0.2.9",
+  "private": true,
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "type": "module",
+  "scripts": {
+    "dev": "tauri dev",
+    "build:voice-comic-web": "vite build --config vite.voice-comic-web.config.ts",
+    "serve:voice-comic-web": "node server/voiceComicWebServer.mjs",
+    "build": "tauri build --no-bundle",
+    "build:server": "node node_modules/typescript/bin/tsc --target ES2022 --module NodeNext --moduleResolution NodeNext --lib ES2022,DOM --strict --skipLibCheck --esModuleInterop --allowSyntheticDefaultImports --outDir dist-server --rootDir . server/main.ts",
+    "rebuild:native:node": "npm rebuild better-sqlite3",
+    "test": "vitest run --passWithNoTests",
+    "test:voice-comic-web": "node --test tests/unit/server/voiceComicWebServer.test.mjs",
+    "e2e": "playwright test",
+    "build:ios:sim": "sh src-tauri/ios/build.sh sim",
+    "package:ios": "sh src-tauri/ios/build.sh unsigned",
+    "prepare:android": "node tools/android-project.mjs",
+    "build:android": "node tools/android-project.mjs build",
+    "package:mac": "npm run package:tauri:mac",
+    "package:voice-comic-web": "node tools/prepare-voice-comic-web.mjs",
+    "package:win": "npm run package:tauri:win",
+    "dev:tauri-ui": "vite --config vite.tauri.config.ts",
+    "build:tauri-ui": "tsc --noEmit && vite build --config vite.tauri.config.ts",
+    "tauri": "tauri",
+    "dev:tauri": "tauri dev",
+    "build:tauri": "node tools/tauri-package.mjs",
+    "package:tauri:mac": "node tools/tauri-package.mjs --bundles app",
+    "package:tauri:win": "node tools/tauri-package.mjs --bundles nsis",
+    "test:rust": "cargo test --workspace",
+    "test:tauri": "npm run build:tauri-ui && cargo run --release -p kuma-tauri --features smoke"
+  },
+  "dependencies": {
+    "@phosphor-icons/react": "^2.1.10",
+    "@tanstack/react-query": "^5.101.2",
+    "@tanstack/react-virtual": "^3.14.10",
+    "better-sqlite3": "13.0.3",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "zod": "^4.4.3"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.52.0",
+    "@tauri-apps/api": "^2.13.0",
+    "@tauri-apps/cli": "^2.13.1",
+    "@testing-library/jest-dom": "^6.9.1",
+    "@testing-library/react": "^16.3.2",
+    "@types/better-sqlite3": "^7.6.13",
+    "@types/node": "^22.15.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@vitejs/plugin-react": "^5.0.0",
+    "esbuild": "0.25.12",
+    "jsdom": "^26.1.0",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5",
+    "vitest": "^3.1.4"
+  },
+  "allowScripts": {
+    "esbuild@0.25.12": true
+  },
+  "description": "Kuma Player for desktop and mobile, built with Tauri",
+  "author": "Kuma Player contributors",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/0lvl0/Kuma-Player.git"
+  },
+  "license": "AGPL-3.0-only"
+}

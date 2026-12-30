@@ -1,0 +1,7 @@
+[workspace]
+members = ["crates/kuma-core", "src-tauri"]
+resolver = "2"
+
+[profile.release]
+strip = true
+opt-level = 2

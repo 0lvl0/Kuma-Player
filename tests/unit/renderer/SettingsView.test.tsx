@@ -1,0 +1,546 @@
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { SettingsView } from "../../../src/renderer/components/SettingsView";
+import { asmrServers } from "../../../src/shared/asmrServers";
+
+vi.mock("../../../src/renderer/components/MediaCacheSettings", () => ({ MediaCacheSettings: () => null }));
+
+describe("SettingsView", () => {
+  beforeEach(() => {
+    window.dlsitePlayer = {
+      invoke: vi.fn().mockResolvedValue([]),
+      on: vi.fn(() => vi.fn()),
+    };
+  });
+
+  afterEach(() => {
+    localStorage.clear();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it.each([
+    ["17", "版本 1.2.3 · Build 17"],
+    [null, "版本 1.2.3 · 开发版"],
+  ])("在偏好设置下方显示当前应用版本（Build %s）", async (build, label) => {
+    window.dlsitePlayer.invoke = vi.fn().mockResolvedValue({ version: "1.2.3", build });
+    render(<SettingsView />);
+    const footer = await screen.findByText(label);
+    expect(window.dlsitePlayer.invoke).toHaveBeenCalledWith("app:version");
+    expect(footer.previousElementSibling).toBe(screen.getByRole("region", { name: "播放与界面偏好" }));
+    expect(screen.queryByRole("button", { name: "保存设置" })).toBeNull();
+  });
+
+  it("仅在展开后显示 ASMR.ONE 登录表单，不重复显示播放列表入口", () => {
+    render(<SettingsView asmrServerUrl="https://api.asmr-200.com" onConnectKikoeru={vi.fn()}
+      kikoeruAccounts={[{ serverUrl: "https://api.asmr-200.com", username: "asmr-user", hasSavedPassword: true }]} />);
+    expect(screen.queryByLabelText("ASMR.ONE 密码")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "账号与节点" }));
+    expect(screen.getByRole("heading", { name: "登录 ASMR.ONE" })).toBeTruthy();
+    expect(screen.getByLabelText("ASMR.ONE 用户名")).toHaveValue("asmr-user");
+    expect(screen.getByLabelText("ASMR.ONE 密码")).toHaveValue("");
+    expect(screen.getByRole("button", { name: "登录并连接 ASMR.ONE" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /查看.*播放列表/ })).toBeNull();
+  });
+
+  it("按地址和账号切换 Kikoeru，排除 ASMR 节点，切换失败不改当前选择", async () => {
+    const connect = vi.fn().mockRejectedValueOnce(new Error("offline"));
+    const first = "https://nas.example";
+    const second = "https://audio.example/workshelf";
+    render(<SettingsView kikoeruServerUrl={first} onConnectKikoeru={connect}
+      kikoeruAccounts={[
+        { serverUrl: first, username: "listener", hasSavedPassword: true },
+        { serverUrl: second, username: "reader", hasSavedPassword: true },
+        { serverUrl: asmrServers[0].serverUrl, username: "other", hasSavedPassword: true },
+      ]} />);
+    const picker = screen.getByLabelText("已保存的Kikoeru 服务器");
+    expect(within(picker).getAllByRole("option")).toHaveLength(2);
+    expect(within(picker).getByRole("option", { name: /reader/ })).toHaveValue(second);
+    expect(screen.queryByLabelText("Kikoeru 密码")).toBeNull();
+    fireEvent.change(picker, { target: { value: second } });
+    expect(connect).toHaveBeenCalledWith(second);
+    expect(await screen.findByRole("alert")).toHaveTextContent("原地址未更改");
+    expect(picker).toHaveValue(first);
+    fireEvent.click(screen.getByRole("button", { name: "编辑未连上的配置" }));
+    expect(screen.getByLabelText("Kikoeru 用户名")).toHaveValue("reader");
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    fireEvent.click(screen.getByRole("button", { name: "添加Kikoeru 服务器" }));
+    expect(screen.getByLabelText("Kikoeru 用户名")).toHaveValue("");
+    fireEvent.change(screen.getByLabelText("服务器地址"), { target: { value: first + "/" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存并连接" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("该地址已保存");
+    expect(connect).toHaveBeenCalledTimes(1);
+  });
+
+  it("submits Kikoeru credentials once and clears the password after success without storing it in the renderer", async () => {
+    const onConnectKikoeru = vi.fn().mockResolvedValue(undefined);
+    render(<SettingsView kikoeruServerUrl="https://kikoeru.example.test" onConnectKikoeru={onConnectKikoeru} />);
+    fireEvent.click(screen.getByRole("button", { name: "编辑Kikoeru 服务器" }));
+    fireEvent.change(screen.getByLabelText("Kikoeru 用户名"), { target: { value: " listener " } });
+    fireEvent.change(screen.getByLabelText("Kikoeru 密码"), { target: { value: "test-password" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存并连接" }));
+    expect(onConnectKikoeru).toHaveBeenCalledWith("https://kikoeru.example.test", {
+      username: "listener", password: "test-password",
+    });
+    await waitFor(() => expect(screen.queryByLabelText("Kikoeru 密码")).toBeNull());
+    expect(Object.values(localStorage).join(" ")).not.toContain("test-password");
+  });
+
+  it("accepts the ASMR.ONE website address with optional credentials", async () => {
+    const onConnectKikoeru = vi.fn().mockResolvedValue(undefined);
+    render(<SettingsView onConnectKikoeru={onConnectKikoeru} />);
+    fireEvent.click(screen.getByRole("button", { name: "账号与节点" }));
+
+    const serverAddress = screen.getByLabelText("ASMR.ONE 服务器地址");
+    expect(serverAddress).toHaveAccessibleDescription(/ASMR.ONE 可直接填写 https:\/\/asmr.one/);
+    expect(serverAddress).toHaveValue("https://asmr.one");
+    fireEvent.click(screen.getByRole("button", { name: "连接 ASMR.ONE" }));
+
+    expect(onConnectKikoeru).toHaveBeenCalledWith("https://asmr.one", undefined);
+    await waitFor(() => expect(screen.getByRole("button", { name: "连接 ASMR.ONE" })).toBeEnabled());
+  });
+
+  it("restores the account for each server while keeping saved passwords out of the form", async () => {
+    const onConnectKikoeru = vi.fn().mockResolvedValue(undefined);
+    render(<SettingsView kikoeruServerUrl="https://nas.example/" asmrServerUrl="https://api.asmr-200.com"
+      onConnectKikoeru={onConnectKikoeru}
+      kikoeruAccounts={[
+        { serverUrl: "https://nas.example", username: "nas-listener", hasSavedPassword: true },
+        { serverUrl: "https://api.asmr-200.com", username: "online-listener", hasSavedPassword: true },
+      ]} />);
+    fireEvent.click(screen.getByRole("button", { name: "编辑Kikoeru 服务器" }));
+    fireEvent.click(screen.getByRole("button", { name: "账号与节点" }));
+    expect(screen.getByLabelText("Kikoeru 用户名")).toHaveValue("nas-listener");
+    expect(screen.getByLabelText("Kikoeru 密码")).toHaveValue("");
+    expect(screen.getByLabelText("Kikoeru 密码")).toHaveAttribute("placeholder", "密码已安全保存，无需重复输入");
+    fireEvent.click(screen.getByRole("button", { name: "保存并连接" }));
+    expect(onConnectKikoeru).toHaveBeenCalledWith("https://nas.example", undefined);
+    fireEvent.click(await screen.findByRole("button", { name: "编辑Kikoeru 服务器" }));
+    fireEvent.change(screen.getByLabelText("Kikoeru 密码"), { target: { value: "unsaved-password" } });
+    expect(screen.getByLabelText("ASMR.ONE 用户名")).toHaveValue("online-listener");
+    expect(screen.getByLabelText("ASMR.ONE 密码")).toHaveValue("");
+    fireEvent.click(screen.getByRole("button", { name: "登录并连接 ASMR.ONE" }));
+    expect(onConnectKikoeru).toHaveBeenLastCalledWith("https://api.asmr-200.com", undefined);
+    await waitFor(() => expect(screen.getByRole("button", { name: "登录并连接 ASMR.ONE" })).toBeEnabled());
+    expect(screen.getByLabelText("Kikoeru 密码")).toHaveValue("unsaved-password");
+    expect(Object.values(localStorage).join(" ")).not.toContain("unsaved-password");
+  });
+
+  it("focuses the requested server section and keeps addresses in their respective forms", () => {
+    const onConnectKikoeru = vi.fn();
+    const { rerender } = render(<SettingsView onConnectKikoeru={onConnectKikoeru} focusServer="asmr" />);
+    expect(screen.getByLabelText("ASMR.ONE 用户名")).toHaveFocus();
+    const asmrForm = screen.getByRole("form", { name: "ASMR.ONE" });
+    fireEvent.change(within(asmrForm).getByLabelText("ASMR.ONE 服务器地址"), { target: { value: "https://nas.example" } });
+    fireEvent.click(within(asmrForm).getByRole("button", { name: "连接 ASMR.ONE" }));
+    expect(within(asmrForm).getByRole("alert")).toHaveTextContent("请输入有效的 ASMR.ONE 网站或节点地址");
+
+    rerender(<SettingsView onConnectKikoeru={onConnectKikoeru} focusServer="kikoeru" />);
+    expect(screen.getByLabelText("服务器地址")).toHaveFocus();
+    const kikoeruForm = screen.getByRole("form", { name: "Kikoeru 服务器" });
+    fireEvent.change(within(kikoeruForm).getByLabelText("服务器地址"), { target: { value: "https://asmr.one" } });
+    fireEvent.click(within(kikoeruForm).getByRole("button", { name: "保存并连接" }));
+    expect(within(kikoeruForm).getByRole("alert")).toHaveTextContent("请输入有效的 Kikoeru 服务器地址");
+    expect(onConnectKikoeru).not.toHaveBeenCalled();
+  });
+
+  it("requires a password when changing the saved username and preserves inputs after a failed login", async () => {
+    const onConnectKikoeru = vi.fn().mockRejectedValue(new Error("login failed"));
+    render(<SettingsView kikoeruServerUrl="https://nas.example" onConnectKikoeru={onConnectKikoeru}
+      kikoeruAccounts={[{ serverUrl: "https://nas.example", username: "saved-user", hasSavedPassword: true }]} />);
+    fireEvent.click(screen.getByRole("button", { name: "编辑Kikoeru 服务器" }));
+    fireEvent.change(screen.getByLabelText("Kikoeru 用户名"), { target: { value: "new-user" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存并连接" }));
+    expect(onConnectKikoeru).not.toHaveBeenCalled();
+    expect(screen.getByRole("alert")).toHaveTextContent("请输入完整的用户名和密码");
+    fireEvent.change(screen.getByLabelText("Kikoeru 密码"), { target: { value: "new-password" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存并连接" }));
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("连接失败"));
+    expect(screen.getByLabelText("Kikoeru 用户名")).toHaveValue("new-user");
+    expect(screen.getByLabelText("Kikoeru 密码")).toHaveValue("new-password");
+  });
+
+  it("explains the one-time password step for an existing token-only account", () => {
+    render(<SettingsView kikoeruServerUrl="https://nas.example" onConnectKikoeru={vi.fn()}
+      kikoeruAccounts={[{ serverUrl: "https://nas.example", username: "legacy-user", hasSavedPassword: false }]} />);
+    fireEvent.click(screen.getByRole("button", { name: "编辑Kikoeru 服务器" }));
+    expect(screen.getByLabelText("Kikoeru 用户名")).toHaveValue("legacy-user");
+    expect(screen.getByRole("status")).toHaveTextContent("再输入一次密码并连接");
+    expect(screen.getByLabelText("Kikoeru 密码")).toHaveAttribute("placeholder", "输入密码");
+  });
+
+  it("previews node latency, marks the fastest node, and measures again on request", () => {
+    const onMeasureAsmr = vi.fn();
+    render(<SettingsView onConnectKikoeru={vi.fn()} onMeasureAsmr={onMeasureAsmr}
+      asmrLatencies={[
+        { serverUrl: asmrServers[0].serverUrl, latencyMs: 240, status: "online", checkedAt: "2026-11-05T00:00:00Z" },
+        { serverUrl: asmrServers[1].serverUrl, latencyMs: 85, status: "online", checkedAt: "2026-11-05T00:00:00Z" },
+        { serverUrl: asmrServers[2].serverUrl, latencyMs: null, status: "offline", checkedAt: "2026-11-05T00:00:00Z" },
+      ]} />);
+    fireEvent.click(screen.getByRole("button", { name: "账号与节点" }));
+    expect(onMeasureAsmr).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("option", { name: `${asmrServers[0].name} · 240 ms` })).toHaveValue(asmrServers[0].serverUrl);
+    expect(screen.getByRole("option", { name: `${asmrServers[2].name} · 不可达` })).toBeTruthy();
+    expect(screen.getByRole("option", { name: `${asmrServers[3].name} · 未检测` })).toBeTruthy();
+    expect(screen.getByText("最低").closest("li")).toHaveTextContent("85 ms");
+    fireEvent.click(screen.getByRole("button", { name: "重新测速" }));
+    expect(onMeasureAsmr).toHaveBeenCalledTimes(2);
+  });
+
+  it("connects a selected node directly and keeps the saved address on failure", async () => {
+    const onSelectAsmrServer = vi.fn().mockRejectedValue(new Error("offline"));
+    const original = asmrServers[0].serverUrl;
+    const target = asmrServers[1].serverUrl;
+    render(<SettingsView asmrServerUrl={original} onConnectKikoeru={vi.fn()}
+      onSelectAsmrServer={onSelectAsmrServer} />);
+    fireEvent.click(screen.getByRole("button", { name: "账号与节点" }));
+    fireEvent.change(screen.getByRole("combobox", { name: "ASMR.ONE 节点" }), { target: { value: target } });
+    expect(onSelectAsmrServer).toHaveBeenCalledWith(target);
+    expect(screen.getByRole("combobox", { name: "ASMR.ONE 节点" })).toBeDisabled();
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("节点切换失败"));
+    expect(screen.getByText(`当前已保存：${original}`)).toBeTruthy();
+    expect(screen.getByLabelText("ASMR.ONE 服务器地址")).toHaveValue(target);
+  });
+
+  it("keeps showing the active ASMR account when changing the address to a mirror", async () => {
+    const onConnectKikoeru = vi.fn().mockResolvedValue(undefined);
+    const current = asmrServers[0].serverUrl;
+    const mirror = asmrServers[1].serverUrl;
+    render(<SettingsView asmrServerUrl={current} onConnectKikoeru={onConnectKikoeru}
+      kikoeruAccounts={[
+        { serverUrl: current, username: "active-listener", hasSavedPassword: true },
+        { serverUrl: mirror, username: "previous-listener", hasSavedPassword: true },
+      ]} />);
+    fireEvent.click(screen.getByRole("button", { name: "账号与节点" }));
+    fireEvent.change(screen.getByLabelText("ASMR.ONE 服务器地址"), { target: { value: mirror } });
+    expect(screen.getByLabelText("ASMR.ONE 用户名")).toHaveValue("active-listener");
+    fireEvent.click(screen.getByRole("button", { name: "登录并连接 ASMR.ONE" }));
+    expect(onConnectKikoeru).toHaveBeenCalledWith(mirror, undefined);
+    await waitFor(() => expect(screen.getByRole("button", { name: "登录并连接 ASMR.ONE" })).toBeEnabled());
+  });
+
+  it("preserves unsaved ASMR credentials for an explicit save after choosing another node", async () => {
+    const onSelectAsmrServer = vi.fn();
+    const onConnectKikoeru = vi.fn().mockResolvedValue(undefined);
+    const onAsmrAutoSelectChange = vi.fn().mockResolvedValue(undefined);
+    render(<SettingsView asmrServerUrl={asmrServers[0].serverUrl} onConnectKikoeru={onConnectKikoeru}
+      onSelectAsmrServer={onSelectAsmrServer} asmrAutoSelect onAsmrAutoSelectChange={onAsmrAutoSelectChange} />);
+    fireEvent.click(screen.getByRole("button", { name: "账号与节点" }));
+    fireEvent.change(screen.getByLabelText("ASMR.ONE 用户名"), { target: { value: "asmr-listener" } });
+    fireEvent.change(screen.getByLabelText("ASMR.ONE 密码"), { target: { value: "unsaved-password" } });
+    fireEvent.change(screen.getByRole("combobox", { name: "ASMR.ONE 节点" }), { target: { value: asmrServers[1].serverUrl } });
+    await waitFor(() => expect(screen.getByLabelText("ASMR.ONE 服务器地址")).toHaveValue(asmrServers[1].serverUrl));
+    expect(onSelectAsmrServer).not.toHaveBeenCalled();
+    expect(onAsmrAutoSelectChange).toHaveBeenCalledWith(false);
+    expect(screen.getByLabelText("ASMR.ONE 用户名")).toHaveValue("asmr-listener");
+    expect(screen.getByLabelText("ASMR.ONE 密码")).toHaveValue("unsaved-password");
+    expect(screen.getByRole("status")).toHaveTextContent("已保留输入的账号信息");
+    fireEvent.click(screen.getByRole("button", { name: "登录并连接 ASMR.ONE" }));
+    expect(onConnectKikoeru).toHaveBeenCalledWith(asmrServers[1].serverUrl, { username: "asmr-listener", password: "unsaved-password" });
+    await waitFor(() => expect(screen.getByLabelText("ASMR.ONE 密码")).toHaveValue(""));
+  });
+
+  it("lets the ASMR node picker operate independently of unsaved NAS credentials", async () => {
+    const onSelectAsmrServer = vi.fn().mockResolvedValue(undefined);
+    render(<SettingsView kikoeruServerUrl="https://my-nas.example" onConnectKikoeru={vi.fn()}
+      onSelectAsmrServer={onSelectAsmrServer} />);
+    fireEvent.click(screen.getByRole("button", { name: "编辑Kikoeru 服务器" }));
+    fireEvent.click(screen.getByRole("button", { name: "账号与节点" }));
+    fireEvent.change(screen.getByLabelText("Kikoeru 用户名"), { target: { value: "nas-listener" } });
+    fireEvent.change(screen.getByLabelText("Kikoeru 密码"), { target: { value: "nas-password" } });
+    fireEvent.change(screen.getByRole("combobox", { name: "ASMR.ONE 节点" }), { target: { value: asmrServers[0].serverUrl } });
+    expect(onSelectAsmrServer).toHaveBeenCalledWith(asmrServers[0].serverUrl);
+    await waitFor(() => expect(screen.getByRole("combobox", { name: "ASMR.ONE 节点" })).toBeEnabled());
+    expect(screen.getByLabelText("服务器地址")).toHaveValue("https://my-nas.example");
+    expect(screen.getByLabelText("Kikoeru 用户名")).toHaveValue("nas-listener");
+    expect(screen.getByLabelText("Kikoeru 密码")).toHaveValue("nas-password");
+    expect(screen.getByLabelText("ASMR.ONE 用户名")).toHaveValue("");
+    expect(screen.getByLabelText("ASMR.ONE 密码")).toHaveValue("");
+  });
+
+  it("shows measurement state and keeps automatic selection off when saving fails", async () => {
+    const onAsmrAutoSelectChange = vi.fn().mockRejectedValue(new Error("storage unavailable"));
+    render(<SettingsView onConnectKikoeru={vi.fn()} isMeasuringAsmr onMeasureAsmr={vi.fn()}
+      onAsmrAutoSelectChange={onAsmrAutoSelectChange} />);
+    fireEvent.click(screen.getByRole("button", { name: "账号与节点" }));
+    expect(screen.getByRole("list", { name: "ASMR.ONE 节点延迟" })).toHaveAttribute("aria-busy", "true");
+    expect(screen.getByRole("button", { name: "正在测速…" })).toBeDisabled();
+    const autoSelect = screen.getByRole("checkbox", { name: "自动选择延迟最低的 ASMR.ONE 节点" });
+    expect(autoSelect).not.toBeChecked();
+    fireEvent.click(autoSelect);
+    expect(onAsmrAutoSelectChange).toHaveBeenCalledWith(true);
+    expect(autoSelect).toBeDisabled();
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("自动选择偏好保存失败"));
+    expect(autoSelect).not.toBeChecked();
+    expect(autoSelect).toBeEnabled();
+  });
+
+  it("shows the default playback controls and their keyboard hints", () => {
+    render(<SettingsView />);
+
+    expect(screen.getByText("播放控制")).toBeTruthy();
+    const backwardSeconds = screen.getByRole("spinbutton", { name: "后退秒数" });
+    const forwardSeconds = screen.getByRole("spinbutton", { name: "前进秒数" });
+    expect(backwardSeconds).toHaveValue(15);
+    expect(forwardSeconds).toHaveValue(15);
+    expect(backwardSeconds).toHaveAttribute("min", "1");
+    expect(backwardSeconds).toHaveAttribute("max", "300");
+    expect(forwardSeconds).toHaveAttribute("step", "1");
+    expect(backwardSeconds).toHaveAccessibleDescription(/范围 1–300 秒/);
+    expect(forwardSeconds).toHaveAccessibleDescription(/按 ← 后退、按 → 前进，按 Esc 返回/);
+    expect(screen.queryByText("资料库来源")).toBeNull();
+  });
+
+  it("直接展示设置项，不显示分区跳转和旧版资料库入口", () => {
+    render(<SettingsView onConnectKikoeru={vi.fn()} onToggleVoiceComic={vi.fn()} />);
+    const settings = within(screen.getByRole("region", { name: "设置" }));
+    expect(settings.queryByRole("navigation")).toBeNull();
+    expect(settings.queryByRole("heading", { name: "旧版资料库" })).toBeNull();
+    expect(settings.queryByRole("button", { name: "选择资料库" })).toBeNull();
+    expect(settings.getByRole("form", { name: "Kikoeru 服务器" })).toBeVisible();
+    expect(settings.getByRole("switch", { name: "启用音声漫画" })).toBeEnabled();
+    expect(settings.getByRole("combobox", { name: "每页作品数" })).toBeVisible();
+  });
+
+  it("keeps the saved server and allows retrying a new endpoint and token", async () => {
+    const onSetup = vi.fn().mockRejectedValueOnce(new Error("连接失败")).mockResolvedValueOnce(undefined);
+    render(<SettingsView voiceComicEnabled voiceComicConnection={{ configured: true, needsSetup: false, serviceUrl: "https://comics.example.test/old" }}
+      onSetupVoiceComic={onSetup} />);
+    const form = within(screen.getByRole("form", { name: "音声漫画连接" }));
+    fireEvent.click(form.getByRole("button", { name: "编辑音声漫画连接" }));
+    const address = form.getByRole("textbox", { name: "音声漫画服务地址" });
+    const token = form.getByLabelText("音声漫画访问密钥");
+    const save = form.getByRole("button", { name: "保存并连接音声漫画" });
+    expect(address).toHaveValue("https://comics.example.test/old");
+    expect(token).toHaveValue("");
+    fireEvent.change(address, { target: { value: "https://media.example.test/comics" } });
+    fireEvent.change(form.getByLabelText("音声漫画访问密钥"), { target: { value: "fixture-token" } });
+    fireEvent.click(save);
+    expect(await form.findByRole("alert")).toHaveTextContent("连接失败");
+    expect(address).toHaveValue("https://media.example.test/comics");
+    expect(form.getByLabelText("音声漫画访问密钥")).toHaveValue("fixture-token");
+    fireEvent.click(save);
+    expect(onSetup).toHaveBeenLastCalledWith({ serviceUrl: "https://media.example.test/comics", token: "fixture-token" });
+    expect(await form.findByRole("status")).toHaveTextContent("连接设置已保存。");
+    expect(form.queryByLabelText("音声漫画访问密钥")).toBeNull();
+  });
+
+  it("persists the selected library page size immediately", () => {
+    render(<SettingsView />);
+
+    const pageSize = screen.getByRole("combobox", { name: "每页作品数" });
+    expect(pageSize).toHaveAccessibleDescription(/本地文件夹、最近播放和自建列表/);
+    fireEvent.change(pageSize, {
+      target: { value: "40" },
+    });
+
+    expect(localStorage.getItem("library.pageSize")).toBe("40");
+    fireEvent.click(screen.getByText("已应用修改"));
+    expect(screen.queryByText("已应用修改")).toBeNull();
+  });
+
+  it("保存成功后显示一条提示，连续修改重新计时，无效或未变化的输入不提示", () => {
+    vi.useFakeTimers();
+    render(<SettingsView />);
+    const input = screen.getByLabelText("后退秒数");
+    const notice = () => screen.queryByText("已应用修改");
+    expect(notice()).toBeNull();
+    fireEvent.change(input, { target: { value: "10" } });
+    act(() => vi.advanceTimersByTime(449));
+    expect(notice()).toBeNull();
+    act(() => vi.advanceTimersByTime(1));
+    expect(screen.getByRole("status")).toHaveTextContent("已应用修改");
+    act(() => vi.advanceTimersByTime(1500));
+    fireEvent.change(screen.getByLabelText("每页作品数"), { target: { value: "40" } });
+    act(() => vi.advanceTimersByTime(600));
+    expect(notice()).toBeVisible();
+    act(() => vi.advanceTimersByTime(1500));
+    expect(notice()).toBeNull();
+    fireEvent.change(input, { target: { value: "0" } });
+    fireEvent.blur(input);
+    expect(notice()).toBeNull();
+    fireEvent.change(input, { target: { value: "10" } });
+    fireEvent.blur(input);
+    expect(notice()).toBeNull();
+  });
+
+  it("persists independent seek intervals and applies them immediately", () => {
+    const onPlaybackSeekIntervalsChange = vi.fn();
+    render(
+      <SettingsView
+        onPlaybackSeekIntervalsChange={onPlaybackSeekIntervalsChange}
+        playbackSeekIntervals={{ backwardSeconds: 8, forwardSeconds: 17 }}
+      />,
+    );
+
+    fireEvent.change(screen.getByRole("spinbutton", { name: "后退秒数" }), {
+      target: { value: "9" },
+    });
+    fireEvent.change(screen.getByRole("spinbutton", { name: "前进秒数" }), {
+      target: { value: "21" },
+    });
+    fireEvent.blur(screen.getByLabelText("后退秒数"));
+    fireEvent.keyDown(screen.getByLabelText("前进秒数"), { key: "Enter" });
+
+    expect(localStorage.getItem("playback.seekBackwardSeconds")).toBe("9");
+    expect(localStorage.getItem("playback.seekForwardSeconds")).toBe("21");
+    expect(onPlaybackSeekIntervalsChange).toHaveBeenCalledWith({
+      backwardSeconds: 9,
+      forwardSeconds: 21,
+    });
+  });
+
+  it("连续编辑只保存最终值，失焦和离页不重复提交", () => {
+    vi.useFakeTimers();
+    const change = vi.fn();
+    const { unmount } = render(<SettingsView onPlaybackSeekIntervalsChange={change} />);
+    const backward = screen.getByLabelText("后退秒数");
+    fireEvent.change(backward, { target: { value: "1" } });
+    act(() => vi.advanceTimersByTime(300));
+    fireEvent.change(backward, { target: { value: "12" } });
+    expect(change).not.toHaveBeenCalled();
+    act(() => vi.advanceTimersByTime(500));
+    expect(change).toHaveBeenCalledWith({ backwardSeconds: 12, forwardSeconds: 15 });
+    fireEvent.blur(backward);
+    fireEvent.change(screen.getByLabelText("前进秒数"), { target: { value: "16" } });
+    unmount();
+    act(() => vi.runOnlyPendingTimers());
+    expect(change).toHaveBeenCalledTimes(2);
+    expect(change).toHaveBeenLastCalledWith({ backwardSeconds: 12, forwardSeconds: 16 });
+    render(<SettingsView />);
+    expect(screen.getByLabelText("后退秒数")).toHaveValue(12);
+    expect(screen.getByLabelText("前进秒数")).toHaveValue(16);
+  });
+
+  it.each(["", "0", "301", "1.5"])("无效后退秒数 %s 不覆盖原值，前进秒数仍在离页时保存", value => {
+    localStorage.setItem("playback.seekBackwardSeconds", "8");
+    const change = vi.fn();
+    render(<SettingsView onPlaybackSeekIntervalsChange={change} />);
+    const backward = screen.getByLabelText("后退秒数");
+    fireEvent.change(backward, { target: { value: "2" } });
+    fireEvent.change(backward, { target: { value } });
+    fireEvent.blur(backward);
+    expect(backward).toHaveAttribute("aria-invalid", "true");
+    expect(screen.getByRole("alert")).toHaveTextContent("前进和后退秒数必须是 1–300 的整数。");
+    fireEvent.change(screen.getByLabelText("前进秒数"), { target: { value: "17" } });
+    fireEvent(window, new Event("pagehide"));
+    expect(localStorage.getItem("playback.seekBackwardSeconds")).toBe("8");
+    expect(localStorage.getItem("playback.seekForwardSeconds")).toBe("17");
+    expect(change).toHaveBeenCalledTimes(1);
+    expect(change).toHaveBeenCalledWith({ backwardSeconds: 8, forwardSeconds: 17 });
+  });
+
+  it("本地存储写入失败时保留原偏好，并在相应字段提示", () => {
+    const change = vi.fn();
+    render(<SettingsView onPlaybackSeekIntervalsChange={change} />);
+    const storage = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new Error("quota"); });
+    const pageSize = screen.getByLabelText("每页作品数");
+    fireEvent.change(pageSize, { target: { value: "40" } });
+    expect(pageSize).toHaveValue("20");
+    expect(screen.getByText("每页作品数保存失败，请重试。")).toBeVisible();
+    const forward = screen.getByLabelText("前进秒数");
+    fireEvent.change(forward, { target: { value: "32" } });
+    fireEvent.blur(forward);
+    expect(screen.getByText("前进秒数保存失败，请重新输入。")).toBeVisible();
+    expect(screen.queryByText("已应用修改")).toBeNull();
+    expect(change).not.toHaveBeenCalled();
+    storage.mockRestore();
+    fireEvent.change(forward, { target: { value: "30" } });
+    fireEvent.blur(forward);
+    expect(change).toHaveBeenCalledWith({ backwardSeconds: 15, forwardSeconds: 30 });
+    expect(screen.queryByText(/前进秒数保存失败/)).toBeNull();
+  });
+
+  it("编辑服务器与账号不会触发连接或保存凭据", () => {
+    const connect = vi.fn();
+    render(<SettingsView onConnectKikoeru={connect} />);
+    fireEvent.click(screen.getByRole("button", { name: "添加Kikoeru 服务器" }));
+    fireEvent.click(screen.getByRole("button", { name: "账号与节点" }));
+    for (const name of ["服务器地址", "Kikoeru 用户名", "Kikoeru 密码", "ASMR.ONE 用户名", "ASMR.ONE 密码"]) {
+      const field = screen.getByLabelText(name);
+      fireEvent.change(field, { target: { value: "draft" } });
+      fireEvent.blur(field);
+    }
+    fireEvent.change(screen.getByLabelText("每页作品数"), { target: { value: "40" } });
+    expect(connect).not.toHaveBeenCalled();
+    expect(Object.values(localStorage)).not.toContain("draft");
+  });
+
+  it("在 Windows 上展示托盘开关并从主进程读取当前值", async () => {
+    const invoke = vi.fn().mockImplementation((channel: string) => {
+      if (channel === "settings:get") return Promise.resolve(true);
+      return Promise.resolve({ ok: true });
+    });
+    window.dlsitePlayer = { invoke, on: vi.fn(() => vi.fn()), platform: "win32" };
+
+    render(<SettingsView />);
+
+    expect(screen.getByText("窗口行为")).toBeTruthy();
+    const traySwitch = screen.getByRole("switch", { name: "关闭窗口时隐藏到系统托盘" });
+    await waitFor(() => expect(traySwitch).toBeChecked());
+    expect(screen.getByText("开启", { exact: true })).toBeVisible();
+    expect(invoke).toHaveBeenCalledWith("settings:get", "app.closeToTray");
+  });
+
+  it.each([false, true])("点击托盘开关立即写回主进程设置（原值 %s）", async (storedValue) => {
+    const invoke = vi.fn().mockImplementation((channel: string) =>
+      Promise.resolve(channel === "settings:get" ? storedValue : null));
+    window.dlsitePlayer = { invoke, on: vi.fn(() => vi.fn()), platform: "win32" };
+
+    render(<SettingsView />);
+    const traySwitch = screen.getByRole("switch", { name: "关闭窗口时隐藏到系统托盘" });
+    await waitFor(() => expect(screen.getByText(storedValue ? "开启" : "关闭", { exact: true })).toBeVisible());
+    fireEvent.click(screen.getByText("关闭窗口时隐藏到系统托盘"));
+    expect(screen.getByText(storedValue ? "关闭" : "开启", { exact: true })).toBeVisible();
+    expect((traySwitch as HTMLInputElement).checked).toBe(!storedValue);
+
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("settings:update", {
+      key: "app.closeToTray",
+      value: !storedValue,
+    }));
+    expect(localStorage.getItem("playback.seekBackwardSeconds")).toBeNull();
+  });
+
+  it("非 Windows 平台不展示托盘开关", () => {
+    window.dlsitePlayer = { invoke: vi.fn().mockResolvedValue(null), on: vi.fn(() => vi.fn()), platform: "darwin" };
+
+    render(<SettingsView />);
+
+    expect(screen.queryByText("窗口行为")).toBeNull();
+    expect(screen.queryByRole("switch", { name: "关闭窗口时隐藏到系统托盘" })).toBeNull();
+  });
+
+  it("托盘保存失败时还原开关并允许重新点击", async () => {
+    const update = vi.fn().mockRejectedValueOnce(new Error("write failed")).mockResolvedValueOnce(null);
+    const invoke = vi.fn(async (channel: string) => channel === "settings:update" ? update() : false);
+    window.dlsitePlayer = { invoke, on: vi.fn(() => vi.fn()), platform: "win32" };
+    render(<SettingsView />);
+    const tray = screen.getByRole("switch");
+    await waitFor(() => expect(tray).toBeEnabled());
+    fireEvent.click(tray);
+    expect(await screen.findByText("托盘设置保存失败，请重试。")).toBeVisible();
+    expect(screen.queryByText("已应用修改")).toBeNull();
+    expect(tray).not.toBeChecked();
+    fireEvent.click(tray);
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText("已应用修改")).toBeVisible();
+    expect(tray).toBeChecked();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("连续点击托盘开关，早先的保存失败不覆盖新状态", async () => {
+    let reject!: (error: Error) => void;
+    const update = vi.fn().mockReturnValueOnce(new Promise((_, fail) => { reject = fail; })).mockResolvedValue(null);
+    const invoke = vi.fn(async (channel: string) => channel === "settings:update" ? update() : false);
+    window.dlsitePlayer = { invoke, on: vi.fn(), platform: "win32" };
+    render(<SettingsView />);
+    const tray = screen.getByRole("switch");
+    await waitFor(() => expect(tray).toBeEnabled());
+    fireEvent.click(tray);
+    fireEvent.click(tray);
+    await act(async () => reject(new Error("write failed")));
+    expect(tray).not.toBeChecked();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(update).toHaveBeenCalledTimes(2);
+  });
+});

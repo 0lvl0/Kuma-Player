@@ -1,0 +1,77 @@
+.recent-start {
+  width: min(100%, 480px);
+  min-height: 100%;
+  margin-inline: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding-block: 10px 24px;
+  color: var(--fs-text-muted);
+  text-align: center;
+  font-size: 14px;
+}
+.recent-start > img { width: clamp(132px, 22vh, 212px); aspect-ratio: 3 / 2; }
+.recent-start h2 { margin: 14px 0 0; color: var(--fs-text); font-size: 24px; line-height: 1.35; }
+.recent-start p { margin: 6px 0 0; line-height: 1.6; }
+.recent-start button {
+  display: flex;
+  align-items: center;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  font: inherit;
+  cursor: pointer;
+  color: var(--fs-text);
+}
+.recent-start button:focus-visible { outline: 2px solid var(--fs-accent); outline-offset: 2px; }
+.recent-start button:disabled { opacity: .65; cursor: wait; }
+.recent-start button:active { background: var(--fs-control-hover); }
+.recent-start-actions { display: flex; gap: 12px; margin-block: 22px 30px; }
+.recent-start-actions button {
+  justify-content: center;
+  min-width: 156px;
+  min-height: 46px;
+  padding: 8px 15px;
+  gap: 8px;
+  font-weight: 600;
+  color: var(--fs-accent);
+  background: var(--fs-accent-soft);
+}
+.recent-start-actions button:first-child { color: var(--fs-on-accent); background: var(--fs-accent); }
+.recent-start-services { width: 100%; text-align: start; }
+.recent-start-services h3 {
+  font-size: 13px;
+  margin: 0 0 4px;
+  padding: 0 14px 9px;
+  border-bottom: 1px solid var(--fs-border);
+}
+.recent-start-services button { width: 100%; text-align: start; padding: 11px 14px; gap: 15px; }
+.recent-start-services svg { flex: none; color: var(--fs-accent); }
+.recent-start-services svg:last-child { margin-inline-start: auto; color: var(--fs-text-faint); }
+.recent-start-services strong { font-size: 15px; }
+.recent-start-services small { display: block; font-size: 13px; margin-top: 3px; line-height: 1.45; color: var(--fs-text-muted); }
+@media (hover: hover) {
+  .recent-start-services button:hover { background: var(--fs-control); }
+  .recent-start-actions button:hover:not(:disabled) { background: var(--fs-control-hover); }
+  .recent-start-actions button:first-child:hover { background: var(--fs-accent-hover); }
+}
+@media (max-width: 540px) {
+  .recent-start { padding-top: 4px; font-size: 13px; }
+  .recent-start h2 { font-size: 22px; }
+  .recent-start-actions { gap: 8px; width: 100%; }
+  .recent-start-actions button { min-width: 0; flex: 1; padding-inline: 4px; gap: 5px; }
+  .recent-start-services h3 { padding-inline: 4px; }
+  .recent-start-services button { padding-inline: 4px; gap: 10px; }
+}
+@media (max-height: 680px) {
+  .recent-start > img { width: 105px; }
+  .recent-start h2 { margin-top: 6px; }
+  .recent-start-actions { margin-block: 14px 18px; }
+  .recent-start-services button { padding-block: 8px; }
+}
+@media (max-width: 360px) and (max-height: 600px) {
+  .recent-start-services button { padding-block: 6px; }
+  .recent-start-services small { font-size: 12px; }
+  .recent-start > img { width: 88px; }
+}

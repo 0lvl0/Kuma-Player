@@ -1,0 +1,147 @@
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { channels } from "../../../src/main/ipc/channels";
+import App from "../../../src/renderer/App";
+import { serviceAddress } from "../../../src/renderer/components/ServiceAddress";
+
+const root = { id: 13, type: "kikoeru", path: "http://192.168.10.8:12345", name: "NAS",
+  workDirectoryDepth: 1, status: "available", workCount: 0 };
+const card = { id: "local:1", sourceType: "local", workKind: "folder", title: "夜雨", language: "ja",
+  audioCount: 1, imageCount: 0, videoCount: 0, mediaFiles: [], subtitleFiles: [],
+  lastPlayedAt: "2026-12-15T00:00:00Z", progress: 0.45 };
+
+function start(overrides: Record<string, (args?: unknown) => unknown> = {}, mobile = false) {
+  const invoke = vi.fn(async (channel: string, input?: unknown) => {
+    if (overrides[channel]) return overrides[channel](input);
+    switch (channel) {
+      case channels.kikoeruAccounts: case channels.collectionList: case channels.favoriteList:
+      case channels.libraryListWorks: case channels.libraryListRoots: case channels.nasDownloadJobs:
+      case channels.voiceComicRecentWorks: return [];
+      case channels.voiceComicGetConnection: return { configured: false, needsSetup: true, serviceUrl: "" };
+      case channels.voiceComicGetConfig: return { configured: true, sourceId: "sample" };
+      case channels.voiceComicListWorks: return { items: [], totalCount: 0, nextCursor: null };
+      case channels.nasDownloadConfig: return { serviceUrl: "", hasToken: false };
+      case channels.kikoeruListWorks: return { items: [], totalCount: 0, currentPage: 1, totalPages: 1, pageSize: 40 };
+      case channels.kikoeruConnect: return { root: { ...root, path: "https://api.asmr-200.com" } };
+      default: return null;
+    }
+  });
+  window.dlsitePlayer = { isTauri: true, isMobile: mobile, supportsVoiceComics: true, supportsNasDownload: true,
+    invoke: invoke as Window["dlsitePlayer"]["invoke"], on: () => () => {} };
+  render(<App />);
+  return invoke;
+}
+const button = (name: string) => screen.findByRole("button", { name });
+
+beforeEach(() => {
+  vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
+  vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+});
+afterEach(() => { localStorage.clear(); vi.restoreAllMocks(); });
+
+it("手机首次使用时优先显示在线播放，开启本机后才提供导入", async () => {
+  start({}, true);
+  expect(await button("浏览 ASMR.ONE")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "导入文件" })).toBeNull();
+  fireEvent.click(await button("设置"));
+  const localSwitch = screen.getByRole("switch", { name: "在底栏显示「本机」" });
+  expect(localSwitch).toHaveAccessibleDescription("导入或浏览本地音声时开启。");
+  fireEvent.click(localSwitch);
+  fireEvent.click(await button("最近播放"));
+  expect(await button("导入文件")).toBeVisible();
+});
+
+it("手机隐藏本机后仍显示已有文件的播放记录，删除当前列表后回到最近播放", async () => {
+  const list = { id: 1, name: "睡前听", workIds: [] };
+  const getLists = vi.fn().mockResolvedValueOnce([]).mockResolvedValue([list]);
+  const invoke = start({
+    [channels.libraryListWorks]: () => [card],
+    [channels.collectionList]: getLists,
+    [channels.collectionCreate]: () => list,
+    [channels.collectionDelete]: () => ({ ok: true }),
+  }, true);
+  expect(await button("打开作品 夜雨")).toBeVisible();
+  fireEvent.click(await button("Kuma 播放列表"));
+  fireEvent.change(screen.getByLabelText("新列表名称"), { target: { value: " 睡前听 " } });
+  fireEvent.click(await button("新建列表"));
+  await screen.findByRole("heading", { name: list.name });
+  expect(invoke).toHaveBeenCalledWith(channels.collectionCreate, { name: list.name });
+  fireEvent.click(await button("管理列表"));
+  fireEvent.click(await button("删除列表"));
+  fireEvent.click(await button("确认删除"));
+  expect(await screen.findByRole("heading", { name: "最近播放" })).toBeVisible();
+  expect(screen.queryByRole("button", { name: "本机" })).toBeNull();
+  expect(await button("打开作品 夜雨")).toBeVisible();
+});
+
+it("读取历史时不闪现引导，迟到的启动结果不会覆盖手动刷新，搜索无结果时仍显示清除筛选", async () => {
+  let finish!: (works: unknown[]) => void;
+  const initial = new Promise<unknown[]>(resolve => { finish = resolve; });
+  const list = vi.fn().mockReturnValueOnce(initial).mockResolvedValue([card]);
+  start({ [channels.libraryListWorks]: list });
+  expect(screen.getByText("正在读取播放记录…")).toBeVisible();
+  fireEvent.click(await button("最近播放"));
+  await button("打开作品 夜雨");
+  await act(async () => finish([]));
+  expect(screen.queryByRole("region", { name: "快速开始" })).toBeNull();
+  fireEvent.change(screen.getByRole("searchbox"), { target: { value: "无匹配" } });
+  fireEvent.click(await button("清除筛选"));
+  expect(await button("打开作品 夜雨")).toBeVisible();
+});
+
+it("初次启动不连接服务，点击在线浏览后仅连接一次", async () => {
+  const invoke = start();
+  const online = await button("浏览 ASMR.ONE");
+  expect(invoke.mock.calls.some(([name]) => /^(nasDownload:|voiceComic:|kikoeru:connect)/.test(name))).toBe(false);
+  fireEvent.click(online);
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith(channels.kikoeruConnect, {serverUrl:"https://api.asmr-200.com"}));
+  expect(invoke.mock.calls.filter(([name]) => name === channels.kikoeruConnect)).toHaveLength(1);
+  expect(await button("ASMR.ONE")).toHaveAttribute("aria-current", "page");
+});
+
+it("漫画验证失败后保持关闭，成功后直接打开资料库且不替用户发起扫描", async () => {
+  const setup = vi.fn().mockResolvedValueOnce({ error: "访问密钥错误" })
+    .mockResolvedValue({ connection: { configured: true, serviceUrl: "http://192.168.1.8:8080" } });
+  const invoke = start({ [channels.voiceComicSetup]: setup });
+  fireEvent.click(await button("连接音声漫画"));
+  fireEvent.change(await screen.findByLabelText("音声漫画服务地址"), {target: {value:"192.168.1.8"}});
+  fireEvent.change(screen.getByLabelText("音声漫画访问密钥"), {target: {value:"fixture"}});
+  fireEvent.click(await button("验证并启用"));
+  expect(await screen.findByText("访问密钥错误")).toBeVisible();
+  expect(invoke).toHaveBeenCalledWith(channels.voiceComicGetConnection, {firstSetup:true});
+  expect(setup).toHaveBeenCalledWith({firstSetup:true, serviceUrl:"http://192.168.1.8:8080", token:"fixture"});
+  expect(invoke.mock.calls.some(([name]) => name === channels.settingsUpdate)).toBe(false);
+  fireEvent.click(await button("验证并启用"));
+  await screen.findByRole("heading", { name: "音声漫画资料库暂无作品" });
+  expect(invoke).toHaveBeenCalledWith(channels.settingsUpdate, { key:"voiceComic.enabled", value:true });
+  expect(invoke).not.toHaveBeenCalledWith(channels.voiceComicStartScan);
+});
+
+it("只复用已选 Kikoeru 的局域网 IP，下载服务验证后才启用并提示目录权限", async () => {
+  localStorage.setItem("nasDownload.enabled", "false");
+  const url = "http://192.168.10.8:8092";
+  const invoke = start({
+    [channels.libraryListRoots]: () => [root],
+    [channels.nasDownloadConfigure]: () => ({ serviceUrl: url, hasToken: true,
+      status: { libraryWritable: false, freeBytes: 1024, sourceOnline: true, kikoeruOnline: true } }),
+  });
+  fireEvent.click(await button("设置 NAS 下载"));
+  fireEvent.click(await button("使用同一台 NAS · 192.168.10.8:8092"));
+  expect(screen.getByLabelText("NAS 下载服务地址")).toHaveValue(url);
+  expect(screen.getByLabelText("下载服务 API 令牌")).toHaveValue("");
+  expect(localStorage.getItem("nasDownload.enabled")).toBe("false");
+  fireEvent.change(screen.getByLabelText("下载服务 API 令牌"), { target: { value: "test-only" } });
+  fireEvent.click(await button("验证并启用"));
+  expect(await screen.findByText(/请检查下载服务对作品目录的写入权限/)).toBeVisible();
+  expect(localStorage.getItem("nasDownload.enabled")).toBe("true");
+  expect(invoke).toHaveBeenCalledWith(channels.nasDownloadConfigure, { serviceUrl: url, token: "test-only" });
+  expect(invoke).not.toHaveBeenCalledWith(channels.nasDownloadStatus);
+});
+
+it("只为局域网 IP 补全地址，不改写公网域名、含路径的 HTTPS 地址和明确指定的端口", () => {
+  expect(serviceAddress("192.168.2.3:41810", "音声漫画")).toBe("http://192.168.2.3:41810");
+  expect(serviceAddress("https://nas.example.org/media", "NAS")).toBe("https://nas.example.org/media");
+  for (const input of ["203.0.113.40", "nas.example.org", "10.9.0.256", "10.1.1.1?x=y"]) {
+    expect(serviceAddress(input, "NAS")).toBe(input);
+  }
+});

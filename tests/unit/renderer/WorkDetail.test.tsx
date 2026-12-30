@@ -1,0 +1,739 @@
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { channels } from "../../../src/main/ipc/channels";
+import { DesktopContextMenus } from "../../../src/renderer/components/DesktopContextMenus";
+import { WorkDetail } from "../../../src/renderer/components/WorkDetail";
+import { useMobileBack } from "../../../src/renderer/mobile/useMobileBack";
+import { AsmrPlaylistEditor } from "../../../src/renderer/components/AsmrPlaylistEditor";
+import type { WorkSummary } from "../../../src/renderer/components/types";
+
+const work: WorkSummary = {
+  id: "dlsite:RJ01000001",
+  sourceType: "dlsite",
+  externalId: "RJ01000001",
+  rjCode: "RJ01000001",
+  workKind: "folder",
+  language: "ja",
+  creator: "サンプルサークル",
+  title: "サンプル音声",
+  coverPath: null,
+  audioCount: 1,
+  imageCount: 1,
+  videoCount: 1,
+  hasSubtitles: true,
+  progress: 0,
+  mediaFiles: [
+    {
+      type: "audio",
+      path: "/library/RJ01000001/track.wav",
+      relativePath: "01_WAV/track.wav",
+      url: "file:///library/RJ01000001/track.wav",
+      durationMs: 123_000,
+      sizeBytes: 12_582_912,
+    },
+    {
+      type: "video",
+      path: "/library/RJ01000001/sample.mp4",
+      relativePath: "sample.mp4",
+      url: "file:///library/RJ01000001/sample.mp4",
+    },
+    {
+      type: "image",
+      path: "/library/RJ01000001/cover.jpg",
+      relativePath: "cover.jpg",
+      url: "file:///library/RJ01000001/cover.jpg",
+    },
+  ],
+  subtitleFiles: [
+    {
+      path: "/library/RJ01000001/track.srt",
+      relativePath: "track.srt",
+      url: "file:///library/RJ01000001/track.srt",
+    },
+  ],
+  metadataJson: {
+    circle: "メタサークル",
+    voiceActors: ["声優A", "声優B"],
+    genres: ["ASMR", "舔耳"],
+  },
+};
+
+describe("WorkDetail", () => {
+  beforeEach(() => {
+    vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it("右键音轨和视频可以排到下一首或末尾，不触发直接播放", () => {
+    vi.stubGlobal("dlsitePlayer", { isTauri: true });
+    const enqueue = vi.fn(), play = vi.fn();
+    render(<><DesktopContextMenus onEnqueue={enqueue} />
+      <WorkDetail work={work} onBack={vi.fn()} onSelectMedia={play} onSelectSubtitle={vi.fn()} /></>);
+    fireEvent.contextMenu(screen.getByRole("button", { name: "播放音轨 track.wav" }));
+    expect(screen.getByRole("menuitem", { name: "复制文件名" })).toBeVisible();
+    fireEvent.click(screen.getByRole("menuitem", { name: "下一首播放" }));
+    expect(enqueue).toHaveBeenLastCalledWith(work.mediaFiles[0].path, "next");
+    fireEvent.click(screen.getByRole("tab", { name: /视频/ }));
+    fireEvent.contextMenu(screen.getByRole("button", { name: "播放视频 sample.mp4" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "追加到末尾" }));
+    expect(enqueue).toHaveBeenLastCalledWith(work.mediaFiles[1].path, "end");
+    expect(play).not.toHaveBeenCalled();
+  });
+
+  it("Tauri 封面下保留复制和跳转，续播旁添加到 Kuma 播放列表，独立保留 ASMR.ONE 工具栏入口", async () => {
+    vi.stubGlobal("dlsitePlayer", { isTauri: true });
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    const onSelectMedia = vi.fn();
+    const collect = vi.fn();
+    const root = {
+      id: 7, type: "kikoeru", name: "ASMR.ONE", path: "https://api.asmr-200.com", status: "available",
+      workDirectoryDepth: 1, workCount: 1, lastScannedAt: null, lastSeenAt: null, lastError: null,
+    } as const;
+    const { container } = render(
+      <AsmrPlaylistEditor root={root} username={null} onLogin={vi.fn()}>
+        <WorkDetail onBack={vi.fn()} onSelectMedia={onSelectMedia} onSelectSubtitle={vi.fn()}
+          activeAudio={work.mediaFiles[0]} onRefreshFiles={vi.fn()}
+          collectionAction={<button type="button" onClick={collect}>添加到 Kuma 播放列表</button>}
+          work={{ ...work, id: "kikoeru:root-7:1000001", sourceType: "kikoeru", rootPaths: [root.path],
+            coverPath: "file:///first.jpg" }} />
+      </AsmrPlaylistEditor>
+    );
+    const stage = container.querySelector(".work-detail-hero[data-tauri-stage]")!;
+    const code = screen.getByRole("button", { name: "复制番号 RJ01000001" });
+    expect(code.parentElement?.parentElement).toBe(stage);
+    expect(code.parentElement).toContainElement(screen.getByRole("link", { name: "在 DLsite 打开 RJ01000001" }));
+    fireEvent.click(code);
+    await screen.findByText("已复制");
+    expect(writeText).toHaveBeenCalledWith("RJ01000001");
+    const toolbar = container.querySelector(".work-detail-toolbar-actions");
+    const online = screen.getByRole("button", { name: "加入 ASMR.ONE 播放列表" });
+    expect(toolbar).toContainElement(online);
+    expect(online).toHaveTextContent("ASMR.ONE 列表");
+    expect(toolbar).toContainElement(screen.getByRole("button", { name: "刷新文件" }));
+    const play = screen.getByRole("button", { name: "从第 1 轨继续 track.wav" });
+    const add = screen.getByRole("button", { name: "添加到 Kuma 播放列表" });
+    expect(play.nextElementSibling).toBe(add);
+    expect(play.parentElement?.parentElement).toBe(stage);
+    fireEvent.click(add);
+    expect(collect).toHaveBeenCalledOnce();
+    fireEvent.click(play);
+    expect(onSelectMedia).toHaveBeenCalledWith(work.mediaFiles[0], { resume: true });
+    fireEvent.click(screen.getByRole("button", { name: "播放第一个视频 sample.mp4" }));
+    expect(onSelectMedia).toHaveBeenLastCalledWith(work.mediaFiles[1]);
+    fireEvent.wheel(stage.querySelector(".work-detail-cover")!, { deltaX: 80 });
+    expect(stage.querySelector(".work-detail-cover")).toHaveAttribute("src", work.mediaFiles[2].url);
+  });
+
+  it("Tauri 仅在实测标题超过三行时展开，缩放和更换标题后重新判断", () => {
+    vi.stubGlobal("dlsitePlayer", { isTauri: true });
+    let resize!: () => void;
+    const disconnect = vi.fn();
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(callback: () => void) { resize = callback; }
+      observe() {}
+      disconnect = disconnect;
+    });
+    const props = { onBack: vi.fn(), onSelectMedia: vi.fn(), onSelectSubtitle: vi.fn() };
+    const title = "标题".repeat(100);
+    const { rerender, unmount } = render(<WorkDetail {...props} work={{ ...work, title }} />);
+    const heading = screen.getByRole("heading", { name: title });
+    heading.style.lineHeight = "20px";
+    let height = 60;
+    Object.defineProperty(heading, "scrollHeight", { get: () => height });
+    act(() => resize());
+    expect(screen.queryByRole("button", { name: "展开标题" })).toBeNull();
+    height = 80;
+    act(() => resize());
+    const toggle = screen.getByRole("button", { name: "展开标题" });
+    expect(toggle).toHaveAttribute("aria-controls", heading.id);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(toggle);
+    expect(heading).toHaveAttribute("data-expanded", "true");
+    expect(screen.getByRole("button", { name: "收起标题" })).toHaveAttribute("aria-expanded", "true");
+    fireEvent.click(toggle);
+    expect(heading).not.toHaveAttribute("data-expanded");
+    fireEvent.click(toggle);
+    height = 40;
+    act(() => resize());
+    expect(heading).not.toHaveAttribute("data-expanded");
+    expect(screen.queryByRole("button", { name: /展开标题|收起标题/ })).toBeNull();
+    height = 80;
+    act(() => resize());
+    fireEvent.click(screen.getByRole("button", { name: "展开标题" }));
+    rerender(<WorkDetail {...props} work={{ ...work, title: "换一个长标题".repeat(50) }} />);
+    expect(screen.getByRole("button", { name: "展开标题" })).toHaveAttribute("aria-expanded", "false");
+    unmount();
+    expect(disconnect).toHaveBeenCalled();
+  });
+
+  it.each(["标题","作者"])("切换作品时不把原来的%s草稿保存给新作品", field => {
+    const props={onBack:vi.fn(),onSelectMedia:vi.fn(),onSelectSubtitle:vi.fn(),onUpdateWork:vi.fn()};
+    const a={...work,sourceType:"local" as const};
+    const b={...a,id:"local:other",title:"作品二"};
+    const {rerender}=render(<WorkDetail {...props} work={a}/>);
+    fireEvent.click(screen.getByRole("button",{name:"编辑"+field}));
+    const draft=screen.getByRole("textbox",{name:"作品"+field});
+    fireEvent.change(draft,{target:{value:"未提交内容"}});
+    rerender(<WorkDetail {...props} work={b}/>);
+    fireEvent.blur(draft);
+    expect(screen.queryByDisplayValue("未提交内容")).toBeNull();
+    expect(props.onUpdateWork).not.toHaveBeenCalledWith(expect.objectContaining({stableId:b.id}));
+  });
+
+  it("Tauri 详情保留本地编辑、声优和长标签筛选", () => {
+    vi.stubGlobal("dlsitePlayer", { isTauri: true });
+    const onUpdateWork = vi.fn();
+    const onMetadataFilter = vi.fn();
+    const onTagFilter = vi.fn();
+    const genres = Array.from({ length: 9 }, (_, index) => "长标签".repeat(12) + index);
+    render(<WorkDetail work={{ ...work, sourceType: "local", metadataJson: { ...work.metadataJson, genres } }}
+      onBack={vi.fn()} onSelectMedia={vi.fn()} onSelectSubtitle={vi.fn()} onUpdateWork={onUpdateWork}
+      onMetadataFilter={onMetadataFilter} onTagFilter={onTagFilter} />);
+    fireEvent.click(screen.getByRole("button", { name: "编辑标题" }));
+    const input = screen.getByRole("textbox", { name: "作品标题" });
+    fireEvent.change(input, { target: { value: "本地作品" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(onUpdateWork).toHaveBeenCalledWith({ stableId: work.id, title: "本地作品" });
+    fireEvent.click(screen.getByRole("button", { name: "按详情声优筛选 声優A" }));
+    expect(onMetadataFilter).toHaveBeenCalledWith("声優A");
+    fireEvent.click(screen.getByRole("button", { name: "+1" }));
+    fireEvent.click(screen.getByRole("button", { name: "按详情标签筛选 " + genres[8] }));
+    expect(onTagFilter).toHaveBeenCalledWith(genres[8]);
+  });
+
+  it.each([
+    ["1727574", "RJ01727574"],
+    ["12345", "RJ012345"],
+  ])("copies the complete code for legacy Kikoeru ID %s and links to DLsite", async (externalId, code) => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    render(<WorkDetail onBack={vi.fn()} onSelectMedia={vi.fn()} onSelectSubtitle={vi.fn()}
+      work={{ ...work, sourceType: "kikoeru", externalId, rjCode: null }} />);
+
+    const copyButton = screen.getByRole("button", { name: `复制番号 ${code}` });
+    expect(copyButton.firstChild).toBe(copyButton.querySelector('svg[aria-hidden="true"]'));
+    expect(copyButton).toHaveTextContent(code);
+    const link = screen.getByRole("link", { name: `在 DLsite 打开 ${code}` });
+    expect(link).toHaveAttribute("href", `https://www.dlsite.com/home/work/=/product_id/${code}.html`);
+    expect(link).toHaveAttribute("target", "_blank");
+    fireEvent.click(copyButton);
+    expect(writeText).toHaveBeenCalledWith(code);
+    expect(await screen.findByRole("status")).toHaveTextContent("已复制");
+  });
+
+  it("reports clipboard failure and allows copying again", async () => {
+    const writeText = vi.fn().mockRejectedValueOnce(new Error("denied")).mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    render(<WorkDetail onBack={vi.fn()} onSelectMedia={vi.fn()} onSelectSubtitle={vi.fn()} work={work} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "复制番号 RJ01000001" }));
+    expect(await screen.findByText("复制失败，请重试")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "复制番号 RJ01000001" }));
+    expect(await screen.findByText("已复制")).toBeVisible();
+  });
+
+  it("does not invent a DLsite link or copy action for an unidentified local folder", () => {
+    render(<WorkDetail onBack={vi.fn()} onSelectMedia={vi.fn()} onSelectSubtitle={vi.fn()}
+      work={{ ...work, sourceType: "local", externalId: null, rjCode: null }} />);
+    expect(screen.queryByRole("button", { name: /复制番号/ })).toBeNull();
+    expect(screen.queryByRole("link", { name: /DLsite/ })).toBeNull();
+  });
+
+  it("renders a media-focused hero and plays the first track", () => {
+    const onSelectMedia = vi.fn();
+    render(<WorkDetail onBack={vi.fn()} onSelectMedia={onSelectMedia} onSelectSubtitle={vi.fn()} work={work} />);
+
+    expect(screen.getByRole("img", { name: "サンプル音声 封面" })).toHaveAttribute(
+      "src",
+      "file:///library/RJ01000001/cover.jpg",
+    );
+    expect(screen.queryByLabelText("作品媒体统计")).toBeNull();
+    expect(screen.getByRole("tab", { name: "音轨 1" })).toBeVisible();
+    expect(screen.getByRole("tab", { name: "图片 1" })).toBeVisible();
+    expect(screen.getByText("track")).toHaveAttribute("title", "track.wav");
+    expect(screen.getAllByText("01_WAV")).toHaveLength(2);
+    expect(screen.getByText("2:03")).toBeTruthy();
+
+    const play = screen.getByRole("button", { name: "播放第一轨 track.wav" });
+    expect(play).toHaveTextContent(/^播放$/);
+    expect(play).toHaveAttribute("title", "01_WAV/track.wav");
+    expect(screen.getByRole("button", { name: "播放第一个视频 sample.mp4" })).toHaveTextContent("播放第一个视频");
+    fireEvent.click(play);
+    expect(onSelectMedia).toHaveBeenCalledWith(work.mediaFiles[0]);
+  });
+
+  it("keeps the full filename in the tooltip and file browser when shortening an audio title", () => {
+    const fileName = "01 海岸.夜.WAV";
+    const track = { ...work.mediaFiles[0], relativePath: fileName };
+    render(<WorkDetail onBack={vi.fn()} onSelectMedia={vi.fn()} onSelectSubtitle={vi.fn()}
+      work={{ ...work, mediaFiles: [track], subtitleFiles: [] }} />);
+    expect(screen.getByText("海岸.夜")).toHaveAttribute("title", fileName);
+    fireEvent.click(screen.getByRole("tab", { name: "文件 1" }));
+    expect(screen.getByText(fileName)).toBeVisible();
+  });
+
+  it("在详情封面上滑动可逐张浏览去重后的图片，切换作品后回到封面", () => {
+    const props = { onBack: vi.fn(), onSelectMedia: vi.fn(), onSelectSubtitle: vi.fn() };
+    const pictures = ["cover", "page2", "page3", "page4"].map(name => ({
+      type: "image" as const, relativePath: name + ".jpg", path: "/" + name, url: "file:///" + name + ".jpg",
+    }));
+    const item = { ...work, coverPath: pictures[0].url, mediaFiles: [work.mediaFiles[0], ...pictures] };
+    const { container, rerender } = render(<WorkDetail {...props} work={item} />);
+    const cover = () => container.querySelector(".work-detail-cover")!;
+    fireEvent.wheel(cover(), { deltaX: 60, deltaY: 120 });
+    fireEvent.wheel(cover(), { deltaX: 60, ctrlKey: true });
+    expect(cover()).toHaveAttribute("src", pictures[0].url);
+    let time = 0;
+    for (const [deltaX, index] of [[80, 1], [80, 2], [80, 3], [80, 0], [-80, 3], [-80, 2]]) {
+      const event = new WheelEvent("wheel", { bubbles: true, deltaX });
+      time += 100;
+      Object.defineProperty(event, "timeStamp", { value: time });
+      fireEvent(cover(), event);
+      expect(cover()).toHaveAttribute("src", pictures[index].url);
+    }
+    expect(props.onSelectMedia).not.toHaveBeenCalled();
+    rerender(<WorkDetail {...props} work={{ ...item, id: "other" }} />);
+    expect(cover()).toHaveAttribute("src", pictures[0].url);
+  });
+
+  it("详情预载相邻图片，快速连翻时保留原图和页码，过期解码不会抢回画面", async () => {
+    vi.useFakeTimers();
+    const pictures = Array.from({ length: 8 }, (_, i) => ({
+      ...work.mediaFiles[2], relativePath: `${i}.jpg`, path: `/${i}.jpg`, url: `file:///${i}.jpg`,
+    }));
+    const { container } = render(<WorkDetail onBack={vi.fn()} onSelectMedia={vi.fn()} onSelectSubtitle={vi.fn()}
+      work={{ ...work, mediaFiles: pictures }} />);
+    const frame = container.querySelector(".work-detail-cover-frame")!;
+    const visible = () => frame.querySelector("img.work-detail-cover");
+    const picture = (i: number) => frame.querySelector<HTMLImageElement>(`img[src="${pictures[i].url}"]`)!;
+    const turn = (timeStamp: number, deltaX = 80) => {
+      const event = new WheelEvent("wheel", { bubbles: true, deltaX });
+      Object.defineProperty(event, "timeStamp", { value: timeStamp });
+      fireEvent(frame, event);
+    };
+    const original = visible()!;
+    fireEvent.load(original);
+    expect(frame.querySelectorAll("img")).toHaveLength(3);
+    expect(picture(7)).not.toBeVisible();
+    const slow = picture(1);
+    let decode!: () => void;
+    slow.decode = () => new Promise(resolve => { decode = resolve; });
+    fireEvent.load(slow);
+    turn(100);
+    expect(visible()).toBe(original);
+    expect(slow).toHaveAttribute("data-waiting");
+    expect(original).not.toHaveAttribute("hidden");
+    turn(200);
+    expect(visible()).toBe(original);
+    expect(frame).toHaveTextContent("1 / 8");
+    const latest = picture(2);
+    fireEvent.load(latest);
+    await act(async () => decode());
+    expect(visible()).toBe(latest);
+    expect(latest).toHaveAttribute("data-slide", "next");
+    expect(original).toHaveAttribute("data-outgoing");
+    act(() => vi.advanceTimersByTime(320));
+    expect(frame).toHaveTextContent("3 / 8");
+    expect(frame.querySelectorAll("img")).toHaveLength(3);
+    turn(300, -80);
+    expect(visible()).toBe(slow);
+    expect(slow).toHaveAttribute("data-slide", "previous");
+    expect(frame).toHaveTextContent("2 / 8");
+  });
+
+  it("全屏复用详情封面，拖动只翻页，单击任意位置或按 Esc 退出并保留选图", () => {
+    const select = vi.fn();
+    const { container } = render(<WorkDetail onBack={vi.fn()} onSelectMedia={select} onSelectSubtitle={vi.fn()}
+      work={{ ...work, coverPath: "file:///main.jpg" }} />);
+    const expand = screen.getByRole("button", { name: "全屏查看图片" });
+    const image = () => container.querySelector<HTMLImageElement>(".work-detail-cover")!;
+    const cover = image();
+    fireEvent.load(cover);
+    fireEvent.load(container.querySelector(".work-detail-cover-view img[hidden]")!);
+    fireEvent.click(expand);
+    const viewer = screen.getByRole("dialog", { name: "全屏查看图片" });
+    expect(viewer).toHaveFocus();
+    expect(viewer.querySelector("button")).toBeNull();
+    expect(viewer.querySelector(".work-detail-cover-position")).toHaveAttribute("aria-hidden", "true");
+    expect(image()).toBe(cover);
+    expect(cover).toHaveStyle({ objectFit: "contain" });
+    const reel = viewer.querySelector<HTMLElement>(".gallery-reel")!;
+    reel.setPointerCapture = vi.fn();
+    for (const [type, clientX] of [["pointerdown", 200], ["pointerup", 20]] as const) {
+      fireEvent(reel, Object.assign(new MouseEvent(type, { bubbles: true, clientX }), { isPrimary: true, pointerId: 1 }));
+    }
+    fireEvent.click(reel);
+    expect(viewer).toHaveAttribute("aria-modal", "true");
+    expect(image()).toHaveAttribute("src", work.mediaFiles[2].url);
+    expect(image()).toHaveAttribute("data-slide", "next");
+    expect(viewer.querySelector(".work-detail-cover-position")).not.toHaveAttribute("aria-hidden");
+    expect(viewer).toHaveTextContent("2 / 2");
+    fireEvent.keyDown(expand, { key: "ArrowLeft" });
+    expect(image()).toBe(cover);
+    fireEvent.wheel(viewer, { deltaX: 1, deltaMode: 2 });
+    const second = image();
+    expect(second).not.toBe(cover);
+    fireEvent.click(second);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(image()).toBe(second);
+    expect(expand).toHaveFocus();
+    fireEvent.click(second);
+    expect(screen.getByRole("dialog")).toContainElement(second);
+    expect(viewer.querySelector(".work-detail-cover-position")).toHaveAttribute("aria-hidden", "true");
+    fireEvent.click(viewer);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    fireEvent.click(expand);
+    fireEvent.keyDown(expand, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(select).not.toHaveBeenCalled();
+  });
+
+  it("用旧记录续播视频，保留音频入口，记录对应的文件消失后恢复默认按钮", () => {
+    const video = work.mediaFiles[1];
+    const next = { ...video, path: "/next.mp4", relativePath: "bonus/next.mp4" };
+    const props = { onBack: vi.fn(), onSelectMedia: vi.fn(), onSelectSubtitle: vi.fn() };
+    const saved = { ...work, lastPlayedRelativePath: next.relativePath };
+    const { rerender } = render(<WorkDetail {...props} work={{ ...saved, mediaFiles: [...work.mediaFiles, next] }} />);
+    const resume = screen.getByRole("button", { name: "从第 2 个视频继续 next.mp4" });
+    expect(resume).toHaveAttribute("title", "bonus/next.mp4");
+    expect(screen.getByRole("button", { name: "播放第一轨 track.wav" })).toBeVisible();
+    fireEvent.click(resume);
+    expect(props.onSelectMedia).toHaveBeenCalledWith(next, { resume: true });
+    rerender(<WorkDetail {...props} work={saved} />);
+    expect(screen.queryByRole("button", { name: /从第/ })).toBeNull();
+    expect(screen.getByRole("button", { name: "播放第一个视频 sample.mp4" })).toBeVisible();
+  });
+
+  it("keeps the displayed order in sync with playback and identifies the active track", () => {
+    const original = work.mediaFiles[0];
+    const opening = { ...original, path: "/opening.wav", relativePath: "B/opening.wav" };
+    const ending = { ...original, path: "/ending.wav", relativePath: "B/ending.wav" };
+    const onSelectMedia = vi.fn();
+    render(<WorkDetail onBack={vi.fn()} onSelectMedia={onSelectMedia} onSelectSubtitle={vi.fn()}
+      activeAudio={{ ...original }} work={{ ...work, mediaFiles: [opening, original, ending] }} />);
+    const tracks = screen.getAllByRole("button", { name: /^播放音轨 / });
+    expect(within(tracks[0]).getByText("opening")).toHaveAttribute("title", "opening.wav");
+    expect(tracks[1]).toHaveAttribute("aria-current", "true");
+    expect(within(tracks[2]).getByText("ending")).toHaveAttribute("title", "ending.wav");
+    const resume = screen.getByRole("button", { name: "从第 2 轨继续 track.wav" });
+    expect(resume).toHaveTextContent("从第 2 轨继续");
+    fireEvent.click(resume);
+    expect(onSelectMedia).toHaveBeenCalledWith(original, { resume: true });
+    fireEvent.click(tracks[0]);
+    expect(onSelectMedia).toHaveBeenLastCalledWith(opening);
+  });
+
+  it("shows circle, language and timing together without the remote source or duplicate counters", () => {
+    render(<WorkDetail onBack={vi.fn()} onSelectMedia={vi.fn()} onSelectSubtitle={vi.fn()}
+      work={{ ...work, sourceType: "kikoeru", mediaFiles: [work.mediaFiles[0]], subtitleFiles: [],
+        metadataJson: { release: "2026-11-30", totalDurationMs: 590000 } }} />);
+    const stats = screen.getByLabelText("作品媒体统计");
+    expect(stats).toHaveTextContent("2026-11-30");
+    expect(stats).toHaveTextContent("9:50");
+    expect(stats).not.toHaveTextContent(/条音轨|张图片|份字幕|个视频/);
+    expect(screen.getByText("サンプルサークル").parentElement).toContainElement(stats);
+    expect(screen.getByText("日语")).toBeVisible();
+    expect(screen.queryByText("Kikoeru")).toBeNull();
+  });
+
+  it("omits unknown metadata while retaining the local author editor", () => {
+    const props = { onBack: vi.fn(), onSelectMedia: vi.fn(), onSelectSubtitle: vi.fn(), onUpdateWork: vi.fn() };
+    const item = { ...work, creator: null, metadataJson: null, language: "unknown" };
+    const { rerender } = render(<WorkDetail {...props} work={{ ...item, sourceType: "kikoeru" }} />);
+    expect(screen.queryByText(/未知社团|语言未知|^·$/)).toBeNull();
+    rerender(<WorkDetail {...props} work={{ ...item, sourceType: "local" }} />);
+    expect(screen.getByText("本地资料库")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "编辑作者" }));
+    expect(screen.getByRole("textbox", { name: "作品作者" })).toHaveValue("");
+  });
+
+  it("从屏幕边缘滑动也按可见标签顺序翻页，单张封面可直接右滑返回", async () => {
+    vi.stubGlobal("dlsitePlayer", { isTauri: true, isMobile: true, platform: "ios" });
+    const back = vi.fn(() => true);
+    function Page() {
+      useMobileBack(true, back);
+      return <div className="mobile-page detail-stack" data-page="detail">
+        <WorkDetail work={work} onBack={back} onSelectMedia={vi.fn()} onSelectSubtitle={vi.fn()} />
+      </div>;
+    }
+    const { container } = render(<Page />);
+    vi.spyOn(screen.getByRole("tablist"), "getBoundingClientRect").mockReturnValue(new DOMRect(0, 320, 1024, 50));
+    const drag = (dx: number, el = screen.getByRole("tabpanel"), clientY = 410) => {
+      const start = dx > 0 ? 5 : window.innerWidth - 5;
+      const point = (clientX: number) => ({ clientX, clientY, identifier: 1 });
+      fireEvent.touchStart(el, { touches: [point(start)] });
+      fireEvent.touchMove(el, { touches: [point(start + dx)] });
+      fireEvent.touchEnd(el, { touches: [], changedTouches: [point(start + dx)] });
+    };
+    for (const name of [/视频/, /图片/, /字幕/, /文件/, /文件/]) {
+      await act(async () => drag(-190));
+      expect(screen.getByRole("tabpanel")).toHaveAccessibleName(name);
+    }
+    drag(190);
+    expect(screen.getByRole("tabpanel")).toHaveAccessibleName(/字幕/);
+    expect(back).not.toHaveBeenCalled();
+    drag(190, container.querySelector<HTMLElement>(".gallery-reel")!, 160);
+    expect(back).toHaveBeenCalledOnce();
+  });
+
+  it("skips empty categories in keyboard navigation and falls back when a refresh removes a tab", () => {
+    const props = { onBack: vi.fn(), onSelectMedia: vi.fn(), onSelectSubtitle: vi.fn() };
+    const item = { ...work, mediaFiles: [work.mediaFiles[0]] };
+    const { rerender } = render(<WorkDetail {...props} work={item} />);
+    expect(screen.getAllByRole("tab")).toHaveLength(3);
+    fireEvent.keyDown(screen.getByRole("tab", { name: "音轨 1" }), { key: "ArrowRight" });
+    expect(screen.getByRole("tab", { name: "字幕 1" })).toHaveFocus();
+    rerender(<WorkDetail {...props} work={{ ...item, subtitleFiles: [] }} />);
+    expect(screen.getByRole("tab", { name: "音轨 1" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("tabpanel")).toHaveAccessibleName("音轨 1");
+    expect(screen.getAllByRole("tab")).toHaveLength(2);
+    rerender(<WorkDetail {...props} work={{ ...item, mediaFiles: [], subtitleFiles: [] }} />);
+    expect(screen.queryByRole("tablist")).toBeNull();
+    expect(screen.queryByRole("tabpanel")).toBeNull();
+    expect(screen.getByText("未发现媒体文件。")).toBeVisible();
+  });
+
+  it("moves focus and selection together when navigating the detail tabs by keyboard", () => {
+    render(<WorkDetail onBack={vi.fn()} onSelectMedia={vi.fn()} onSelectSubtitle={vi.fn()} work={work} />);
+    const tabs = screen.getAllByRole("tab");
+    const move = (from: number, key: string, to: number) => {
+      fireEvent.keyDown(tabs[from], { key });
+      expect(tabs[from]).toHaveAttribute("tabindex", "-1");
+      expect(tabs[to]).toHaveFocus();
+      expect(tabs[to]).toHaveAttribute("aria-selected", "true");
+      expect(screen.getByRole("tabpanel").id).toBe(tabs[to].getAttribute("aria-controls"));
+    };
+    move(0, "ArrowLeft", 4);
+    move(4, "ArrowRight", 0);
+    move(0, "End", 4);
+    move(4, "Home", 0);
+  });
+
+  it("ignores Enter while composing and cancels an edit with Escape", () => {
+    const onUpdateWork = vi.fn();
+    render(<WorkDetail onBack={vi.fn()} onSelectMedia={vi.fn()} onSelectSubtitle={vi.fn()}
+      onUpdateWork={onUpdateWork} work={{ ...work, sourceType: "local" }} />);
+    fireEvent.click(screen.getByRole("button", { name: "编辑标题" }));
+    const input = screen.getByRole("textbox", { name: "作品标题" });
+    fireEvent.change(input, { target: { value: "听海" } });
+    fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+    expect(input).toHaveFocus();
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(screen.getByRole("heading", { name: work.title! })).toBeVisible();
+    expect(onUpdateWork).not.toHaveBeenCalled();
+  });
+
+  it("marks a completely cached remote track in both work views and removes the mark after a cache change", async () => {
+    const invoke = vi.fn().mockResolvedValue([0]);
+    let refresh: (() => void) | undefined;
+    vi.stubGlobal("dlsitePlayer", {
+      supportsMediaCache: true,
+      invoke,
+      on: vi.fn((channel, listener) => {
+        if (channel === channels.mediaCacheCompletenessChanged) refresh = listener;
+        return vi.fn();
+      }),
+    });
+    const streamUrl = "https://media.example/track.wav";
+    const remoteTrack = { ...work.mediaFiles[0], streamUrl };
+    render(<WorkDetail onBack={vi.fn()} onSelectMedia={vi.fn()} onSelectSubtitle={vi.fn()}
+      work={{ ...work, mediaFiles: [remoteTrack, ...work.mediaFiles.slice(1)] }} />);
+
+    const track = () => screen.getByRole("button", { name: "播放音轨 track.wav" });
+    expect(await within(track()).findByTitle("已缓存到本地")).toBeVisible();
+    expect(invoke).toHaveBeenCalledWith(channels.mediaCacheAudioStatus, {
+      workId: work.id,
+      tracks: [{ url: streamUrl, sizeBytes: remoteTrack.sizeBytes }],
+    });
+    fireEvent.click(screen.getByRole("tab", { name: "文件 4" }));
+    expect(within(track()).getByTitle("已缓存到本地")).toBeVisible();
+
+    invoke.mockResolvedValue([]);
+    refresh?.();
+    await waitFor(() => expect(within(track()).queryByTitle("已缓存到本地")).toBeNull());
+  });
+
+  it("shows real image thumbnails and opens the selected image preview", () => {
+    const onSelectMedia = vi.fn();
+    render(<WorkDetail onBack={vi.fn()} onSelectMedia={onSelectMedia} onSelectSubtitle={vi.fn()} work={work} />);
+
+    fireEvent.click(screen.getByRole("tab", { name: "图片 1" }));
+
+    expect(screen.getByRole("img", { name: "サンプル音声 图片 1：cover.jpg" })).toHaveAttribute(
+      "src",
+      "file:///library/RJ01000001/cover.jpg",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "预览图片 cover.jpg" }));
+    expect(onSelectMedia).toHaveBeenCalledWith(work.mediaFiles[2]);
+  });
+
+  it("lists subtitle files and selects subtitles", () => {
+    const onSelectSubtitle = vi.fn();
+    render(<WorkDetail onBack={vi.fn()} onSelectMedia={vi.fn()} onSelectSubtitle={onSelectSubtitle} work={work} />);
+
+    fireEvent.click(screen.getByRole("tab", { name: "字幕 1" }));
+    fireEvent.click(screen.getByRole("button", { name: "加载字幕 track.srt" }));
+    expect(onSelectSubtitle).toHaveBeenCalledWith(work.subtitleFiles[0]);
+  });
+
+  it("keeps video selection available in the complete file tab without mounting a preview", () => {
+    const onSelectMedia = vi.fn();
+    render(<WorkDetail onBack={vi.fn()} onSelectMedia={onSelectMedia} onSelectSubtitle={vi.fn()} work={work} />);
+
+    fireEvent.click(screen.getByRole("tab", { name: "文件 4" }));
+
+    expect(screen.getByText("sample.mp4")).toBeTruthy();
+    expect(screen.getByText("cover.jpg")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "播放视频 sample.mp4" }));
+    expect(onSelectMedia).toHaveBeenCalledWith(work.mediaFiles[1], { folderQueue: [work.mediaFiles[1]] });
+    expect(screen.getByRole("tab", { name: "视频 1" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.queryByLabelText("视频播放器")).toBeNull();
+  });
+
+  it("shows a dedicated video list without an inline preview", () => {
+    const onSelectMedia = vi.fn();
+    render(<WorkDetail onBack={vi.fn()} onSelectMedia={onSelectMedia} onSelectSubtitle={vi.fn()} work={work} />);
+
+    fireEvent.click(screen.getByRole("tab", { name: "视频 1" }));
+
+    expect(screen.getByRole("tab", { name: "视频 1" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByLabelText("视频列表")).toBeTruthy();
+    expect(screen.queryByLabelText("视频播放器")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "播放视频 sample.mp4" }));
+    expect(onSelectMedia).toHaveBeenCalledWith(work.mediaFiles[1]);
+    expect(screen.getByRole("button", { name: "播放视频 sample.mp4" })).toHaveAttribute("aria-current", "true");
+    expect(screen.queryByLabelText("视频播放器")).toBeNull();
+  });
+
+  it("keeps the selected video available after browsing another detail tab", () => {
+    const onSelectMedia = vi.fn();
+    render(
+      <WorkDetail
+        onBack={vi.fn()}
+        onSelectMedia={onSelectMedia}
+        onSelectSubtitle={vi.fn()}
+        work={work}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("tab", { name: "视频 1" }));
+    fireEvent.click(screen.getByRole("button", { name: "播放视频 sample.mp4" }));
+    fireEvent.click(screen.getByRole("tab", { name: "图片 1" }));
+
+    expect(onSelectMedia).toHaveBeenCalledWith(work.mediaFiles[1]);
+    expect(screen.queryByLabelText("视频播放器")).toBeNull();
+  });
+
+  it("defaults video-only works to video and offers a first-video hero action", () => {
+    const videoOnlyWork: WorkSummary = {
+      ...work,
+      id: "folder:video-only",
+      audioCount: 0,
+      imageCount: 0,
+      hasSubtitles: false,
+      mediaFiles: [work.mediaFiles[1]],
+      subtitleFiles: [],
+    };
+    const onSelectMedia = vi.fn();
+    render(
+      <WorkDetail
+        onBack={vi.fn()}
+        onSelectMedia={onSelectMedia}
+        onSelectSubtitle={vi.fn()}
+        work={videoOnlyWork}
+      />,
+    );
+
+    expect(screen.getByRole("tab", { name: "视频 1" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.queryByLabelText("视频播放器")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "播放第一个视频 sample.mp4" }));
+    expect(onSelectMedia).toHaveBeenCalledWith(work.mediaFiles[1]);
+  });
+
+  it("keeps locally scanned RJ works editable and labels their source as local", () => {
+    const onUpdateWork = vi.fn();
+    const localWork: WorkSummary = {
+      ...work,
+      id: "local:RJ01000001",
+      sourceType: "local",
+    };
+    render(
+      <WorkDetail
+        onBack={vi.fn()}
+        onSelectMedia={vi.fn()}
+        onSelectSubtitle={vi.fn()}
+        onUpdateWork={onUpdateWork}
+        work={localWork}
+      />,
+    );
+
+    expect(screen.getByText("本地资料库")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "编辑标题" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "作品标题" }), {
+      target: { value: "已编辑的本地作品" },
+    });
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "作品标题" }), { key: "Enter" });
+
+    expect(onUpdateWork).toHaveBeenCalledWith({
+      stableId: "local:RJ01000001",
+      title: "已编辑的本地作品",
+    });
+  });
+
+  it("renders normalized metadata fields as detail chips", () => {
+    render(<WorkDetail onBack={vi.fn()} onSelectMedia={vi.fn()} onSelectSubtitle={vi.fn()} work={work} />);
+
+    expect(screen.getByText("メタサークル")).toBeTruthy();
+    expect(screen.getByText("声優A")).toBeTruthy();
+    expect(screen.getByText("声優B")).toBeTruthy();
+    expect(screen.getByText("ASMR")).toBeTruthy();
+    expect(screen.getByText("舔耳")).toBeTruthy();
+  });
+
+  it("filters the library from detail metadata chips", () => {
+    const onMetadataFilter = vi.fn();
+    render(
+      <WorkDetail
+        onBack={vi.fn()}
+        onMetadataFilter={onMetadataFilter}
+        onSelectMedia={vi.fn()}
+        onSelectSubtitle={vi.fn()}
+        work={work}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "按详情标签筛选 ASMR" }));
+    expect(onMetadataFilter).toHaveBeenCalledWith("ASMR");
+
+    fireEvent.click(screen.getByRole("button", { name: "按详情社团筛选 メタサークル" }));
+    expect(onMetadataFilter).toHaveBeenCalledWith("メタサークル");
+
+    fireEvent.click(screen.getByRole("button", { name: "按详情声优筛选 声優A" }));
+    expect(onMetadataFilter).toHaveBeenCalledWith("声優A");
+  });
+
+  it("groups a single labeled DLsite link with the copy button beside playback", () => {
+    render(<WorkDetail onBack={vi.fn()} onSelectMedia={vi.fn()} onSelectSubtitle={vi.fn()} work={work}
+      collectionAction={<button type="button">添加到 Kuma 播放列表</button>} />);
+    expect(screen.queryByRole("button", { name: "添加到 Kuma 播放列表" })).toBeNull();
+    expect(screen.getByRole("heading", { name: work.title! }).parentElement).toHaveClass("work-detail-title-row");
+
+    const copy = screen.getByRole("button", { name: "复制番号 RJ01000001" });
+    const link = screen.getByRole("link");
+    expect(copy.closest(".work-detail-actions")).toContainElement(link);
+    expect(link).toHaveTextContent("DLsite");
+    expect(link).toHaveAccessibleName("在 DLsite 打开 RJ01000001");
+    expect(link).toHaveAttribute("rel", "noreferrer");
+    expect(link).toHaveAttribute(
+      "href",
+      "https://www.dlsite.com/home/work/=/product_id/RJ01000001.html",
+    );
+  });
+});

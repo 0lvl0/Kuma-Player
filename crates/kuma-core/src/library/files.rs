@@ -1,0 +1,466 @@
+use super::*;
+use rusqlite::Row;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{collections::HashMap, sync::LazyLock};
+
+#[derive(Default, Serialize, Deserialize)]
+pub(super) struct IndexedFile {
+    pub kind: String,
+    pub path: String,
+    pub relative: String,
+    pub size: u64,
+    pub duration: Option<u64>,
+    pub remote_id: Option<String>,
+    pub stream: Option<String>,
+}
+
+pub(super) struct Entry<'a> {
+    pub id: &'a str,
+    pub root: u64,
+    pub base: &'a str,
+    pub title: Option<&'a str>,
+    pub kind: &'a str,
+    pub language: &'a str,
+    pub rj: Option<&'a str>,
+    pub cover: Option<&'a str>,
+    pub remote: Option<&'a Value>,
+    pub files: &'a [IndexedFile],
+}
+
+// Only an identical local manifest can bypass a rewrite. Do not incorporate
+// transient duration/progress, metadata edits or a session's proxy URLs.
+fn local_digest(entry: &Entry<'_>) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(entry.base);
+    hash.update([0]);
+    for file in entry.files {
+        hash.update(file.path.as_bytes());
+        hash.update([0]);
+        hash.update(file.relative.as_bytes());
+        hash.update([0]);
+        hash.update(file.kind.as_bytes());
+        hash.update(file.size.to_le_bytes());
+    }
+    hash.finalize().into()
+}
+
+pub(super) fn store(db: &Connection, entry: Entry<'_>, mark_played: bool) -> Fallible<u64> {
+    let digest = entry.remote.is_none().then(|| local_digest(&entry));
+    if let Some(hash) = &digest {
+        let mut existing = db.prepare_cached(
+            "SELECT w.id FROM works w JOIN file_search s ON w.id=s.work_id
+             JOIN library_roots r ON r.id=w.root_id
+             WHERE w.stable_id=?1 AND w.root_id=?2 AND r.status!='removed'
+               AND w.source_type='local' AND s.digest=?3",
+        )?;
+        if let Some(id) = existing
+            .query_row(params![entry.id, entry.root, hash.as_slice()], |row| {
+                row.get(0)
+            })
+            .optional()?
+        {
+            return Ok(id);
+        }
+    }
+    let mut audio = 0;
+    let mut video = 0;
+    let mut image = 0;
+    let mut subs = false;
+    for f in entry.files {
+        match f.kind.as_str() {
+            "audio" => audio += 1,
+            "video" => video += 1,
+            "image" => image += 1,
+            "subtitle" => subs = true,
+            _ => return Err("媒体类型无效。".into()),
+        }
+    }
+    let source = if entry.remote.is_some() {
+        "kikoeru"
+    } else {
+        "local"
+    };
+    let metadata = entry.remote.map(|v| v["metadataJson"].to_string());
+    let creator = entry.remote.and_then(|v| v["creator"].as_str());
+    let external = entry.remote.and_then(|v| v["externalId"].as_str());
+    // Indexing a queued album must not create or bump a playback history
+    // entry. The upsert below preserves an existing stamp in this case.
+    let stamp = mark_played.then(now);
+    let id=db.prepare_cached("INSERT INTO works(stable_id,root_id,source_type,work_kind,work_path,language,
+      external_id,rj_code,title,creator,cover_path,metadata_json,audio_count,video_count,image_count,has_subtitles,last_played_at)
+      SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17
+      WHERE EXISTS(SELECT 1 FROM library_roots WHERE id=?2 AND status!='removed')
+      ON CONFLICT(stable_id) DO UPDATE SET
+        work_path=excluded.work_path,language=excluded.language,external_id=excluded.external_id,
+        rj_code=excluded.rj_code,audio_count=excluded.audio_count,video_count=excluded.video_count,
+        image_count=excluded.image_count,has_subtitles=excluded.has_subtitles,
+        title=CASE WHEN ?3='local' AND works.metadata_json IS NOT NULL THEN works.title ELSE excluded.title END,
+        creator=CASE WHEN ?3='local' THEN works.creator ELSE excluded.creator END,
+        cover_path=CASE WHEN ?3='local' AND works.metadata_json IS NOT NULL
+            THEN coalesce(works.cover_path,excluded.cover_path) ELSE excluded.cover_path END,
+        metadata_json=coalesce(excluded.metadata_json,works.metadata_json),
+        last_played_at=coalesce(excluded.last_played_at,works.last_played_at)
+      WHERE works.root_id=excluded.root_id RETURNING id")?.query_row(
+      params![entry.id,entry.root,source,entry.kind,entry.base,entry.language,external,entry.rj,entry.title,
+          creator,entry.cover,metadata,audio,video,image,subs,stamp], |r|r.get::<_,u64>(0))?;
+    db.execute("DELETE FROM media_files WHERE work_id=?", [id])?;
+    let mut insert=db.prepare_cached("INSERT INTO media_files
+         (work_id,sort_order,type,path,relative_path,size_bytes,duration_ms,remote_id,stream_url) VALUES(?,?,?,?,?,?,?,?,?)")?;
+    for (i, f) in entry.files.iter().enumerate() {
+        insert.execute(params![
+            id,
+            i,
+            f.kind,
+            f.path,
+            f.relative,
+            f.size,
+            f.duration,
+            f.remote_id,
+            f.stream
+        ])?;
+    }
+    let names = entry
+        .files
+        .iter()
+        .filter(|f| f.kind != "subtitle")
+        .map(|f| f.relative.as_str())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    db.prepare_cached("INSERT OR REPLACE INTO file_search(work_id,names,digest) VALUES(?,?,?)")?
+        .execute(params![id, names, digest.as_ref().map(|b| b.as_slice())])?;
+    playback::progress(db, id)?;
+    Ok(id)
+}
+
+fn card(core: &Core, r: &Row<'_>) -> rusqlite::Result<Value> {
+    let source = r.get::<_, String>("source_type")?;
+    let work = r.get::<_, u64>("id")?;
+    let remote = source == "kikoeru";
+    let cover = r.get::<_, Option<String>>("cover_path")?.map(|c| {
+        if remote {
+            c
+        } else {
+            core.media.indexed(work, None, &c)
+        }
+    });
+    let mut result = json!({
+        "id":r.get::<_,String>("stable_id")?, "sourceType":source,
+        "externalId":r.get::<_,Option<String>>("external_id")?, "rjCode":r.get::<_,Option<String>>("rj_code")?,
+        "workKind":r.get::<_,String>("work_kind")?, "language":r.get::<_,String>("language")?,
+        "creator":r.get::<_,Option<String>>("creator")?, "title":r.get::<_,Option<String>>("title")?,
+        "coverPath":cover,"rootPaths":[r.get::<_,String>("work_path")?],
+        "audioCount":r.get::<_,u64>("audio_count")?, "videoCount":r.get::<_,u64>("video_count")?,
+        "imageCount":r.get::<_,u64>("image_count")?, "hasSubtitles":r.get::<_,bool>("has_subtitles")?,
+        "progress":r.get::<_,f64>("progress")?, "lastPlayedAt":r.get::<_,Option<String>>("last_played_at")?,
+        "filesDeferred":true, "mediaFiles":[], "subtitleFiles":[], "metadataJson":decoded(r.get("metadata_json")?)
+    });
+    if remote {
+        result["hasRemoteMedia"] = json!(true);
+    }
+    if let Some(track) = r.get::<_, Option<String>>("last_track")? {
+        result["lastPlayedRelativePath"] = json!(track);
+    }
+    Ok(result)
+}
+
+pub(super) fn single(core: &Core, db: &Connection, id: u64) -> Fallible<Value> {
+    Ok(db.query_row("SELECT * FROM works WHERE id=?", [id], |r| card(core, r))?)
+}
+
+pub(super) fn list(core: &Core, db: &Connection) -> Fallible<Value> {
+    let mut query = db.prepare(
+        "SELECT w.* FROM works w JOIN library_roots r ON r.id=w.root_id
+        WHERE r.status!='removed' ORDER BY coalesce(w.rj_code,w.title,w.stable_id),w.id",
+    )?;
+    let rows = query.query_map([], |r| card(core, r))?;
+    Ok(Value::Array(rows.collect::<rusqlite::Result<_>>()?))
+}
+
+// The mobile launch screen needs history, not the entire local index. Match
+// the existing recent filter, including partially played works without a date.
+pub(super) fn recent(core: &Core, db: &Connection) -> Fallible<Value> {
+    let mut q = db.prepare_cached(
+        "SELECT w.* FROM works w JOIN library_roots r ON r.id=w.root_id
+         WHERE r.status!='removed' AND (w.progress>0 OR trim(w.last_played_at)!='')
+         ORDER BY w.last_played_at DESC, w.id",
+    )?;
+    let rows = q.query_map([], |r| card(core, r))?;
+    Ok(Value::Array(rows.collect::<rusqlite::Result<_>>()?))
+}
+
+// A WebView may be recreated while the decoder is still live. Resolve only
+// the referenced works and their current manifests in one bounded IPC call.
+// Never hold a database lock across different batches or through URL remapping.
+pub(super) fn queue_works(core: &Core, db: &Connection, ids: &Value) -> Fallible<Value> {
+    let batch = ids
+        .as_array()
+        .filter(|v| v.len() <= 32)
+        .ok_or("无效的队列作品批次。")?;
+    let mut seen = std::collections::HashSet::new();
+    let mut entries = Vec::with_capacity(batch.len());
+    let mut lookup = db.prepare_cached(
+        "SELECT w.* FROM works w JOIN library_roots r ON r.id=w.root_id
+         WHERE w.stable_id=? AND r.status!='removed'",
+    )?;
+    for id in batch {
+        let id = required(id, 8192)?;
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(mut work) = lookup.query_row([id], |r| card(core, r)).optional()? else {
+            continue;
+        };
+        let mut files = detail(core, db, id)?;
+        work["mediaFiles"] = files["mediaFiles"].take();
+        work["subtitleFiles"] = files["subtitleFiles"].take();
+        work["filesDeferred"] = Value::Bool(false);
+        entries.push(work);
+    }
+    Ok(Value::Array(entries))
+}
+
+pub(super) fn detail(core: &Core, db: &Connection, stable: &str) -> Fallible<Value> {
+    let (id,remote)=db.query_row("SELECT w.id,w.source_type='kikoeru' FROM works w JOIN library_roots r ON r.id=w.root_id
+         WHERE w.stable_id=? AND r.status!='removed'",[stable],|r|Ok((r.get::<_,u64>(0)?,r.get::<_,bool>(1)?)))
+        .optional()?.ok_or("作品已移除，请刷新资料库。")?;
+    let mut q = db.prepare("SELECT * FROM media_files WHERE work_id=? ORDER BY sort_order")?;
+    let mut rows = q.query([id])?;
+    let mut media = Vec::new();
+    let mut subs = Vec::new();
+    while let Some(row) = rows.next()? {
+        let path = row.get::<_, String>("path")?;
+        let url = if remote {
+            path.clone()
+        } else {
+            core.media.indexed(id, Some(row.get("sort_order")?), &path)
+        };
+        let mut item =
+            json!({"path":path,"url":url,"relativePath":row.get::<_,String>("relative_path")?});
+        if let Some(id) = row.get::<_, Option<String>>("remote_id")? {
+            item["id"] = json!(id);
+        }
+        let kind = row.get::<_, String>("type")?;
+        if kind == "subtitle" {
+            subs.push(item);
+            continue;
+        }
+        item["type"] = json!(kind);
+        item["durationMs"] = json!(row.get::<_, Option<u64>>("duration_ms")?);
+        item["sizeBytes"] = json!(row.get::<_, u64>("size_bytes")?);
+        if let Some(url) = row.get::<_, Option<String>>("stream_url")? {
+            item["streamUrl"] = json!(url);
+        }
+        media.push(item);
+    }
+    let matches = SubtitleIndex::new(&subs);
+    for file in &mut media {
+        file["matchedSubtitle"] = if file["type"] == "image" {
+            Value::Null
+        } else {
+            matches
+                .find(file["relativePath"].as_str().unwrap_or_default())
+                .cloned()
+                .unwrap_or_default()
+        };
+    }
+    Ok(json!({"mediaFiles":media,"subtitleFiles":subs}))
+}
+
+fn ensure_search_index(db: &Connection) -> Fallible<()> {
+    // Build 1 has no search index. Populate missing rows on the first file
+    // search, never as a side effect of opening the app. Match literal % and _.
+    let tx = db.unchecked_transaction()?;
+    {
+        let mut missing = tx.prepare_cached(
+            "SELECT w.id FROM works w LEFT JOIN file_search s ON s.work_id=w.id
+             WHERE s.work_id IS NULL",
+        )?;
+        let ids = missing
+            .query_map([], |r| r.get::<_, u64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if !ids.is_empty() {
+            let mut names = tx.prepare_cached(
+                "SELECT coalesce(group_concat(relative_path, ' ' ORDER BY sort_order),'')
+                FROM media_files WHERE work_id=? AND type!='subtitle'",
+            )?;
+            let mut write =
+                tx.prepare_cached("INSERT INTO file_search(work_id,names) VALUES (?,?)")?;
+            for id in ids {
+                let value: String = names.query_row([id], |r| r.get(0))?;
+                write.execute(params![id, value.to_lowercase()])?;
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+// A keyword can also match metadata in the renderer. Return the individual
+// file hits in one pass over the index, without loading any work manifests.
+fn search_terms(db: &Connection, terms: &[Value]) -> Fallible<Value> {
+    let mut remaining = 8192;
+    let terms = terms
+        .iter()
+        .map(|value| {
+            let word = required(value, remaining)?;
+            remaining -= word.len();
+            Ok(word.trim().to_lowercase())
+        })
+        .collect::<Fallible<Vec<_>>>()?;
+    if terms.is_empty() {
+        return Ok(json!([]));
+    }
+    ensure_search_index(db)?;
+    let mut query = db.prepare_cached(
+        "SELECT w.stable_id, s.work_id, s.names FROM file_search s
+         JOIN works w ON s.work_id=w.id JOIN library_roots r ON r.id=w.root_id
+         WHERE r.status!='removed'",
+    )?;
+    // Only matching works need an audio label. Never send absolute paths,
+    // playback URLs, subtitles or the entire list of files over IPC.
+    let mut audio = db.prepare_cached(
+        "SELECT relative_path FROM media_files
+         WHERE work_id=? AND type='audio' ORDER BY sort_order",
+    )?;
+    let mut rows = query.query([])?;
+    let mut result = Vec::new();
+    while let Some(row) = rows.next()? {
+        let names = row.get_ref(2)?.as_str()?;
+        let mut hits: Vec<(usize, Option<String>)> = terms
+            .iter()
+            .enumerate()
+            .filter(|(_, term)| names.contains(term.as_str()))
+            .map(|(index, _)| (index, None))
+            .collect();
+        if hits.is_empty() {
+            continue;
+        }
+        let mut files = audio.query([row.get::<_, u64>(1)?])?;
+        while let Some(file) = files.next()? {
+            let path = file.get_ref(0)?.as_str()?;
+            let lower = path.to_lowercase();
+            for (index, label) in &mut hits {
+                if label.is_none() && lower.contains(&terms[*index]) {
+                    *label = Some(path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned());
+                }
+            }
+            if hits.iter().all(|(_, label)| label.is_some()) {
+                break;
+            }
+        }
+        result.push((row.get::<_, String>(0)?, hits));
+    }
+    Ok(json!(result))
+}
+
+pub(super) fn search(db: &Connection, term: &Value) -> Fallible<Value> {
+    if let Some(terms) = term["terms"].as_array() {
+        return search_terms(db, terms);
+    }
+    let Ok(term) = required(term, 8192) else {
+        return Ok(json!([]));
+    };
+    let term = term.trim().to_lowercase();
+    ensure_search_index(db)?;
+    let mut query = db.prepare_cached(
+        "SELECT w.stable_id FROM file_search s JOIN works w ON s.work_id=w.id
+         JOIN library_roots r ON r.id=w.root_id
+         WHERE instr(s.names,?1)>0 AND r.status!='removed'",
+    )?;
+    let items = query.query_map([term], |row| row.get::<_, String>(0))?;
+    Ok(json!(items.collect::<rusqlite::Result<Vec<_>>>()?))
+}
+
+fn parts(path: &str) -> (&str, &str) {
+    let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+    (dir, name.rsplit_once('.').map_or(name, |v| v.0))
+}
+
+fn track(name: &str) -> Option<u64> {
+    static NUMBER: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"(?i)^(?:Track\s*)?(?:T\s*)?0*([0-9]+)").unwrap());
+    NUMBER.captures(name)?.get(1)?.as_str().parse().ok()
+}
+
+#[derive(Default)]
+struct SubFolder<'a> {
+    exact: HashMap<String, &'a Value>,
+    track: HashMap<u64, &'a Value>,
+    ordered: Vec<(String, &'a Value)>,
+}
+
+/// Build once per requested directory. Preserve the first match in catalog order
+/// for each of the four matching rules, including ambiguous bilingual subtitles.
+#[derive(Default)]
+pub(crate) struct SubtitleIndex<'a> {
+    directories: HashMap<String, SubFolder<'a>>,
+    by_name: HashMap<String, &'a Value>,
+}
+
+impl<'a> SubtitleIndex<'a> {
+    pub(crate) fn new(subtitles: &'a [Value]) -> Self {
+        let mut index = Self::default();
+        for sub in subtitles {
+            let Some(path) = sub["relativePath"].as_str() else {
+                continue;
+            };
+            let normalized = path.replace('\\', "/");
+            let (dir, stem) = parts(&normalized);
+            let folder = index.directories.entry(dir.to_owned()).or_default();
+            folder.exact.entry(stem.to_owned()).or_insert(sub);
+            if let Some(num) = track(stem) {
+                folder.track.entry(num).or_insert(sub);
+            }
+            folder.ordered.push((stem.to_owned(), sub));
+            index.by_name.entry(stem.to_owned()).or_insert(sub);
+        }
+        index
+    }
+
+    pub(crate) fn find(&self, relative_path: &str) -> Option<&'a Value> {
+        if self.directories.is_empty() {
+            return None;
+        }
+        let normalized = relative_path.replace('\\', "/");
+        let (dir, name) = parts(&normalized);
+        if let Some(folder) = self.directories.get(dir) {
+            if let Some(sub) = folder.exact.get(name) {
+                return Some(*sub);
+            }
+            if let Some(sub) = track(name).and_then(|n| folder.track.get(&n)) {
+                return Some(*sub);
+            }
+            if let Some((_, sub)) = folder
+                .ordered
+                .iter()
+                .find(|(stem, _)| stem.contains(name) || name.contains(stem))
+            {
+                return Some(*sub);
+            }
+        }
+        self.by_name.get(name).copied()
+    }
+}
+
+pub fn match_subtitle<'a>(relative_path: &str, subtitles: &'a [Value]) -> Option<&'a Value> {
+    SubtitleIndex::new(subtitles).find(relative_path)
+}
+
+pub(super) fn map_urls(v: &mut Value, map: impl Fn(&str) -> String + Copy) {
+    match v {
+        Value::String(s) if s.starts_with("http://") || s.starts_with("https://") => *s = map(s),
+        Value::Object(obj) => {
+            for child in obj.values_mut() {
+                map_urls(child, map);
+            }
+        }
+        Value::Array(arr) => {
+            for child in arr {
+                map_urls(child, map);
+            }
+        }
+        _ => {}
+    }
+}

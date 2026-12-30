@@ -1,0 +1,1331 @@
+import { useCompactMobileLayout } from "../hooks/useCompactMobileLayout";
+import { kikoeruImageUrl } from "../../shared/kikoeruProvider";
+import {
+  ArrowLeft,
+  ArrowSquareOut,
+  ArrowsClockwise,
+  CalendarBlank,
+  CaretDown,
+  CaretRight,
+  Clock,
+  ClosedCaptioning,
+  Copy,
+  DownloadSimple,
+  File,
+  FileImage,
+  FilmSlate,
+  Folder,
+  FolderOpen,
+  Images,
+  MusicNote,
+  PencilSimple,
+  Play,
+  SpinnerGap,
+  Waveform,
+} from "@phosphor-icons/react";
+import { memo, type ReactNode, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { OpenTrackActions } from "../mobile/MobileTrackActions";
+import { useTrackWindow, type FolderWindow } from "../mobile/useTrackWindow";
+import type { LibraryMediaItem, LibrarySubtitleItem } from "../../shared/types";
+import fallbackCover from "../../../build/icon-source.png";
+import type { WorkSummary } from "./types";
+import { formatWorkDuration, getDlsiteProductPage, getWorkDisplayCode, getWorkTiming, normalizeWorkMetadata } from "./workMetadata";
+import { AsmrPlaylistButton } from "./AsmrPlaylistEditor";
+import { NasSaveButton } from "./NasSaveButton";
+import { KikoeruSourceHint, type KikoeruSource } from "./KikoeruSourceHint";
+import { audioTrackName, formatTrackTitle } from "./PlaybackControls";
+import { CachedAudioBadge, cachedAudioDescription } from "./CachedAudioBadge";
+import { loadPlayback, resumeTarget } from "../playbackHistory";
+import { useDetailPager } from "../hooks/useDetailPager";
+import { useCachedAudio } from "../hooks/useCachedAudio";
+import { useWorkGallery } from "../hooks/useWorkGallery";
+import { CardArtwork } from "./CardArtwork";
+import { ArtworkReel } from "./ArtworkReel";
+import "./work-detail-stage.css";
+import "./work-track-groups.css";
+
+export interface MediaSelection {
+  folderQueue?: LibraryMediaItem[];
+  resume?: boolean;
+}
+
+interface WorkDetailProps {
+  onDownload?: () => void;
+  work: WorkSummary;
+  locate?: { fromFiles: boolean };
+  backToWork?: boolean;
+  selfHostedSource?: KikoeruSource;
+  onOpenSelfHosted?: (work: WorkSummary) => void;
+  collectionAction?: ReactNode;
+  lastPlayedRelativePath?: string;
+  onBack: () => void;
+  onSelectMedia: (media: LibraryMediaItem, selection?: MediaSelection) => void;
+  onSelectSubtitle: (subtitle: LibrarySubtitleItem) => void;
+  subtitleFeedback?: string | null;
+  onRefreshMetadata?: () => void;
+  isRefreshingMetadata?: boolean;
+  onRefreshFiles?: () => void;
+  isRefreshingFiles?: boolean;
+  fileRefreshError?: string | null;
+  onMetadataFilter?: (query: string) => void;
+  onTagFilter?: (name: string) => void;
+  onUpdateWork?: (data: { stableId: string; title?: string; creator?: string; tags?: string[] }) => void;
+  activeVideo?: LibraryMediaItem | null;
+  activeAudio?: LibraryMediaItem | null;
+}
+
+interface TreeNode {
+  name: string;
+  path: string;
+  type: "directory" | "file";
+  children?: TreeNode[];
+  mediaItem?: LibraryMediaItem;
+  subtitleItem?: LibrarySubtitleItem;
+}
+
+interface TrackGroup {
+  key: string;
+  start: number;
+  directory: string;
+  label: string;
+  tracks: LibraryMediaItem[];
+}
+
+type DetailTab = "tracks" | "videos" | "images" | "subtitles" | "files";
+
+const VISIBLE_TAG_COUNT = 8;
+
+function buildTree(
+  mediaFiles: LibraryMediaItem[],
+  subtitleFiles: LibrarySubtitleItem[],
+): TreeNode[] {
+  const root: TreeNode[] = [];
+
+  function insertFile(
+    relativePath: string,
+    item: LibraryMediaItem | LibrarySubtitleItem,
+  ) {
+    const parts = relativePath.split(/[/\\]/).filter(Boolean);
+    let currentLevel = root;
+
+    for (let index = 0; index < parts.length - 1; index += 1) {
+      const directoryName = parts[index];
+      const directoryPath = parts.slice(0, index + 1).join("/");
+      const existing = currentLevel.find(
+        (node) => node.name === directoryName && node.type === "directory",
+      );
+
+      if (existing) {
+        existing.children ??= [];
+        currentLevel = existing.children;
+        continue;
+      }
+
+      const directoryNode: TreeNode = {
+        name: directoryName,
+        path: directoryPath,
+        type: "directory",
+        children: [],
+      };
+      currentLevel.push(directoryNode);
+      currentLevel = directoryNode.children!;
+    }
+
+    const fileName = parts[parts.length - 1] ?? relativePath;
+    const itemId = item.id?.trim();
+    const fileNode: TreeNode = {
+      name: fileName,
+      path: itemId || `${"type" in item ? item.type : "subtitle"}:${relativePath}:${item.path}`,
+      type: "file",
+    };
+
+    if ("type" in item) {
+      fileNode.mediaItem = item;
+    } else {
+      fileNode.subtitleItem = item;
+    }
+
+    currentLevel.push(fileNode);
+  }
+
+  mediaFiles.forEach((media) => insertFile(media.relativePath, media));
+  subtitleFiles.forEach((subtitle) => insertFile(subtitle.relativePath, subtitle));
+
+  function sortNodes(nodes: TreeNode[]): TreeNode[] {
+    return [...nodes]
+      .sort((a, b) => {
+        if (a.type !== b.type) return a.type === "directory" ? -1 : 1;
+        return a.name.localeCompare(b.name, "zh-CN", { numeric: true });
+      })
+      .map((node) => ({
+        ...node,
+        children: node.children ? sortNodes(node.children) : undefined,
+      }));
+  }
+
+  return sortNodes(root);
+}
+
+function groupAudioTracks(tracks: LibraryMediaItem[]): TrackGroup[] {
+  // Match the queue and the first-track button, even if a server interleaves folders.
+  const groups: TrackGroup[] = [];
+  const occurrences = new Map<string, number>();
+
+  for (const [start, track] of tracks.entries()) {
+    const segments = track.relativePath.split(/[/\\]/).filter(Boolean);
+    const directory = segments.length > 1 ? segments.slice(0, -1).join("/") : "";
+    const previous = groups[groups.length - 1];
+    if (previous?.directory === directory) {
+      previous.tracks.push(track);
+      continue;
+    }
+    // A directory can occur in several separate runs in the playback queue.
+    const occurrence = occurrences.get(directory) ?? 0;
+    occurrences.set(directory, occurrence + 1);
+    groups.push({ key: `${occurrence}:${directory}`, start, directory, label: directory || "主目录", tracks: [track] });
+  }
+
+  return groups;
+}
+
+function handleEditKey(event: React.KeyboardEvent<HTMLInputElement>, cancel: () => void) {
+  if (event.nativeEvent.isComposing) return;
+  if (event.key === "Enter") {
+    event.preventDefault();
+    event.currentTarget.blur();
+  } else if (event.key === "Escape") {
+    event.preventDefault();
+    event.stopPropagation();
+    cancel();
+  }
+}
+
+function getFileName(relativePath: string): string {
+  return relativePath.split(/[/\\]/).filter(Boolean).pop() ?? relativePath;
+}
+
+function getParentPath(relativePath: string): string {
+  const parts = relativePath.split(/[/\\]/).filter(Boolean);
+  return parts.length > 1 ? parts.slice(0, -1).join(" / ") : "主目录";
+}
+
+function getFileTypeLabel(node: TreeNode): string {
+  if (node.mediaItem) {
+    switch (node.mediaItem.type) {
+      case "audio": return "音频";
+      case "video": return "视频";
+      case "image": return "图片";
+    }
+  }
+  if (node.subtitleItem) return "字幕";
+  return "文件";
+}
+
+function formatDuration(ms?: number | null): string | null {
+  if (ms == null || ms < 0) return null;
+  const totalSeconds = Math.floor(ms / 1000);
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  if (hours > 0) {
+    return `${hours}:${minutes.toString().padStart(2, "0")}:${seconds.toString().padStart(2, "0")}`;
+  }
+  return `${minutes}:${seconds.toString().padStart(2, "0")}`;
+}
+
+function formatFileSize(bytes?: number): string | null {
+  if (bytes == null || bytes < 0) return null;
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
+}
+
+function mediaItemKey(media: LibraryMediaItem): string {
+  return media.id ?? media.path ?? media.url;
+}
+
+function getFileActionLabel(node: TreeNode): string | undefined {
+  if (node.mediaItem) {
+    switch (node.mediaItem.type) {
+      case "audio": return `播放音轨 ${node.name}`;
+      case "video": return `播放视频 ${node.name}`;
+      case "image": return `预览图片 ${node.name}`;
+    }
+  }
+  if (node.subtitleItem) return `加载字幕 ${node.name}`;
+  return undefined;
+}
+
+function TreeNodeIcon({ isExpanded, node }: { isExpanded: boolean; node: TreeNode }) {
+  const iconProps = { "aria-hidden": true, size: 19, weight: "duotone" as const };
+  if (node.type === "directory") {
+    return isExpanded ? <FolderOpen {...iconProps} /> : <Folder {...iconProps} />;
+  }
+  if (node.subtitleItem) return <ClosedCaptioning {...iconProps} />;
+  if (node.mediaItem?.type === "audio") return <MusicNote {...iconProps} />;
+  if (node.mediaItem?.type === "video") return <FilmSlate {...iconProps} />;
+  if (node.mediaItem?.type === "image") return <FileImage {...iconProps} />;
+  return <File {...iconProps} />;
+}
+
+interface TreeViewProps {
+  nodes: TreeNode[];
+  revealPath?: string;
+  current?: LibraryMediaItem | null;
+  level?: number;
+  cachedAudio: ReadonlySet<LibraryMediaItem>;
+  onSelectMedia: WorkDetailProps["onSelectMedia"];
+  onSelectSubtitle: (subtitle: LibrarySubtitleItem) => void;
+}
+
+function TreeView({ nodes, level = 0, cachedAudio, onSelectMedia, onSelectSubtitle, revealPath, current }: TreeViewProps) {
+  // New top-level directories arrive expanded. Only keep explicit overrides.
+  const [toggled, setToggled] = useState(() => new Set<string>());
+
+  const toggleExpand = (path: string) => {
+    setToggled((previous) => {
+      const next = new Set(previous);
+      if (next.has(path)) next.delete(path);
+      else next.add(path);
+      return next;
+    });
+  };
+
+  const handleClick = (node: TreeNode) => {
+    if (node.type === "directory") {
+      toggleExpand(node.path);
+    } else if (node.mediaItem?.type === "audio" || node.mediaItem?.type === "video") {
+      // Each TreeView already owns exactly one folder, in the displayed order.
+      const folderQueue = nodes.flatMap(({ mediaItem }) =>
+        mediaItem?.type === "audio" || mediaItem?.type === "video" ? [mediaItem] : []);
+      onSelectMedia(node.mediaItem, { folderQueue });
+    } else if (node.mediaItem) {
+      onSelectMedia(node.mediaItem);
+    } else if (node.subtitleItem) {
+      onSelectSubtitle(node.subtitleItem);
+    }
+  };
+
+  return (
+    <ul className="tree-list work-detail-tree-list" style={{ "--tree-level": level } as React.CSSProperties}>
+      {nodes.map((node) => {
+        const isExpanded = (level === 0 || Boolean(revealPath?.startsWith(node.path + "/"))) !== toggled.has(node.path);
+        const isDirectory = node.type === "directory";
+        const duration = formatDuration(node.mediaItem?.durationMs);
+        const size = formatFileSize(node.mediaItem?.sizeBytes);
+        const cached = node.mediaItem && cachedAudio.has(node.mediaItem);
+
+        return (
+          <li className="tree-item work-detail-tree-item" key={node.path}>
+            <button
+              aria-expanded={isDirectory ? isExpanded : undefined}
+              aria-current={node.mediaItem && current && node.mediaItem.relativePath === current.relativePath
+                && mediaItemKey(node.mediaItem) === mediaItemKey(current) ? "true" : undefined}
+              aria-description={cached ? cachedAudioDescription : undefined}
+              aria-label={isDirectory
+                ? `${isExpanded ? "收起" : "展开"}文件夹 ${node.name}`
+                : getFileActionLabel(node)}
+              data-context-menu={isDirectory ? undefined : "文件操作"} data-context-copy={isDirectory ? undefined : node.name}
+              data-context-action={node.subtitleItem ? "subtitle" : node.mediaItem?.type === "image" ? "preview"
+                : node.mediaItem ? "play" : undefined}
+              data-queue-item={node.mediaItem?.type === "audio" || node.mediaItem?.type === "video" ? node.mediaItem.path : undefined}
+              className={`tree-node work-detail-tree-node ${node.type}`}
+              onClick={() => handleClick(node)}
+              title={node.name}
+              type="button"
+            >
+              <span className="tree-icon work-detail-tree-icon">
+                <TreeNodeIcon isExpanded={isExpanded} node={node} />
+              </span>
+              <span className="cached-audio-label">
+                <span className="tree-name work-detail-tree-name">{node.name}</span>
+                {cached ? <CachedAudioBadge /> : null}
+              </span>
+              {isDirectory ? (
+                <span className="tree-count work-detail-tree-meta">{node.children?.length ?? 0} 项</span>
+              ) : (
+                <span className="tree-type-label work-detail-tree-meta">
+                  {[getFileTypeLabel(node), duration, size].filter(Boolean).join(" · ")}
+                </span>
+              )}
+              {isDirectory ? (
+                isExpanded
+                  ? <CaretDown aria-hidden="true" className="work-detail-tree-caret" size={15} />
+                  : <CaretRight aria-hidden="true" className="work-detail-tree-caret" size={15} />
+              ) : null}
+            </button>
+            {isDirectory && isExpanded && node.children ? (
+              <TreeView
+                cachedAudio={cachedAudio}
+                level={level + 1}
+                current={current}
+                revealPath={revealPath}
+                nodes={node.children}
+                onSelectMedia={onSelectMedia}
+                onSelectSubtitle={onSelectSubtitle}
+              />
+            ) : null}
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+function DetailTitle({ title }: { title: string }) {
+  const id = useId();
+  const heading = useRef<HTMLHeadingElement>(null);
+  const [expanded, setExpanded] = useState(false);
+  const [truncated, setTruncated] = useState(false);
+
+  useLayoutEffect(() => {
+    const node = heading.current;
+    if (!node) return;
+    setExpanded(false);
+    const measure = () => {
+      // WebKit can report the clamped height even for scrollHeight. Measure
+      // the full wrapped text at its current width before the next paint.
+      const clamp = node.style.webkitLineClamp;
+      node.style.webkitLineClamp = "unset";
+      const line = parseFloat(getComputedStyle(node).lineHeight);
+      const overflows = node.scrollHeight > 3 * line + 1;
+      node.style.webkitLineClamp = clamp;
+      setTruncated(overflows);
+      if (!overflows) setExpanded(false);
+    };
+    measure();
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
+    observer?.observe(node);
+    if (!observer) window.addEventListener("resize", measure);
+    document.fonts?.addEventListener("loadingdone", measure);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", measure);
+      document.fonts?.removeEventListener("loadingdone", measure);
+    };
+  }, [title]);
+
+  return (
+    <div className="work-detail-stage-title">
+      <h1 id={id} ref={heading} title={title} data-context-menu="作品标题" data-context-copy={title} data-context-copy-label="复制标题" data-expanded={expanded || undefined}>{title}</h1>
+      {truncated && (
+        <button type="button" className="work-detail-title-toggle" aria-controls={id}
+          aria-expanded={expanded} onClick={() => setExpanded(value => !value)}>
+          {expanded ? "收起标题" : "展开标题"}
+          <CaretDown aria-hidden="true" size={14} weight="bold" />
+        </button>
+      )}
+    </div>
+  );
+}
+
+export function WorkDetail(props: WorkDetailProps) {
+  // An input blur, an expanded folder or a late draft must belong to the
+  // original work. Refreshing the same directory preserves its editor.
+  return <WorkDetailContent key={props.work.id} {...props} />;
+}
+
+function WorkDetailContent({
+  onDownload,
+  work,
+  locate,
+  backToWork,
+  selfHostedSource,
+  onOpenSelfHosted,
+  collectionAction,
+  onBack,
+  onSelectMedia,
+  onSelectSubtitle,
+  subtitleFeedback,
+  onRefreshMetadata,
+  isRefreshingMetadata = false,
+  onRefreshFiles,
+  isRefreshingFiles = false,
+  fileRefreshError = null,
+  onMetadataFilter,
+  onTagFilter,
+  onUpdateWork,
+  activeVideo,
+  activeAudio,
+  lastPlayedRelativePath,
+}: WorkDetailProps) {
+  const tauri = window.dlsitePlayer?.isTauri === true;
+  const compact = useCompactMobileLayout();
+  const displayCode = getWorkDisplayCode(work);
+  const title = work.title ?? displayCode ?? "未命名作品";
+  const metadata = normalizeWorkMetadata(work);
+  const { durationMs, releaseDate } = getWorkTiming(work);
+  const circle = metadata.circle ?? work.creator;
+  const source = getSourceLabel(work.sourceType);
+  const language = getLanguageLabel(work.language);
+  const dlsitePage = getDlsiteProductPage(displayCode);
+  const [copyFeedback, setCopyFeedback] = useState<{ code: string; message: string } | null>(null);
+
+  useEffect(() => {
+    if (!copyFeedback) return;
+    const timer = window.setTimeout(() => setCopyFeedback(null), 2000);
+    return () => window.clearTimeout(timer);
+  }, [copyFeedback]);
+
+  const copyCode = async () => {
+    if (!displayCode) return;
+    try {
+      await navigator.clipboard.writeText(displayCode);
+      setCopyFeedback({ code: displayCode, message: "已复制" });
+    } catch {
+      setCopyFeedback({ code: displayCode, message: "复制失败，请重试" });
+    }
+  };
+  // RJ 编号是本地扫描时识别出的元数据，不代表作品来自只读的在线来源。
+  // 因此本地作品始终允许编辑，即使它恰好带有 RJ 编号。
+  const canEdit = work.sourceType === "local" && Boolean(onUpdateWork);
+  const audioFiles = useMemo(
+    () => work.mediaFiles.filter((media) => media.type === "audio"),
+    [work.mediaFiles],
+  );
+  const libraryRef = useRef<HTMLElement>(null);
+  const cachedAudio = useCachedAudio(work.id, audioFiles, libraryRef);
+  const imageFiles = useMemo(
+    () => work.mediaFiles.filter((media) => media.type === "image"),
+    [work.mediaFiles],
+  );
+  const videoFiles = useMemo(
+    () => work.mediaFiles.filter((media) => media.type === "video"),
+    [work.mediaFiles],
+  );
+  const trackGroups = useMemo(() => groupAudioTracks(audioFiles), [audioFiles]);
+  // A restored native queue and a refreshed directory can contain distinct
+  // objects for the same track. Reveal the row owned by this directory.
+  const [requested] = useState(() => locate && (activeAudio ?? activeVideo));
+  const target = useMemo(() => {
+    if (!requested) return null;
+    if (work.mediaFiles.includes(requested)) return requested;
+    return work.mediaFiles.find(item => item.type === requested.type
+      && item.relativePath === requested.relativePath && mediaItemKey(item) === mediaItemKey(requested));
+  }, [work.mediaFiles, requested]);
+  const [chosenTab, setActiveTab] = useState<DetailTab | null>(() =>
+    !requested ? null : locate?.fromFiles ? "files" : requested.type === "video" ? "videos" : "tracks");
+  const revealed = useRef(false);
+  useLayoutEffect(() => {
+    if (!target || revealed.current) return;
+    revealed.current = true;
+    const library = libraryRef.current;
+    if (library?.querySelector(".mobile-track-window")) return;
+    const row = library?.querySelector<HTMLElement>('[role="tabpanel"] [aria-current="true"]');
+    row?.scrollIntoView?.({ block: "center", inline: "nearest" });
+  }, [target]);
+  const [internalActiveVideo, setInternalActiveVideo] = useState<LibraryMediaItem | null>(null);
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [titleValue, setTitleValue] = useState(work.title ?? "");
+  const [editingCreator, setEditingCreator] = useState(false);
+  const [creatorValue, setCreatorValue] = useState(circle ?? "");
+  const [showAllTags, setShowAllTags] = useState(false);
+  const tagLimit = compact ? 3 : VISIBLE_TAG_COUNT;
+  const visibleGenres = showAllTags
+    ? metadata.genres
+    : metadata.genres.slice(0, tagLimit);
+  const hiddenTagCount = metadata.genres.length - tagLimit;
+  const selectedVideo = activeVideo !== undefined ? activeVideo : internalActiveVideo;
+
+  const handleSelectMedia = useCallback<WorkDetailProps["onSelectMedia"]>((media, selection) => {
+    if (media.type === "video") {
+      setInternalActiveVideo(media);
+      setActiveTab("videos");
+      libraryRef.current?.scrollIntoView?.({ block: "start" });
+    }
+    if (selection) onSelectMedia(media, selection);
+    else onSelectMedia(media);
+  }, [onSelectMedia]);
+
+  const handleSaveTitle = useCallback(() => {
+    if (onUpdateWork && titleValue !== (work.title ?? "")) {
+      onUpdateWork({ stableId: work.id, title: titleValue });
+    }
+    setEditingTitle(false);
+  }, [onUpdateWork, titleValue, work.id, work.title]);
+
+  const handleSaveCreator = useCallback(() => {
+    if (onUpdateWork && creatorValue.trim() !== (circle ?? "")) {
+      onUpdateWork({ stableId: work.id, creator: creatorValue.trim() });
+    }
+    setEditingCreator(false);
+  }, [circle, creatorValue, onUpdateWork, work.id]);
+
+  const categories: Array<{ id: DetailTab; label: string; count: number }> = [
+    { id: "tracks", label: "音轨", count: audioFiles.length },
+    { id: "videos", label: "视频", count: videoFiles.length },
+    { id: "images", label: "图片", count: imageFiles.length },
+    { id: "subtitles", label: "字幕", count: work.subtitleFiles.length },
+    { id: "files", label: "文件", count: work.mediaFiles.length + work.subtitleFiles.length },
+  ];
+  const tabs = categories.filter(tab => tab.count > 0);
+  // 远程目录可能延迟加载或在刷新时删掉选中的分类，键盘和内容面板始终跟随可见分类。
+  const activeTab = tabs.find(tab => tab.id === chosenTab)?.id ?? tabs[0]?.id;
+  // The covered work keeps its own tablist and selection.
+  const tabId = (tab: DetailTab) => (backToWork ? "located-" : "") + "work-detail-" + tab;
+  const switchTab = (nextTab: DetailTab) => {
+    setActiveTab(nextTab);
+    if (nextTab === activeTab) return;
+    const library = libraryRef.current;
+    const tabList = library?.querySelector('[role="tablist"]');
+    const viewport = library?.closest(".detail-stack");
+    const toolbar = viewport?.querySelector(".work-detail-toolbar");
+    // A pinned tab strip can be hundreds of tracks below the start of the old list.
+    if (library && viewport && tabList && toolbar &&
+        tabList.getBoundingClientRect().top <= toolbar.getBoundingClientRect().bottom + 2) {
+      // A short destination must not drag the pinned strip down with it.
+      library.style.minHeight = Math.ceil(viewport.getBoundingClientRect().bottom - tabList.getBoundingClientRect().top) + "px";
+      library.scrollIntoView?.({ block: "start" });
+    } else {
+      library?.style.removeProperty("min-height");
+    }
+  };
+
+  const preview = useDetailPager(libraryRef, tabs, activeTab, switchTab);
+  const needsTree = !window.dlsitePlayer?.isMobile || activeTab === "files" || preview?.id === "files";
+  const tree = useMemo(
+    () => needsTree ? buildTree(work.mediaFiles, work.subtitleFiles) : [],
+    [needsTree, work.mediaFiles, work.subtitleFiles],
+  );
+
+  const moveTab = (event: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
+    if (event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return;
+    const target = event.key === "ArrowRight" ? (index + 1) % tabs.length
+      : event.key === "ArrowLeft" ? (index + tabs.length - 1) % tabs.length
+      : event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : null;
+    if (target === null) return;
+    event.preventDefault();
+    switchTab(tabs[target].id);
+    document.getElementById(`${tabId(tabs[target].id)}-tab`)?.focus();
+  };
+
+  const [cursor, setCursor] = useState<{ id: string; saved: Awaited<ReturnType<typeof loadPlayback>> }>();
+  const playingThisWork = Boolean(activeAudio ?? activeVideo);
+  useEffect(() => {
+    if (!window.dlsitePlayer?.queueHistory || playingThisWork) return;
+    let live = true;
+    void loadPlayback(work, true).then(saved => {
+      if (live) setCursor(previous => !saved && !previous ? previous : { id: work.id, saved });
+    });
+    return () => { live = false; };
+  }, [work.id, playingThisWork, lastPlayedRelativePath]);
+  const resume = useMemo(
+    () => resumeTarget(work, activeAudio ?? activeVideo, lastPlayedRelativePath,
+      window.dlsitePlayer?.queueHistory ? (cursor?.id === work.id ? cursor.saved : null) : undefined),
+    [work, activeAudio, activeVideo, lastPlayedRelativePath, cursor],
+  );
+  const primary = resume?.track ?? audioFiles[0] ?? videoFiles[0];
+  const secondary = primary?.type === "video" ? audioFiles[0] : videoFiles[0];
+  const playButton = (media: LibraryMediaItem, secondaryAction = false) => {
+    const video = media.type === "video";
+    const label = !secondaryAction && resume ? resume.label : video ? "播放第一个视频" : "播放第一轨";
+    const Icon = video ? FilmSlate : Play;
+    return (
+      <button
+        aria-label={`${label} ${getFileName(media.relativePath)}`}
+        data-context-action={secondaryAction ? undefined : "play"}
+        className={`work-detail-primary-action${secondaryAction ? " secondary" : ""}`}
+        onClick={() => handleSelectMedia(media, !secondaryAction && resume ? { resume: true } : undefined)}
+        title={media.relativePath}
+        type="button"
+      >
+        <Icon aria-hidden="true" size={18} weight="fill" />
+        {!secondaryAction && !resume ? "播放" : label}
+      </button>
+    );
+  };
+
+  const codeActions = displayCode && (
+    <div className="work-detail-code-actions">
+      <button aria-label={`复制番号 ${displayCode}`} className="work-detail-code-copy"
+        onClick={copyCode} title="点击复制完整番号" type="button">
+        <Copy aria-hidden="true" size={16} />
+        {displayCode}
+      </button>
+      <span className="work-detail-code-feedback" role="status">
+        {copyFeedback?.code === displayCode ? copyFeedback.message : ""}
+      </span>
+      {dlsitePage && (
+        <a aria-label={`在 DLsite 打开 ${displayCode}`} className="work-detail-code-link"
+          href={dlsitePage} rel="noreferrer" target="_blank" title="在 DLsite 打开">
+          <ArrowSquareOut aria-hidden="true" size={16} />
+          DLsite
+        </a>
+      )}
+    </div>
+  );
+  const actions = (
+    <div className="work-detail-actions" data-context-menu="作品操作">
+      {primary ? playButton(primary) : window.dlsitePlayer?.isMobile && isRefreshingFiles && (
+        <button type="button" className="work-detail-primary-action" disabled>
+          <SpinnerGap className="work-detail-spin" aria-hidden="true" size={18} />读取中
+        </button>
+      )}
+      {tauri && collectionAction}
+      {secondary && playButton(secondary, true)}
+      {!tauri && codeActions}
+      <NasSaveButton key={selfHostedSource?.key} work={work} lookup={selfHostedSource} />
+    </div>
+  );
+
+  // Keep the track disclosures when changing tabs. Only the active pane and
+  // the single neighbour under the finger need to render their contents.
+  const renderPanel = (tab: DetailTab | undefined) => {
+    const current = tab === activeTab;
+    const neighbour = preview && tab === preview.id && !current ? preview : undefined;
+    const visible = current || !!neighbour;
+    return (
+      <div key={tab ?? "empty"} className={visible ? "work-detail-tab-panel" : undefined}
+        hidden={!visible} inert={!current} aria-hidden={!current || undefined}
+        style={neighbour && { position: "absolute", insetInline: 0, top: neighbour.top, translate: `${neighbour.step * 100}% 0` }}
+        aria-labelledby={current && tab ? `${tabId(tab)}-tab` : undefined}
+        id={current && tab ? tabId(tab) : undefined}
+        role={current && tab ? "tabpanel" : undefined}>
+        {!tab && (isRefreshingFiles && window.dlsitePlayer?.isMobile
+          ? <div className="mobile-track-pending" role="status">
+            正在读取文件…
+            <span aria-hidden="true" /><span aria-hidden="true" /><span aria-hidden="true" />
+          </div>
+          : <EmptyContent icon={<File aria-hidden="true" size={28} />}
+            message={isRefreshingFiles ? "正在读取文件…" : fileRefreshError ? "未能读取文件目录。" : "未发现媒体文件。"} />)}
+        {tab === "tracks" && <TrackBrowser visible={visible} activeAudio={activeAudio} reveal={current ? target : undefined}
+          cachedAudio={cachedAudio} groups={trackGroups} onSelectMedia={handleSelectMedia} />}
+        {tab === "videos" ? (
+          <VideoBrowser
+            activeVideo={selectedVideo}
+            onSelectVideo={handleSelectMedia}
+            videos={videoFiles}
+          />
+        ) : null}
+        {tab === "images" ? (
+          <ImageGallery workId={work.id} images={imageFiles} onSelectMedia={handleSelectMedia} title={title} />
+        ) : null}
+        {tab === "subtitles" ? (
+          <SubtitleList subtitles={work.subtitleFiles} onSelectSubtitle={onSelectSubtitle} />
+        ) : null}
+        {tab === "files" ? (
+          <div className="file-tree-container work-detail-file-tree">
+            <TreeView
+              revealPath={target?.relativePath.replaceAll("\\", "/")}
+              current={activeAudio ?? selectedVideo}
+              cachedAudio={cachedAudio}
+              nodes={tree}
+              onSelectMedia={handleSelectMedia}
+              onSelectSubtitle={onSelectSubtitle}
+            />
+          </div>
+        ) : null}
+      </div>
+    );
+  };
+
+  return (
+    <section className="detail-panel work-detail" aria-label="作品详情">
+      <div className="work-detail-toolbar">
+        <button className="work-detail-back" onClick={onBack} type="button">
+          <ArrowLeft aria-hidden="true" size={18} weight="bold" />
+          {compact ? "返回" : backToWork ? "返回上一部作品" : "返回作品库"}
+        </button>
+        <div className="work-detail-toolbar-actions">
+          <AsmrPlaylistButton placement="detail" work={work} />
+          {onDownload && <button type="button" className="work-detail-tool-action"
+            aria-haspopup="dialog" aria-label="下载到本机" title="选择要离线保存的文件" onClick={onDownload}
+            disabled={!work.mediaFiles.some(file => file.type === "audio" || file.type === "video")}>
+            <DownloadSimple size={18} aria-hidden="true" />下载到本机
+          </button>}
+          {onRefreshFiles ? (
+            <button
+              aria-busy={isRefreshingFiles}
+              className="metadata-refresh-btn work-detail-tool-action"
+              disabled={isRefreshingFiles}
+              onClick={onRefreshFiles}
+              title={work.sourceType === "kikoeru" ? "重新读取服务器上的文件目录" : "重新读取作品文件"}
+              type="button"
+            >
+              {isRefreshingFiles
+                ? <SpinnerGap aria-hidden="true" className="work-detail-spin" size={17} />
+                : <ArrowsClockwise aria-hidden="true" size={17} />}
+              刷新文件
+            </button>
+          ) : null}
+          {work.sourceType !== "kikoeru" && work.rjCode && onRefreshMetadata ? (
+            <button
+              className="metadata-refresh-btn work-detail-tool-action"
+              disabled={isRefreshingMetadata}
+              onClick={onRefreshMetadata}
+              type="button"
+            >
+              {isRefreshingMetadata
+                ? <SpinnerGap aria-hidden="true" className="work-detail-spin" size={17} />
+                : <ArrowsClockwise aria-hidden="true" size={17} />}
+              {isRefreshingMetadata ? "同步中..." : "同步元数据"}
+            </button>
+          ) : null}
+        </div>
+      </div>
+
+      {fileRefreshError ? <p className="work-detail-refresh-error" role="alert">{fileRefreshError}</p> : null}
+      {subtitleFeedback ? <p className="work-detail-subtitle-feedback" role="status">{subtitleFeedback}</p> : null}
+      <div className="work-detail-content">
+        {selfHostedSource && onOpenSelfHosted && <KikoeruSourceHint
+          key={selfHostedSource.key} source={selfHostedSource} onOpen={onOpenSelfHosted} />}
+        <header className="work-detail-hero" data-tauri-stage={tauri || undefined}>
+          <WorkDetailCover key={work.id} work={work} title={title} />
+
+          <div className="work-detail-hero-copy">
+            {editingTitle ? (
+              <div className="edit-field work-detail-edit-field">
+                <input
+                  aria-label="作品标题"
+                  autoFocus
+                  onBlur={handleSaveTitle}
+                  onChange={(event) => setTitleValue(event.target.value)}
+                  onKeyDown={(event) => handleEditKey(event, () => setEditingTitle(false))}
+                  value={titleValue}
+                />
+              </div>
+            ) : (
+              <div className="work-detail-title-row">
+                {tauri ? <DetailTitle key={work.id} title={title} /> : <h1 title={title}>{title}</h1>}
+                {canEdit ? (
+                  <button
+                    aria-label="编辑标题"
+                    className="edit-btn work-detail-edit-button"
+                    onClick={() => {
+                      setTitleValue(work.title ?? "");
+                      setEditingTitle(true);
+                    }}
+                    type="button"
+                  >
+                    <PencilSimple aria-hidden="true" size={17} />
+                  </button>
+                ) : null}
+              </div>
+            )}
+
+            <div className="work-detail-byline">
+              {editingCreator ? (
+                <span className="edit-field-inline work-detail-edit-inline">
+                  <input
+                    aria-label="作品作者"
+                    autoFocus
+                    onBlur={handleSaveCreator}
+                    onChange={(event) => setCreatorValue(event.target.value)}
+                    onKeyDown={(event) => handleEditKey(event, () => setEditingCreator(false))}
+                    value={creatorValue}
+                  />
+                </span>
+              ) : circle || canEdit ? (
+                <span className="work-detail-creator">
+                  {circle && onMetadataFilter ? (
+                    <button
+                      aria-label={`按详情社团筛选 ${circle}`}
+                      className="work-detail-creator-filter"
+                      onClick={() => onMetadataFilter(circle)}
+                      type="button"
+                    >
+                      {circle}
+                    </button>
+                  ) : (
+                    circle
+                  )}
+                  {canEdit ? (
+                    <button
+                      aria-label="编辑作者"
+                      className="edit-btn work-detail-edit-button"
+                      onClick={() => {
+                        setCreatorValue(circle ?? "");
+                        setEditingCreator(true);
+                      }}
+                      type="button"
+                    >
+                      <PencilSimple aria-hidden="true" size={15} />
+                    </button>
+                  ) : null}
+                </span>
+              ) : null}
+              {circle && (source || language) && <span aria-hidden="true">·</span>}
+              {source && <span>{source}</span>}
+              {source && language && <span aria-hidden="true">·</span>}
+              {language && <span>{language}</span>}
+              {durationMs || releaseDate ? (
+                <div className="work-detail-stats" aria-label="作品媒体统计">
+                  {durationMs ? <span title="总时长"><Clock aria-hidden="true" size={16} />{formatWorkDuration(durationMs, true)}</span> : null}
+                  {releaseDate ? <span title="发售日期"><CalendarBlank aria-hidden="true" size={16} /><time dateTime={releaseDate}>{releaseDate}</time></span> : null}
+                </div>
+              ) : null}
+            </div>
+
+            {compact && actions}
+            {metadata.voiceActors.length > 0 || metadata.genres.length > 0 ? (
+              <div className="work-detail-metadata">
+                {metadata.voiceActors.length > 0 ? (
+                  <div className="work-detail-metadata-row">
+                    <span className="work-detail-metadata-label">声优</span>
+                    <span className="metadata-chip-list work-detail-chip-list">
+                      {metadata.voiceActors.map((voiceActor) => (
+                        <MetadataChip
+                          ariaLabel={`按详情声优筛选 ${voiceActor}`}
+                          key={voiceActor}
+                          onSelect={onMetadataFilter}
+                          value={voiceActor}
+                        />
+                      ))}
+                    </span>
+                  </div>
+                ) : null}
+                {metadata.genres.length > 0 ? (
+                  <div className="work-detail-metadata-row">
+                    <span className="work-detail-metadata-label">标签</span>
+                    <span className="metadata-chip-list work-detail-chip-list">
+                      {visibleGenres.map((genre) => (
+                        <MetadataChip
+                          ariaLabel={`按详情标签筛选 ${genre}`}
+                          key={genre}
+                          onSelect={onTagFilter ?? onMetadataFilter}
+                          value={genre}
+                        />
+                      ))}
+                      {hiddenTagCount > 0 ? (
+                        <button
+                          aria-expanded={showAllTags}
+                          className="metadata-chip clickable work-detail-more-tags"
+                          onClick={() => setShowAllTags((current) => !current)}
+                          type="button"
+                        >
+                          {showAllTags ? "收起" : `+${hiddenTagCount}`}
+                        </button>
+                      ) : null}
+                    </span>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+
+            {!tauri && !compact && actions}
+          </div>
+          {tauri && codeActions}
+          {tauri && !compact && actions}
+        </header>
+
+        <section className="work-detail-library" aria-label="作品内容" ref={libraryRef}>
+          {activeTab && <div className="work-detail-tabs" role="tablist" aria-label="作品内容分类">
+            {tabs.map((tab, index) => (
+              <button
+                aria-controls={tabId(tab.id)}
+                aria-selected={activeTab === tab.id}
+                className={activeTab === tab.id ? "active" : ""}
+                id={`${tabId(tab.id)}-tab`}
+                key={tab.id}
+                onClick={() => switchTab(tab.id)}
+                onKeyDown={(event) => moveTab(event, index)}
+                role="tab"
+                tabIndex={activeTab === tab.id ? 0 : -1}
+                type="button"
+              >
+                {tab.label}
+                <span>{tab.count}</span>
+                {activeTab === tab.id && <i className="work-detail-tab-marker" aria-hidden="true" />}
+              </button>
+            ))}
+          </div>}
+
+          <div className="work-detail-viewport" style={preview && { minHeight: preview.height }}>
+            <div className="work-detail-strip">
+              {renderPanel("tracks")}
+              {activeTab !== "tracks" && renderPanel(activeTab)}
+              {preview && preview.id !== "tracks" && preview.id !== activeTab && renderPanel(preview.id)}
+            </div>
+          </div>
+        </section>
+      </div>
+    </section>
+  );
+}
+
+interface TrackPlaybackProps {
+  reveal?: LibraryMediaItem | null;
+  activeAudio?: LibraryMediaItem | null;
+  cachedAudio: ReadonlySet<LibraryMediaItem>;
+  onSelectMedia: (media: LibraryMediaItem) => void;
+}
+
+function TrackBrowser({ visible, groups, ...playback }: TrackPlaybackProps & {
+  visible: boolean;
+  groups: TrackGroup[];
+}) {
+  // Retain only the disclosure state across tabs. A different work remounts this component.
+  const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
+  const container = useRef<HTMLDivElement>(null);
+  const toggle = useCallback((key: string) => {
+    // When the last folder shrinks below the viewport, keep the header under
+    // the finger. Reserve only the portion already visible, never a full list.
+    const list = container.current;
+    const scroller = list?.closest<HTMLElement>(".detail-stack");
+    if (list && scroller) {
+      const bounds = list.getBoundingClientRect();
+      const remaining = scroller.getBoundingClientRect().bottom - bounds.top;
+      list.style.minHeight = Math.max(0, Math.min(bounds.height, Math.ceil(remaining))) + "px";
+    }
+    setCollapsed(previous => {
+      const next = new Set(previous);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!collapsed.size) container.current?.style.removeProperty("min-height");
+  }, [collapsed]);
+  if (!visible) return null;
+  if (groups.length === 0) {
+    return <EmptyContent icon={<MusicNote aria-hidden="true" size={28} />} message="这部作品还没有可播放音轨。" />;
+  }
+  const last = groups[groups.length - 1];
+  // A phone shows at most a few rows below the cover on entry. Keep short
+  // albums simple while bounding the initial work for mid-sized albums too.
+  const windowed = window.dlsitePlayer?.isMobile && last.start + last.tracks.length > 32 && typeof ResizeObserver !== "undefined";
+  return (
+    <div ref={container} className="work-detail-track-groups">
+      {windowed
+        ? <WindowedTracks groups={groups} collapsed={collapsed} onToggle={toggle} {...playback} />
+        : groups.map(group => (
+          <TrackFolder key={group.key} group={group} showHeading={!!group.directory || groups.length > 1}
+            collapsed={collapsed.has(group.key)} onToggle={toggle} {...playback} />
+        ))}
+    </div>
+  );
+}
+
+function WindowedTracks({ groups, collapsed, ...playback }: TrackPlaybackProps & {
+  groups: TrackGroup[];
+  collapsed: ReadonlySet<string>;
+  onToggle: (key: string) => void;
+}) {
+  const { sections, hostProps } = useTrackWindow(groups, collapsed, playback.reveal);
+  const last = groups[groups.length - 1];
+  return <div className="mobile-track-window" data-wide-numbers={last.start + last.tracks.length >= 1000 || undefined} {...hostProps}>
+    {Array.from(sections, ([group, section]) =>
+      <TrackFolder key={group.key} group={group} showHeading={!!group.directory || groups.length > 1}
+        collapsed={collapsed.has(group.key)} section={section} {...playback} />)}
+  </div>;
+}
+
+const TrackFolder = memo(function TrackFolder({
+  group, showHeading, collapsed, onToggle, activeAudio, cachedAudio, onSelectMedia, section,
+}: TrackPlaybackProps & {
+  group: TrackGroup;
+  section?: FolderWindow;
+  showHeading: boolean;
+  collapsed: boolean;
+  onToggle: (key: string) => void;
+}) {
+  const listId = useId();
+  const openActions = useContext(OpenTrackActions);
+  const folded = showHeading && collapsed;
+  const activeKey = activeAudio && mediaItemKey(activeAudio);
+  const currentTrack = folded && activeAudio && group.tracks.find(track => mediaItemKey(track) === activeKey);
+  const FolderIcon = folded ? Folder : FolderOpen;
+  return (
+    <section className="work-detail-track-group">
+      {showHeading && (!section || section.heading) && (
+        <button type="button" className="work-detail-group-heading" aria-expanded={!folded} aria-controls={listId}
+          ref={section?.measure} data-index={section?.heading?.index} style={section?.heading && { top: section.heading.top }}
+          onClick={() => onToggle(group.key)}>
+          <span title={group.label}><FolderIcon aria-hidden="true" size={19} weight="duotone" /><bdi>{group.label}</bdi></span>
+          {currentTrack && <span className="work-detail-group-current" title={getFileName(currentTrack.relativePath)}>
+            <Waveform aria-hidden="true" size={18} weight="bold" />
+            <span className="visually-hidden">当前音轨 {getFileName(currentTrack.relativePath)}</span>
+          </span>}
+          <small>{group.tracks.length} 条</small>
+          <CaretRight className="work-detail-group-caret" aria-hidden="true" size={15} weight="bold" />
+        </button>
+      )}
+      <ol id={listId} className="work-detail-track-list" start={group.start + 1} hidden={folded} role="list"
+        aria-label={section ? group.label : undefined}
+        data-track-actions={openActions ? "" : undefined}>
+        {!folded && (section?.tracks ?? group.tracks).map((_, position) => {
+          const row = section?.tracks[position];
+          const index = row?.local ?? position;
+          const track = group.tracks[index];
+          const key = mediaItemKey(track);
+          return <TrackRow key={key} group={group} index={index} current={key === activeKey}
+            cached={cachedAudio.has(track)} onSelectMedia={onSelectMedia} openActions={openActions}
+            measure={section?.measure} rowIndex={row?.index} top={row?.top} />;
+        })}
+      </ol>
+    </section>
+  );
+});
+
+// Window positions are rebuilt on every range change. Pass only the
+// coordinates so rows that stay in view can keep their controls and handlers.
+const TrackRow = memo(function TrackRow({
+  group, index, current, cached, onSelectMedia, openActions, measure, rowIndex, top,
+}: {
+  group: TrackGroup;
+  index: number;
+  current: boolean;
+  cached: boolean;
+  onSelectMedia: TrackPlaybackProps["onSelectMedia"];
+  openActions: React.ContextType<typeof OpenTrackActions>;
+  measure?: FolderWindow["measure"];
+  rowIndex?: number;
+  top?: number;
+}) {
+  const track = group.tracks[index];
+  const trackNumber = group.start + index + 1;
+  const duration = formatDuration(track.durationMs);
+  const size = formatFileSize(track.sizeBytes);
+  const fileName = getFileName(track.relativePath);
+  return (
+    <li ref={measure} data-index={rowIndex}
+      style={measure && { top }} value={measure && trackNumber}
+      aria-posinset={measure && index + 1} aria-setsize={measure && group.tracks.length}>
+      <button
+        aria-current={current ? "true" : undefined}
+        aria-description={cached ? cachedAudioDescription : undefined}
+        aria-label={`播放音轨 ${fileName}`}
+        data-queue-item={track.path}
+        className="work-detail-track-row"
+        data-context-menu="音轨操作" data-context-action="play" data-context-copy={fileName}
+        onTouchStart={openActions && (event => {
+          if (event.touches.length === 1) {
+            openActions({ path: track.path, name: fileName, source: event.currentTarget }, event.touches[0]);
+          }
+        })}
+        onContextMenu={openActions && (event => event.preventDefault())}
+        onClick={() => onSelectMedia(track)}
+        title={track.relativePath}
+        type="button"
+      >
+        <span className="work-detail-track-number">{trackNumber.toString().padStart(2, "0")}</span>
+        <span className="work-detail-track-play">
+          {current ? <Waveform aria-hidden="true" size={18} weight="bold" /> : <Play aria-hidden="true" size={15} />}
+        </span>
+        <span className="work-detail-track-copy">
+          <span className="cached-audio-label">
+            <strong title={fileName}>{formatTrackTitle(audioTrackName(fileName), trackNumber - 1)}</strong>
+            {cached ? <CachedAudioBadge /> : null}
+          </span>
+          {group.directory ? <small>{getParentPath(track.relativePath)}</small> : null}
+        </span>
+        <span className="work-detail-track-meta">
+          {duration ? <span>{duration}</span> : null}
+          {size ? <span>{size}</span> : null}
+        </span>
+      </button>
+      {openActions && <button type="button" className="mobile-track-more" aria-haspopup="dialog"
+        aria-label={`更多音轨操作 ${fileName}`}
+        onClick={event => openActions({ path: track.path, name: fileName, source: event.currentTarget })} />}
+    </li>
+  );
+});
+
+function VideoBrowser({
+  videos,
+  activeVideo,
+  onSelectVideo,
+}: {
+  videos: LibraryMediaItem[];
+  activeVideo: LibraryMediaItem | null;
+  onSelectVideo: (media: LibraryMediaItem) => void;
+}) {
+  if (videos.length === 0) {
+    return <EmptyContent icon={<FilmSlate aria-hidden="true" size={28} />} message="这部作品没有可播放视频。" />;
+  }
+
+  return (
+    <div className="work-detail-video-browser">
+      <section className="work-detail-video-sidebar work-detail-video-sidebar-list-only" aria-label="视频列表">
+        <header className="work-detail-video-list-heading">
+          <span>视频列表</span>
+          <small>{videos.length} 个</small>
+        </header>
+        <ol className="work-detail-video-list">
+          {videos.map((video, index) => {
+            const fileName = getFileName(video.relativePath);
+            const isActive = activeVideo?.type === "video"
+              && mediaItemKey(video) === mediaItemKey(activeVideo);
+            const metadata = [formatDuration(video.durationMs), formatFileSize(video.sizeBytes)]
+              .filter(Boolean)
+              .join(" · ");
+            return (
+              <li key={mediaItemKey(video)}>
+                <button
+                  aria-current={isActive ? "true" : undefined}
+                  aria-label={`播放视频 ${fileName}`}
+                  data-queue-item={video.path}
+                  data-context-menu="视频操作" data-context-action="play" data-context-copy={fileName}
+                  className={`work-detail-video-row ${isActive ? "active" : ""}`}
+                  onClick={() => onSelectVideo(video)}
+                  type="button"
+                >
+                  <span className="work-detail-video-index">{(index + 1).toString().padStart(2, "0")}</span>
+                  <span className="work-detail-video-row-icon">
+                    {isActive
+                      ? <Play aria-hidden="true" size={14} weight="fill" />
+                      : <FilmSlate aria-hidden="true" size={17} />}
+                  </span>
+                  <span className="work-detail-video-row-copy">
+                    <strong title={fileName}>{fileName}</strong>
+                    <small>{isActive ? `正在播放${metadata ? ` · ${metadata}` : ""}` : metadata || getParentPath(video.relativePath)}</small>
+                  </span>
+                </button>
+              </li>
+            );
+          })}
+        </ol>
+      </section>
+    </div>
+  );
+}
+
+function WorkDetailCover({ work, title }: { work: WorkSummary; title: string }) {
+  const gallery = useWorkGallery(work);
+  return (
+    <div className="work-detail-cover-frame" onWheel={gallery.handleWheel}>
+      {gallery.selected
+        ? <ArtworkReel {...gallery} detailTitle={title} />
+        : <img className="work-detail-cover" src={fallbackCover} alt={`${title} 封面`} />}
+    </div>
+  );
+}
+
+function ImageGallery({
+  workId,
+  images,
+  onSelectMedia,
+  title,
+}: {
+  workId: string;
+  images: LibraryMediaItem[];
+  onSelectMedia: (media: LibraryMediaItem) => void;
+  title: string;
+}) {
+  if (images.length === 0) {
+    return <EmptyContent icon={<Images aria-hidden="true" size={28} />} message="这部作品没有附带图片。" />;
+  }
+
+  return (
+    <div className="work-detail-image-grid">
+      {images.map((image, index) => {
+        const fileName = getFileName(image.relativePath);
+        return (
+          <button
+            aria-label={`预览图片 ${fileName}`}
+            className="work-detail-image-card"
+            data-context-menu="图片操作" data-context-action="preview" data-context-copy={fileName}
+            key={image.id ?? image.path}
+            onClick={() => onSelectMedia(image)}
+            title={image.relativePath}
+            type="button"
+          >
+            <span className="work-detail-image-preview">
+              <CardArtwork alt={`${title} 图片 ${index + 1}：${fileName}`} url={kikoeruImageUrl(workId, image.url)} />
+              <span className="work-detail-image-overlay"><Images aria-hidden="true" size={19} />预览</span>
+            </span>
+            <span className="work-detail-image-caption">
+              <strong>{fileName}</strong>
+              <small>{getParentPath(image.relativePath)}</small>
+            </span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+function SubtitleList({
+  subtitles,
+  onSelectSubtitle,
+}: {
+  subtitles: LibrarySubtitleItem[];
+  onSelectSubtitle: (subtitle: LibrarySubtitleItem) => void;
+}) {
+  if (subtitles.length === 0) {
+    return <EmptyContent icon={<ClosedCaptioning aria-hidden="true" size={28} />} message="这部作品没有可加载字幕。" />;
+  }
+
+  return (
+    <ul className="work-detail-subtitle-list">
+      {subtitles.map((subtitle) => {
+        const fileName = getFileName(subtitle.relativePath);
+        return (
+          <li key={subtitle.id ?? subtitle.path}>
+            <button
+              aria-label={`加载字幕 ${fileName}`}
+              className="work-detail-subtitle-row"
+              data-context-menu="字幕文件操作" data-context-action="subtitle" data-context-copy={fileName}
+              onClick={() => onSelectSubtitle(subtitle)}
+              title={subtitle.relativePath}
+              type="button"
+            >
+              <span className="work-detail-subtitle-icon"><ClosedCaptioning aria-hidden="true" size={21} /></span>
+              <span>
+                <strong>{fileName}</strong>
+                <small>{getParentPath(subtitle.relativePath)}</small>
+              </span>
+              <span className="work-detail-subtitle-action">加载字幕</span>
+            </button>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+function EmptyContent({ icon, message }: { icon: React.ReactNode; message: string }) {
+  return (
+    <div className="work-detail-empty" role="status">
+      {icon}
+      <p>{message}</p>
+    </div>
+  );
+}
+
+function MetadataChip({
+  ariaLabel,
+  onSelect,
+  value,
+}: {
+  ariaLabel: string;
+  onSelect?: (query: string) => void;
+  value: string;
+}) {
+  if (!onSelect) return <span className="metadata-chip">{value}</span>;
+
+  return (
+    <button
+      aria-label={ariaLabel}
+      className="metadata-chip clickable"
+      onClick={() => onSelect(value)}
+      type="button"
+    >
+      {value}
+    </button>
+  );
+}
+
+function getSourceLabel(sourceType: WorkSummary["sourceType"]): string | null {
+  switch (sourceType) {
+    case "local": return "本地资料库";
+    case "kikoeru":
+    case "dlsite": return null;
+    case "generic_folder": return "本地文件夹";
+    case "single_file": return "本地文件";
+    case "manual": return "手动添加";
+  }
+}
+
+function getLanguageLabel(language: string): string | null {
+  const normalized = language.toLowerCase();
+  if (normalized === "ja" || normalized === "jp") return "日语";
+  if (normalized === "zh" || normalized.startsWith("zh-")) return "中文";
+  if (normalized === "en" || normalized.startsWith("en-")) return "英语";
+  if (normalized === "mixed") return "多语言";
+  if (normalized === "unknown") return null;
+  return language;
+}
