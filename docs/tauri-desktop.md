@@ -125,6 +125,15 @@ npm run test:voice-comic-web
 npm run test:tauri
 ```
 
+安装 Playwright Chromium 后，可单独运行图片更新、触控板和字幕回归测试。使用已有浏览器时可通过 `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` 指定可执行文件。
+
+```sh
+node tests/desktop/image-refresh.mjs
+node tests/desktop/work-images.mjs
+node tests/desktop/trackpad-player.mjs
+node tests/desktop/subtitle-follow.mjs
+```
+
 普通测试只使用临时数据和模拟服务。匿名、只读的 ASMR.ONE 公开接口测试可以单独执行。
 
 ```sh
