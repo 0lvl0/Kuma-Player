@@ -23,8 +23,7 @@ export const escape = text => text.replaceAll('&', '&amp;').replaceAll('<', '&lt
   .replaceAll('>', '&gt;').replaceAll('"', '&quot;')
 
 const links = [
-  ['index.html', '首页'], ['index.html#features', '功能介绍'],
-  ['wiki/index.html', '使用文档'], ['wiki/faq.html', '常见问题'],
+  ['index.html', '使用文档'], ['wiki/faq.html', '常见问题'],
 ]
 function outline(current, prefix = '') {
   return groups.map(([heading, symbol, entries]) => `
@@ -34,11 +33,10 @@ function outline(current, prefix = '') {
     </div>`).join('')
 }
 
-export function shell({ id, title, description, body }) {
-  const base = id ? '../' : ''
-  const current = id ? id === 'faq' ? 3 : 2 : 0
+function shell({ id, title, description, body, base }) {
+  const current = id === 'faq' ? 'wiki/faq.html' : 'index.html'
   const brand = `<a class="brand" href="${base}index.html"><img width="46" height="46" alt="" src="${base}assets/kuma.png">Kuma Player</a>`
-  const nav = links.map(([path, label], i) => `<a href="${base}${path}"${current === i ? ' aria-current="page"' : ''}>${label}</a>`).join('')
+  const nav = links.map(([path, label]) => `<a href="${base}${path}"${current === path ? ' aria-current="page"' : ''}>${label}</a>`).join('')
   const theme = `<button class="square theme" aria-label="切换深色模式">${icon('moon')}${icon('sun')}</button>`
   const close = `<button class="square close" aria-label="关闭">${icon('x')}</button>`
   return `<!doctype html>
@@ -48,14 +46,14 @@ export function shell({ id, title, description, body }) {
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="description" content="${escape(description)}">
 <meta name="referrer" content="no-referrer">
-<title>${escape(title)}${id ? ' · Kuma Player 使用文档' : ''}</title>
+<title>${id === 'index' ? 'Kuma Player 使用文档' : escape(title) + ' · Kuma Player 使用文档'}</title>
 <link rel="icon" href="${base}assets/kuma.png">
 <script>try { if (localStorage.getItem('kuma.guide.theme') === 'dark') document.documentElement.dataset.theme = 'dark' } catch {}</script>
 <link rel="stylesheet" href="${base}site.css">
 <script defer src="${base}search-index.js"></script>
 <script defer src="${base}site.js"></script>
 </head>
-<body id="top" class="${id ? 'wiki' : 'home'}" data-base="${base}">
+<body id="top" class="wiki" data-base="${base}">
 <a class="skip" href="#main">跳到正文</a>
 <header class="mast"><div class="wrap bar">
   ${brand}
@@ -72,7 +70,7 @@ ${body}
   <a class="square up" href="#top" aria-label="回到顶部">${icon('arrow-up')}</a>
 </div></footer>
 <dialog class="drawer" aria-label="主菜单"><div class="drawer-heading">${brand}${close}</div>
-  <nav aria-label="网站栏目" class="drawer-nav">${nav}</nav>
+  <nav aria-label="文档导航" class="drawer-nav">${nav}</nav>
   <nav aria-label="全部文章">${outline(id, base + 'wiki/')}</nav>
 </dialog>
 <dialog class="lookup" aria-label="搜索文档">
@@ -83,43 +81,7 @@ ${body}
 </body></html>`
 }
 
-const features = [
-  ['clock-counter-clockwise', '从上次停下的地方继续', '电脑可以添加整个文件夹，手机和平板可以一次导入多条音轨。下次打开「最近播放」，点作品就能接着听。', '了解本地文件', 'local', 'start', '最近播放中的首次使用入口'],
-  ['subtitles', '跟着字幕听', '双语字幕分行显示，时间对不上时可以手动校准。电脑上打开字幕浮窗，切到其他窗口也能看到台词。', '设置播放与字幕', 'playback', 'player', '音频播放页和同步字幕'],
-  ['hard-drives', '把作品存到 NAS', '在 ASMR.ONE 选好文件，交给 NAS 下载。关掉播放器后下载仍会继续，完成后下载服务会通知 Kikoeru 扫描。', '配置 NAS 下载', 'nas', 'nas', '连接检测和 NAS 下载任务'],
-]
-export function homepage() {
-  const description = '在电脑、手机和平板上播放本地音声，浏览 ASMR.ONE，或连接自己的 Kikoeru 资料库。'
-  const entries = { local: '添加文件夹或导入音轨', asmr: '在线浏览与播放', kikoeru: '连接自建音声库', nas: '下载作品并请求扫描' }
-  return shell({ title: 'Kuma Player · 跨平台音声播放器', description, body: `
-  <main id="main">
-    <section class="hero"><div class="wrap hero-copy">
-      <h1>Kuma Player</h1><p>${description.replace('浏览', '<br>浏览')}</p>
-      <div class="cta"><a class="button solid" href="wiki/start.html">快速开始 ${icon('arrow-right')}</a>
-        <a class="button" href="wiki/install.html">${icon('download-simple')} 安装指南</a></div>
-    </div></section>
-    <section class="wrap sources"><div class="section-title"><h2>从哪里开始听？</h2>
-      <a class="more" href="wiki/index.html">全部文档 ${icon('arrow-right')}</a></div>
-      <div class="sources-row">${Object.entries(entries).map(([key, hint]) => `
-        <a href="wiki/${key}.html"><span aria-hidden="true" class="source-icon ${key}"></span>
-        <span><b>${titles[key]}</b><small>${hint}</small></span></a>`).join('')}</div>
-    </section>
-    <section id="features"><div class="wrap">
-      <h2>功能介绍</h2><div class="showcase">
-      ${features.map(([symbol, heading, text, label, key, picture, alt], i) => `
-        <div class="feature">
-          <h3><button aria-expanded="${!i}" aria-controls="feature-${i}">${icon(symbol)}${heading}${icon('caret-down')}</button></h3>
-          <div class="feature-body" id="feature-${i}"${i ? ' hidden' : ''}>
-            <p>${text}</p><a class="more" href="wiki/${key}.html">${label} ${icon('arrow-right')}</a>
-            <button class="zoom product" aria-label="放大查看${alt}"><img loading="lazy" width="1746" height="1167" src="assets/${picture}.webp" alt="${alt}"></button>
-          </div>
-        </div>`).join('')}
-      </div>
-    </div></section>
-  </main>` })
-}
-
-export function article({id, title, description, toc, html}) {
+export function article({id, title, description, toc, html, base}) {
   const group = groups.find(g => id in g[2])?.[0]
   const idx = ids.indexOf(id)
   const prev = ids[idx - 1]
@@ -127,18 +89,18 @@ export function article({id, title, description, toc, html}) {
   const right = `<nav class="toc-links" aria-label="本页目录">${toc.map(([anchor, text]) =>
     `<a href="#${anchor}">${text}</a>`).join('')}</nav>`
   const share = `<button class="share">${icon('link')}<span>复制本页链接</span></button>`
-  return shell({id, title, description, body: `
+  return shell({id, title, description, base, body: `
   <main id="main" class="wrap reading">
-    <aside class="left"><nav aria-label="文档目录">${outline(id)}</nav></aside>
+    <aside class="left"><nav aria-label="文档目录">${outline(id, base + 'wiki/')}</nav></aside>
     <article>
-      <div class="crumb"><a href="index.html">使用文档</a><span>/</span>${group || '全部文档'}</div>
+      ${group ? `<div class="crumb"><a href="${base}index.html">使用文档</a><span>/</span>${group}</div>` : ''}
       <h1>${title}</h1>
       <p class="intro">${description}</p>
       <details class="local-toc"><summary>本页目录 ${icon('caret-down')}</summary>${right}${share}</details>
       <div class="content">${html}</div>
       <nav class="pager" aria-label="相邻文章">
-        ${prev ? `<a href="${prev}.html">${icon('arrow-left')}<span><small>上一篇</small>${titles[prev]}</span></a>` : ''}
-        ${next ? `<a href="${next}.html"><span><small>下一篇</small>${titles[next]}</span>${icon('arrow-right')}</a>` : ''}
+        ${prev ? `<a href="${base}wiki/${prev}.html">${icon('arrow-left')}<span><small>上一篇</small>${titles[prev]}</span></a>` : ''}
+        ${next ? `<a href="${base}wiki/${next}.html"><span><small>下一篇</small>${titles[next]}</span>${icon('arrow-right')}</a>` : ''}
       </nav>
     </article>
     <aside class="right"><strong>本页目录</strong>${right}<div class="share-line">${share}</div></aside>

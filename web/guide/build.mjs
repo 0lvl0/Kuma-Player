@@ -1,16 +1,17 @@
 import { readFileSync, writeFileSync, mkdirSync, copyFileSync, rmSync, existsSync } from 'node:fs'
 import { dirname, join, normalize } from 'node:path'
 import { Marked } from 'marked'
-import { article, escape, groups, homepage, icon, titles } from './layout.mjs'
+import { article, escape, groups, icon, titles } from './layout.mjs'
 
 process.chdir(import.meta.dirname)
 const read = name => readFileSync(name, 'utf8')
-const assets = ['kuma.png', ...'day night sources start player nas folder phone config status select kikoeru'.split(' ').map(name => name + '.webp')]
+const assets = ['kuma.png', ...'start player folder phone config status select kikoeru'.split(' ').map(name => name + '.webp')]
 const search = []
-const files = new Map([['index.html', homepage()]])
+const files = new Map()
 const plain = html => html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()
 
-function render(id, source) {
+function render(id, source, path = `wiki/${id}.html`) {
+  const base = path === 'index.html' ? '' : '../'
   const [header, description, ...rest] = source.trim().split(/\n\s*\n/)
   if (!header.startsWith('# ') || !description || description.includes('\n')) throw Error('缺少标题或摘要 ' + id)
   const title = escape(header.slice(2))
@@ -32,7 +33,7 @@ function render(id, source) {
       html() { throw Error('请使用 Markdown ' + id) },
     },
   })
-  const body = rest.join('\n\n').replace(/\]\(([-a-z]+)\.md(?=[#)])/g, ']($1.html')
+  const body = rest.join('\n\n').replace(/\]\(([-a-z]+)\.md(?=[#)])/g, `](${base}wiki/$1.html`)
   const html = body.split(/\n+(?=#{2,3} )/).map(chunk => {
     const heading = chunk.match(/^#{2,3} (.+?) \{#([a-z][a-z0-9-]*)\}/)
     const fragment = md.parse(chunk)
@@ -50,7 +51,7 @@ function render(id, source) {
     .replace(/<a href="https:\/\//g, '<a target="_blank" rel="noopener noreferrer" href="https://')
   if (!toc.length) throw Error('缺少目录 ' + id)
   if (id !== 'index') search.push({id, name: titles[id], title, description, sections})
-  files.set(`wiki/${id}.html`, article({id, title, description: escape(description), toc, html}))
+  files.set(path, article({id, title, description: escape(description), toc, html, base}))
 }
 
 for (const id of Object.keys(titles)) render(id, read(`articles/${id}.md`))
@@ -59,7 +60,9 @@ const directory = groups.map(([heading, , entries], i) =>
     const {title, description} = search.find(entry => entry.id === key)
     return `**[${title}](${key}.md)**　${description}`
   }).join('\n\n')).join('\n\n')
-render('index', `# 使用文档\n\n从「快速开始」选择播放方式，或搜索按钮名称、设备和提示信息。\n\n${directory}`)
+const contents = `# 使用文档\n\n从「快速开始」选择播放方式，或搜索按钮名称、设备和提示信息。\n\n${directory}`
+render('index', contents, 'index.html')
+render('index', contents)
 
 // Check the final output, including anchors in generated navigation, before replacing a preview.
 const ids = new Map()

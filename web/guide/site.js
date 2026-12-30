@@ -9,7 +9,6 @@
   const results = $('.results')
   const viewer = $('.viewer')
   const theme = $('.theme')
-  const reduced = matchMedia('(prefers-reduced-motion: reduce)')
   const dark = () => document.documentElement.dataset.theme === 'dark'
   const updateTheme = () => theme.setAttribute('aria-label', dark() ? '切换浅色模式' : '切换深色模式')
   updateTheme()
@@ -45,19 +44,6 @@
     }
   }
   viewer.querySelector('img').onclick = () => viewer.close()
-  const features = $$('.feature h3 button')
-  features.forEach(button => {
-    button.onclick = () => {
-      for (const b of features) {
-        b.setAttribute('aria-expanded', String(b === button))
-        document.getElementById(b.getAttribute('aria-controls')).hidden = b !== button
-      }
-      if (button.getBoundingClientRect().top < $('.mast').offsetHeight) {
-        button.scrollIntoView({block:'start', behavior:reduced.matches ? 'instant' : 'smooth'})
-      }
-    }
-  })
-
   // Index both titles and body copy. Every result points to the matching section.
   const index = window.guideIndex.flatMap(({id, name, title, description, sections}) => [
     {id, name, label:title, text:description},
@@ -136,19 +122,6 @@
       else openSearch()
     }
   })
-  if (!document.body.classList.contains('wiki')) {
-    const anchors = $$('.primary a')
-    function updateNav() {
-      const end = window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 5
-      const active = $('#features').getBoundingClientRect().top < innerHeight * 0.4 || end && window.scrollY > 0
-      anchors[Number(!active)].removeAttribute('aria-current')
-      anchors[Number(active)].setAttribute('aria-current', 'page')
-    }
-    updateNav()
-    addEventListener('scroll', updateNav, {passive:true})
-    return
-  }
-
   function visit() {
     const node = document.getElementById(location.hash.slice(1))
     if (node?.classList.contains('answer')) {
