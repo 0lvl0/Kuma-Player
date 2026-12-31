@@ -11,11 +11,34 @@
   touch-action: manipulation;
 }
 .app-shell .work-detail-group-heading > span:first-child { flex: 1; }
-.app-shell .work-detail-group-heading bdi {
+.work-detail-folder-label {
   white-space: normal;
   overflow-wrap: anywhere;
   line-height: 1.4;
 }
+.work-detail-folder-label > span[data-track-format] { margin-inline-end: 6px; }
+.work-detail-track-group [data-track-format] {
+  display: inline-block;
+  flex: none;
+  min-width: 39px;
+  padding: 0 4px;
+  border: 1px solid currentColor;
+  border-color: color-mix(in srgb, currentColor 52%, transparent);
+  border-radius: 5px;
+  color: var(--fs-accent);
+  background: color-mix(in srgb, currentColor 8%, transparent);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 16px;
+  text-align: center;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+.work-detail-track-group [data-track-format="MP3"] { color: var(--fs-online); }
+.work-detail-track-group [data-track-format="WAV"] { color: var(--fs-gold); }
+.work-detail-track-group [data-track-format="OGG"] { color: var(--fs-heart); }
+.work-detail-track-group [data-track-format="M4A"] { color: #84d7fb; }
+:root[data-theme="light"] .work-detail-track-group [data-track-format="M4A"] { color: #05618b; }
 .app-shell .work-detail-group-heading .work-detail-group-current { flex: none; }
 .app-shell .work-detail-group-heading .work-detail-group-caret { color: var(--fs-text-muted); }
 .work-detail-group-heading[aria-expanded="true"] .work-detail-group-caret { transform: rotate(90deg); }

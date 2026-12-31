@@ -28,6 +28,7 @@ import {
 import { memo, type ReactNode, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { OpenTrackActions } from "../mobile/MobileTrackActions";
 import { useTrackWindow, type FolderWindow } from "../mobile/useTrackWindow";
+import { audioExtensions } from "../../shared/mediaTypes";
 import type { LibraryMediaItem, LibrarySubtitleItem } from "../../shared/types";
 import fallbackCover from "../../../build/icon-source.png";
 import type { WorkSummary } from "./types";
@@ -35,7 +36,7 @@ import { formatWorkDuration, getDlsiteProductPage, getWorkDisplayCode, getWorkTi
 import { AsmrPlaylistButton } from "./AsmrPlaylistEditor";
 import { NasSaveButton } from "./NasSaveButton";
 import { KikoeruSourceHint, type KikoeruSource } from "./KikoeruSourceHint";
-import { audioTrackName, formatTrackTitle } from "./PlaybackControls";
+import { formatTrackTitle } from "./PlaybackControls";
 import { CachedAudioBadge, cachedAudioDescription } from "./CachedAudioBadge";
 import { loadPlayback, resumeTarget } from "../playbackHistory";
 import { useDetailPager } from "../hooks/useDetailPager";
@@ -101,6 +102,7 @@ interface TrackGroup {
   start: number;
   directory: string;
   label: string;
+  formats: string[];
   tracks: LibraryMediaItem[];
 }
 
@@ -188,6 +190,15 @@ function treeImages(nodes: TreeNode[], images: LibraryMediaItem[] = []): Library
   return images;
 }
 
+const trackSuffix = new RegExp(`\\.(${audioExtensions.join("|")}|wave)$`, "i");
+
+function trackFileInfo(fileName: string) {
+  const suffix = trackSuffix.exec(fileName);
+  if (!suffix?.index) return { title: fileName };
+  const format = suffix[1].toUpperCase();
+  return { title: fileName.slice(0, suffix.index), format: format === "WAVE" ? "WAV" : format };
+}
+
 function groupAudioTracks(tracks: LibraryMediaItem[]): TrackGroup[] {
   // Match the queue and the first-track button, even if a server interleaves folders.
   const groups: TrackGroup[] = [];
@@ -195,16 +206,18 @@ function groupAudioTracks(tracks: LibraryMediaItem[]): TrackGroup[] {
 
   for (const [start, track] of tracks.entries()) {
     const segments = track.relativePath.split(/[/\\]/).filter(Boolean);
-    const directory = segments.length > 1 ? segments.slice(0, -1).join("/") : "";
-    const previous = groups[groups.length - 1];
-    if (previous?.directory === directory) {
-      previous.tracks.push(track);
-      continue;
+    const { format } = trackFileInfo(segments.pop() ?? "");
+    const directory = segments.join("/");
+    let group = groups[groups.length - 1];
+    if (group?.directory !== directory) {
+      // A directory can occur in several separate runs in the playback queue.
+      const occurrence = occurrences.get(directory) ?? 0;
+      occurrences.set(directory, occurrence + 1);
+      group = { key: `${occurrence}:${directory}`, start, directory, label: directory || "主目录", formats: [], tracks: [] };
+      groups.push(group);
     }
-    // A directory can occur in several separate runs in the playback queue.
-    const occurrence = occurrences.get(directory) ?? 0;
-    occurrences.set(directory, occurrence + 1);
-    groups.push({ key: `${occurrence}:${directory}`, start, directory, label: directory || "主目录", tracks: [track] });
+    group.tracks.push(track);
+    if (format && !group.formats.includes(format)) group.formats.push(format);
   }
 
   return groups;
@@ -1148,13 +1161,22 @@ const TrackFolder = memo(function TrackFolder({
   const activeKey = activeAudio && mediaItemKey(activeAudio);
   const currentTrack = folded && activeAudio && group.tracks.find(track => mediaItemKey(track) === activeKey);
   const FolderIcon = folded ? Folder : FolderOpen;
+  const formatLabel = group.formats.length === 1 && group.formats[0] === group.label.toUpperCase();
   return (
     <section className="work-detail-track-group">
       {showHeading && (!section || section.heading) && (
         <button type="button" className="work-detail-group-heading" aria-expanded={!folded} aria-controls={listId}
+          aria-description={!formatLabel && group.formats.length ? group.formats.join("、") : undefined}
           ref={section?.measure} data-index={section?.heading?.index} style={section?.heading && { top: section.heading.top }}
           onClick={() => onToggle(group.key)}>
-          <span title={group.label}><FolderIcon aria-hidden="true" size={19} weight="duotone" /><bdi>{group.label}</bdi></span>
+          <span title={group.label}>
+            <FolderIcon aria-hidden="true" size={19} weight="duotone" />
+            <span className="work-detail-folder-label">
+              {!formatLabel && group.formats.map(format =>
+                <span key={format} aria-hidden="true" data-track-format={format}>{format}</span>)}
+              <bdi data-track-format={formatLabel ? group.formats[0] : undefined}>{group.label}</bdi>
+            </span>
+          </span>
           {currentTrack && <span className="work-detail-group-current" title={getFileName(currentTrack.relativePath)}>
             <Waveform aria-hidden="true" size={18} weight="bold" />
             <span className="visually-hidden">当前音轨 {getFileName(currentTrack.relativePath)}</span>
@@ -1200,6 +1222,7 @@ const TrackRow = memo(function TrackRow({
   const duration = formatDuration(track.durationMs);
   const size = formatFileSize(track.sizeBytes);
   const fileName = getFileName(track.relativePath);
+  const { title, format } = trackFileInfo(fileName);
   return (
     <li ref={measure} data-index={rowIndex}
       style={measure && { top }} value={measure && trackNumber}
@@ -1227,7 +1250,8 @@ const TrackRow = memo(function TrackRow({
         </span>
         <span className="work-detail-track-copy">
           <span className="cached-audio-label">
-            <strong title={fileName}>{formatTrackTitle(audioTrackName(fileName), trackNumber - 1)}</strong>
+            {format && <span aria-hidden="true" data-track-format={format}>{format}</span>}
+            <strong title={fileName}>{formatTrackTitle(title, trackNumber - 1)}</strong>
             {cached ? <CachedAudioBadge /> : null}
           </span>
           {group.directory ? <small>{getParentPath(track.relativePath)}</small> : null}
