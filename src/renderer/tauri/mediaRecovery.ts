@@ -111,9 +111,21 @@ export function watchGateway() {
   return { resume, deviceEvent, dispose() { clearTimeout(timer); controller.abort(); } };
 }
 
+const reconnecting = new WeakSet<HTMLMediaElement>();
+export function isReconnecting(el: HTMLMediaElement) {
+  return reconnecting.has(el);
+}
+
 // Give a stalled decoder one automatic reload per interruption. A 'playing'
 // event alone can be followed by another immediate stall before audio advances.
-export function watchStream(el: HTMLMediaElement, reload: () => boolean, failure: () => void, autoPlay = true) {
+export function watchStream(el: HTMLMediaElement, reload: () => boolean, failure: () => void, autoPlay = true,
+  onReconnect?: (busy: boolean) => void) {
+  const recovering = (busy: boolean) => {
+    if (busy === reconnecting.has(el)) return;
+    if (busy) reconnecting.add(el);
+    else reconnecting.delete(el);
+    onReconnect?.(busy);
+  };
   const controller = new AbortController();
   const { signal } = controller;
   let timer: number | undefined;
@@ -128,6 +140,7 @@ export function watchStream(el: HTMLMediaElement, reload: () => boolean, failure
   let progressFrom: number | undefined;
   const clear = () => { clearTimeout(timer); timer = undefined; };
   const reset = () => {
+    recovering(false);
     clear();
     window.clearTimeout(clockTimer);
     frozen = attempted = notified = false;
@@ -138,6 +151,7 @@ export function watchStream(el: HTMLMediaElement, reload: () => boolean, failure
   const reportFailure = () => {
     if (notified) return;
     notified = true;
+    recovering(false);
     record("retry-failed");
     failure();
   };
@@ -197,10 +211,14 @@ export function watchStream(el: HTMLMediaElement, reload: () => boolean, failure
     const code = el.error?.code;
     if (code === 4 && recentFailure(el)) retrySource = true;
     if (code === 2 || (code === 4 && retrySource)) {
+      if (active && !notified) recovering(true);
       record("network-error");
       schedule(1500);
-    } else if (code === 3) record("decode-error");
-    else if (code === 4) record("source-error");
+    } else {
+      recovering(false);
+      if (code === 3) record("decode-error");
+      else if (code === 4) record("source-error");
+    }
   };
   window.addEventListener("kuma:transient-failure", () => {
     if (!recentFailure(el)) return;
@@ -230,6 +248,7 @@ export function watchStream(el: HTMLMediaElement, reload: () => boolean, failure
   el.addEventListener("play", () => { interrupted = false; active = true; wait(); }, { signal });
   el.addEventListener("playing", () => {
     active = true;
+    recovering(false);
     clear();
     checkClock();
   }, { signal });
@@ -261,7 +280,8 @@ export function watchStream(el: HTMLMediaElement, reload: () => boolean, failure
     // WebKit can reach HAVE_FUTURE_DATA without a subsequent playing event.
     checkClock();
   }, { signal });
-  el.addEventListener("error", networkError, { signal });
+  // Mark retryable errors before the UI's ordinary error listener runs.
+  el.addEventListener("error", networkError, { signal, capture: true });
   window.addEventListener(gatewayReady, event => {
     const {restarted, reason} = (event as CustomEvent<Result & { reason: RecoveryReason }>).detail;
     // A dead listener could not send a resource-specific HTTP error.
@@ -282,11 +302,17 @@ export function watchStream(el: HTMLMediaElement, reload: () => boolean, failure
     if (!el.error && !notified) return;
     event.preventDefault();
     active = true;
+    if (el.error?.code === 2 || retrySource) recovering(true);
     retry(true);
   }, { signal });
   if (el.error) networkError();
   else if (stalled()) wait();
   return () => { reset(); controller.abort(); };
+}
+
+export function interruptsPlayback(event: Event) {
+  const name = (event as CustomEvent<string>).detail;
+  return name === "headphones-removed" || name === "interrupted" || name === "audio-reset";
 }
 
 export function pauseStream(element?: HTMLMediaElement | null) {

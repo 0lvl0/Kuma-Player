@@ -6,6 +6,7 @@ import {
 import { memo, useCallback, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent, type ReactNode, type RefObject } from "react";
 import { ModalDialog } from "../components/ModalDialog";
 import { SubtitleTimingControls } from "../components/SubtitleTimingControls";
+import { SubtitleStatus } from "../components/SubtitleStatus";
 import type { MobilePlayerProps } from "./MobilePlayer";
 import type { QueueActions } from "../hooks/usePlaybackSession";
 import { formatTime } from "../components/PlaybackControls";
@@ -352,13 +353,13 @@ export function MobileCaptionButton({ visible, available, onToggle, className = 
 }
 
 type PlaybackSettings = Pick<MobilePlayerProps, "subtitleFontScale" | "onSubtitleFontScaleChange">
-  & Partial<Pick<MobilePlayerProps, "availableSubtitles" | "currentSubtitlePath" | "onSelectSubtitle" | "subtitleTiming" | "mediaType">>;
+  & Partial<Pick<MobilePlayerProps, "availableSubtitles" | "currentSubtitlePath" | "onSelectSubtitle" | "subtitleTiming" | "subtitleSelection" | "mediaType">>;
 
 function MobilePlaybackSheet({ player, close }: {
   player: PlaybackSettings;
   close: () => void;
 }) {
-  const { availableSubtitles = [], currentSubtitlePath, onSelectSubtitle } = player;
+  const { availableSubtitles = [], currentSubtitlePath, onSelectSubtitle, subtitleSelection } = player;
   return <SheetFrame name="options" close={close}>
     <div className="mobile-sheet-body">
       <Segments title="字幕字号" value={player.subtitleFontScale} onChange={player.onSubtitleFontScaleChange}
@@ -367,12 +368,15 @@ function MobilePlaybackSheet({ player, close }: {
         timing={player.subtitleTiming} video={player.mediaType === "video"} />}
       <div className="mobile-option-group">
         <h3>字幕文件</h3>
+        <SubtitleStatus selection={subtitleSelection} switching={!!currentSubtitlePath} />
         {availableSubtitles.length === 0 && <p>当前作品没有字幕文件</p>}
         {availableSubtitles.map(file => <button type="button" key={file.path} className="mobile-sheet-row"
+          aria-busy={file.path === subtitleSelection?.pendingPath}
           aria-pressed={file.path === currentSubtitlePath} disabled={!onSelectSubtitle}
           onClick={() => { onSelectSubtitle?.(file); close(); }}>
           <FileText size={21} /><span>{file.relativePath}</span>
-          {file.path === currentSubtitlePath && <Check size={20} weight="bold" />}
+          {file.path === subtitleSelection?.pendingPath ? <small>读取中</small>
+            : file.path === currentSubtitlePath && <Check size={20} weight="bold" />}
         </button>)}
       </div>
     </div>
@@ -382,10 +386,14 @@ function MobilePlaybackSheet({ player, close }: {
 export function PlayerSheet({ panels, player, viewImages }: {
   viewImages?: () => void;
   panels: ReturnType<typeof usePlayerSheet>;
-  player: MobilePlayerProps;
+  player: MobilePlayerProps & { compact?: boolean };
 }) {
   const { sheet: name, close } = panels;
-  if (!name) return null;
+  if (!name) {
+    const preview = player.mediaType === "audio" && (player.compact || player.subtitleVisible) && !player.cues.length;
+    if (player.playbackError || (player.subtitlePending && preview)) return null;
+    return <SubtitleStatus selection={player.subtitleSelection} switching={!!player.currentSubtitlePath} floating />;
+  }
   if (name === "queue") return <MobileQueueSheet player={player} close={close} />;
   if (name === "options") return <MobilePlaybackSheet player={player} close={close} />;
   const { work, trackName } = player;
@@ -467,7 +475,7 @@ export function MobileTransport({ player, panels, hidden, inlineQueue, onScrubbi
     available={player.cues.length > 0} onToggle={onToggleSubtitle} />;
   return (
     <section className={video ? "mobile-transport now-playing-video-controls" : "mobile-transport"} aria-label="播放控制" inert={hidden}>
-      {player.buffering && <span className="mobile-buffer-label" role="status">正在缓冲…</span>}
+      {player.buffering && <span className="mobile-buffer-label" role="status">{player.reconnecting ? "正在重新连接…" : "正在缓冲…"}</span>}
       <MobileScrub key={player.nativeClock ? "native" : mediaUrl} player={player} onScrubbingChange={onScrubbingChange} />
       <div className="mobile-transport-main">
         <SkipSeconds seconds={-seekBackwardSeconds} disabled={!mediaUrl} seek={onSeekBy} />

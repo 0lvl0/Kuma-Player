@@ -7,7 +7,7 @@ import { useAudioTime, type AudioClock } from "./audioClock";
 
 type MiniProps = Pick<PlayerBarProps, "currentMediaType" | "currentMediaUrl" | "hideWorkInfo" | "workId"
   | "workTitle" | "creator" | "trackName" | "coverPath" | "onOpenNowPlaying" | "canNext" | "onNext" | "onStop">
-  & Pick<PlaybackTransportState, "playing" | "buffering" | "durationSeconds"> & Pick<PlayerBarProps, "retryMedia">
+  & Pick<PlaybackTransportState, "playing" | "buffering" | "reconnecting" | "durationSeconds"> & Pick<PlayerBarProps, "retryMedia">
   & { audioRef?: PlayerBarProps["audioRef"]; nativeClock?: AudioClock; currentTime: number; togglePlay: () => void };
 
 function MiniProgress({ nativeClock, currentTime, durationSeconds }: Pick<MiniProps, "nativeClock" | "currentTime" | "durationSeconds">) {
@@ -18,7 +18,7 @@ function MiniProgress({ nativeClock, currentTime, durationSeconds }: Pick<MiniPr
 
 export function MobileMini({ audioRef, currentMediaType, currentMediaUrl, hideWorkInfo, workId,
   workTitle, creator, trackName, coverPath, onOpenNowPlaying, canNext, onNext, onStop, playing,
-  buffering, durationSeconds, currentTime, togglePlay, retryMedia, nativeClock }: MiniProps) {
+  buffering, reconnecting, durationSeconds, currentTime, togglePlay, retryMedia, nativeClock }: MiniProps) {
   const hidden = !currentMediaType || hideWorkInfo;
   const video = currentMediaType === "video";
   const track = trackLabel(trackName);
@@ -35,6 +35,7 @@ export function MobileMini({ audioRef, currentMediaType, currentMediaUrl, hideWo
         <span className="mobile-mini-copy">
           <strong dir="auto">{workTitle || track || "正在播放"}</strong>
           {retryMedia ? <span role="status">连接失败，点播放重试</span>
+            : reconnecting ? <span role="status">正在重新连接…</span>
             : buffering || !currentMediaUrl ? <span role="status">{buffering ? "正在缓冲…" : "正在连接…"}</span>
             : secondary && <span dir="auto">{secondary}</span>}
         </span>

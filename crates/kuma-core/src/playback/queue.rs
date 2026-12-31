@@ -186,6 +186,8 @@ pub(super) struct Queue {
     pub repeat_mode: Repeat,
     scopes: HashMap<u64, String>,
     persistent: bool,
+    pub(super) started: bool,
+    pending_history: Option<History>,
     pub(super) temporary: bool,
     pub(super) from_file_tree: bool,
 }
@@ -266,7 +268,7 @@ impl Queue {
         self.scopes = Self::bound_scopes(core, previous).await;
     }
 
-    pub(super) fn retain_history(&mut self, old: &Self) {
+    pub(super) fn retain_history(&mut self, old: &mut Self) {
         self.from_file_tree = old.from_file_tree;
         // An older host can refresh URLs without sending a history layout.
         // Cursor writes are safe only when the durable order is still exact.
@@ -275,14 +277,17 @@ impl Queue {
                 .tracks
                 .iter()
                 .any(|item| item.work.work_id != self.tracks[0].work.work_id);
-        self.persistent = !self.temporary
-            && old.persistent
+        let same_order = !self.temporary
             && self.tracks.len() == old.tracks.len()
             && self
                 .tracks
                 .iter()
                 .zip(&old.tracks)
                 .all(|(a, b)| a.same_track(b) && a.occurrence == b.occurrence);
+        self.persistent = same_order && old.persistent;
+        if same_order {
+            self.pending_history = old.pending_history.take();
+        }
     }
 
     async fn bound_scopes(core: &Arc<Core>, previous: Option<&Self>) -> HashMap<u64, String> {
@@ -413,8 +418,6 @@ impl Queue {
     }
 
     pub async fn prepare(&self, core: &Arc<Core>) -> Option<Prepared> {
-        let persist = self.persistent;
-        let repeat = self.repeat_mode;
         self.access(core, None, move |core, db, track, scope, path| {
             let audio = track.kind == MediaKind::Audio;
             let mut artwork = if audio {
@@ -434,9 +437,6 @@ impl Queue {
                     return None;
                 }
                 artwork = artwork.filter(|p| library::is_bound_path(Path::new(p)));
-            }
-            if persist {
-                track.save_cursor(core, scope, repeat);
             }
             // Register only routes that the native decoder will actually use.
             // Video handoff still checks grants and restores the saved clock.

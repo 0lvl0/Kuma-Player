@@ -62,7 +62,6 @@ pub fn attach(core: Weak<Core>) {
                 _ => None,
             };
             let replacing = matches!(op, "set" | "select");
-            let recover = op == "recover";
             let (result, response, reply_only, decoder_error) = match message {
                 Ok(Message::Request {
                     action,
@@ -137,17 +136,16 @@ pub fn attach(core: Weak<Core>) {
                             let phase = value["phase"].as_str();
                             let failure = decoder_failure(decoder_error.as_deref(), value);
                             let event = match failure {
-                                Some("network") if phase == Some("loading") => {
+                                _ if transition.network_retry
+                                    && phase == Some("loading")
+                                    && retry != id =>
+                                {
                                     retry = id;
                                     Some("retry")
                                 }
                                 Some("network") => Some("retry-failed"),
                                 Some("unsupported" | "decode") => Some("decode-error"),
                                 Some(_) => Some("source-error"),
-                                None if recover && phase == Some("loading") && retry != id => {
-                                    retry = id;
-                                    Some("retry")
-                                }
                                 None if retry.is_some()
                                     && retry == id
                                     && phase == Some("playing") =>

@@ -29,28 +29,29 @@ impl Track {
     fn history_key(&self) -> String {
         format!("{}:{}:{}", self.occurrence, self.kind(), self.relative_path)
     }
-
-    pub(super) fn save_cursor(&self, core: &Core, scope: Option<&str>, repeat: Repeat) {
-        let _ = queue_history::write(
-            core,
-            Head {
-                scope: scope.unwrap_or_default(),
-                work: &self.work.work_id,
-                track: &self.history_key(),
-                repeat,
-            },
-            None,
-            false,
-        );
-    }
 }
 
 impl Queue {
+    // A valid URL is not proof the decoder could play it. Keep the previous
+    // resume point through failed loads, skips, pauses and decoder handoffs.
+    pub(in crate::playback) async fn confirm_start(&mut self, core: &Arc<Core>) {
+        if self.started {
+            return;
+        }
+        self.started = true;
+        let mode = self
+            .pending_history
+            .take()
+            .or(self.persistent.then_some(History::Cursor));
+        self.remember(core, mode).await;
+    }
+
     pub(in crate::playback) async fn remember(&mut self, core: &Arc<Core>, mode: Option<History>) {
         let Some(mode) = mode else { return };
         if matches!(mode, History::Selection | History::FileTree) {
             self.from_file_tree = matches!(mode, History::FileTree);
             self.temporary = true;
+            self.pending_history = None;
             self.persistent = false;
             return;
         }
@@ -65,10 +66,18 @@ impl Queue {
         let work = item.work.work_id.clone();
         if !cursor && self.tracks.iter().any(|row| row.work.work_id != work) {
             self.temporary = true;
+            self.pending_history = None;
             self.persistent = false;
             return;
         }
         self.temporary = false;
+        if !self.started {
+            // A repeat-only edit cannot supersede a pending layout.
+            if !cursor {
+                self.pending_history = Some(mode);
+            }
+            return;
+        }
         let scope = self.scope(item).unwrap_or_default();
         let track = item.history_key();
         let repeat = self.repeat_mode;

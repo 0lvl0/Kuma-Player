@@ -39,6 +39,8 @@ import { loadPlayback, resumeTarget } from "../playbackHistory";
 import { useDetailPager } from "../hooks/useDetailPager";
 import { useCachedAudio } from "../hooks/useCachedAudio";
 import { useWorkGallery } from "../hooks/useWorkGallery";
+import { workImageBatch } from "../hooks/workImages";
+import { isGatewayUrl } from "../tauri/mediaRecovery";
 import { WorkImageTile } from "./WorkImageTile";
 import { ArtworkReel } from "./ArtworkReel";
 import "./work-detail-stage.css";
@@ -59,6 +61,8 @@ interface WorkDetailProps {
   onOpenSelfHosted?: (work: WorkSummary) => void;
   collectionAction?: ReactNode;
   lastPlayedRelativePath?: string;
+  preparingPlayback?: boolean;
+  onResolvePlayback?: () => void;
   onBack: () => void;
   onSelectMedia: (media: LibraryMediaItem, selection?: MediaSelection) => void;
   onSelectSubtitle: (subtitle: LibrarySubtitleItem) => void;
@@ -95,6 +99,12 @@ interface TrackGroup {
 type DetailTab = "tracks" | "videos" | "images" | "subtitles" | "files";
 
 const VISIBLE_TAG_COUNT = 8;
+
+// A touchscreen can synthesize :hover even when a mouse is connected.
+// Switch once per input change, without re-rendering rows or delaying clicks.
+function syncLibraryHover(event: React.PointerEvent<HTMLElement>) {
+  event.currentTarget.toggleAttribute("data-mouse-hover", event.pointerType === "mouse");
+}
 
 function buildTree(
   mediaFiles: LibraryMediaItem[],
@@ -281,6 +291,8 @@ function TreeNodeIcon({ isExpanded, node }: { isExpanded: boolean; node: TreeNod
 
 interface TreeViewProps {
   nodes: TreeNode[];
+  toggled: ReadonlySet<string>;
+  onToggle: (path: string) => void;
   revealPath?: string;
   current?: LibraryMediaItem | null;
   level?: number;
@@ -289,22 +301,12 @@ interface TreeViewProps {
   onSelectSubtitle: (subtitle: LibrarySubtitleItem) => void;
 }
 
-const TreeView = memo(function TreeView({ nodes, level = 0, cachedAudio, onSelectMedia, onSelectSubtitle, revealPath, current }: TreeViewProps) {
-  // New top-level directories arrive expanded. Only keep explicit overrides.
-  const [toggled, setToggled] = useState(() => new Set<string>());
-
-  const toggleExpand = (path: string) => {
-    setToggled((previous) => {
-      const next = new Set(previous);
-      if (next.has(path)) next.delete(path);
-      else next.add(path);
-      return next;
-    });
-  };
-
+const TreeView = memo(function TreeView({
+  nodes, level = 0, cachedAudio, onSelectMedia, onSelectSubtitle, revealPath, current, toggled, onToggle,
+}: TreeViewProps) {
   const handleClick = (node: TreeNode) => {
     if (node.type === "directory") {
-      toggleExpand(node.path);
+      onToggle(node.path);
     } else if (node.mediaItem?.type === "audio" || node.mediaItem?.type === "video") {
       // Each TreeView already owns exactly one folder, in the displayed order.
       const folderQueue = nodes.flatMap(({ mediaItem }) =>
@@ -368,6 +370,8 @@ const TreeView = memo(function TreeView({ nodes, level = 0, cachedAudio, onSelec
             {isDirectory && isExpanded && node.children ? (
               <TreeView
                 cachedAudio={cachedAudio}
+                toggled={toggled}
+                onToggle={onToggle}
                 level={level + 1}
                 current={current}
                 revealPath={revealPath}
@@ -459,6 +463,8 @@ function WorkDetailContent({
   activeVideo,
   activeAudio,
   lastPlayedRelativePath,
+  preparingPlayback = false,
+  onResolvePlayback,
 }: WorkDetailProps) {
   const tauri = window.dlsitePlayer?.isTauri === true;
   const compact = useCompactMobileLayout();
@@ -514,17 +520,19 @@ function WorkDetailContent({
     return work.mediaFiles.find(item => item.type === requested.type
       && item.relativePath === requested.relativePath && mediaItemKey(item) === mediaItemKey(requested));
   }, [work.mediaFiles, requested]);
-  const [chosenTab, setActiveTab] = useState<DetailTab | null>(() =>
-    !requested ? null : locate?.fromFiles ? "files" : requested.type === "video" ? "videos" : "tracks");
+  // Locating playback is an entry action. Remounting the track window after
+  // a manual tab change must not seek to the playing row a second time.
+  const [chosenTab, setActiveTab] = useState<DetailTab | null>(null);
+  const initialTab = !requested ? null : locate?.fromFiles ? "files" : requested.type === "video" ? "videos" : "tracks";
   const revealed = useRef(false);
   useLayoutEffect(() => {
-    if (!target || revealed.current) return;
+    if (chosenTab || !target || revealed.current) return;
     revealed.current = true;
     const library = libraryRef.current;
     if (library?.querySelector(".mobile-track-window")) return;
     const row = library?.querySelector<HTMLElement>('[role="tabpanel"] [aria-current="true"]');
     row?.scrollIntoView?.({ block: "center", inline: "nearest" });
-  }, [target]);
+  }, [chosenTab, target]);
   const [internalActiveVideo, setInternalActiveVideo] = useState<LibraryMediaItem | null>(null);
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleValue, setTitleValue] = useState(work.title ?? "");
@@ -537,23 +545,6 @@ function WorkDetailContent({
     : metadata.genres.slice(0, tagLimit);
   const hiddenTagCount = metadata.genres.length - tagLimit;
   const selectedVideo = activeVideo !== undefined ? activeVideo : internalActiveVideo;
-
-  // App playback updates can replace both callbacks. Keep prepared panes
-  // subscribed to the current actions without redrawing all their rows.
-  const select = useRef({ onSelectMedia, onSelectSubtitle });
-  useLayoutEffect(() => {
-    select.current = { onSelectMedia, onSelectSubtitle };
-  }, [onSelectMedia, onSelectSubtitle]);
-  const handleSelectSubtitle = useCallback((subtitle: LibrarySubtitleItem) => select.current.onSelectSubtitle(subtitle), []);
-  const handleSelectMedia = useCallback<WorkDetailProps["onSelectMedia"]>((media, selection) => {
-    if (media.type === "video") {
-      setInternalActiveVideo(media);
-      setActiveTab("videos");
-      libraryRef.current?.scrollIntoView?.({ block: "start" });
-    }
-    if (selection) select.current.onSelectMedia(media, selection);
-    else select.current.onSelectMedia(media);
-  }, []);
 
   const handleSaveTitle = useCallback(() => {
     if (onUpdateWork && titleValue !== (work.title ?? "")) {
@@ -578,38 +569,55 @@ function WorkDetailContent({
   ];
   const tabs = categories.filter(tab => tab.count > 0);
   // 远程目录可能延迟加载或在刷新时删掉选中的分类，键盘和内容面板始终跟随可见分类。
-  const activeTab = tabs.find(tab => tab.id === chosenTab)?.id ?? tabs[0]?.id;
+  const activeTab = tabs.find(tab => tab.id === (chosenTab ?? initialTab))?.id ?? tabs[0]?.id;
   // The covered work keeps its own tablist and selection.
   const tabId = (tab: DetailTab) => (backToWork ? "located-" : "") + "work-detail-" + tab;
-  const switchTab = (nextTab: DetailTab) => {
-    setActiveTab(nextTab);
-    if (nextTab === activeTab) return;
-    const library = libraryRef.current;
-    const tabList = library?.querySelector('[role="tablist"]');
-    const viewport = library?.closest(".detail-stack");
-    const toolbar = viewport?.querySelector(".work-detail-toolbar");
-    // A pinned tab strip can be hundreds of tracks below the start of the old list.
-    if (library && viewport && tabList && toolbar &&
-        tabList.getBoundingClientRect().top <= toolbar.getBoundingClientRect().bottom + 2) {
-      // A short destination must not drag the pinned strip down with it.
-      library.style.minHeight = Math.ceil(viewport.getBoundingClientRect().bottom - tabList.getBoundingClientRect().top) + "px";
-      library.scrollIntoView?.({ block: "start" });
-    } else {
-      library?.style.removeProperty("min-height");
+  // Budget each pane separately. A large file tree must not evict an
+  // otherwise small gallery (or force the tree to be built alongside it).
+  const retain = tauri ? tabs.filter(tab => {
+    if (window.dlsitePlayer?.isMobile) {
+      return tab.id === "images" && tab.count <= 32 && imageFiles.every(image => isGatewayUrl(image.url));
     }
-  };
+    return tab.count <= (tab.id === "images" ? workImageBatch : 96);
+  }).map(tab => tab.id) : [];
+  const { preview, prepared, switchTab } = useDetailPager(libraryRef, tabs, activeTab, setActiveTab, retain);
 
-  const retain = tauri && !window.dlsitePlayer?.isMobile && imageFiles.length <= 16
-    && work.mediaFiles.length + work.subtitleFiles.length <= 64;
-  const { preview, prepared } = useDetailPager(libraryRef, tabs, activeTab, switchTab, retain);
-  const needsTree = activeTab === "files" || preview?.id === "files" || prepared.includes("files");
-  const tree = useMemo(
-    () => needsTree ? buildTree(work.mediaFiles, work.subtitleFiles) : [],
-    [needsTree, work.mediaFiles, work.subtitleFiles],
-  );
+  // App playback updates can replace both callbacks. Keep prepared panes
+  // subscribed to the current actions without redrawing all their rows.
+  const select = useRef({ onSelectMedia, onSelectSubtitle, switchTab });
+  useLayoutEffect(() => {
+    select.current = { onSelectMedia, onSelectSubtitle, switchTab };
+  }, [onSelectMedia, onSelectSubtitle, switchTab]);
+  const handleSelectSubtitle = useCallback((subtitle: LibrarySubtitleItem) => select.current.onSelectSubtitle(subtitle), []);
+  const handleSelectMedia = useCallback<WorkDetailProps["onSelectMedia"]>((media, selection) => {
+    if (media.type === "video") {
+      setInternalActiveVideo(media);
+      select.current.switchTab("videos");
+      libraryRef.current?.scrollIntoView?.({ block: "start" });
+    }
+    if (selection) select.current.onSelectMedia(media, selection);
+    else select.current.onSelectMedia(media);
+  }, []);
+
+  // Keep explicit disclosure choices even when the rows or a parent unmount.
+  const [toggledFolders, setToggledFolders] = useState<ReadonlySet<string>>(() => new Set());
+  const toggleFolder = useCallback((path: string) => {
+    setToggledFolders(previous => {
+      const next = new Set(previous);
+      if (next.has(path)) next.delete(path);
+      else next.add(path);
+      return next;
+    });
+  }, []);
+  // Build only when the pane is first needed. Reuse its sorted model across
+  // visits and cancelled swipes until this directory changes or closes.
+  const getTree = useMemo(() => {
+    let tree: TreeNode[] | undefined;
+    return () => tree ??= buildTree(work.mediaFiles, work.subtitleFiles);
+  }, [work.mediaFiles, work.subtitleFiles]);
   const handleTreeMedia = useCallback<WorkDetailProps["onSelectMedia"]>((media, selection) => {
-    handleSelectMedia(media, media.type === "image" ? { imageOrder: treeImages(tree) } : selection);
-  }, [handleSelectMedia, tree]);
+    handleSelectMedia(media, media.type === "image" ? { imageOrder: treeImages(getTree()) } : selection);
+  }, [handleSelectMedia, getTree]);
 
   const moveTab = (event: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
     if (event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return;
@@ -619,23 +627,31 @@ function WorkDetailContent({
     if (target === null) return;
     event.preventDefault();
     switchTab(tabs[target].id);
-    document.getElementById(`${tabId(tabs[target].id)}-tab`)?.focus();
+    document.getElementById(`${tabId(tabs[target].id)}-tab`)?.focus({ preventScroll: true });
   };
 
-  const [cursor, setCursor] = useState<{ id: string; saved: Awaited<ReturnType<typeof loadPlayback>> }>();
+  const lastPath = lastPlayedRelativePath ?? work.lastPlayedRelativePath;
+  const [cursor, setCursor] = useState<{ lastPath?: string; saved: Awaited<ReturnType<typeof loadPlayback>> }>();
   const playingThisWork = Boolean(activeAudio ?? activeVideo);
+  const readHistory = Boolean(window.dlsitePlayer?.queueHistory && !playingThisWork);
   useEffect(() => {
-    if (!window.dlsitePlayer?.queueHistory || playingThisWork) return;
+    if (!readHistory) {
+      setCursor(undefined);
+      return;
+    }
     let live = true;
     void loadPlayback(work, true).then(saved => {
-      if (live) setCursor(previous => !saved && !previous ? previous : { id: work.id, saved });
+      if (live) setCursor({ lastPath, saved });
     });
     return () => { live = false; };
-  }, [work.id, playingThisWork, lastPlayedRelativePath]);
+  }, [work.id, readHistory, lastPath]);
+  // A list checkpoint may name a different track from the saved queue.
+  // Until the queue is known, a tap asks App to resolve it as a cancellable
+  // playback request. Explicit row selections remain immediately available.
+  const resolving = readHistory && (!cursor || cursor.lastPath !== lastPath);
   const resume = useMemo(
-    () => resumeTarget(work, activeAudio ?? activeVideo, lastPlayedRelativePath,
-      window.dlsitePlayer?.queueHistory ? (cursor?.id === work.id ? cursor.saved : null) : undefined),
-    [work, activeAudio, activeVideo, lastPlayedRelativePath, cursor],
+    () => resolving ? null : resumeTarget(work, activeAudio ?? activeVideo, lastPath, cursor?.saved),
+    [work, activeAudio, activeVideo, lastPath, cursor, resolving],
   );
   const primary = resume?.track ?? audioFiles[0] ?? videoFiles[0];
   const secondary = primary?.type === "video" ? audioFiles[0] : videoFiles[0];
@@ -679,7 +695,16 @@ function WorkDetailContent({
   );
   const actions = (
     <div className="work-detail-actions" data-context-menu="作品操作">
-      {primary ? playButton(primary) : window.dlsitePlayer?.isMobile && isRefreshingFiles && (
+      {preparingPlayback || (primary && resolving) ? (
+        <button type="button" className="work-detail-primary-action" onClick={onResolvePlayback}
+          data-context-action={preparingPlayback ? undefined : "play"} disabled={!onResolvePlayback}
+          title={preparingPlayback ? "正在准备播放，点击取消" : undefined}>
+          {preparingPlayback || !onResolvePlayback
+            ? <SpinnerGap className="work-detail-spin" aria-hidden="true" size={18} />
+            : <Play aria-hidden="true" size={18} weight="fill" />}
+          {preparingPlayback ? "取消准备" : onResolvePlayback ? "播放" : "读取中"}
+        </button>
+      ) : primary ? playButton(primary) : window.dlsitePlayer?.isMobile && isRefreshingFiles && (
         <button type="button" className="work-detail-primary-action" disabled>
           <SpinnerGap className="work-detail-spin" aria-hidden="true" size={18} />读取中
         </button>
@@ -701,7 +726,7 @@ function WorkDetailContent({
     if (!mounted && tab !== "tracks") return null;
     return (
       <div key={tab ?? "empty"} className={mounted ? "work-detail-tab-panel" : undefined}
-        data-detail-pane={retain && mounted ? tab : undefined}
+        data-detail-pane={tab && mounted && retain.includes(tab) ? tab : undefined}
         hidden={!visible} inert={!current} aria-hidden={!current || undefined}
         style={neighbour && { position: "absolute", insetInline: 0, top: neighbour.top, translate: `${neighbour.step * 100}% 0` }}
         aria-labelledby={current && tab ? `${tabId(tab)}-tab` : undefined}
@@ -714,7 +739,8 @@ function WorkDetailContent({
           </div>
           : <EmptyContent icon={<File aria-hidden="true" size={28} />}
             message={isRefreshingFiles ? "正在读取文件…" : fileRefreshError ? "未能读取文件目录。" : "未发现媒体文件。"} />)}
-        {tab === "tracks" && <TrackBrowser visible={mounted} activeAudio={activeAudio} reveal={current ? target : undefined}
+        {tab === "tracks" && <TrackBrowser visible={mounted} previewTop={neighbour?.top}
+          activeAudio={activeAudio} reveal={current && !chosenTab ? target : undefined}
           cachedAudio={cachedAudio} groups={trackGroups} onSelectMedia={handleSelectMedia} />}
         {tab === "videos" ? (
           <VideoBrowser
@@ -732,10 +758,12 @@ function WorkDetailContent({
         {tab === "files" ? (
           <div className="file-tree-container work-detail-file-tree">
             <TreeView
+              toggled={toggledFolders}
+              onToggle={toggleFolder}
               revealPath={target?.relativePath.replaceAll("\\", "/")}
               current={activeAudio ?? selectedVideo}
               cachedAudio={cachedAudio}
-              nodes={tree}
+              nodes={getTree()}
               onSelectMedia={handleTreeMedia}
               onSelectSubtitle={handleSelectSubtitle}
             />
@@ -934,7 +962,9 @@ function WorkDetailContent({
           {tauri && !compact && actions}
         </header>
 
-        <section className="work-detail-library" aria-label="作品内容" ref={libraryRef}>
+        <section className="work-detail-library" aria-label="作品内容" ref={libraryRef}
+          onPointerOverCapture={syncLibraryHover} onPointerDownCapture={syncLibraryHover}
+          onPointerMoveCapture={syncLibraryHover}>
           {activeTab && <div className="work-detail-tabs" role="tablist" aria-label="作品内容分类">
             {tabs.map((tab, index) => (
               <button
@@ -976,11 +1006,12 @@ interface TrackPlaybackProps {
   onSelectMedia: (media: LibraryMediaItem) => void;
 }
 
-const TrackBrowser = memo(function TrackBrowser({ visible, groups, ...playback }: TrackPlaybackProps & {
+const TrackBrowser = memo(function TrackBrowser({ visible, previewTop, groups, ...playback }: TrackPlaybackProps & {
   visible: boolean;
+  previewTop?: number;
   groups: TrackGroup[];
 }) {
-  // A large or mobile list keeps just its disclosure state between visits.
+  // Keep folder choices and measured virtual row sizes between visits.
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
   const container = useRef<HTMLDivElement>(null);
   const toggle = useCallback((key: string) => {
@@ -1004,18 +1035,18 @@ const TrackBrowser = memo(function TrackBrowser({ visible, groups, ...playback }
   useLayoutEffect(() => {
     if (!collapsed.size) container.current?.style.removeProperty("min-height");
   }, [collapsed]);
-  if (!visible) return null;
   if (groups.length === 0) {
-    return <EmptyContent icon={<MusicNote aria-hidden="true" size={28} />} message="这部作品还没有可播放音轨。" />;
+    return visible ? <EmptyContent icon={<MusicNote aria-hidden="true" size={28} />} message="这部作品还没有可播放音轨。" /> : null;
   }
   const last = groups[groups.length - 1];
   // A phone shows at most a few rows below the cover on entry. Keep short
   // albums simple while bounding the initial work for mid-sized albums too.
   const windowed = window.dlsitePlayer?.isMobile && last.start + last.tracks.length > 32 && typeof ResizeObserver !== "undefined";
+  if (!visible && !windowed) return null;
   return (
     <div ref={container} className="work-detail-track-groups">
       {windowed
-        ? <WindowedTracks groups={groups} collapsed={collapsed} onToggle={toggle} {...playback} />
+        ? <WindowedTracks visible={visible} previewTop={previewTop} groups={groups} collapsed={collapsed} onToggle={toggle} {...playback} />
         : groups.map(group => (
           <TrackFolder key={group.key} group={group} showHeading={!!group.directory || groups.length > 1}
             collapsed={collapsed.has(group.key)} onToggle={toggle} {...playback} />
@@ -1024,12 +1055,15 @@ const TrackBrowser = memo(function TrackBrowser({ visible, groups, ...playback }
   );
 });
 
-function WindowedTracks({ groups, collapsed, ...playback }: TrackPlaybackProps & {
+function WindowedTracks({ groups, collapsed, visible, previewTop, ...playback }: TrackPlaybackProps & {
+  visible: boolean;
+  previewTop?: number;
   groups: TrackGroup[];
   collapsed: ReadonlySet<string>;
   onToggle: (key: string) => void;
 }) {
-  const { sections, hostProps } = useTrackWindow(groups, collapsed, playback.reveal);
+  const { sections, hostProps } = useTrackWindow(groups, collapsed, visible, previewTop, playback.reveal);
+  if (!visible) return null;
   const last = groups[groups.length - 1];
   return <div className="mobile-track-window" data-wide-numbers={last.start + last.tracks.length >= 1000 || undefined} {...hostProps}>
     {Array.from(sections, ([group, section]) =>
@@ -1249,7 +1283,7 @@ const ImageGallery = memo(function ImageGallery({
             type="button"
           >
             <span className="work-detail-image-preview">
-              <WorkImageTile eager={images.length <= 12} alt={`${title} 图片 ${index + 1}：${fileName}`}
+              <WorkImageTile eager={images.length <= workImageBatch} alt={`${title} 图片 ${index + 1}：${fileName}`}
                 url={kikoeruImageUrl(workId, image.url)} />
               <span className="work-detail-image-overlay"><Images aria-hidden="true" size={19} />预览</span>
             </span>

@@ -3,6 +3,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent } from 
 import { createPortal, flushSync } from "react-dom";
 import { ArtworkPreview } from "./ArtworkPreview";
 import { WorkImage } from "./WorkImageTile";
+import { dragVelocity, releaseProgress, releaseSlope } from "../hooks/gestureMotion";
 
 interface LightboxImage {
   url: string;
@@ -16,7 +17,7 @@ interface ImageLightboxProps {
   onClose: () => void;
 }
 
-type Drag = { id: number; x: number; y: number; left: number; time: number };
+type Drag = { id: number; x: number; y: number; left: number; time: number; velocity: ReturnType<typeof dragVelocity> };
 
 export function ImageLightbox({ images, initialIndex, open, onClose }: ImageLightboxProps) {
   if (!open || !images.length) return null;
@@ -69,7 +70,7 @@ function Preview({ images, initialIndex, onClose }: Omit<ImageLightboxProps, "op
     return () => window.removeEventListener("resize", resize);
   }, [index]);
 
-  function turnTo(page: number) {
+  function turnTo(page: number, velocity?: number) {
     const view = strip.current!;
     cancelAnimationFrame(frame.current);
     drag.current = null;
@@ -85,11 +86,12 @@ function Preview({ images, initialIndex, onClose }: Omit<ImageLightboxProps, "op
     // Native snap handles trackpads. During a drag, ease just the remaining distance.
     view.dataset.panning = "true";
     const duration = 120 + 150 * Math.min(1, Math.abs(distance) / width);
+    const slope = releaseSlope(distance, duration, velocity);
     const since = performance.now();
     const step = (now: number) => {
       const t = Math.max(0, (now - since) / duration);
       if (t >= 1 || view.clientWidth !== width) return align(view, target);
-      const left = start + distance * (1 - (1 - t) ** 3);
+      const left = start + distance * releaseProgress(t, slope);
       const next = clamp(Math.round(left / width));
       if (next !== center) {
         // A burst can cross several pages before the next scroll event.
@@ -127,7 +129,8 @@ function Preview({ images, initialIndex, onClose }: Omit<ImageLightboxProps, "op
       setIndex(clamp(Math.max(Math.floor(page), Math.min(index, Math.ceil(page)))));
     }
     moved.current = false;
-    drag.current = { id: event.pointerId, x: event.clientX, y: event.clientY, left: view.scrollLeft, time: event.timeStamp };
+    drag.current = { id: event.pointerId, x: event.clientX, y: event.clientY, left: view.scrollLeft,
+      time: event.timeStamp, velocity: dragVelocity(event.timeStamp) };
     view.dataset.panning = "true";
   }
 
@@ -140,12 +143,15 @@ function Preview({ images, initialIndex, onClose }: Omit<ImageLightboxProps, "op
     const vertical = Math.abs(held.y - event.clientY);
     if (Math.max(distance, vertical) > 6) moved.current = true;
     if (event.type === "pointermove") {
-      if (distance > vertical) view.scrollLeft = held.left + dx;
+      if (distance > vertical) {
+        held.velocity.sample(dx, event.timeStamp);
+        view.scrollLeft = held.left + dx;
+      }
       return;
     }
     const flick = distance >= 32 && distance > (event.timeStamp - held.time) * .45;
     const turn = event.type === "pointerup" && distance > vertical && (flick || distance > view.clientWidth * .3);
-    turnTo(index + (turn ? Math.sign(dx) : 0));
+    turnTo(index + (turn ? Math.sign(dx) : 0), event.type === "pointerup" ? held.velocity.at(event.timeStamp) : 0);
   }
 
   return (

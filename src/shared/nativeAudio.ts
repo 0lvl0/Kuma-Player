@@ -18,6 +18,8 @@ export interface NativeAudioState {
   canNext: boolean;
   canPrevious: boolean;
   code?: AudioError;
+  /** A new system control or interruption, never an acknowledgement of our UI. */
+  remoteControl?: boolean;
   progressWorkId?: string;
   progress?: number;
   // Only requested when the WebView is recreated around a running process.

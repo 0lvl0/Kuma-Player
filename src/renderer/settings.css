@@ -606,3 +606,14 @@
   .sleep-controls { gap: 5px; }
   .settings-view .sleep-controls button { padding-inline: 7px; }
 }
+
+.settings-node-switch {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 12px;
+  background: var(--fs-accent-soft);
+  border-radius: var(--fs-radius-md);
+}
+.settings-node-switch .settings-field-hint { flex: 1 1 280px; color: var(--fs-text); }

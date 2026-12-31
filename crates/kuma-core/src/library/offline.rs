@@ -9,6 +9,8 @@ use std::collections::{HashMap, HashSet};
 use tokio_util::sync::CancellationToken;
 
 mod catalog;
+#[cfg(test)]
+mod tests;
 pub(crate) use catalog::recover;
 
 #[derive(Default, Serialize)]
@@ -57,14 +59,21 @@ fn local_id(scope: &str, remote: &str) -> String {
 pub(super) async fn dispatch(core: &Arc<Core>, p: Value) -> Fallible<Value> {
     let state = &core.offline;
     match p["op"].as_str() {
-        Some("list") => {
-            let filter = if p["workId"].is_null() {
+        Some("summary") if p["verify"] != true => with_catalog(core, catalog::summary).await,
+        Some("list" | "summary") => {
+            let summary = p["op"] == "summary";
+            let filter = if summary || p["workId"].is_null() {
                 None
             } else {
-                let remote = required(&p["workId"], 512)?;
-                Some(local_id(&kikoeru::queue_scope(core, remote)?, remote))
+                let id = required(&p["workId"], 512)?;
+                Some(if id.starts_with("local:offline:") {
+                    id.to_owned()
+                } else {
+                    local_id(&kikoeru::queue_scope(core, id)?, id)
+                })
             };
-            with_catalog(core, move |core, db| catalog::list(core, db, filter)).await
+            let core = core.clone();
+            tokio::task::spawn_blocking(move || catalog::list(&core, filter, summary)).await?
         }
         Some("progress") => Ok(json!(*lock(&state.job)?)),
         Some("cancel") => {
@@ -129,9 +138,14 @@ async fn download(core: &Arc<Core>, p: Value) -> Fallible<Value> {
         _ = cancel.cancelled() => return Ok(cancelled(0)),
         value = kikoeru::dispatch(core,"kikoeru:getTracks",json!({"rootId":root,"workId":upstream,"download":true})) => value?,
     };
-    let key = stable.clone();
-    let (dir, mut saved) =
-        with_catalog(core, move |core, db| catalog::prepare(core, db, &key)).await?;
+    let (dir, mut saved) = tokio::task::spawn_blocking({
+        let (core, key, cancel) = (core.clone(), stable.clone(), cancel.clone());
+        move || catalog::prepare(&core, &key, &cancel)
+    })
+    .await??;
+    if cancel.is_cancelled() {
+        return Ok(cancelled(0));
+    }
     let mut plan = vec![];
     let mut order = HashMap::new();
     let existing: HashSet<_> = saved.iter().map(|f| f.relative.as_str()).collect();

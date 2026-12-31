@@ -5,7 +5,7 @@ import { swipeThreshold, useWorkGallery } from "../hooks/useWorkGallery";
 import { ContextMenu, menuPoint, type MenuPoint } from "./ContextMenu";
 import { ArtworkReel } from "./ArtworkReel";
 import { WorkImage } from "./WorkImageTile";
-import { sharedImage } from "../hooks/workImages";
+import { sharedImage, workImageBatch } from "../hooks/workImages";
 import { cardPreview, localCardPreview, PlayerCover } from "./CardArtwork";
 import { audioTrackName } from "./PlaybackControls";
 import type { WorkSummary } from "./types";
@@ -13,9 +13,9 @@ import "./now-playing-gallery.css";
 
 // The parent button is keyed by URL. Keep each reveal local and let the
 // browser defer offscreen photos without starting a cover retry timer.
-const GalleryThumbnail = memo(function GalleryThumbnail({ url }: { url: string }) {
+const GalleryThumbnail = memo(function GalleryThumbnail({ url, eager }: { url: string; eager?: boolean }) {
   const [ready, setReady] = useState(false);
-  return <WorkImage src={url} preview alt="" loading="lazy" decoding="async" fetchPriority="low" draggable={false}
+  return <WorkImage src={url} preview alt="" loading={eager ? "eager" : "lazy"} decoding="async" fetchPriority="low" draggable={false}
     data-artwork={ready ? "ready" : "loading"} onLoad={async ({ currentTarget }) => {
       try { await currentTarget.decode?.(); }
       catch { if (!currentTarget.naturalWidth) return; }
@@ -233,7 +233,7 @@ export const NowPlayingGallery = memo(function NowPlayingGallery({ work, trackNa
               ref={imageIndex === index ? selectedThumbnailRef : undefined}
               onClick={() => setSelectedUrl(image.url)}
             >
-              {sharedImage(image.url) ? <GalleryThumbnail url={image.url} />
+              {sharedImage(image.url) ? <GalleryThumbnail url={image.url} eager={images.length <= workImageBatch + 1} />
                 : tauri && image.cover
                 ? <PlayerCover url={localCardPreview(cardPreview(image.url))} lazy />
                 : <GalleryThumbnail url={tauri ? localCardPreview(cardPreview(image.url)) : image.url} />}

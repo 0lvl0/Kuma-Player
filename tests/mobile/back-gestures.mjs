@@ -184,6 +184,18 @@ try {
   await reverse(28);
   await touch("touchEnd");
   await wait("detail");
+  for (const event of ["resize", "blur", "visibilitychange"]) {
+    await go("detail");
+    await page.evaluate(event => {
+      window.blocked = false;
+      window.dismiss(() => window.go("offline"));
+      if (!document.querySelector("[data-departing]")) throw Error("Missing exit transition");
+      (event === "visibilitychange" ? document : window).dispatchEvent(new Event(event));
+    }, event);
+    await wait("offline");
+    await untouched("offline");
+  }
+  await go("detail");
   const interrupted = await start(-1);
   await interrupted(180);
   await page.evaluate(() => window.dispatchEvent(new Event("resize")));

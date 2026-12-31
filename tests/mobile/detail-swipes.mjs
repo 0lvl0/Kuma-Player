@@ -36,14 +36,20 @@ const bundle = await build({
     const tracks = ["清晨的站台", "穿过松林", "海边的小路", "渔船归港", "屋檐下的雨声", "灯塔亮起时",
       "傍晚的集市", "栈桥上的晚风", "星空下的海湾", "末班渡轮", "潮声渐远", "回家"]
       .map((name, i) => ({ ...file(name + ".wav", "audio"), durationMs: 185000 + i * 13000 }));
-    if (window.dlsitePlayer.platform === "android") {
+    const images = [file("封面.png", "image", cover), file("插图.png", "image", illustration)];
+    if (location.pathname.endsWith("/phone")) {
+      for (let i = tracks.length; i < 40; i++) tracks.push(file("沿途录音 " + i + ".wav", "audio"));
+      for (let i = images.length; i < 5; i++) images.push(file("海岸 " + i + ".png", "image", cover));
+    } else if (window.dlsitePlayer.platform === "android") {
       for (let i = 0; i < 120; i++) tracks.push(file("沿途录音 " + i + ".wav", "audio"));
     }
     const work = { id: "coast", sourceType: "local", title: "沿海慢车 · 从清晨到日落", creator: "海岸录音室",
-      language: "zh", workKind: "folder", audioCount: tracks.length, videoCount: 0, imageCount: 2, coverPath: cover,
+      language: "zh", workKind: "folder", audioCount: tracks.length, videoCount: 0, imageCount: images.length, coverPath: cover,
       metadataJson: { genres: ["自然声", "旅行", "海浪"] },
-      mediaFiles: [...tracks, file("封面.png", "image", cover), file("插图.png", "image", illustration)],
+      mediaFiles: [...tracks, ...images],
       subtitleFiles: [file("清晨的站台.lrc", "subtitle"), file("穿过松林.lrc", "subtitle")] };
+    const folders = { ...work, id: "folders", audioCount: 97, imageCount: 0, subtitleFiles: [],
+      mediaFiles: Array.from({ length: 97 }, (_, i) => file("海岸/沿途/原声/录音 " + i + ".wav", "audio")) };
     window.actions = [];
     const action = name => () => window.actions.push(name);
     function Fixture() {
@@ -51,7 +57,9 @@ const bundle = await build({
       const close = () => { setOpen(false); return true; };
       const dismiss = useMobileBack(mobile, close);
       const catalog = <button onClick={() => setOpen(true)}>查看作品</button>;
-      const detail = open && <WorkDetail work={work} activeAudio={tracks[0]} onBack={() => dismiss(close)}
+      const detail = open && <WorkDetail work={window.nested ? folders : work}
+        activeAudio={window.nested ? null : tracks[window.locateTrack ?? 0]} onBack={() => dismiss(close)}
+        locate={window.locateTrack != null ? { fromFiles: false } : undefined}
         onSelectMedia={action("play")} onSelectSubtitle={action("subtitle")} onRefreshFiles={action("refresh")}
         collectionAction={<DetailCollectionButton work={work} collections={[]} onAdd={action("add")} />} />;
       const info = { currentMediaType: "audio", workTitle: work.title, coverPath: cover, trackName: tracks[0].path,
@@ -66,6 +74,16 @@ const bundle = await build({
     createRoot(document.getElementById("root")).render(<Fixture />);
   ` },
 });
+
+async function partiallyScroll(page) {
+  const stack = page.locator(".detail-stack");
+  const position = () => stack.evaluate(el => [el.scrollTop, el.querySelector('[role="tablist"]').getBoundingClientRect().top]);
+  await stack.evaluate(el => el.scrollTop = 240);
+  const start = await position();
+  assert.equal(start[0], 240);
+  assert.ok(start[1] > 100, "The header must still be partially visible");
+  return async () => assert.deepEqual(await position(), start, "Detail jumped while changing tabs");
+}
 
 async function trackpad(page, check, panel) {
   assert.equal(await page.evaluate(() => navigator.maxTouchPoints), 0);
@@ -89,20 +107,65 @@ async function trackpad(page, check, panel) {
   const left = (await marker.boundingBox()).x;
   const step = await page.getByRole("tab").evaluateAll(tabs =>
     tabs[1].getBoundingClientRect().left - tabs[0].getBoundingClientRect().left);
+  const wheel = (deltaX, deltaY, ctrlKey = false) => page.getByRole("tablist").evaluate((el, options) =>
+    !el.dispatchEvent(new WheelEvent("wheel", { bubbles: true, cancelable: true, ...options })),
+  { deltaX, deltaY, ctrlKey });
+  assert.equal(await wheel(20, 0), false);
   // AppKit reports cumulative displacement. Crossing the cover must not change the owner.
   await pan([content, 36, "start"]);
+  assert.equal(await wheel(20, 0), true, "AppKit already owns this horizontal wheel stream");
+  assert.equal(await wheel(1, 20), false);
+  assert.equal(await wheel(20, 0, true), false);
   assert.ok(Math.abs((await strip.boundingBox()).x - initial.x + 36) < 1);
-  await pan([cover, 270, "move"]);
-  assert.ok(Math.abs((await strip.boundingBox()).x - initial.x + 270) < 1);
-  assert.ok(Math.abs((await marker.boundingBox()).x - left - step * 270 / initial.width) < 1);
+  // While fingers are still down, the underline must track the list even
+  // through a pause and a reversal, without changing the active tab.
+  for (const distance of [72, 120, 176, 222, 222, 190, 144, 200, 270]) {
+    await pan([cover, distance, "move"]);
+    await page.evaluate(() => new Promise(requestAnimationFrame));
+    assert.ok(Math.abs((await strip.boundingBox()).x - initial.x + distance) < 1);
+    assert.ok(Math.abs((await marker.boundingBox()).x - left - step * distance / initial.width) < 1);
+    assert.equal(await page.getByRole("tab", { name: /音轨/, selected: true }).count(), 1);
+  }
+  if (process.env.DETAIL_SHOT_DIR) await page.screenshot({ path: process.env.DETAIL_SHOT_DIR + "/mac-swipe.png" });
   assert.ok((await page.locator(".work-detail-image-grid").boundingBox()).x < page.viewportSize().width);
   assert.equal(await page.locator(".gallery-reel[data-moving], [data-departing]").count(), 0);
   await pan([cover, 270, "cancel"]);
+  assert.equal(await wheel(20, 0), false);
   await check("音轨");
   assert.equal((await strip.boundingBox()).x, initial.x);
   assert.equal((await marker.boundingBox()).x, left);
 
-  await pan(...stroke(content, 180, cover));
+  // Sample the actual release over several frames. A 180px drag used to
+  // jump another ~180px on the first moving frame of the WebKit animation.
+  const release = await page.evaluate(async ([x, y]) => {
+    const list = document.querySelector(".work-detail-strip");
+    const line = document.querySelector(".work-detail-tab-marker");
+    const start = list.getBoundingClientRect().left, origin = line.getBoundingClientRect().left;
+    const send = (distance, phase) => window.routeSwipe([x, innerHeight - y, distance, phase]);
+    for (let i = 1; i <= 18; i++) {
+      await new Promise(requestAnimationFrame);
+      send(10 * i, i === 1 ? "start" : "move");
+    }
+    const now = performance.now();
+    send(180, "end");
+    const frames = [];
+    while (list.hasAttribute("data-turning") && performance.now() - now < 500) {
+      await new Promise(requestAnimationFrame);
+      if (!list.hasAttribute("data-turning")) break;
+      frames.push([performance.now() - now, start - list.getBoundingClientRect().left,
+        line.getBoundingClientRect().left - origin]);
+    }
+    return frames;
+  }, await point(".work-detail-tabs"));
+  assert.ok(release.length >= 3);
+  let previous = 180;
+  for (const [elapsed, position, indicator] of release) {
+    assert.ok(position >= previous - 0.5 && position <= initial.width + 1);
+    assert.ok(Math.abs(indicator - step * position / initial.width) < 1);
+    if (elapsed < 90) assert.ok(position - 180 < 2.6 * elapsed + 5, "Abrupt acceleration on release");
+    previous = position;
+  }
+  assert.equal(await wheel(20, 0), false);
   await check("图片");
   assert.match(await page.locator(".work-detail-cover").getAttribute("alt"), /封面$/);
   await pan(...stroke(cover, 180, content));
@@ -121,6 +184,49 @@ async function trackpad(page, check, panel) {
     await check(null);
     await page.getByText("查看作品").click();
     await check("音轨");
+  }
+  const stable = await partiallyScroll(page);
+  for (const [distance, label] of [[180, "图片"], [-180, "音轨"]]) {
+    await pan(...stroke(await point(panel), distance));
+    await check(label);
+    await stable();
+  }
+}
+
+async function trackFeedback(page, session, send, check) {
+  await session.send("DOM.enable");
+  await session.send("CSS.enable");
+  const { root } = await session.send("DOM.getDocument");
+  for (const current of [false, true]) {
+    const selector = ".work-detail-track-row" + (current ? "[aria-current]" : ":not([aria-current])");
+    const row = page.locator(selector).first();
+    const { nodeId } = await session.send("DOM.querySelector", { nodeId: root.nodeId, selector });
+    const colors = () => row.evaluate(el => {
+      for (const animation of el.getAnimations({ subtree: true })) animation.finish();
+      return [el, el.querySelector(".work-detail-track-play")].map(node => {
+        const { backgroundColor, color } = getComputedStyle(node);
+        return [backgroundColor, color];
+      });
+    });
+    const base = await colors();
+    const box = await row.boundingBox();
+    const x = box.x + box.width / 2, y = box.y + box.height / 2;
+    await page.mouse.move(x, y);
+    const hover = await colors();
+    if (!current) assert.notDeepEqual(hover[0], base[0], "Mouse should highlight the track");
+    assert.notDeepEqual(hover[1], base[1], "Mouse should highlight the play icon");
+    await send("touchStart", { x, y });
+    // WebKit can match both pseudo-classes before the gesture has a direction.
+    await session.send("CSS.forcePseudoState", { nodeId, forcedPseudoClasses: ["hover", "active"] });
+    assert.deepEqual(await colors(), base, selector + " flashed on touch");
+    await send("touchMove", current ? { x, y: y + 40 } : { x: x - 40, y });
+    assert.deepEqual(await colors(), base, selector + " flashed during swipe");
+    await send("touchCancel");
+    await session.send("CSS.forcePseudoState", { nodeId, forcedPseudoClasses: [] });
+    await check("音轨");
+    await page.mouse.move(x + 2, y);
+    assert.deepEqual(await colors(), hover, selector + " lost mouse hover after touch");
+    await page.mouse.move(0, 0);
   }
 }
 
@@ -150,6 +256,7 @@ async function exercise(browser, name, width, height) {
     await new Promise(requestAnimationFrame);
   });
   const check = async label => {
+    if (name === "mac") await page.waitForFunction(() => !document.querySelector("[data-departing],[data-turning]"));
     await settle();
     assert.deepEqual(errors, []);
     assert.deepEqual(await page.evaluate(() => window.actions), [], name + " accidental tap");
@@ -169,6 +276,7 @@ async function exercise(browser, name, width, height) {
   }
   const session = await page.context().newCDPSession(page);
   const send = (type, ...touchPoints) => session.send("Input.dispatchTouchEvent", { type, touchPoints });
+  if (name === "ipad" || name === "desktop") await trackFeedback(page, session, send, check);
   const swipe = async (selector, dx, dy = 0, turn = false) => {
     const box = await page.locator(selector).first().boundingBox();
     assert.ok(box, name + " hidden " + selector);
@@ -239,7 +347,67 @@ async function exercise(browser, name, width, height) {
   await check("字幕");
   await swipe(".work-detail-stage-title h1", 170);
   await check(null);
+  if (name === "phone" || name === "desktop") {
+    await page.evaluate(() => window.nested = true);
+    await reopen();
+    const stack = page.locator(".detail-stack");
+    const firstVisible = () => stack.evaluate(el => {
+      const bar = el.querySelector('[role="tablist"]').getBoundingClientRect().bottom;
+      const row = [...el.querySelectorAll('[role="tabpanel"] [data-queue-item]')].find(item =>
+        item.getBoundingClientRect().top >= bar && item.getBoundingClientRect().bottom <= el.getBoundingClientRect().bottom);
+      return row && [row.dataset.queueItem, Math.round(row.getBoundingClientRect().top - bar)];
+    });
+    await stack.evaluate(el => el.scrollTop = 1400);
+    await check("音轨");
+    const track = await firstVisible();
+    assert.ok(track);
+    await page.getByRole("tab", { name: /文件/ }).tap();
+    for (const folder of ["沿途", "原声"]) {
+      await page.getByRole("button", { name: "展开文件夹 " + folder }).tap();
+    }
+    await stack.evaluate(el => el.scrollTop = 2200);
+    await check("文件");
+    const file = await firstVisible();
+    assert.ok(file);
+    assert.notEqual(file[0], track[0]);
+    await swipe(".detail-stack", 170);
+    await check("音轨");
+    assert.deepEqual(await firstVisible(), track, name + " lost the track position");
+    await drag(-170);
+    await settle();
+    const preview = page.locator('.work-detail-file-tree [data-queue-item="' + file[0] + '"]');
+    assert.ok(Math.abs((await preview.boundingBox()).y - (await page.getByRole("tablist").boundingBox()).y
+      - (await page.getByRole("tablist").boundingBox()).height - file[1]) <= 1, name + " jumped in preview");
+    await send("touchCancel");
+    await check("音轨");
+    assert.deepEqual(await firstVisible(), track, name + " moved on cancel");
+    await swipe(".detail-stack", -170);
+    await check("文件");
+    assert.deepEqual(await firstVisible(), file, name + " lost the file position");
+    await page.getByRole("tab", { name: /音轨/ }).tap();
+    await check("音轨");
+    assert.deepEqual(await firstVisible(), track, name + " jumped on tap");
+    await page.locator(".work-detail-back").tap();
+    await check(null);
+    await page.evaluate(() => window.nested = false);
+  }
+  if (name === "phone") await page.evaluate(() => window.locateTrack = 28);
   await reopen();
+  if (name === "phone" || name === "desktop") {
+    const stack = page.locator(".detail-stack");
+    if (name === "phone") assert.ok(await stack.evaluate(el => el.scrollTop > 1000), "Initial location was lost");
+    const stable = await partiallyScroll(page);
+    for (const [dx, label, cancel] of [[-170, "图片"], [170, "图片", true], [170, "音轨"],
+      [-170, "图片"], [-170, "字幕"], [170, "图片"], [170, "音轨"]]) {
+      await drag(dx);
+      await stable();
+      await send(cancel ? "touchCancel" : "touchEnd");
+      await check(label);
+      await stable();
+    }
+    await stack.evaluate(el => el.scrollTop = 0);
+    await settle();
+  }
   if (name === "android") {
     const tabs = page.getByRole("tablist");
     await page.locator(".detail-stack").evaluate(el => el.scrollTop = 2400);
@@ -251,6 +419,8 @@ async function exercise(browser, name, width, height) {
     await page.emulateMedia({ reducedMotion: "reduce" });
     await swipe(".detail-stack", 170);
     await check("音轨");
+    assert.ok(Math.abs((await tabs.boundingBox()).y - pinned) < 2, "Returning to tracks unpinned the tabs");
+    assert.equal(await page.locator(".detail-stack").evaluate(el => el.scrollTop), 2400, "Returning to tracks lost the row");
     await page.locator(".detail-stack").evaluate(el => el.scrollTop = 0);
     await settle();
   }

@@ -44,18 +44,22 @@ export const MobileHalo = memo(function MobileHalo({ src }: { src: string }) {
       layer.querySelector("canvas[data-active]")?.removeAttribute("data-active");
       canvas.dataset.active = "true";
     };
+    const matches = (image: HTMLImageElement) =>
+      (image.dataset.artworkOrigin ?? image.getAttribute("src")) === src;
     const image = player.querySelector<HTMLImageElement>(selector);
-    if (image?.complete && image.naturalWidth && image.getAttribute("src") === src) draw(image);
-    // The slide's layout effect copies the matching thumbnail later in this
-    // commit. Seed the first tint from it without fetching another image.
-    else if (image && !layer.querySelector("canvas[data-active]")) queueMicrotask(() => {
-      if (!image.isConnected || image.complete || !image.matches(selector) || image.getAttribute("src") !== src) return;
-      const preview = image.parentElement?.querySelector<HTMLCanvasElement>(".artwork-preview:not([hidden])");
-      if (preview?.width && preview.height && !layer.querySelector("canvas[data-active]")) draw(preview);
+    if (image?.complete && image.naturalWidth && matches(image)) draw(image);
+    // A pooled slide attaches in its own layout effect and may already have
+    // decoded. Otherwise seed the first tint from its matching preview.
+    else queueMicrotask(() => {
+      const node = player.querySelector<HTMLImageElement>(selector);
+      if (!node?.isConnected || !matches(node)) return;
+      if (node.complete && node.naturalWidth) return draw(node);
+      if (layer.querySelector("canvas[data-active]")) return;
+      const preview = node.closest(".mobile-slide")?.querySelector<HTMLCanvasElement>(".artwork-preview:not([hidden])");
+      if (preview?.width && preview.height) draw(preview);
     });
     const loaded = (event: Event) => {
-      if (event.target instanceof HTMLImageElement && event.target.matches(selector)
-        && event.target.getAttribute("src") === src) draw(event.target);
+      if (event.target instanceof HTMLImageElement && event.target.matches(selector) && matches(event.target)) draw(event.target);
     };
     player.addEventListener("load", loaded, true);
     return () => player.removeEventListener("load", loaded, true);

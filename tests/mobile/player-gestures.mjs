@@ -28,19 +28,23 @@ const bundle = await build({
     let work = album(6);
     window.largeAlbum = () => { work = album(10000); window.draw(); };
     const queue = ["起点", "林间", "海边"].map(relativePath => ({relativePath, path: relativePath}));
+    const lines = ["第一句", "第二句", "第三句"].map((sourceText, i) => ({
+      sourceText, startMs: i * 40000, endMs: (i + 1) * 40000,
+    }));
     const fail = () => { throw Error("Unexpected fallback close or tap"); };
     window.events = [];
     window.seeks = [];
-    window.draw = (mode = 'audio', queueIndex = 0) => {
+    window.draw = (mode = 'audio', queueIndex = 0, lyricTime) => {
       const docked = mode === 'dock';
       root.render(<main className="app-shell" data-tauri-shell="true">
         <section className="workspace">
           <MobileNowPlaying key={mode === 'audio' ? 'audio' : 'video'} work={work}
             mediaType={mode === 'audio' ? 'audio' : 'video'} mediaUrl="local" videoDocked={docked}
-            videoRef={videoRef} trackName="测试轨道" currentTimeSeconds={10} durationSeconds={120}
+            videoRef={videoRef} trackName="测试轨道" currentTimeSeconds={lyricTime ?? 10} durationSeconds={120}
             onSeekTo={seconds => window.seeks.push(seconds)}
             onBack={fail} onSeekBy={fail} onTogglePlay={fail} onPlayerPull={phase => window.events.push(phase)}
-            cues={[]} queue={queue} queueIndex={queueIndex} availableSubtitles={[]} subtitleFontScale="medium" />
+            cues={lyricTime == null ? [] : lines} subtitleTiming={{hideFuture: true}}
+            queue={queue} queueIndex={queueIndex} availableSubtitles={[]} subtitleFontScale="medium" />
         </section>
         <span className="player-video-slot" style={{position:"fixed", left:14, bottom:50, width:44, height:44}} />
       </main>);
@@ -262,7 +266,28 @@ try {
   await page.locator(".mobile-player:not([data-tablet])").waitFor();
   await checkSlide(12);
 
+  // Releasing a scrub within the current cue must not blur it a second time.
+  await page.evaluate(() => window.draw("audio", 0, 10));
+  await page.getByLabel("展开同步字幕").tap();
+  const line = page.locator(".mobile-lyrics button[aria-current] .mobile-lyric-body");
+  const revealing = () => line.evaluate(el => el.getAnimations().some(a => a.animationName === "subtitle-reveal"));
+  await line.waitFor();
+  await page.waitForSelector(".mobile-player[data-cc-motion]", { state: "detached" });
+  await down(x(.4), y);
+  await move(x(.6), y);
+  await preview(34);
+  assert.equal(await revealing(), false);
+  await up();
+  await frame();
+  assert.equal(await revealing(), false, "the scrubbed cue should stay clear on release");
+  await page.evaluate(() => window.draw("audio", 0, 41));
+  await line.filter({ hasText: "第二句" }).waitFor();
+  assert.equal(await revealing(), true, "the next cue should still fade in");
+
   await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.evaluate(() => window.draw("audio", 0, 81));
+  await line.filter({ hasText: "第三句" }).waitFor();
+  assert.equal(await revealing(), false);
   await page.evaluate(() => { window.events = []; window.draw(); });
   assert.equal(await hint.evaluate(el => el.getAnimations().length), 0);
   await player.waitFor();

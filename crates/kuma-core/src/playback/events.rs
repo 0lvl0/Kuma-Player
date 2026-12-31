@@ -42,6 +42,12 @@ impl DecoderEvent {
         self.id
     }
 
+    pub(super) fn is_control(&self, autoplay: bool) -> bool {
+        // A Paused callback for a UI command is only an acknowledgement.
+        // A pause while the engine still intends to play is a new interruption.
+        self.event == Remote || (self.event == Paused && autoplay)
+    }
+
     pub fn is_time(&self) -> bool {
         self.event == Time
     }
@@ -169,6 +175,7 @@ impl Engine {
                 self.interrupted = false;
                 self.autoplay = true;
                 self.phase = Phase::Playing;
+                self.queue.confirm_start(core).await;
             }
             Waiting if self.autoplay => {
                 self.cancel_warm(core);

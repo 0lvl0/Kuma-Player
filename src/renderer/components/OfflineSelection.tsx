@@ -11,6 +11,7 @@ interface SelectionProps {
   saved: OfflineFile[];
   availableBytes: number | null;
   busy: boolean;
+  blockSubmit?: boolean;
   onDownload: (selected: { relativePath: string; id: string }[]) => void;
 }
 
@@ -43,7 +44,7 @@ function manifest(work: LibraryWorkSummary, saved: OfflineFile[]) {
   return { tree: buildTree(files), entries, files, downloaded, unavailable };
 }
 
-function FileSelection({ work, saved, availableBytes, busy, onDownload }: SelectionProps) {
+function FileSelection({ work, saved, availableBytes, busy, blockSubmit, onDownload }: SelectionProps) {
   const { tree, entries, files, downloaded, unavailable } = useMemo(() => manifest(work, saved), [work, saved]);
   // A refresh can replace a file without changing its path. Never apply a
   // previous selection to another file, or submit URLs as file identities.
@@ -76,7 +77,9 @@ function FileSelection({ work, saved, availableBytes, busy, onDownload }: Select
     || chosen.some(file => file.kind === "audio" || file.kind === "video");
   const remaining = availableBytes == null ? null : availableBytes - size;
   const insufficient = remaining !== null && (remaining < reserveBytes || (remaining === reserveBytes && unknown > 0));
-  const disabled = busy || !chosen.length || !playable || insufficient;
+  // While another album is being saved the user can prepare this selection.
+  // The single native transfer slot is acquired only on submission.
+  const disabled = busy || blockSubmit || !chosen.length || !playable || insufficient;
 
   if (!files.length) return <p className="nas-download-muted">当前作品没有可下载的文件。</p>;
   return <div className="offline-selection">

@@ -93,6 +93,7 @@ pub extern "system" fn Java_org_kumaplayer_mobile_KumaApplication_memoryPressure
 ) {
     if let Some(core) = CORE.get().and_then(Weak::upgrade) {
         super::trim_media(&core);
+        core.emit("kuma:android-resource", "memory-warning".into());
     }
 }
 

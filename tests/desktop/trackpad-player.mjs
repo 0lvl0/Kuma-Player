@@ -63,13 +63,21 @@ try {
     await page.addScriptTag({content:bundle.outputFiles.find(f=>f.path.endsWith(".js")).text});
     await page.locator(".gallery-reel img[data-ready]").first().waitFor();
     const gesture = async (selector, distance, phase = "end") => page.evaluate(({selector,distance,phase}) => {
-      const r = document.querySelector(selector).getBoundingClientRect();
+      const target = document.querySelector(selector);
+      const r = target.getBoundingClientRect();
       const x = r.left + r.width / 2, y = innerHeight - r.top - r.height / 2;
       window.pan([x,y,Math.sign(distance)*8,"start"]);
       window.pan([5,5,distance,"move"]);
       const strip = document.querySelector(".now-playing-content");
+      const blocked = (deltaX, deltaY, ctrlKey = false) => !target.dispatchEvent(
+        new WheelEvent("wheel", { deltaX, deltaY, ctrlKey, bubbles: true, cancelable: true }));
       const snapshot = { offset: parseFloat(strip.style.translate)||0, departing: !!document.querySelector("[data-departing]") };
+      const claimed = strip.hasAttribute("data-turning") || snapshot.departing || selector === ".gallery-reel";
+      if (claimed && (!blocked(10, 0) || blocked(0, 10) || blocked(10, 0, true))) {
+        throw Error("Incorrect wheel handling during " + selector);
+      }
       window.pan([5,5,distance,phase]);
+      if (blocked(10, 0)) throw Error("Wheel listener still active after " + phase);
       return snapshot;
     },{selector,distance,phase});
     const idle = () => page.waitForFunction(()=>!document.querySelector("[data-departing],[data-turning],[data-moving]"));

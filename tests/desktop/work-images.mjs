@@ -4,13 +4,19 @@ import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import { chromium } from "playwright";
 
+const home = "http://127.0.0.1:48117/work";
+const worker = await build({
+  entryPoints: ["src/renderer/hooks/workThumbnail.worker.ts"], write: false, bundle: true, format: "esm",
+});
 const bundle = await build({
   bundle: true, write: false, minify: true, jsx: "automatic", outdir: "memory",
-  define: { "process.env.NODE_ENV": '"production"' },
+  define: { "process.env.NODE_ENV": '"production"', "import.meta.url": JSON.stringify(home) },
   loader: { ".jpg": "dataurl", ".png": "dataurl", ".webp": "dataurl" },
   stdin: { resolveDir: fileURLToPath(new URL("../../", import.meta.url)), loader: "tsx", contents: `
     import { createRoot } from "react-dom/client";
-    import { useRef, useState } from "react";
+    import { useEffect, useRef, useState } from "react";
+    import { WorkImage } from "./src/renderer/components/WorkImageTile";
+    import { prepareWorkImages } from "./src/renderer/hooks/workImages";
     import { AppShell } from "./src/renderer/components/AppShell";
     import { WorkDetail } from "./src/renderer/components/WorkDetail";
     import { MediaViewer } from "./src/renderer/components/MediaViewer";
@@ -29,13 +35,13 @@ const bundle = await build({
     const unexpected = () => window.actions.push("unexpected");
     window.dlsitePlayer = { isTauri:true, platform:"darwin", nativeGallerySwipes:true,
       readWorkImage: async url => (await fetch(url)).arrayBuffer() };
-    const url = i => location.origin + "/kuma/" + "b".repeat(32) + "/image" + String(i).repeat(96) + "/file.jpg";
+    const url = i => location.origin + "/kuma/" + "b".repeat(32) + "/image" + String(i).padStart(96,"0") + "/file.jpg";
     const file = (path,type,url=path) => ({type,id:path,path,relativePath:path,url});
-    const tracks = Array.from({length:8}, (_,i) => file("海岸录音 " + i + ".wav","audio"));
-    const images = Array.from({length:7}, (_,i) => file("插图 " + (i+1) + ".jpg","image",url(i+1)));
+    const tracks = Array.from({length:30}, (_,i) => file("海岸录音 " + i + ".wav","audio"));
+    const images = Array.from({length:17}, (_,i) => file("插图 " + (i+1) + ".jpg","image",url(i+1)));
     const subtitleFiles = tracks.map(t => file(t.path + ".lrc","subtitle"));
     const work = {id:"kikoeru:root-1:coast",sourceType:"kikoeru",title:"沿海慢车",creator:"海岸录音室",language:"zh",
-      audioCount:tracks.length,videoCount:0,imageCount:7,coverPath:url(0),mediaFiles:[...tracks,...images],subtitleFiles};
+      audioCount:tracks.length,videoCount:0,imageCount:images.length,coverPath:url(0),mediaFiles:[...tracks,...images],subtitleFiles};
     function Fixture() {
       const [detail,show] = useState(true);
       const [open,play] = useState(false);
@@ -60,7 +66,32 @@ const bundle = await build({
           onSeekTo={unexpected} onPlayQueueItem={unexpected} onBack={close}/>}
       </AppShell>;
     }
-    createRoot(document.getElementById("root")).render(<Fixture/>);
+    const fresh = i => url(i).replace("b".repeat(32), "c".repeat(32));
+    function Buffering() {
+      const [selected, select] = useState(null);
+      const audio = useRef(null);
+      useEffect(() => {
+        const read = window.dlsitePlayer.readWorkImage;
+        let started = 0;
+        window.completed = 0;
+        window.dlsitePlayer.readWorkImage = async src => {
+          if (++started === 2) Object.defineProperty(audio.current, "paused", {value:false, configurable:true});
+          const data = await read(src);
+          window.completed++;
+          return data;
+        };
+        return prepareWorkImages([2,3,4,5,6].map(i => ({url:fresh(i)})));
+      },[]);
+      return <main>
+        <audio ref={audio}/>
+        {[4,5].map(i => <button key={i} onClick={() => select(i)}>查看图片 {i}</button>)}
+        {selected && <WorkImage src={fresh(selected)} alt={"大图 " + selected} fetchPriority="high"
+          onLoad={e => {e.currentTarget.dataset.ready = "true";}}/>}
+      </main>;
+    }
+    const root = createRoot(document.getElementById("root"));
+    root.render(<Fixture/>);
+    window.buffering = () => root.render(<Buffering/>);
   ` },
 });
 
@@ -69,14 +100,20 @@ const delayed = Promise.withResolvers();
 try {
   const page = await browser.newPage({viewport:{width:1180,height:760}});
   page.setDefaultTimeout(5000);
-  const errors = [], reads = Array(8).fill(0);
-  let active = 0, peak = 0;
+  const errors = [], reads = Array(18).fill(0);
+  let active = 0, peak = 0, workers = 0;
   page.on("pageerror", e => errors.push(e.message));
-  const home = "http://127.0.0.1:48117/work";
+  page.on("console", message => {
+    if (message.type() === "error" || message.type() === "warning") errors.push(message.text());
+  });
   await page.route("**/*", async route => {
     const request = route.request();
-    if (request.url() === home) return route.fulfill({contentType:"text/html",body:'<!doctype html><div id="root"></div>'});
-    const match = request.url().match(/\/image([0-7])\1{95}\/file\.jpg$/);
+    if (request.url() === home) return route.fulfill({contentType:"text/html",body:'<!doctype html><title>Kuma Player</title><div id="root"></div>'});
+    if (request.url() === new URL("./workThumbnail.worker.ts", home).href) {
+      workers++;
+      return route.fulfill({contentType:"text/javascript",body:worker.outputFiles[0].text});
+    }
+    const match = request.url().match(/\/image(\d{96})\/file\.jpg$/);
     if (!match || request.resourceType() !== "fetch") {
       errors.push(request.url());
       return route.abort();
@@ -89,22 +126,32 @@ try {
     active--;
   });
   await page.goto(home);
-  const photos = (await page.evaluate(() => Array.from({length:8}, (_,i) => {
+  assert.equal(page.url(),home);
+  assert.equal(await page.title(),"Kuma Player");
+  const photos = (await page.evaluate(() => Array.from({length:18}, (_,i) => {
     const canvas = document.createElement("canvas");
     canvas.width = 800+i;
-    canvas.height = 600;
+    canvas.height = i < 3 ? 600 : [2100, 1080, 360, canvas.width][i % 4];
     const context = canvas.getContext("2d");
     context.fillStyle = "hsl(" + i*45 + " 65% 40%)";
-    context.fillRect(0,0,canvas.width,600);
+    context.fillRect(0,0,canvas.width,canvas.height);
+    context.lineWidth = 24;
+    context.strokeStyle = "white";
+    context.strokeRect(22,22,canvas.width-44,canvas.height-44);
+    context.fillStyle = "white";
+    context.font = "bold 148px sans-serif";
+    context.textAlign = "center";
+    context.fillText(String(i),canvas.width/2,canvas.height/2+50);
     return canvas.toDataURL("image/jpeg").split(",")[1];
   }))).map(data => Buffer.from(data,"base64"));
   await page.addStyleTag({content:bundle.outputFiles.find(f=>f.path.endsWith(".css")).text});
   await page.addScriptTag({content:bundle.outputFiles.find(f=>f.path.endsWith(".js")).text});
 
   // Warm every image before navigating. One pending read must leave the second slot usable.
-  const once = () => assert.deepEqual(reads, Array(8).fill(1));
+  const once = () => assert.deepEqual(reads, Array(18).fill(1));
   const tiles = page.locator(".work-detail-image-grid img");
-  await page.waitForFunction(() => document.querySelectorAll(".work-detail-image-grid img[data-artwork=ready]").length === 6);
+  await page.waitForFunction(() => document.querySelectorAll(".work-detail-image-grid img[data-artwork=ready]").length === 16);
+  assert.equal(workers,1);
   await page.getByRole("tab",{name:/音轨/,selected:true}).waitFor();
   once();
   assert.equal(peak,2);
@@ -138,7 +185,7 @@ try {
     await turn(-180,"subtitles");
     await turn(-180,"images");
   }
-  assert.ok(await tiles.evaluateAll(images => images.length === 7 && images.every((img,i)=>img === window.tiles[i])));
+  assert.ok(await tiles.evaluateAll(images => images.length === 17 && images.every((img,i)=>img === window.tiles[i])));
   const thumb = await image(tiles.nth(1),480);
   const lightbox = async () => {
     await page.locator(".work-detail-image-card").nth(1).click();
@@ -166,7 +213,16 @@ try {
   assert.equal(await image(selected,802),full);
   await page.locator(".now-playing-toolbar > button").click();
   await page.getByRole("tab",{name:/图片/,selected:true}).waitFor();
-  await page.waitForFunction(() => document.querySelectorAll(".work-detail-image-grid img[data-artwork=ready]").length === 7);
+  await page.waitForFunction(() => document.querySelectorAll(".work-detail-image-grid img[data-artwork=ready]").length === 17);
+  await tiles.last().scrollIntoViewIfNeeded();
+  await tiles.last().hover();
+  assert.ok(await tiles.evaluateAll(images => images.every(img => {
+    const frame = img.closest(".work-detail-image-preview").getBoundingClientRect();
+    const bounds = img.getBoundingClientRect();
+    return img.naturalWidth > 0 && getComputedStyle(img).objectFit === "contain" &&
+      ["top","left","width","height"].every(key => Math.abs(frame[key]-bounds[key]) < 1);
+  })), "all thumbnails fit their frames even when scrolled or hovered");
+  assert.equal(await page.locator("vite-error-overlay").count(),0);
   assert.equal(await image(tiles.first(),480),late);
   await page.locator(".work-detail-back").click();
   await page.getByText("查看作品").click();
@@ -174,9 +230,20 @@ try {
   await page.getByRole("tab",{name:/图片/}).click();
   assert.equal(await lightbox(),full);
   once();
+  // Both speculative reads finish while audio is buffering. These pending
+  // resizes must not occupy either reader when the user makes two choices.
+  await page.evaluate(() => window.buffering());
+  await page.waitForFunction(() => window.completed === 2);
+  for (const n of [4,5]) {
+    await page.getByRole("button",{name:"查看图片 " + n}).click();
+    await image(page.locator('img[alt="大图 ' + n + '"][data-ready]'),800+n);
+  }
+  assert.equal(await page.evaluate(() => window.completed),4);
+  await page.locator("audio").evaluate(audio => { delete audio.paused; });
+  await page.waitForFunction(() => window.completed === 5);
   assert.deepEqual(await page.evaluate(()=>window.actions),[]);
   assert.deepEqual(errors,[]);
-  console.log("Passed work image warmup, pending swipe, retained panes, player and lightbox reuse");
+  console.log("Passed image warmup, pending swipe, retained panes, player and lightbox reuse, consecutive clicks during audio buffering");
 } finally {
   delayed.resolve();
   await browser.close();

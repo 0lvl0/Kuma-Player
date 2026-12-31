@@ -12,6 +12,7 @@ const bundle = await build({
     import { createRoot } from "react-dom/client";
     import { flushSync } from "react-dom";
     import { NowPlayingView } from "./src/renderer/components/NowPlayingView";
+    import { PlaybackScrubContext, usePlaybackScrub } from "./src/renderer/hooks/usePlaybackScrub";
     import "./src/renderer/styles.css";
     import "./src/renderer/focused-shell.css";
     import "./src/renderer/scrollbars.css";
@@ -23,11 +24,21 @@ const bundle = await build({
       translatedText: i % 3 === 1 ? "A rainy night in the mountains. ".repeat(3) : null,
     }));
     const work = { id: "test", title: "山间", mediaFiles: [] };
-    window.seek = (seconds, size, hideFuture = false) => flushSync(() => root.render(<NowPlayingView
+    const media = { duration: 122, currentTime: 0 };
+    const getMedia = () => media;
+    const scope = { mediaUrl: "fixture", transport: { current: null } };
+    const publish = seconds => window.seek(seconds, "medium", window.spoiler);
+    function Clock() {
+      usePlaybackScrub("fixture", "audio", getMedia, publish);
+      return null;
+    }
+    window.scrub = () => scope.transport.current;
+    window.seek = (seconds, size, hideFuture = false) => flushSync(() => root.render(
+      <PlaybackScrubContext.Provider value={scope}><Clock /><NowPlayingView
       work={work} mediaType="audio" mediaUrl="fixture" playing currentTimeSeconds={seconds}
       durationSeconds={122} subtitleFontScale={size} cues={cues} availableSubtitles={[]}
       subtitleTiming={{hideFuture, delayMs: 0, saved: true}}
-      queue={[]} detailQueue={{visible:false}} />));
+      queue={[]} detailQueue={{visible:false}} /></PlaybackScrubContext.Provider>));
   ` },
 });
 
@@ -64,6 +75,31 @@ try {
       assert.deepEqual(result.translated, result.base, "bilingual text reflowed during playback");
       assert.ok(Math.abs(result.offset) < 1, "a long seek left the active subtitle outside the reading position");
     }
+  }
+  for (const spoiler of [false, true]) {
+    const offsets = await page.evaluate(async hide => {
+      window.spoiler = hide;
+      window.seek(40, "medium", hide);
+      const pane = document.querySelector(".now-playing-lyrics");
+      const offset = () => {
+        if (hide) return pane.scrollHeight - pane.clientHeight - pane.scrollTop;
+        const center = rect => rect.top + rect.height / 2;
+        return center(pane.querySelector("p.active").getBoundingClientRect()) - center(pane.getBoundingClientRect());
+      };
+      const samples = [];
+      for (const time of [41, 42, 43, 42]) {
+        await new Promise(requestAnimationFrame);
+        window.scrub().preview(time);
+        samples.push(offset());
+      }
+      // The pointer can cross another line after the last preview frame.
+      window.scrub().seek(44);
+      samples.push(offset());
+      window.scrub().acceptsTime({ currentTime: 44 }, true);
+      await new Promise(requestAnimationFrame);
+      return [...samples, offset()];
+    }, spoiler);
+    assert.ok(offsets.every(delta => Math.abs(delta) < 1), "Scrub left subtitles trailing: " + offsets);
   }
   await page.emulateMedia({ reducedMotion: "reduce" });
   for (const [seconds, hideFuture] of [[1, true], [89, true], [89, false], [120, true]]) {

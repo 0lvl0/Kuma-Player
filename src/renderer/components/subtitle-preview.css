@@ -41,7 +41,7 @@
 
 @media (prefers-reduced-motion: no-preference) {
   .now-playing-lyrics[data-hide-future] .now-playing-cue[aria-current] > span,
-  .mobile-lyrics:not([data-scrubbing]) [data-hide-future] button[aria-current] .mobile-lyric-body {
+  .mobile-lyrics-scroll[data-hide-future]:not([data-scrubbed]) button[aria-current] .mobile-lyric-body {
     animation: subtitle-reveal 310ms cubic-bezier(.22,.6,.25,1);
   }
   @keyframes subtitle-reveal {

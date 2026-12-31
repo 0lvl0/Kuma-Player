@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { clearCoverPool } from "../hooks/coverPool";
-import { clearRemoteSubtitles } from "../hooks/remoteSubtitles";
+import { clearLocalSubtitles, clearRemoteSubtitles } from "../hooks/remoteSubtitles";
 import type { NativeAudio, NativeAudioState } from "../../shared/nativeAudio";
 import type { MediaCacheAudioStatusPayload, ResolveMediaCachePayload } from "../../shared/mediaCache";
 
@@ -22,12 +22,14 @@ export async function request<T>(channel: string, payload?: unknown) {
       }
     }
     const result = await invoke<T>("player", { channel, payload: payload ?? null });
-    if (channel === "mediaCache:clear" || channel === "kikoeru:connect" || channel === "voiceComic:setup"
-      || channel === "library:clearRootIndex" || channel === "library:manageImport"
-      || channel === "library:scan" || channel === "library:refreshMetadata"
-      || (channel === "library:offline" && (payload as { op?: string })?.op === "remove")) {
+    // A local picker can return successfully with cancelled=true. Local
+    // edits are invalidated by their owner, which knows the affected works.
+    if (channel === "mediaCache:clear") {
       clearCoverPool();
       clearRemoteSubtitles();
+      clearLocalSubtitles();
+    } else if (channel === "voiceComic:setup" && result && typeof result === "object" && !("error" in result)) {
+      clearCoverPool();
     }
     if (channel === "kikoeru:listTags" && Array.isArray(result)) {
       result.sort((a,b) => (b.count ?? 0) - (a.count ?? 0) || a.name.localeCompare(b.name, "zh-CN"));

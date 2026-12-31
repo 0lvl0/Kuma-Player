@@ -35,7 +35,7 @@ function suite(snapshot?: NativeAudioState) {
   const invoke = vi.fn(async () => [work]);
   vi.stubGlobal("dlsitePlayer", { nativeAudio: bridge, platform: "ios", isMobile: true, isTauri: true, invoke });
   const actions = (op: NativeRequest["op"]) => command.mock.calls.map(([v])=>v).filter(v=>v.op===op);
-  const opts = { onStopped: vi.fn(), onAudioFallback: vi.fn(), onError: vi.fn(), onProgress: vi.fn(), volume: { current: 1 } };
+  const opts = { onStopped: vi.fn(), onPlaybackIntent: vi.fn(), onAudioFallback: vi.fn(), onError: vi.fn(), onProgress: vi.fn(), volume: { current: 1 } };
   let renders=0;
   const hook=renderHook(() => {
     renders++;
@@ -52,6 +52,22 @@ function suite(snapshot?: NativeAudioState) {
 }
 
 afterEach(()=>{cleanup();localStorage.clear();vi.unstubAllGlobals();vi.restoreAllMocks();});
+
+it("锁屏暂停和手动切歌撤销待播，自然推进、重复通知和旧会话不抢操作", () => {
+  const {start, emit, opts} = suite();
+  const revision = start();
+  emit(state({revision}));
+  emit(state({revision, sequence:2, index:1}));
+  expect(opts.onPlaybackIntent).not.toHaveBeenCalled();
+  emit(state({revision, sequence:3, index:1, autoplay:false, phase:"paused", remoteControl:true}));
+  expect(opts.onPlaybackIntent).toHaveBeenCalledTimes(1);
+  emit(state({revision, sequence:4, index:1, autoplay:false, phase:"paused"}));
+  emit(state({revision:revision-1, sequence:5, remoteControl:true}));
+  expect(opts.onPlaybackIntent).toHaveBeenCalledTimes(1);
+  emit(state({revision, sequence:6, remoteControl:true}));
+  emit(state({revision, sequence:6, remoteControl:true}));
+  expect(opts.onPlaybackIntent).toHaveBeenCalledTimes(2);
+});
 
 it("原生音频从整部作品切到当前目录时只更新队列，保留播放位置", () => {
   const { result, actions, emit } = suite();

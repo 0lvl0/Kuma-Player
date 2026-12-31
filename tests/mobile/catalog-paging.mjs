@@ -11,6 +11,7 @@ const bundle = await build({
   define: { "process.env.NODE_ENV": '"production"' },
   stdin: { resolveDir: fileURLToPath(new URL("../../", import.meta.url)), loader: "tsx", contents: `
     import { createRoot } from "react-dom/client";
+    import { useState } from "react";
     import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
     import { KikoeruLibraryView } from "./src/renderer/components/KikoeruLibraryView";
     import { useKikoeruLibrary } from "./src/renderer/hooks/useKikoeruLibrary";
@@ -23,26 +24,42 @@ const bundle = await build({
       id: String(i + 1), title: "作品 " + (i + 1), creator: "测试", audioCount: 1, videoCount: 0,
     }));
     window.calls = [];
+    window.searches = [];
     window.pending = new Map();
+    window.offset = 0;
+    const now = Date.now;
+    Date.now = () => now() + window.offset;
     window.dlsitePlayer = { isMobile: mobile, isTauri: true, platform: mobile ? "ios" : "darwin",
-      async invoke(channel, { page, pageSize } = {}) {
+      async invoke(channel, { page, pageSize, query } = {}) {
         if (channel !== "kikoeru:listWorks") return [];
+        if (query) {
+          window.searches.push(query);
+          await new Promise(resolve => window.searchReady = resolve);
+          return { currentPage: 1, pageSize, totalCount: 2, totalPages: 1, items: items.slice(4, 6) };
+        }
         window.calls.push(page);
-        if (page > 1) await new Promise(resolve => window.pending.set(page, resolve));
+        if (page > 1 || window.holdFirst) await new Promise(resolve => window.pending.set(page, resolve));
         window.pending.delete(page);
+        const rows = items.slice((page - 1) * pageSize, page * pageSize);
+        if (window.changed && page === 1) rows[0] = { ...rows[0], id: "new", title: "新到的作品" };
         return { currentPage: page, pageSize, totalCount: items.length, totalPages: Math.ceil(items.length / pageSize),
-          items: items.slice((page - 1) * pageSize, page * pageSize) };
+          items: rows };
       }
     };
     function Fixture() {
-      const lib = useKikoeruLibrary({ root, page: 1, batchSize: 40, searchQuery: "", activeTags: [],
+      const [shown, setShown] = useState(true);
+      const [search, setSearch] = useState("");
+      window.show = setShown;
+      const lib = useKikoeruLibrary({ root, page: 1, batchSize: 40, searchQuery: search, activeTags: [], catalogEnabled: shown,
         sortMode: "release", subtitleFilter: "all", selectedWork: null });
       const works = lib.pageData?.items ?? [];
       window.visible = works.map(w => w.id);
+      window.checking = lib.listQuery.isFetching;
+      if (!shown) return null;
       return <main className="app-shell" data-tauri-shell>
         {!mobile && <aside/>}<section className="workspace"><KikoeruLibraryView root={root}
           works={works} totalCount={items.length} scrollFeed={lib.scrollFeed} sortMode="release"
-          searchQuery="" onSearchQueryChange={() => {}} onOpenDetails={() => {}} />
+          searchQuery={search} onSearchQueryChange={setSearch} onOpenDetails={() => {}} />
         </section>{mobile && <nav className="mobile-tabs"/>}
       </main>;
     }
@@ -54,8 +71,8 @@ const bundle = await build({
 
 const browser = await chromium.launch({executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH});
 try {
-  for (const mobile of [true, false]) {
-    const page = await browser.newPage({viewport: mobile ? {width:1024, height:1366} : {width:1560, height:940}, isMobile: mobile});
+  for (const [width, height, mobile] of [[1024, 1366, true], [1560, 940, false], [393, 852, true]]) {
+    const page = await browser.newPage({viewport: {width, height}, isMobile: mobile});
     page.setDefaultTimeout(5000);
     const errors = [];
     page.on("pageerror", e => errors.push(e.message));
@@ -65,11 +82,34 @@ try {
     const list = page.locator(".fs-library-results");
     const waitForPage = n => page.waitForFunction(n => window.pending.has(n), n);
     const release = n => page.evaluate(n => window.pending.get(n)(), n);
+    const settle = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    const revisit = async (check = false) => {
+      await page.evaluate(() => window.show(false));
+      await list.waitFor({ state: "detached" });
+      await page.evaluate(check => {
+        if (check) { window.offset += 31_000; window.holdFirst = true; }
+        window.show(true);
+      }, check);
+      await list.waitFor();
+      await settle();
+    };
+    const position = () => list.evaluate(el => {
+      const { top, bottom } = el.getBoundingClientRect();
+      const first = [...el.querySelectorAll(".fs-work-card-button")].find(card => {
+        const box = card.getBoundingClientRect();
+        return box.top >= top && box.top < bottom;
+      });
+      return { top: el.scrollTop, id: first?.dataset.workId, count: window.visible.length };
+    });
     await waitForPage(2);
     assert.equal(await page.evaluate(() => window.visible.length), 40);
     const initial = await list.evaluate(el => el.scrollHeight);
     await list.evaluate(el => { el.scrollTop = 30; });
     await waitForPage(3);
+    await settle();
+    await revisit();
+    assert.deepEqual(await page.evaluate(() => window.calls), [1, 2, 3]);
+    assert.equal(await list.evaluate(el => el.scrollTop), 30);
     await release(3);
     assert.equal(await page.evaluate(() => window.visible.length), 40);
     assert.equal(await list.evaluate(el => el.scrollHeight), initial);
@@ -88,10 +128,63 @@ try {
       await list.evaluate(el => { el.scrollTop = el.scrollHeight - 1.5 * el.clientHeight; });
       await waitForPage(n + 1);
     }
+    await page.waitForFunction(() => window.visible.length >= 400);
+    await list.evaluate(el => { el.scrollTop = 3900; });
+    await settle();
     const {calls, visible} = await page.evaluate(() => ({calls:window.calls, visible:window.visible}));
     assert.deepEqual(calls, Array.from({length:calls.length}, (_, i) => i + 1));
     assert.deepEqual(visible, Array.from({length:visible.length}, (_, i) => String(i + 1)));
     assert.ok(calls.length * 40 - visible.length <= 80);
+    const saved = await position();
+    assert.equal(saved.top, 3900);
+    assert.ok(saved.id);
+    const input = page.getByRole("searchbox");
+    await input.fill("海");
+    await page.waitForTimeout(50);
+    await input.press("Escape");
+    await settle();
+    assert.deepEqual(await position(), saved);
+    assert.deepEqual(await page.evaluate(() => window.calls), calls);
+    assert.deepEqual(await page.evaluate(() => window.searches), []);
+
+    // Old cards remain visible while the server works, but cannot be selected.
+    await input.fill("海风");
+    await page.waitForFunction(() => !!window.searchReady);
+    await page.getByText("正在搜索…").waitFor();
+    assert.equal(await list.evaluate(el => el.inert), true);
+    assert.deepEqual(await position(), saved);
+    await page.evaluate(() => window.searchReady());
+    await page.waitForFunction(() => window.visible.length === 2);
+    assert.equal(await list.evaluate(el => el.scrollTop), 0);
+    await input.press("Escape");
+    await settle();
+    assert.deepEqual(await position(), saved);
+    assert.deepEqual(await page.evaluate(() => window.calls), calls);
+    assert.deepEqual(await page.evaluate(() => window.searches), ["海风"]);
+
+    await revisit(true);
+    await waitForPage(1);
+    assert.deepEqual(await position(), saved);
+    await list.evaluate(el => { el.scrollTop += 310; });
+    await settle();
+    const moved = await position();
+    await release(1);
+    await page.waitForFunction(() => !window.checking);
+    await settle();
+    assert.deepEqual(await position(), moved);
+    assert.deepEqual(await page.evaluate(() => window.calls), [...calls, 1]);
+
+    await page.evaluate(() => { window.changed = true; });
+    await revisit(true);
+    await waitForPage(1);
+    await release(1);
+    const update = page.getByRole("button", { name: "查看更新", exact: true });
+    await update.waitFor();
+    assert.deepEqual(await position(), moved);
+    await update.click();
+    await page.waitForFunction(() => window.visible[0] === "new");
+    assert.equal(await list.evaluate(el => el.scrollTop), 0);
+    assert.equal(await page.evaluate(() => window.calls.filter(n => n === 1).length), 3);
     assert.deepEqual(errors, []);
     await page.close();
   }

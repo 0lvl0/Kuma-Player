@@ -105,6 +105,84 @@ beforeEach(() => {
 afterEach(() => { localStorage.clear(); vi.restoreAllMocks(); });
 
 describe("App voice-comic playback", () => {
+  async function openDeepComic(mobile: boolean) {
+    const { invoke, work } = installBridge();
+    window.dlsitePlayer = { ...window.dlsitePlayer, isTauri: true, isMobile: mobile, platform: mobile ? "ios" : "darwin" };
+    const original = invoke.getMockImplementation()!;
+    let rows = Array.from({ length: 65 }, (_, i) => ({
+      ...work, id: "voice-comic:test:work:" + (i + 1), title: "漫画作品" + (i + 1), rjCode: null, metadataJson: {},
+    }));
+    let status = { ...idleScan, running: true };
+    const cursors: (string | null)[] = [];
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    invoke.mockImplementation(async (name, payload) => {
+      if (name === channels.voiceComicGetScanStatus) return status;
+      if (name === channels.voiceComicListWorks) {
+        const request = payload as { mode: string; cursor: string | null; limit: number; ids: string[] };
+        if (request.mode === "index") return rows;
+        if (request.mode === "selection") return rows.filter(row => request.ids.includes(row.id));
+        cursors.push(request.cursor);
+        const start = Number(request.cursor);
+        const end = start + request.limit;
+        if (status.lastCompletedAt && start) await held;
+        return { items: rows.slice(start, end), totalCount: rows.length, nextCursor: end < rows.length ? String(end) : null };
+      }
+      return original(name, payload);
+    });
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: mobile ? "漫画" : "音声漫画" }));
+    const list = (await screen.findByText("漫画作品1")).closest(".voice-comic-library")!;
+    await screen.findByText("正在扫描 NAS 目录…");
+    Object.defineProperties(list, { clientHeight: { value: 400 }, scrollHeight: { value: 1500 } });
+    list.scrollTop = 1100;
+    fireEvent.scroll(list);
+    fireEvent.click(await screen.findByText("漫画作品60"));
+    const detail = await screen.findByRole("region", { name: "音声漫画详情" });
+    async function scan(remove = false) {
+      rows = remove ? rows.filter(row => row.title !== "漫画作品60")
+        : rows.map(row => row.title === "漫画作品60" ? { ...row, title: "漫画作品60 新标题" } : row);
+      status = { ...status, running: false, lastCompletedAt: "2026-12-31T12:00:00.000Z" };
+      act(() => { focusManager.setFocused(false); focusManager.setFocused(true); });
+      try {
+        await waitFor(() => expect(cursors).toEqual([null, "40", null, "40"]));
+        // The refreshed first page has arrived, the second is still in flight.
+        expect(screen.getByRole("region", { name: "音声漫画详情" })).toBe(detail);
+        expect(within(detail).getByRole("heading", { name: "漫画作品60" })).toBeVisible();
+      } finally {
+        release();
+        focusManager.setFocused(undefined);
+      }
+    }
+    return { detail, scan, cursors };
+  }
+
+  it.each([false, true])("扫描结束保留第 60 部详情，更新完成后返回原位置（移动端 %s）", async mobile => {
+    const { detail, scan, cursors } = await openDeepComic(mobile);
+    await scan();
+    await within(detail).findByRole("heading", { name: "漫画作品60 新标题" });
+    expect(screen.getByRole("region", { name: "音声漫画详情" })).toBe(detail);
+    fireEvent.click(within(detail).getByRole("button", { name: "返回音声漫画" }));
+    const card = await screen.findByText("漫画作品60 新标题");
+    expect(card.closest(".voice-comic-library")!.scrollTop).toBe(1100);
+    const search = screen.getByLabelText("搜索音声漫画");
+    fireEvent.change(search, { target: { value: "漫画作品12" } });
+    expect((await screen.findByText("漫画作品12")).closest(".voice-comic-library")!.scrollTop).toBe(0);
+    fireEvent.change(search, { target: { value: "" } });
+    expect(screen.getByText("漫画作品60 新标题").closest(".voice-comic-library")!.scrollTop).toBe(1100);
+    expect(cursors).toEqual([null, "40", null, "40"]);
+  });
+
+  it("完整目录确认作品已移除时，保留详情并明确提示，不再提供失效版本", async () => {
+    const { detail, scan } = await openDeepComic(false);
+    await scan(true);
+    expect(await within(detail).findByText(/这部作品已不在当前资料库/)).toBeVisible();
+    expect(within(detail).queryByRole("button", { name: /^播放/ })).toBeNull();
+    fireEvent.click(within(detail).getByRole("button", { name: "返回音声漫画" }));
+    await screen.findByText("漫画作品61");
+    expect(screen.queryByText("漫画作品60")).toBeNull();
+  });
+
   function pagedComics(mobile: boolean) {
     const { invoke, work } = installBridge();
     window.dlsitePlayer = { ...window.dlsitePlayer, isTauri: true, isMobile: mobile, platform: mobile ? "ios" : "darwin" };

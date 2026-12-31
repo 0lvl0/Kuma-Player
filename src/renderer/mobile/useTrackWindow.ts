@@ -1,4 +1,4 @@
-import { defaultRangeExtractor, useVirtualizer, type Range } from "@tanstack/react-virtual";
+import { defaultRangeExtractor, elementScroll, observeElementOffset, useVirtualizer, type Range } from "@tanstack/react-virtual";
 import { useCallback, useLayoutEffect, useMemo, useRef, useState, type FocusEvent, type KeyboardEvent } from "react";
 
 interface Folder {
@@ -23,7 +23,9 @@ const folderGap = 18;
 
 // One scroll window across all folders. Negative keys identify headings, so a
 // collapse never changes the identity or global number of any remaining track.
-export function useTrackWindow<T extends Folder>(groups: T[], collapsed: ReadonlySet<string>, reveal?: unknown) {
+export function useTrackWindow<T extends Folder>(
+  groups: T[], collapsed: ReadonlySet<string>, visible: boolean, previewTop?: number, reveal?: unknown,
+) {
   const host = useRef<HTMLDivElement>(null);
   const [margin, setMargin] = useState(0);
   const [focused, setFocused] = useState(-1);
@@ -52,6 +54,15 @@ export function useTrackWindow<T extends Folder>(groups: T[], collapsed: Readonl
   }, [focused]);
   const virtual = useVirtualizer<HTMLElement, HTMLElement>({
     count: rows.length, getScrollElement: scroller, overscan: 8,
+    // The neighbouring pane is translated to its own reading position. Its
+    // first measurements must never scroll the shared surface mid-gesture.
+    observeElementOffset(instance, notify) {
+      notify(instance.scrollElement!.scrollTop - (previewTop ?? 0), false);
+      return observeElementOffset(instance, notify);
+    },
+    scrollToFn(offset, options, instance) {
+      if (previewTop === undefined) elementScroll(offset, options, instance);
+    },
     // Measure the real viewport and hero in the same layout pass. Guessing a
     // full screen of tracks here mounts off-screen rows only to discard them.
     rangeExtractor, scrollMargin: margin,
@@ -70,9 +81,10 @@ export function useTrackWindow<T extends Folder>(groups: T[], collapsed: Readonl
     // surface. Their final size can arrive after the first set of rows.
     let previous: number | undefined;
     const update = () => {
-      const offset = Math.round(list.getBoundingClientRect().top - box.getBoundingClientRect().top + box.scrollTop);
+      const offset = Math.round(list.getBoundingClientRect().top - box.getBoundingClientRect().top
+        + box.scrollTop - (previewTop ?? 0));
       if (offset === previous) return;
-      if (previous !== undefined && box.scrollTop > previous) box.scrollTop += offset - previous;
+      if (previewTop === undefined && previous !== undefined && box.scrollTop > previous) box.scrollTop += offset - previous;
       previous = offset;
       setMargin(offset);
     };
@@ -82,7 +94,7 @@ export function useTrackWindow<T extends Folder>(groups: T[], collapsed: Readonl
       observer.observe(el);
     }
     return () => observer.disconnect();
-  }, []);
+  }, [visible, previewTop]);
 
   // Wait for the measured hero offset before seeking an unmounted row.
   const located = useRef(false);

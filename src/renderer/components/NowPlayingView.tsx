@@ -10,6 +10,7 @@ import {
 } from "@phosphor-icons/react";
 import {
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -20,9 +21,11 @@ import {
 } from "react";
 import { displayTextForCue } from "../../main/subtitles/subtitleEngine";
 import { cueSeekSeconds, subtitleParagraphs, transcriptPosition } from "../subtitleTimeline";
-import type { SubtitleTiming } from "../hooks/usePlaybackSubtitles";
+import type { SubtitleSelection, SubtitleTiming } from "../hooks/usePlaybackSubtitles";
+import { PlaybackScrubContext } from "../hooks/usePlaybackScrub";
 import { SubtitlePreview } from "./SubtitlePreview";
 import { SubtitleTimingControls } from "./SubtitleTimingControls";
+import { SubtitleStatus } from "./SubtitleStatus";
 import { MobileNowPlaying } from "../mobile/MobilePlayer";
 import { useVideoDock } from "../hooks/useVideoDock";
 import type { QueueActions } from "../hooks/usePlaybackSession";
@@ -52,7 +55,9 @@ export interface NowPlayingViewProps {
   nativeClock?: import("../mobile/audioClock").AudioClock;
   onPlayerPull?: (phase: "start" | "cancel" | "commit") => void;
   buffering?: boolean;
+  reconnecting?: boolean;
   subtitlePending?: boolean;
+  subtitleSelection?: SubtitleSelection;
   work: WorkSummary;
   trackName: string | null;
   cues: SubtitleCue[];
@@ -110,6 +115,7 @@ export function NowPlayingView(props: NowPlayingViewProps) {
 function DesktopNowPlayingView({
   onLocate,
   buffering,
+  reconnecting,
   work,
   trackName,
   cues,
@@ -117,6 +123,8 @@ function DesktopNowPlayingView({
   durationSeconds,
   subtitleFontScale,
   subtitleTiming,
+  subtitleSelection,
+  subtitlePending,
   availableSubtitles,
   currentSubtitlePath,
   mediaType,
@@ -289,9 +297,13 @@ function DesktopNowPlayingView({
     });
   }, [hideFuture]);
 
+  const scrub = useContext(PlaybackScrubContext);
   const followSubtitle = useCallback(() => {
-    alignSubtitle(anchorCueRef.current);
-  }, [alignSubtitle]);
+    // Restarting smooth scrolling on every preview leaves the text several
+    // lines behind. The release can also land on a new line between frames.
+    const clock = scrub?.transport.current;
+    alignSubtitle(anchorCueRef.current, clock?.previewing || clock?.settlingScrub);
+  }, [alignSubtitle, scrub]);
 
   // Align before paint when reopening the player, returning from the queue or loading subtitles.
   useLayoutEffect(() => {
@@ -376,9 +388,17 @@ function DesktopNowPlayingView({
     };
   }, [showVideo, mediaUrl, currentSubtitlePath, followSubtitle, showQueue]);
 
-  useEffect(() => {
-    if (!showVideo && !showQueue && !manualSubtitleScrollRef.current) followSubtitle();
-  }, [anchorCueIndex, activeCueIndex, showVideo, mediaUrl, cues, subtitleFontScale, followSubtitle, showQueue]);
+  useLayoutEffect(() => {
+    if (showVideo || showQueue) return;
+    // An explicit timeline drag takes over from browsing the transcript.
+    const clock = scrub?.transport.current;
+    if (manualSubtitleScrollRef.current && (clock?.previewing || clock?.settlingScrub)) {
+      if (subtitleFollowTimerRef.current) clearTimeout(subtitleFollowTimerRef.current);
+      subtitleFollowTimerRef.current = null;
+      manualSubtitleScrollRef.current = false;
+    }
+    if (!manualSubtitleScrollRef.current) followSubtitle();
+  }, [anchorCueIndex, activeCueIndex, showVideo, mediaUrl, cues, subtitleFontScale, followSubtitle, showQueue, scrub]);
 
   useEffect(() => {
     const lyrics = lyricsRef.current;
@@ -532,6 +552,10 @@ function DesktopNowPlayingView({
     </div>
   );
 
+  const selectedPath = subtitleSelection?.pendingPath ?? currentSubtitlePath;
+  const subtitleNotice = !subtitleOptionsOpen && !playbackError && (subtitleSelection?.error || currentSubtitlePath || showVideo)
+    ? <SubtitleStatus selection={subtitleSelection} switching={!!currentSubtitlePath} floating />
+    : null;
   const subtitleControl = (
     <div className="now-playing-popover-anchor" ref={subtitleAnchorRef}>
       <button
@@ -569,7 +593,6 @@ function DesktopNowPlayingView({
               ))}
             </div>
           </div>
-          {currentSubtitlePath && subtitleTiming && <SubtitleTimingControls timing={subtitleTiming} video={showVideo} />}
           {availableSubtitles.length > 0 ? (
             <label>
               <span>字幕文件</span>
@@ -579,8 +602,9 @@ function DesktopNowPlayingView({
                   const subtitle = availableSubtitles.find((item) => item.path === event.target.value);
                   if (subtitle) onSelectSubtitle(subtitle);
                 }}
-                title={availableSubtitles.find((subtitle) => subtitle.path === currentSubtitlePath)?.relativePath}
-                value={currentSubtitlePath ?? ""}
+                aria-busy={!!subtitleSelection?.pendingPath}
+                title={availableSubtitles.find((subtitle) => subtitle.path === selectedPath)?.relativePath}
+                value={selectedPath ?? ""}
               >
                 <option value="" disabled>选择字幕</option>
                 {availableSubtitles.map((subtitle) => (
@@ -589,6 +613,8 @@ function DesktopNowPlayingView({
               </select>
             </label>
           ) : null}
+          <SubtitleStatus selection={subtitleSelection} switching={!!currentSubtitlePath} />
+          {currentSubtitlePath && subtitleTiming && <SubtitleTimingControls timing={subtitleTiming} video={showVideo} />}
         </div>
       ) : null}
     </div>
@@ -611,6 +637,7 @@ function DesktopNowPlayingView({
             <PlayerNotice className="app-notice app-notice-error" role="alert" text={playbackError}
               onDismiss={onDismissPlaybackError} compactAfterDelay={false} />
           ) : null}
+          {subtitleNotice}
 
           <header className="now-playing-video-top" style={chromeStyle}>
             <button aria-label="返回" className="now-playing-video-back" onClick={onBack} title="返回" type="button">
@@ -635,7 +662,7 @@ function DesktopNowPlayingView({
           <section className="now-playing-video-controls" aria-label="播放控制" style={chromeStyle}>
             <PlaybackTimeline video position={safeCurrentTime} duration={safeDuration} onSeek={onSeekTo} />
             <div className="now-playing-video-control-row">
-              <span aria-hidden="true" className="now-playing-video-control-spacer" />
+              <span role="status" className="now-playing-video-control-spacer">{reconnecting && "正在重新连接…"}</span>
               <TransportButtons
                 video
                 buffering={buffering}
@@ -695,6 +722,7 @@ function DesktopNowPlayingView({
   const title = work.title ?? work.externalId ?? "未命名作品";
   return (
     <section className="now-playing-view audio-now-playing" data-wide-title={tauri || undefined} aria-label="正在播放详情">
+      {subtitleNotice}
       <header className="now-playing-toolbar">
         <button autoFocus className="text-button" onClick={onBack} type="button">
           <ArrowLeft aria-hidden="true" size={18} weight="bold" />
@@ -803,7 +831,7 @@ function DesktopNowPlayingView({
                   );
                 })
               ) : (
-                <p className="empty-lyrics">{cues.length ? "等待第一句…" : "当前曲目还没有加载字幕。"}</p>
+                <p className="empty-lyrics">{cues.length ? "等待第一句…" : subtitlePending ? "正在读取字幕…" : "当前曲目还没有加载字幕。"}</p>
               )}
               {preview && <SubtitlePreview cue={preview} />}
             </div>

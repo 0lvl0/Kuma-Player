@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { coverGeneration, retainCover, takeCover } from "./coverPool";
+import {
+  coverGeneration, decodeCover, holdPendingCover, peekCover, recheckCover, retainCover, takeCover, takePendingCover,
+} from "./coverPool";
 import { gatewayReady, isGatewayUrl } from "../tauri/mediaRecovery";
 import { coverDelays, scheduleCoverRetry } from "./useCoverRetry";
 import { useCoverSlot } from "./useCoverSlot";
 import { useNearComicViewport } from "./useNearComicViewport";
 
 type Phase = "loading" | "retrying" | "failed" | "ready";
-type CardStyle = { alt: string; className?: string; fit?: "cover" | "contain" };
+type CardStyle = { alt: string; className?: string; fit?: "cover" | "contain"; slide?: "main" | "wrap"; current?: boolean };
 const successListeners = new Map<string, Set<() => void>>();
 
 function reportSuccess(url: string): void {
@@ -15,7 +17,9 @@ function reportSuccess(url: string): void {
 
 /** A failed card can recover when another instance, such as its detail cover, succeeds. */
 export function useComicCoverImage(url: string | null, immediate: boolean,
-  { card = !immediate, recycle = false, style }: { card?: boolean; recycle?: boolean; style?: CardStyle } = {}) {
+  { card = !immediate, recycle = false, prepare = false, style }: {
+    card?: boolean; recycle?: boolean; prepare?: boolean; style?: CardStyle;
+  } = {}) {
   const [phase, setPhase] = useState<Phase>("loading");
   const phaseRef = useRef<Phase>("loading");
   const [attempt, setAttempt] = useState(0);
@@ -23,16 +27,18 @@ export function useComicCoverImage(url: string | null, immediate: boolean,
   const retryDelays = coverDelays(url);
   const image = useRef<HTMLImageElement>(null);
   const slot = useRef<HTMLSpanElement>(null);
-  const pooled = !!(card && style && window.dlsitePlayer?.isTauri && !window.dlsitePlayer.isMobile
-    && isGatewayUrl(url));
-  const { alt, className, fit } = style ?? {};
+  const pooled = !!(style && window.dlsitePlayer?.isTauri && isGatewayUrl(url));
+  const { alt, className, fit, slide, current } = style ?? {};
+  const viewed = useRef(false);
   const generation = useRef(0);
   const mounted = useRef(true);
-  const limited = Boolean(url && card && window.dlsitePlayer?.isMobile);
-  const release = limited || recycle;
-  const { container, near } = useNearComicViewport(immediate || !url, phase === "ready", release);
+  const mobileCard = Boolean(url && card && window.dlsitePlayer?.isMobile);
+  const limited = mobileCard || (card && pooled);
+  const release = mobileCard || recycle;
+  const { container, near } = useNearComicViewport(immediate || !url || prepare, phase === "ready", release, prepare);
   const ready = phase === "ready" && near, failed = phase === "failed";
-  const permitted = useCoverSlot(container, limited && near && phase === "loading", attempt);
+  const { permitted, foreground } = useCoverSlot(container, limited && near && phase === "loading" &&
+    !(pooled && url && peekCover(url)), attempt, url);
   const shouldRequest = Boolean(url && near && permitted && (ready || phase === "loading"));
 
   const transition = useCallback((next: Phase) => {
@@ -42,6 +48,9 @@ export function useComicCoverImage(url: string | null, immediate: boolean,
   const restart = useCallback((resetBudget = true) => {
     if (!mounted.current || phaseRef.current === "ready") return;
     generation.current += 1;
+    // A gateway restart explicitly requests a fresh connection. Do not
+    // let a parked copy of the stalled request take its place.
+    if (phaseRef.current === "loading") image.current?.removeAttribute("src");
     if (resetBudget) retries.current = 0;
     setAttempt((current) => current + 1);
     transition("loading");
@@ -58,7 +67,7 @@ export function useComicCoverImage(url: string | null, immediate: boolean,
     if (!mounted.current || image.current !== element || phaseRef.current !== "loading") return;
     const load = ++generation.current;
     try {
-      if (typeof element.decode === "function") await element.decode();
+      if (typeof element.decode === "function") await decodeCover(element);
       if (mounted.current && generation.current === load && image.current === element) {
         transition("ready");
         if (url) reportSuccess(url);
@@ -77,38 +86,62 @@ export function useComicCoverImage(url: string | null, immediate: boolean,
   useLayoutEffect(() => {
     if (!pooled || !shouldRequest || !url || !slot.current) return;
     const epoch = coverGeneration();
-    const cached = takeCover(url);
-    const node = cached ?? new Image();
+    const cached = takeCover(url, slide);
+    const pending = !cached && slide !== "wrap" && takePendingCover(url);
+    const node = cached || pending || new Image();
     image.current = node;
+    viewed.current = false;
     node.toggleAttribute("data-reused", !!cached);
     node.onload = () => void decode(node);
     node.onerror = () => fail(node);
-    if (!cached) {
+    if (pending) {
+      node.fetchPriority = "auto";
+      if (node.complete) void decode(node);
+    } else if (!cached) {
       node.decoding = "async";
-      node.loading = immediate ? "eager" : "lazy";
+      // The viewport observer and slot queue already limit these requests.
+      // Native lazy loading could hold a slot forever on a prepared pane.
+      node.loading = "eager";
+      node.fetchPriority = prepare ? "low" : "auto";
       node.src = url;
     } else {
       transition("ready");
     }
     slot.current.append(node);
+    const stop = cached && recheckCover(url, node, () => setAttempt(n => n + 1), slide);
     return () => {
+      stop?.();
       generation.current++;
       image.current = null;
       node.onload = node.onerror = null;
       node.remove();
-      if (node.dataset.artwork === "ready" || node.dataset.ready === "true") retainCover(url, node, epoch);
-      else node.removeAttribute("src");
+      if (node.dataset.artwork === "ready" || node.dataset.ready === "true") {
+        retainCover(url, node, epoch, slide, !slide || viewed.current);
+      } else if (!slide && !prepare && foreground.current && phaseRef.current === "loading") {
+        holdPendingCover(url, node, epoch);
+      } else node.removeAttribute("src");
     };
-  }, [pooled, shouldRequest, url, immediate, attempt, decode, fail, transition]);
+  }, [pooled, shouldRequest, url, prepare, attempt, decode, fail, transition, slide, foreground]);
   useLayoutEffect(() => {
     const node = image.current;
     if (!pooled || !node) return;
     node.alt = alt ?? "";
     node.className = className ?? "";
     node.style.objectFit = fit ?? "";
-    if (fit) node.dataset.ready = String(ready || node.hasAttribute("data-reused"));
-    else node.dataset.artwork = ready || node.hasAttribute("data-reused") ? "ready" : "loading";
-  }, [pooled, shouldRequest, url, immediate, attempt, alt, className, fit, ready]);
+    const shown = ready || node.hasAttribute("data-reused");
+    delete node.dataset.artwork;
+    delete node.dataset.ready;
+    if (slide) {
+      node.draggable = false;
+      node.fetchPriority = current && slide === "main" ? "high" : "low";
+      if (current && shown) viewed.current = true;
+      if (shown) node.dataset.ready = "true";
+    } else {
+      node.removeAttribute("draggable");
+      if (fit) node.dataset.ready = String(shown);
+      else node.dataset.artwork = shown ? "ready" : "loading";
+    }
+  }, [pooled, shouldRequest, url, immediate, attempt, alt, className, fit, ready, slide, current]);
   useEffect(() => {
     if (pooled) return;
     const element = image.current;

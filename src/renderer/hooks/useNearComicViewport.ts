@@ -1,8 +1,10 @@
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { watchPageVisibility } from "./watchPageVisibility";
+import { mobileThumbnailScroll } from "./thumbnailIdle";
 
 interface Target {
   intersects: boolean;
+  prepare: boolean;
   update: (intersects: boolean, hidden: boolean, trim?: boolean) => void;
 }
 
@@ -29,14 +31,16 @@ function scrollRoot(target: Element): Element | null {
   return null;
 }
 
-function observeCover(target: Element, initial: boolean, update: Target["update"]): () => void {
+function observeCover(target: Element, initial: boolean, prepare: boolean, update: Target["update"]): () => void {
   const root = scrollRoot(target);
   let pool = observers.get(root);
   if (!pool) {
     const targets = new Map<Element, Target>();
     const visibility = watchPageVisibility(root, () => {
       const covered = visibility.hidden();
-      for (const slot of targets.values()) if (slot.intersects) slot.update(true, covered);
+      for (const slot of targets.values()) {
+        if (slot.intersects || slot.prepare) slot.update(slot.intersects, covered);
+      }
     });
     // Keep the usual fast back gesture, but release hidden WebKit resources
     // on pressure. Preserve intersection state for the next foreground event.
@@ -47,7 +51,10 @@ function observeCover(target: Element, initial: boolean, update: Target["update"
         if (covered || !slot.intersects) slot.update(slot.intersects, covered, true);
       }
     };
-    if (window.dlsitePlayer?.isMobile) window.addEventListener("kuma:audio-session", trim);
+    if (window.dlsitePlayer?.isMobile) {
+      window.addEventListener("kuma:audio-session", trim);
+      root?.addEventListener("scroll", mobileThumbnailScroll, { passive: true });
+    }
     // Start decoding the next few rows before they enter the catalog. Keep
     // the smaller back buffer and the mobile request limit during a fling.
     const catalog = window.dlsitePlayer?.isTauri && root?.matches(catalogScrollRoot);
@@ -67,11 +74,12 @@ function observeCover(target: Element, initial: boolean, update: Target["update"
       observer.disconnect();
       visibility.dispose();
       window.removeEventListener("kuma:audio-session", trim);
+      root?.removeEventListener("scroll", mobileThumbnailScroll);
     } };
     observers.set(root, pool);
   }
   const current = pool;
-  current.targets.set(target, { intersects: initial, update });
+  current.targets.set(target, { intersects: initial, prepare, update });
   if (initial) update(true, current.hidden());
   current.observer.observe(target);
   return () => {
@@ -85,7 +93,7 @@ function observeCover(target: Element, initial: boolean, update: Target["update"
 }
 
 /** Mobile feeds keep their scroll geometry but release offscreen image nodes. */
-export function useNearComicViewport(immediate: boolean, complete: boolean, release: boolean) {
+export function useNearComicViewport(immediate: boolean, complete: boolean, release: boolean, prepare = false) {
   const container = useRef<HTMLSpanElement>(null);
   const [near, setNear] = useState(() => immediate || typeof IntersectionObserver === "undefined");
   const keep = !release && (immediate || complete);
@@ -99,17 +107,18 @@ export function useNearComicViewport(immediate: boolean, complete: boolean, rele
     let trimmed = false;
     // Sorting can move an eager card outside the viewport without remounting it.
     // Its first "outside" notification must still release the previous request.
-    const stop = observeCover(container.current, immediate || wasNear(), (intersects, hidden, trim) => {
+    const stop = observeCover(container.current, immediate || wasNear(), prepare, (intersects, hidden, trim) => {
       window.clearTimeout(timer);
       // The inert MutationObserver can run after a same-task warning but
       // before React commits it. Do not resurrect a decoded image in between.
       if (release && trim) trimmed = true;
       if (intersects && !hidden) trimmed = false;
       if (trimmed) setNear(false);
+      else if (prepare) setNear(!hidden || decoded());
       else if (release && !intersects && decoded()) timer = window.setTimeout(() => setNear(false), 300);
       else setNear(intersects && (!hidden || decoded()));
     });
     return () => { stop(); window.clearTimeout(timer); };
-  }, [keep, release, immediate]);
+  }, [keep, release, immediate, prepare]);
   return { container, near: keep || near };
 }

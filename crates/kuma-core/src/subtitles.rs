@@ -19,6 +19,7 @@ pub async fn load(core: &Arc<Core>, v: &Value) -> Result<Value, String> {
         .blocking(move |core| Ok(core.durable_url(&raw).unwrap_or(raw)))
         .await?;
     let mut data = vec![];
+    let mut local_revision = None;
     if path.starts_with("http://") || path.starts_with("https://") {
         data = tokio::time::timeout(
             std::time::Duration::from_secs(15),
@@ -49,10 +50,25 @@ pub async fn load(core: &Arc<Core>, v: &Value) -> Result<Value, String> {
         if data.len() > MAX_BYTES {
             return Err("字幕文件过大。".into());
         }
+        local_revision = v["localRevision"].as_str().map(str::to_owned);
     }
-    tokio::task::spawn_blocking(move || parse(&path, &decode(&data)))
-        .await
-        .map_err(|_| "解析字幕失败。".to_owned())?
+    tokio::task::spawn_blocking(move || {
+        // Only an authorized local read can validate a timeline. The timestamp
+        // and byte count alone may not change when a subtitle is edited in place.
+        if let Some(previous) = local_revision {
+            use sha2::{Digest, Sha256};
+            let revision = hex::encode(Sha256::digest(&data));
+            if previous == revision {
+                return Ok(json!({ "revision": revision, "unchanged": true }));
+            }
+            let mut result = json!({ "revision": revision });
+            result["cues"] = parse(&path, &decode(&data))?;
+            return Ok(result);
+        }
+        parse(&path, &decode(&data))
+    })
+    .await
+    .map_err(|_| "解析字幕失败。".to_owned())?
 }
 
 // Never reinterpret valid UTF-8. Old Chinese and Japanese lyric packs often
@@ -244,6 +260,46 @@ fn parse(path: &str, text: &str) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn local_revisions_check_contents_and_permissions_before_reuse() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::open(dir.path().join("profile")).unwrap();
+        let root = dir.path().join("music");
+        let work = root.join("album");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("track.wav"), b"song").unwrap();
+        let path = work.join("track.lrc");
+        std::fs::write(&path, "[00:01]old").unwrap();
+        library::allow_scan(&core, &root).unwrap();
+        core.dispatch("library:scan", json!({"rootPath": root}))
+            .await
+            .unwrap();
+
+        let mut input = json!({ "path": path, "localRevision": "" });
+        let initial = load(&core, &input).await.unwrap();
+        assert_eq!(initial["cues"][0]["sourceText"], "old");
+        input["localRevision"] = initial["revision"].clone();
+        let hit = load(&core, &input).await.unwrap();
+        assert_eq!(hit["unchanged"], true);
+        assert!(hit.get("cues").is_none());
+        std::fs::write(&path, "[00:01]new").unwrap();
+        let updated = load(&core, &input).await.unwrap();
+        assert_ne!(updated["revision"], initial["revision"]);
+        assert_eq!(updated["cues"][0]["sourceText"], "new");
+        assert_eq!(
+            load(&core, &json!({"path": path})).await.unwrap(),
+            updated["cues"]
+        );
+
+        let outside = dir.path().join("outside.lrc");
+        std::fs::rename(&path, &outside).unwrap();
+        input["localRevision"] = updated["revision"].clone();
+        assert!(load(&core, &input).await.is_err());
+        input["path"] = json!(outside);
+        assert!(load(&core, &input).await.is_err());
+    }
+
     #[test]
     fn lrc_merges_matching_starts_before_computing_durations() {
         let rows = parse(

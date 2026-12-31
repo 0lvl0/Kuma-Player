@@ -186,6 +186,29 @@ describe("进度条跳转", () => {
     expect(play).not.toHaveBeenCalled();
   });
 
+  it("暂停拖动只预览播放页，取消不改浮窗，确认后浮窗才收到新位置", async () => {
+    const { slider, audio, seek, input, rerender, props, onTimeUpdate } = await renderAudio();
+    const onPlaybackTime = vi.fn();
+    rerender(<PlayerBar {...props} subtitleVisible onPlaybackTime={onPlaybackTime} />);
+    act(() => audio.pause());
+    pointer(slider, "pointerdown");
+    input(34);
+    expect(onTimeUpdate).toHaveBeenLastCalledWith(34);
+    expect(onPlaybackTime).not.toHaveBeenCalled();
+    fireEvent.keyDown(slider, { key: "Escape" });
+    pointer(slider, "pointerup");
+    expect(onTimeUpdate).toHaveBeenLastCalledWith(5);
+    expect(onPlaybackTime).not.toHaveBeenCalled();
+    expect(seek).not.toHaveBeenCalled();
+    pointer(slider, "pointerdown");
+    input(72);
+    expect(onPlaybackTime).not.toHaveBeenCalled();
+    pointer(slider, "pointerup");
+    expect(onPlaybackTime.mock.calls).toEqual([[72]]);
+    expect(seek.mock.calls).toEqual([[72]]);
+    expect(audio.paused).toBe(true);
+  });
+
   it.each(["pointercancel", "Escape", "blur"])("Tauri %s 取消拖动，恢复实际时间并清除预览", async (reason) => {
     const { slider, clock, seek, input, onTimeUpdate } = await renderAudio();
     pointer(slider, "pointerdown");
@@ -218,6 +241,67 @@ describe("进度条跳转", () => {
     expect(onTimeUpdate).toHaveBeenLastCalledWith(0);
     expect(apiMocks.invoke).toHaveBeenCalledWith(channels.playbackSaveState,
       expect.objectContaining({ positionMs: 5000, filePath: queue[0].path }));
+  });
+
+  it.each(["audio", "video"] as const)("%s 等待读取进度时先播放再暂停，旧进度不重新启动或移动时钟", async type => {
+    vi.stubGlobal("dlsitePlayer", { isTauri: true });
+    const { play } = installStatefulMediaMocks();
+    let finish!: (data: { positionMs: number }) => void;
+    apiMocks.invoke.mockReturnValueOnce(new Promise(done => { finish = done; }));
+    const ref = createRef<HTMLAudioElement>();
+    const video = createRef<HTMLVideoElement>();
+    render(<PlayerBar {...defaultProps} currentMediaType={type} audioRef={ref} videoRef={video}
+      currentMediaUrl={queue[0].url} currentFilePath={queue[0].path} />);
+    const element = (type === "audio" ? ref : video).current!;
+    Object.defineProperties(element, { duration: { value: 100 }, readyState: { value: 4 } });
+    fireEvent.click(screen.getByRole("button", { name: "播放" }));
+    element.currentTime = 2;
+    fireEvent.click(screen.getByRole("button", { name: "暂停" }));
+    await act(async () => finish({ positionMs: 42100 }));
+    expect(play).toHaveBeenCalledTimes(1);
+    expect(element.paused).toBe(true);
+    expect(element.currentTime).toBe(2);
+  });
+
+  it.each(["headphones-removed","interrupted","audio-reset"])("等待地址和续播期间的 %s 阻止延迟起播，用户仍可主动播放", async detail => {
+    const { play } = installStatefulMediaMocks();
+    vi.stubGlobal("dlsitePlayer", { isTauri: true });
+    for (const during of ["address", "history"]) {
+      let resolve!: (result: {positionMs:number}) => void;
+      apiMocks.invoke.mockReturnValueOnce(new Promise(done => { resolve = done; }));
+      const props = { ...defaultProps, audioRef: createRef<HTMLAudioElement>(), currentFilePath: queue[0].path };
+      const view = render(<PlayerBar {...props} />);
+      const suspend = () => fireEvent(window, new CustomEvent("kuma:audio-session", { detail }));
+      if (during === "address") suspend();
+      view.rerender(<PlayerBar {...props} currentMediaUrl={queue[0].url} />);
+      if (during === "history") suspend();
+      await act(async () => resolve({ positionMs: 1000 }));
+      expect(play).not.toHaveBeenCalled();
+      fireEvent.click(view.getByRole("button",{name:"播放"}));
+      expect(play).toHaveBeenCalledOnce();
+      view.unmount();
+      play.mockClear();
+    }
+  });
+
+  it("暂停后恢复旧位置产生的 seeked、停止和卸载不改写最近播放", async () => {
+    vi.stubGlobal("dlsitePlayer", { isTauri: true });
+    const { play } = installStatefulMediaMocks();
+    apiMocks.invoke.mockResolvedValue({positionMs:42100, durationMs:90000});
+    const ref = createRef<HTMLAudioElement>();
+    const view = render(<PlayerBar {...defaultProps} audioRef={ref} currentFilePath={queue[0].path} />);
+    fireEvent(window, new CustomEvent("kuma:audio-session", {detail:"headphones-removed"}));
+    await act(async () => view.rerender(<PlayerBar {...defaultProps} audioRef={ref}
+      currentFilePath={queue[0].path} currentMediaUrl={queue[0].url} />));
+    const audio = ref.current!;
+    Object.defineProperty(audio,"duration",{value:90});
+    fireEvent.loadedMetadata(audio);
+    expect(audio.currentTime).toBe(42.1);
+    fireEvent.seeked(audio);
+    fireEvent.pause(audio);
+    view.unmount();
+    expect(play).not.toHaveBeenCalled();
+    expect(apiMocks.invoke).not.toHaveBeenCalledWith(channels.playbackSaveState, expect.anything());
   });
 
   it("Tauri 手动跳转优先于尚未返回的续播记录", async () => {

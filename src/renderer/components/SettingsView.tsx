@@ -65,6 +65,8 @@ interface AsmrSettingsOptions {
   onMeasureAsmr?: () => void;
   onAsmrAutoSelectChange?: (enabled: boolean) => Promise<void>;
   onSelectAsmrServer?: (serverUrl: string) => Promise<void>;
+  deferNode?: (serverUrl: string | null) => void;
+  nextNode?: string | null;
 }
 
 type ConnectServer = (serverUrl: string, credentials?: { username: string; password: string }) => Promise<void>;
@@ -143,6 +145,7 @@ function ServerSettings({
     onMeasureAsmr,
     onAsmrAutoSelectChange,
     onSelectAsmrServer,
+    deferNode, nextNode,
   } = asmrOptions ?? {};
   const [editing, setEditing] = useState<string | null>(focusAccount && (isAsmrAccount || !savedServerUrl) ? savedServerUrl : null);
   const [failedUrl, setFailedUrl] = useState("");
@@ -152,6 +155,8 @@ function ServerSettings({
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [isSubmittingConnection, setIsSubmittingConnection] = useState(false);
   const [nodeSelectionMessage, setNodeSelectionMessage] = useState<string | null>(null);
+  const [switchingNode, setSwitchingNode] = useState<string | null>(null);
+  const [nodeFailure, setNodeFailure] = useState<string | null>(null);
   const [preferenceError, setPreferenceError] = useState<string | null>(null);
   const [isSavingPreference, setIsSavingPreference] = useState(false);
   const usernameEdited = useRef(false);
@@ -219,6 +224,7 @@ function ServerSettings({
     setConnectionError(null);
     setNodeSelectionMessage(null);
     setFailedUrl("");
+    setNodeFailure(null);
     setEditing(url);
   };
 
@@ -244,11 +250,17 @@ function ServerSettings({
     return latency.status === "online" && latency.latencyMs !== null ? `${latency.latencyMs} ms` : "不可达";
   };
 
-  const selectAsmrServer = async (nextServer: string) => {
+  const selectAsmrServer = async (nextServer: string, immediate = false) => {
     if (!nextServer || connectionBusy || preferenceBusy) return;
     const hasCredentialDraft = Boolean(password) || username.trim() !== savedUsername;
     setConnectionError(null);
     setNodeSelectionMessage(null);
+    setNodeFailure(null);
+    if (deferNode && !hasCredentialDraft && !immediate) {
+      deferNode(nextServer === current ? null : nextServer);
+      return;
+    }
+    if (nextNode) deferNode?.(null);
     setIsSubmittingConnection(true);
     try {
       if (hasCredentialDraft) {
@@ -259,11 +271,13 @@ function ServerSettings({
         setNodeSelectionMessage("已保留输入的账号信息。点击“登录并连接 ASMR.ONE”以连接所选节点。");
         return;
       }
+      setSwitchingNode(nextServer);
       setServerUrl(nextServer);
       if (onSelectAsmrServer) await onSelectAsmrServer(nextServer);
     } catch {
-      setConnectionError("节点切换失败，请稍后重试。");
+      setNodeFailure(nextServer);
     } finally {
+      setSwitchingNode(null);
       setIsSubmittingConnection(false);
     }
   };
@@ -283,7 +297,13 @@ function ServerSettings({
   };
 
   return (
-    <form ref={formRef} className="settings-card settings-connection-card" aria-labelledby={`${sectionId}-heading`} onSubmit={async (event) => {
+    <form ref={formRef} className="settings-card settings-connection-card" aria-labelledby={`${sectionId}-heading`}
+      onInputCapture={event => {
+        if (event.target instanceof HTMLInputElement) {
+          if (nextNode) deferNode?.(null);
+          setNodeFailure(null);
+        }
+      }} onSubmit={async (event) => {
       event.preventDefault();
       if (editing === null || connectionBusy || !serverUrl.trim()) return;
       if (!serverKey || isAsmrServerUrl(serverKey) !== isAsmrAccount) {
@@ -301,6 +321,7 @@ function ServerSettings({
         return;
       }
       const credentials = password ? { username: enteredUsername, password } : undefined;
+      setNodeFailure(null);
       setConnectionError(null);
       setIsSubmittingConnection(true);
       try {
@@ -360,6 +381,30 @@ function ServerSettings({
       {!isAsmrAccount && showKikoeru && editing === null && current &&
         <ServiceRoutes key={current} primary={current} service="kikoeru" disabled={connectionBusy} />}
       {!isAsmrAccount && preferenceError && <p className="settings-error" role="alert">{preferenceError}</p>}
+      {switchingNode && <div className="settings-node-switch" role="status">
+        <ArrowsClockwise className="fs-spin" aria-hidden="true" size={17} />
+        <span className="settings-field-hint">正在连接 {asmrServers.find(node => node.serverUrl === switchingNode)?.name}…
+          {deferNode && "当前播放会继续。"}</span>
+      </div>}
+      {nodeFailure && <div className="settings-node-switch">
+        <p role="alert" className="settings-field-hint">节点切换失败。
+          {savedServerUrl ? `仍在使用 ${asmrServers.find(node => node.serverUrl === current)?.name ?? savedServerUrl}。` : "请检查网络后重试。"}
+        </p>
+        <button type="button" className="settings-secondary-button" disabled={connectionBusy || preferenceBusy}
+          onClick={() => { setServerUrl(savedServerUrl || defaultServerUrl); setNodeFailure(null); }}>返回原节点</button>
+        <button type="button" className="settings-secondary-button" disabled={connectionBusy || preferenceBusy}
+          onClick={() => void selectAsmrServer(nodeFailure, true)}>重试切换</button>
+      </div>}
+      {nextNode && deferNode && <div className="settings-node-switch">
+        <p role="status" className="settings-field-hint">
+          播放结束或切到其他来源后，将切换至 {asmrServers.find(node => node.serverUrl === nextNode)?.name ?? nextNode}。
+          立即切换会中断当前播放，其他来源的队列项会保留。
+        </p>
+        <button type="button" className="settings-secondary-button" disabled={connectionBusy || preferenceBusy}
+          onClick={() => deferNode(null)}>取消切换</button>
+        <button type="button" className="settings-secondary-button" disabled={connectionBusy || preferenceBusy}
+          onClick={() => void selectAsmrServer(nextNode, true)}>立即切换</button>
+      </div>}
       {editing === null && connectionBusy && <p className="settings-field-hint" role="status">正在连接…</p>}
       {editing !== null && <>
       <div className={hasAsmrPicker ? "settings-server-address-row" : undefined}>
@@ -432,7 +477,7 @@ function ServerSettings({
             <span>自动选择延迟最低的 ASMR.ONE 节点</span>
           </label> : null}
           {onAsmrAutoSelectChange ? <p className="settings-field-hint">
-            手动切换会关闭自动选择。播放期间保持当前节点。
+            手动切换成功后关闭自动选择。播放期间可选择稍后切换。
           </p> : null}
           {asmrProbeError ? <p role="alert">{asmrProbeError}</p> : null}
           {asmrPreferenceError || preferenceError ? <p role="alert">{asmrPreferenceError || preferenceError}</p> : null}

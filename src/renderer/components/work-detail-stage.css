@@ -169,6 +169,6 @@
 @media (prefers-reduced-motion: no-preference) {
   .app-shell [data-detail-pane="images"] img[data-artwork] {
     animation: none;
-    transition: transform 180ms ease, opacity 160ms ease-out;
+    transition: opacity 160ms ease-out;
   }
 }

@@ -1,7 +1,8 @@
 import { memo, useImperativeHandle, useLayoutEffect, useRef, type ComponentPropsWithRef } from "react";
 import { sharedImage, watchWorkImage } from "../hooks/workImages";
 import { replaceImage } from "../hooks/imageUpdate";
-import { CardArtwork } from "./CardArtwork";
+import { CardArtwork, localCardPreview } from "./CardArtwork";
+import { isGatewayUrl } from "../tauri/mediaRecovery";
 
 type Props = ComponentPropsWithRef<"img"> & { src: string; preview?: boolean };
 
@@ -64,7 +65,8 @@ function SharedImage({ src, preview = false, ref, fetchPriority, loading, ...pro
 export const WorkImageTile = memo(function WorkImageTile({url, alt, eager = false}: {
   url: string; alt: string; eager?: boolean;
 }) {
-  if (!sharedImage(url)) return <CardArtwork alt={alt} url={url} />;
+  if (!sharedImage(url)) return <CardArtwork alt={alt} url={localCardPreview(url)}
+    prepare={eager && isGatewayUrl(url)} />;
   return <span className="card-artwork">
     <WorkImage src={url} preview alt={alt} loading={eager ? "eager" : "lazy"}
       draggable={false} decoding="async" data-artwork="loading"

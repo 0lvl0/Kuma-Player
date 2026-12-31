@@ -2,7 +2,7 @@ import { act, renderHook } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { LibraryMediaItem, LibraryWorkSummary } from "../../../src/shared/types";
-import { resumeTarget } from "../../../src/renderer/playbackHistory";
+import { rememberPlayback, resumeTarget } from "../../../src/renderer/playbackHistory";
 import { usePlaybackSession } from "../../../src/renderer/hooks/usePlaybackSession";
 
 function media(id: string, type: LibraryMediaItem["type"] = "audio"): LibraryMediaItem {
@@ -47,6 +47,8 @@ describe("usePlaybackSession", () => {
     const { result } = renderHook(() => usePlaybackSession());
     act(() => result.current.start({ work: album, track: child }));
     act(() => result.current.queueActions.move(1, 0));
+    // The player commits legacy history only after a successful start.
+    rememberPlayback(result.current.session!);
     act(() => result.current.enqueue({ ...album, id: "other" }, media("other.wav"), "next"));
     act(() => result.current.start({ work: album, track: b, queue: [a, b], fromFileTree: true }));
     expect(result.current.session).toMatchObject({ queue: [a, b], queueIndex: 1, track: b });
@@ -59,6 +61,7 @@ describe("usePlaybackSession", () => {
     act(() => result.current.queueActions.restore!());
     expect(result.current.session?.queue).toEqual([fresh[0], fresh[2]]);
     expect(result.current.canNext).toBe(false);
+    rememberPlayback(result.current.session!);
     expect(resumeTarget(updated)?.track).toBe(fresh[1]);
     act(() => result.current.start({ work: updated, track: fresh[0] }));
     expect(result.current.session?.queue).toEqual([fresh[1], fresh[0], fresh[2]]);
@@ -248,6 +251,7 @@ describe("usePlaybackSession", () => {
     act(() => first.result.current.queueActions.cycleRepeat!());
     const order = first.result.current.session!.queue.map(track => track.relativePath);
     expect(order).toHaveLength(4);
+    rememberPlayback(first.result.current.session!);
     const other = { ...album, id: "another" };
     act(() => first.result.current.start({ work: other, track: files[0] }));
     expect(first.result.current.queueActions.restore).toBeUndefined();
@@ -268,6 +272,7 @@ describe("usePlaybackSession", () => {
     expect(result.current.session?.track.relativePath).toBe(order[3]);
     act(() => result.current.queueActions.restore!());
     expect(result.current.session?.queue).toEqual([fresh[4], ...fresh.slice(0, 4)]);
+    rememberPlayback(result.current.session!);
     act(() => result.current.stop());
     act(() => result.current.start({ work: updated, track: fresh[0] }));
     expect(result.current.queueActions.restore).toBeUndefined();
@@ -280,6 +285,7 @@ describe("usePlaybackSession", () => {
     const { result } = renderHook(() => usePlaybackSession());
     act(() => result.current.start({ work: work(files), track: files[1] }));
     act(() => result.current.queueActions.shuffle!());
+    rememberPlayback(result.current.session!);
     act(() => result.current.stop());
     const shorter = work(files.slice(0, 2));
     act(() => result.current.start({ work: shorter, track: resumeTarget(shorter)!.track }));
@@ -299,6 +305,7 @@ describe("usePlaybackSession", () => {
     const { result } = renderHook(() => usePlaybackSession());
     act(() => result.current.start({ work: work(files), track: second }));
     act(() => result.current.queueActions.shuffle!());
+    rememberPlayback(result.current.session!);
     act(() => result.current.stop());
     const updated = work([...files, media("04.wav")]);
     const target = resumeTarget(updated)!;

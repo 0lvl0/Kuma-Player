@@ -42,6 +42,8 @@ interface AppShellProps {
   onNavigate: (view: string) => void;
   collections?: CollectionSummary[];
   favoriteCount?: number;
+  creatingList?: boolean;
+  onInteraction?: () => void;
   onCreateCollection?: (name: string) => void | Promise<void>;
   playerExpanded?: boolean;
   playerPreview?: boolean;
@@ -93,6 +95,8 @@ export function AppShell({
   collections = [],
   favoriteCount = 0,
   onCreateCollection,
+  creatingList = false,
+  onInteraction,
   playerExpanded = false,
   playerPreview = false,
   playerImmersive = false,
@@ -185,7 +189,7 @@ export function AppShell({
   </section>;
 
   return (
-    <main data-preview={playerPreview || undefined} data-tauri-shell={tauri || undefined} data-cream-player={creamPlayer || undefined}
+    <main onClickCapture={onInteraction} onChangeCapture={onInteraction} data-preview={playerPreview || undefined} data-tauri-shell={tauri || undefined} data-cream-player={creamPlayer || undefined}
       className={`app-shell ${collapsed ? "sidebar-collapsed" : ""} ${playerExpanded ? "player-expanded" : ""} ${playerImmersive ? "player-immersive" : ""}`}>
       {mobile ? (
         <nav inert={playerExpanded} aria-hidden={playerExpanded || undefined} className="mobile-tabs" aria-label="资料库导航">
@@ -270,14 +274,14 @@ export function AppShell({
           <div className="collection-nav" aria-label="Kuma 播放列表">
             {!collapsed ? (
               <div className="collection-nav-header">
-                <span>Kuma 播放列表</span>
-                <button aria-label="新建列表" title="新建列表" onClick={beginCreateCollection} type="button">
+                <span>{creatingList ? "正在创建列表…" : "Kuma 播放列表"}</span>
+                <button aria-label={creatingList ? "正在创建列表" : "新建列表"} aria-busy={creatingList} disabled={creatingList} title="新建列表" onClick={beginCreateCollection} type="button">
                   <Plus aria-hidden="true" size={17} />
                 </button>
               </div>
             ) : (
               <button
-                aria-label="新建列表"
+                aria-label="新建列表" disabled={creatingList} aria-busy={creatingList}
                 className="nav-item"
                 onClick={beginCreateCollection}
                 title="新建列表"

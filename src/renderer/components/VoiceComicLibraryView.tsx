@@ -86,20 +86,58 @@ export function VoiceComicLibraryView({
   const setOfficialTags = paging?.setOfficial ?? changeOfficial;
   const scroll = useRef<HTMLDivElement>(null);
   useCatalogSnapshot(scroll, ".voice-comic-card", returnPosition);
+  const key = paging?.scrollFeed.resetKey;
+  const positions = paging?.positions;
+  const rows = useRef({ key, works });
+  const restore = returnPosition?.current ?? (key ? positions?.get(key) : undefined);
   useLayoutEffect(() => {
     const list = scroll.current;
-    if (!list || !paging) return;
-    const position = returnPosition?.current;
-    if (!returnPosition || !position) {
-      list.scrollTop = 0;
-      return;
+    const previous = rows.current;
+    rows.current = { key, works };
+    // A scan can insert rows above a live (including covered) grid. Keep the
+    // same work at the same offset without measuring every mounted card.
+    if (!list || !key || key !== previous.key || previous.works === works || !list.scrollTop) return;
+    const extent = list.firstElementChild as HTMLElement | null;
+    const columns = Number(extent?.dataset.columns);
+    const pitch = Number(extent?.dataset.rowPitch);
+    if (!columns || !pitch) return;
+    const row = Math.floor(list.scrollTop / pitch);
+    const id = previous.works[row * columns]?.id;
+    if (!id || works[row * columns]?.id === id) return;
+    const next = works.findIndex(work => work.id === id);
+    if (next >= 0) list.scrollTop += (Math.floor(next / columns) - row) * pitch;
+  }, [key, works]);
+  useLayoutEffect(() => {
+    const list = scroll.current;
+    if (!list || paging?.pending) return;
+    // Focus belongs to the page we came from even when this host doesn't
+    // keep a separate history of filter positions.
+    const target = returnPosition?.current;
+    const saved = key ? positions?.get(key) : undefined;
+    list.scrollTop = target?.top ?? (saved && rows.current.works.some(work => work.id === saved.id) ? saved.top : 0);
+    if (target && returnPosition) {
+      returnPosition.current = null;
+      const card = Array.from(list.querySelectorAll<HTMLButtonElement>(".voice-comic-card"))
+        .find(button => button.dataset.workId === target.id);
+      card?.focus({ preventScroll: true });
     }
-    returnPosition.current = null;
-    list.scrollTop = position.top;
-    const card = Array.from(list.querySelectorAll<HTMLButtonElement>(".voice-comic-card"))
-      .find(button => button.dataset.workId === position.id);
-    card?.focus({ preventScroll: true });
-  }, [paging?.scrollFeed.resetKey, returnPosition]);
+    if (!key || !positions) return;
+    const remember = () => {
+      const top = list.scrollTop;
+      const extent = list.firstElementChild as HTMLElement | null;
+      const columns = Number(extent?.dataset.columns);
+      const pitch = Number(extent?.dataset.rowPitch);
+      const index = pitch && columns ? Math.floor(top / pitch) * columns : 0;
+      const id = rows.current.works[index]?.id;
+      positions.delete(key);
+      if (id && top > 0) {
+        positions.set(key, { top, id });
+        if (positions.size > 8) positions.delete(positions.keys().next().value!);
+      }
+    };
+    list.addEventListener("scroll", remember, { passive: true });
+    return () => list.removeEventListener("scroll", remember);
+  }, [key, positions, paging?.pending, returnPosition]);
   const [selection, setSelection] = useState<{ workId: string; versionId: string | null } | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const dialogId = useId();
@@ -145,8 +183,10 @@ export function VoiceComicLibraryView({
       return left.title.localeCompare(right.title, "zh-CN", { numeric: true });
     });
   }, [displayWorks, query, filter, sort, activeTag, tagLabels, paged]);
+  const previousTag = useRef(restore ? activeTag : null);
   useEffect(() => {
-    if (activeTag && !mobile) searchRef.current?.focus();
+    if (activeTag && !mobile && previousTag.current !== activeTag) searchRef.current?.focus();
+    previousTag.current = activeTag;
   }, [activeTag, mobile]);
   const clearFilters = () => { setQuery(""); setFilter("all"); setActiveTag(null); };
   const tagLabel = (tag: string) => tagLabels.get(tagKey(tag)) ?? tag;
@@ -235,8 +275,8 @@ export function VoiceComicLibraryView({
         {!preview && onShowPreview ? <button type="button" className="voice-comic-primary-button" onClick={onShowPreview}>
           查看示例作品
         </button> : null}
-      </div> : filteredWorks.length ? <CatalogGrid className="voice-comic-grid" items={filteredWorks}
-        restore={returnPosition?.current ?? undefined}>
+      </div> : filteredWorks.length ? <CatalogGrid className="voice-comic-grid" items={filteredWorks} key={key}
+        restore={restore}>
         {(work, index, total) => {
           const editions = (["translated", "original"] as const)
             .filter((edition) => work.versions.some((version) => version.edition === edition));

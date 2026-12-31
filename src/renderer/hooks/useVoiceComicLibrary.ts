@@ -13,8 +13,9 @@ const recentKey = ["voice-comic", "desktop-recent"];
 const connectionKey = ["voice-comic", "connection"];
 const noWorks: LibraryWorkSummary[] = [];
 
-export function useVoiceComicLibrary({ enabled, showCatalog, showRecent, showConnection, collectionIds = [], batchSize }: {
+export function useVoiceComicLibrary({ enabled, showCatalog, showRecent, showConnection, collectionIds = [], batchSize, detail }: {
   batchSize?: number;
+  detail?: LibraryWorkSummary | null;
   enabled: boolean;
   showCatalog: boolean;
   showRecent: boolean;
@@ -42,7 +43,7 @@ export function useVoiceComicLibrary({ enabled, showCatalog, showRecent, showCon
   }, [collectionIds, recent.data]);
   const needsCatalog = missingInHistory.length > 0 && recent.isFetched && !recent.isFetching;
   const paged = usePagedVoiceComics(enabled, batchSize, needsCatalog ? missingInHistory : [],
-    !window.dlsitePlayer?.isMobile || showCatalog || needsCatalog);
+    !window.dlsitePlayer?.isMobile || showCatalog || needsCatalog, detail);
   const catalog = useQuery({
     queryKey: catalogKey,
     enabled: !batchSize && enabled && (showCatalog || needsCatalog),
@@ -62,7 +63,8 @@ export function useVoiceComicLibrary({ enabled, showCatalog, showRecent, showCon
     if (batchSize) return paged.refresh();
     void queryClient.invalidateQueries({ queryKey: catalogKey, exact: true });
   }, [batchSize, paged.refresh, queryClient]);
-  const scan = useVoiceComicScan(enabled && (batchSize ? paged.available : Array.isArray(catalog.data)), showCatalog, refreshScannedCatalog);
+  const scan = useVoiceComicScan(enabled && (batchSize ? paged.available : Array.isArray(catalog.data)),
+    showCatalog, refreshScannedCatalog, batchSize ? paged.updating : catalog.isRefetching);
   const connection = useQuery({
     queryKey: [...connectionKey, enabled],
     networkMode: "always",
@@ -156,13 +158,15 @@ export function useVoiceComicLibrary({ enabled, showCatalog, showRecent, showCon
   return {
     displayWorks: mapped.displayWorks,
     libraryWorks: mapped.libraryWorks,
+    detail: batchSize ? paged.detail : undefined,
     paging: batchSize ? paged.paging : undefined,
     collectionMessage,
     recentPending: enabled && showRecent && recent.isPending,
     recentWorks: recent.data ?? noWorks,
     isPending: enabled && showCatalog && (batchSize ? paged.pending : catalog.isPending),
     isUnconfigured: unconfigured,
-    error: failed ? "音声漫画资料库暂时无法连接，请检查服务后重试。" : null,
+    error: !failed ? null : mapped.displayWorks.length ? "作品列表暂时未能更新，已保留上次读取的作品。"
+      : "音声漫画资料库暂时无法连接，请检查服务后重试。",
     recentError: recent.isError && dismissedRecentError !== recent.errorUpdatedAt
       ? "音声漫画最近播放暂时无法读取，请重试。" : null,
     dismissRecentError: () => setDismissedRecentError(recent.errorUpdatedAt),
@@ -171,7 +175,7 @@ export function useVoiceComicLibrary({ enabled, showCatalog, showRecent, showCon
     scan,
     setup,
     loadDlsiteTags,
-    refresh: batchSize ? paged.refresh : catalog.refetch,
+    refresh: batchSize ? paged.reconnect : catalog.refetch,
     refreshRecent,
     updateRecentProgress,
     refreshCollection,

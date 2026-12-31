@@ -346,7 +346,8 @@
     }
     check(art.bottom<=bounds('.now-playing-gallery-track').top && el('.now-playing-gallery-track').innerText==='01','track below artwork');
     check(Math.abs(art.top-reading.top)<2 && !el('.now-playing-panel .now-playing-heading'),'lyrics use full column');
-    await wait('loaded artwork',()=>el('.now-playing-gallery-image')?.naturalWidth>0);
+    const playingPhoto = () => el('.now-playing-gallery-image:not([aria-hidden])');
+    await wait('loaded artwork',()=>playingPhoto()?.naturalWidth>0);
     const userSelect = node => getComputedStyle(node).webkitUserSelect || getComputedStyle(node).userSelect;
     check(userSelect(el('.app-shell'))==='none' && userSelect(el('.now-playing-gallery'))==='none',
       'WebView suppresses artwork and player selection');
@@ -366,7 +367,7 @@
     const pan = (type,x) => reel.dispatchEvent(new PointerEvent(type,{
       bubbles:true,cancelable:true,pointerId:42,button:0,isPrimary:true,clientX:x,clientY:art.y+60
     }));
-    const photo = el('.now-playing-gallery-image');
+    const photo = playingPhoto();
     const startX = photo.getBoundingClientRect().left;
     check(!pan('pointerdown',art.x+30),'artwork cancels WebView default drag');
     pan('pointermove',art.x+150);
@@ -377,8 +378,8 @@
     await wait('cancelled pan returns to cover',()=>!reel.dataset.moving && Math.abs(photo.getBoundingClientRect().left-startX)<1);
     await swipe(reel,1);
     await checkSlide('player cover',reel,'next');
-    await wait('player swipe',()=>el('.now-playing-gallery-image')!==photo && !reel.dataset.moving && el('.now-playing-gallery-image')?.dataset.ready);
-    const secondary = el('.now-playing-gallery-image');
+    await wait('player swipe',()=>playingPhoto()!==photo && !reel.dataset.moving && playingPhoto()?.dataset.ready);
+    const secondary = playingPhoto();
     secondary.click();
     const zoom = await wait('player photo opens fullscreen',()=>el('.now-playing-gallery [aria-modal]'));
     await checkZoom('player zoom in',zoom,true);
@@ -386,11 +387,11 @@
       && reel.clientWidth===innerWidth && reel.clientHeight===innerHeight,'fullscreen on top of player controls');
     await swipe(reel,-1);
     await checkSlide('player fullscreen',reel,'previous');
-    await wait('player reverse swipe',()=>el('.now-playing-gallery-image')?.src===photo.src && !reel.dataset.moving && el('.now-playing-gallery-image')?.dataset.ready);
-    el('.now-playing-gallery-image').click();
+    await wait('player reverse swipe',()=>playingPhoto()?.src===photo.src && !reel.dataset.moving && playingPhoto()?.dataset.ready);
+    playingPhoto().click();
     await checkZoom('player zoom out after swipe',zoom,false);
     await wait('single click exits to player',()=>!zoom.hasAttribute('aria-modal') && reel.clientWidth<innerWidth);
-    el('.now-playing-gallery-image').click();
+    playingPhoto().click();
     await wait('open playing cover',()=>zoom.hasAttribute('aria-modal'));
     document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
     await wait('Esc leaves player active',()=>!zoom.hasAttribute('aria-modal') && el('.audio-now-playing') && audio===el('audio'));
@@ -399,7 +400,7 @@
       if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
         await wait(direction+' image transition',()=>el('.now-playing-gallery-image[data-slide="'+direction+'"]'));
       }
-      await wait(direction+' transition settled',()=>!el('[data-outgoing]') && el('.now-playing-gallery-image')?.dataset.ready);
+      await wait(direction+' transition settled',()=>!el('[data-outgoing]') && playingPhoto()?.dataset.ready);
     }
     const backdrop = await wait('artwork tint',()=>el('.now-playing-backdrop canvas'));
     check(style('.sidebar').backgroundColor===lightRail && style('.player-bar').backgroundImage===lightDock,

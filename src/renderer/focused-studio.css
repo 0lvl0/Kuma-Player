@@ -148,6 +148,7 @@
   transition: transform 160ms var(--fs-ease), opacity 140ms, background-color 140ms;
   pointer-events: none;
 }
+.fs-quick-play[aria-busy="true"],
 .fs-work-card:is(:hover, :focus-within) .fs-quick-play {
   transform: translateY(0);
   pointer-events: auto;

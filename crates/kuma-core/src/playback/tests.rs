@@ -797,6 +797,7 @@ async fn bounded_network_retry_preserves_position_and_never_restarts_user_pause(
     let retry = p.send(late.clone()).await;
     assert_eq!(single(&retry, "load")["positionMs"], 4300);
     assert_eq!(state(&retry)["id"], 2);
+    assert!(retry.network_retry);
     ignored(p.send(late).await);
     p.send(p.event("waiting", 4300)).await;
     assert_eq!(
@@ -809,11 +810,14 @@ async fn bounded_network_retry_preserves_position_and_never_restarts_user_pause(
     assert_eq!(state(&failed)["code"], "network");
     let resumed = p.send(json!({"op":"recover"})).await;
     assert_eq!(single(&resumed, "load")["positionMs"], 4300);
+    assert!(resumed.network_retry);
     ignored(p.send(json!({"op":"recover"})).await);
     p.send(failure(&p, "network")).await;
     p.send(json!({"op":"pause"})).await;
     assert!(p.send(json!({"op":"recover"})).await.commands.is_empty());
-    single(&p.send(json!({"op":"toggle"})).await, "load");
+    let manual = p.send(json!({"op":"toggle"})).await;
+    single(&manual, "load");
+    assert!(manual.network_retry);
     let web = p.send(failure(&p, "decode")).await;
     single(&web, "stop");
     assert_eq!(state(&web)["phase"], "web");
@@ -1750,12 +1754,61 @@ async fn history(core: &Arc<Core>, work: &Value, head_only: bool) -> Value {
 }
 
 #[tokio::test]
+async fn remote_actions_are_distinct_from_automatic_advancement() {
+    let mut p = Player::new().await;
+    p.send(set(1, &p.tracks[..2])).await;
+    let automatic = p.send(p.event("ended", 10000)).await;
+    assert_eq!(state(&automatic)["index"], 1);
+    assert!(!automatic.network_retry);
+    assert!(state(&automatic).get("remoteControl").is_none());
+    let mut event = p.event("remote", 0);
+    event["payload"]["action"] = json!("previous");
+    let manual = p.send(event).await;
+    assert_eq!(state(&manual)["index"], 0);
+    assert_eq!(state(&manual)["remoteControl"], true);
+    let snapshot = p.send(json!({"op":"snapshot"})).await;
+    assert!(state(&snapshot).get("remoteControl").is_none());
+    let interruption = p.send(p.event("paused", 1200)).await;
+    assert_eq!(state(&interruption)["remoteControl"], true);
+    p.send(json!({"op":"play"})).await;
+    p.send(json!({"op":"pause"})).await;
+    let ack = p.send(p.event("paused", 1400)).await;
+    assert!(state(&ack).get("remoteControl").is_none());
+}
+
+#[tokio::test]
+async fn only_a_confirmed_decoder_start_moves_the_resume_cursor() {
+    let mut p = Player::new().await;
+    let work = p.tracks[0]["workId"].clone();
+    let mut start = set(1, &p.tracks[..2]);
+    start["history"] = json!({"kind":"natural"});
+    p.send(start).await;
+    assert!(history(&p.core, &work, true).await.is_null());
+    p.send(p.event("playing", 0)).await;
+    let original = history(&p.core, &work, true).await;
+    assert!(original["track"].is_string());
+    p.send(json!({"op":"next"})).await;
+    let mut failure = p.event("error", 0);
+    failure["payload"]["code"] = json!("network");
+    p.send(failure).await;
+    p.send(json!({"op":"pause"})).await;
+    assert_eq!(history(&p.core, &work, true).await, original);
+    p.send(json!({"op":"play"})).await;
+    p.send(p.event("playing", 0)).await;
+    assert_ne!(
+        history(&p.core, &work, true).await["track"],
+        original["track"]
+    );
+}
+
+#[tokio::test]
 async fn order_is_durable_and_background_skips_never_touch_order_storage() {
     let mut p = Player::new().await;
     let work = p.tracks[0]["workId"].clone();
     let mut start = set(1, &p.tracks[..2]);
     start["history"] = json!({"kind":"natural"});
     p.send(start).await;
+    p.send(p.event("playing", 0)).await;
     let mut moved = edit(1, json!({"move":[0,1]}));
     moved["history"] = json!({"kind":"manual"});
     let changed = p.send(moved).await;
@@ -1789,15 +1842,18 @@ async fn order_is_durable_and_background_skips_never_touch_order_storage() {
         .apply_decoder(&p.core, &ended, false, true)
         .await
         .unwrap();
+    p.send(p.event("playing", 0)).await;
     assert_eq!(
         history(&p.core, &work, true).await,
         json!({"track":keys[1],"repeatMode":"all"})
     );
     p.send(json!({"op":"select","index":0})).await;
+    p.send(p.event("playing", 0)).await;
     assert_eq!(history(&p.core, &work, true).await["track"], keys[0]);
     let mut remote = p.event("remote", 0);
     remote["payload"]["action"] = json!("next");
     p.send(remote).await;
+    p.send(p.event("playing", 0)).await;
     p.send(json!({"op":"stop"})).await;
     let reopened = Core::open(p._tmp.path().join("state")).unwrap();
     assert_eq!(
@@ -1819,6 +1875,7 @@ async fn legacy_link_refresh_keeps_manual_and_temporary_queues_separate() {
     refresh["op"] = json!("update");
     p.send(refresh.clone()).await;
     p.send(json!({"op":"next"})).await;
+    p.send(p.event("playing", 0)).await;
     let saved = history(&p.core, &work, false).await;
     assert_eq!(saved["track"], saved["manual"][1]);
     let mut selection = set(3, &p.tracks[..2]);
@@ -1862,6 +1919,7 @@ async fn temporary_selection_does_not_replace_durable_queue_even_after_ui_restar
     let mut start = set(1, &p.tracks[..2]);
     start["history"] = json!({"kind":"manual"});
     p.send(start).await;
+    p.send(p.event("playing", 0)).await;
     let saved = history(&p.core, &work, false).await;
     assert!(saved["manual"].is_array());
     let mut selection = set(2, &p.tracks[..2]);

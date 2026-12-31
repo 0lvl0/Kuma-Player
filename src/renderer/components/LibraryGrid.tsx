@@ -1,7 +1,8 @@
 import { useLibraryPageSize } from "../hooks/useLibraryPageSize";
-import type { SearchMatches } from "../hooks/useLibrarySearch";
+import { createLibraryPositions, useLibraryPositions } from "../hooks/useLibraryPositions";
+import { librarySearchKey, type SearchMatches } from "../hooks/useLibrarySearch";
 import { readPreference, rememberPreference } from "../uiPreferences";
-import { type ReactNode, startTransition, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
+import { type ReactNode, startTransition, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { useWorkAction } from "../hooks/useWorkAction";
 import { useCatalogSnapshot } from "../hooks/useCatalogSnapshot";
 import { ScrollFeedEnd } from "../hooks/useScrollFeed";
@@ -16,6 +17,8 @@ import type { CollectionSummary, WorkSummary } from "./types";
 import { isWorkMetadataPending, normalizeWorkMetadata } from "./workMetadata";
 import type { LibraryRootSummary } from "../../shared/types";
 import "./library-grid.css";
+
+export { createLibraryPositions };
 
 const emptyCollectionIds: number[] = [];
 const emptyCollections: CollectionSummary[] = [];
@@ -82,6 +85,7 @@ function readMetadataFilter(): MetadataFilter {
 
 interface LibraryGridProps {
   works: WorkSummary[];
+  positions?: ReturnType<typeof createLibraryPositions>;
   onBack?: () => void;
   offline?: {
     summary: string;
@@ -120,7 +124,7 @@ interface LibraryGridProps {
   onManageCollection?: (collection: CollectionSummary) => void;
   onAddToCollection?: (collectionId: number, work: WorkSummary) => void;
   onRemoveFromCollection?: (collectionId: number, work: WorkSummary) => void;
-  onAddAllToCollection?: (collectionId: number, works: WorkSummary[]) => void;
+  onAddAllToCollection?: (collectionId: number, works: WorkSummary[]) => void | Promise<void>;
   searchQuery: string;
   searchMatches?: SearchMatches;
   searchingFiles?: boolean;
@@ -130,6 +134,7 @@ interface LibraryGridProps {
 
 export function LibraryGrid({
   works,
+  positions: sharedPositions,
   onBack,
   offline,
   mode = "library",
@@ -169,26 +174,45 @@ export function LibraryGrid({
   onSearchQueryChange,
   returnPosition,
 }: LibraryGridProps) {
+  const [positions] = useState(() => sharedPositions ?? createLibraryPositions());
   const pageSize = useLibraryPageSize();
   const continuous = !!window.dlsitePlayer?.isTauri;
-  const [sortMode, setSortMode] = useState<SortMode>(() => readSortMode(mode));
+  // Read the right mode's preference before restoring its page. Waiting for
+  // an effect would briefly mount (and measure) the previous mode's order.
+  const [sortModes, setSortModes] = useState<Partial<Record<LibraryMode, SortMode>>>({});
+  const sortMode = useMemo(() => sortModes[mode] ?? readSortMode(mode), [sortModes, mode]);
   // A search-specific override must not replace the saved library order.
   const [searchSort, setSearchSort] = useState<SortMode | "relevance">("relevance");
   const order = searchMatches ? searchSort : sortMode;
   useEffect(() => setSearchSort("relevance"), [mode, activeCollectionId, !!searchMatches]);
-  const mobile = window.dlsitePlayer?.isMobile;
+  const mobile = !!window.dlsitePlayer?.isMobile;
   const isDlsiteMode = mode === "dlsite" || mode === "kikoeru";
-  const [metadataFilter, setMetadataFilter] = useState<MetadataFilter>(() => isDlsiteMode ? readMetadataFilter() : "all");
+  const [savedMetadataFilter, setMetadataFilter] = useState(readMetadataFilter);
+  const metadataFilter = isDlsiteMode ? savedMetadataFilter : "all";
   const offlineRoots = useMemo(
     () => libraryRoots.filter((root) => root.status === "unreachable"),
     [libraryRoots],
   );
-  const [localPath, setSelectedPath] = useState(() => returnPosition?.current?.path ?? null);
-  // Collections share the library grid but search across all their folders.
-  const selectedPath = activeCollectionId === null ? localPath : null;
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const favorites = mode === "favorites";
   const isTimeline = mode === "recent" || favorites || mode === "offline";
+  const source = useMemo(() => {
+    if (isTimeline || activeCollectionId !== null) return null;
+    const roots = libraryRoots.filter(root => root.status !== "removed")
+      .map(root => [root.id, root.path] as const).sort((a, b) => a[0] - b[0]);
+    return roots.length ? JSON.stringify(roots) : libraryRoot ?? "";
+  }, [activeCollectionId, isTimeline, libraryRoot, libraryRoots]);
+  const [folder, setFolder] = useState(() => source !== null && returnPosition?.current?.path
+    ? { source, path: returnPosition.current.path } : positions.folder);
+  // Timelines and collections span folders. Keep the library selection for
+  // when the same sources are shown again, without filtering those views.
+  const selectedPath = !mobile && !isDlsiteMode && folder && folder.source === source ? folder.path : null;
+  const setSelectedPath = (path: string | null) => {
+    if (source === null) return;
+    const selection = path ? { source, path } : null;
+    positions.folder = selection;
+    setFolder(selection);
+  };
   const localPathTree = useMemo(
     () => mobile || isDlsiteMode || isTimeline ? [] : buildPathTree(libraryRoots, works),
     [mobile, isDlsiteMode, isTimeline, libraryRoots, works],
@@ -237,25 +261,13 @@ export function LibraryGrid({
     return map;
   }, [collections]);
 
-  const totalPages = Math.max(1, Math.ceil(displayedWorks.length / pageSize));
-  const feedKey = JSON.stringify([metadataFilter, searchQuery, selectedPath, order, mode, activeCollectionId, pageSize]);
-  // The local index is in memory. Each page extends the visible range.
-  const [cursor, setCursor] = useState(() => {
-    const target = returnPosition?.current;
-    const index = target ? displayedWorks.findIndex(work => work.id === target.id) : -1;
-    const count = index < 0 ? 1 : Math.max(index + 1, continuous ? target?.loadedCount ?? 0 : 0);
-    return { key: feedKey, page: Math.ceil(count / pageSize) };
+  const feedKey = useMemo(() => JSON.stringify([mode, source, activeCollectionId, selectedPath, metadataFilter,
+    librarySearchKey(searchQuery), isTimeline ? null : order, pageSize]),
+    [mode, source, activeCollectionId, selectedPath, metadataFilter, searchQuery, isTimeline, order, pageSize]);
+  const { currentPage, totalPages, visibleWorks, gridKey, restore, setPage } = useLibraryPositions({
+    positions, list: viewportRef, key: feedKey, items: displayedWorks, pageSize, continuous, mobile, returnPosition,
+    pending: !!searchingFiles || loading || (source !== null ? isScanning : mode !== "recent" && refreshingCollection),
   });
-  // Reset before rendering a new filter so it never briefly mounts the
-  // previous feed's entire accumulated range of cards.
-  const currentPage = cursor.key === feedKey ? Math.min(cursor.page, totalPages) : 1;
-  useLayoutEffect(() => {
-    if (cursor.key !== feedKey && viewportRef.current) viewportRef.current.scrollTop = 0;
-    if (cursor.key !== feedKey || cursor.page !== currentPage) setCursor({ key: feedKey, page: currentPage });
-  }, [feedKey, currentPage, cursor]);
-  const visibleWorks = useMemo(() => displayedWorks.slice(
-    continuous ? 0 : (currentPage - 1) * pageSize, currentPage * pageSize,
-  ), [continuous, displayedWorks, currentPage, pageSize]);
   useCatalogSnapshot(viewportRef, ".work-card-main", returnPosition, visibleWorks, selectedPath);
   const savePosition = useWorkAction(work => {
     if (returnPosition) returnPosition.current = {
@@ -273,39 +285,11 @@ export function LibraryGrid({
   });
   const footer = offline?.footer;
 
-  useLayoutEffect(() => {
-    const target = returnPosition?.current;
-    if (!target || !returnPosition || !viewportRef.current) return;
-    const index = displayedWorks.findIndex(work => work.id === target.id);
-    const page = Math.floor(index / pageSize) + 1;
-    if (page > 0 && (continuous ? page > currentPage : page !== currentPage)) {
-      setCursor({ key: feedKey, page });
-      return;
-    }
-    returnPosition.current = null;
-    if (index < 0) return;
-    viewportRef.current.scrollTop = target.top;
-    const card = continuous && mobile
-      ? viewportRef.current.querySelector<HTMLButtonElement>(`[data-work-index="${index}"] .work-card-main`)
-      : viewportRef.current.querySelectorAll<HTMLButtonElement>(".work-card-main")[continuous ? index : index % pageSize];
-    card?.focus({ preventScroll: true });
-  }, [displayedWorks, pageSize, currentPage, returnPosition, continuous, mobile, feedKey]);
-
   useEffect(() => {
-    setSortMode(readSortMode(mode));
-    if (isDlsiteMode || isTimeline) {
+    if (!loading && !isScanning && !searchMatches && selectedPath && !pathExistsInTree(localPathTree, selectedPath)) {
       setSelectedPath(null);
     }
-    if (!isDlsiteMode || isTimeline) {
-      setMetadataFilter("all");
-    }
-  }, [isDlsiteMode, isTimeline, mode]);
-
-  useEffect(() => {
-    if (!searchMatches && selectedPath && !pathExistsInTree(localPathTree, selectedPath)) {
-      setSelectedPath(null);
-    }
-  }, [localPathTree, selectedPath, searchMatches]);
+  }, [localPathTree, selectedPath, searchMatches, loading, isScanning]);
 
   // Playback ticks should not walk a long feed of already mounted cards.
   const grid = useMemo(() => {
@@ -333,24 +317,24 @@ export function LibraryGrid({
         : card;
     };
     return continuous && mobile
-      ? <CatalogGrid key={feedKey} className="work-grid" items={visibleWorks} restore={returnPosition?.current ?? undefined}>
+      ? <CatalogGrid key={gridKey} className="work-grid" items={visibleWorks} restore={restore}>
           {renderCard}
         </CatalogGrid>
       : <div className="work-grid-viewport">
           <div className="work-grid">{visibleWorks.map(renderCard)}</div>
         </div>;
-  }, [activeCollectionId, collectionIdsByWorkId, collections, continuous, feedKey, mobile, mode, onAddToCollection,
-    onRemoveFromCollection, onSearchQueryChange, returnPosition, selectWork, visibleWorks, searchMatches, footer, manageOffline]);
+  }, [activeCollectionId, collectionIdsByWorkId, collections, continuous, gridKey, mobile, mode, onAddToCollection,
+    onRemoveFromCollection, onSearchQueryChange, restore, selectWork, visibleWorks, searchMatches, footer, manageOffline]);
 
   const handlePageChange = (page: number) => {
-    setCursor({ key: feedKey, page });
+    setPage(page);
     if (viewportRef.current) viewportRef.current.scrollTop = 0;
   };
 
   const handleSortModeChange = (nextSortMode: SortMode | "relevance") => {
     if (searchMatches) return setSearchSort(nextSortMode);
     if (nextSortMode === "relevance") return;
-    setSortMode(nextSortMode);
+    setSortModes(previous => ({ ...previous, [mode]: nextSortMode }));
     rememberPreference(sortModeStorageKey(mode), nextSortMode);
   };
 
@@ -438,6 +422,7 @@ export function LibraryGrid({
             ) : null}
             {collections.length > 0 && onAddAllToCollection && displayedWorks.length > 0 ? (
               <BatchAddToCollectionButton
+                key={feedKey}
                 collections={collections}
                 displayedWorks={displayedWorks}
                 onAddAllToCollection={onAddAllToCollection}
@@ -572,7 +557,7 @@ export function LibraryGrid({
               hasMore: currentPage < totalPages,
               loading: false,
               error: null,
-              loadMore: () => startTransition(() => setCursor({ key: feedKey, page: currentPage + 1 })),
+              loadMore: () => startTransition(() => setPage(currentPage + 1)),
             }} /> : <Pagination
               currentPage={currentPage}
               totalPages={totalPages}
@@ -659,8 +644,8 @@ function PathTreeNodeButton({
   );
 }
 
-function useLibraryMenu() {
-  const [open, setOpen] = useState(false);
+function useLibraryMenu<T = boolean>() {
+  const [open, setOpen] = useState<T | false>(false);
   const menu = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!open) return;
@@ -1039,26 +1024,41 @@ function BatchAddToCollectionButton({
 }: {
   collections: CollectionSummary[];
   displayedWorks: WorkSummary[];
-  onAddAllToCollection: (collectionId: number, works: WorkSummary[]) => void;
+  onAddAllToCollection: NonNullable<LibraryGridProps["onAddAllToCollection"]>;
 }) {
-  const { open, setOpen, menu } = useLibraryMenu();
+  // File matches can arrive while the user chooses a list. Keep the exact
+  // result set they opened, including matches beyond the rendered page.
+  const { open: batch, setOpen: setBatch, menu } = useLibraryMenu<WorkSummary[]>();
+  const [pending, setPending] = useState(0);
+  const [failed, setFailed] = useState(false);
+
+  async function submit(collectionId: number) {
+    if (!batch || pending) return;
+    setBatch(false);
+    setPending(batch.length);
+    try {
+      const result = onAddAllToCollection(collectionId, batch);
+      if (result) await result;
+    } catch {
+      setFailed(true);
+    } finally {
+      setPending(0);
+    }
+  }
 
   return (
     <div ref={menu} className="batch-collection-dropdown">
-      <button aria-expanded={open} className="library-header-action" onClick={() => setOpen(!open)} type="button">
-        批量收藏 ({displayedWorks.length})
+      <button aria-expanded={!!batch} className="library-header-action" disabled={!!pending} aria-busy={!!pending}
+        onClick={() => { setFailed(false); setBatch(batch ? false : displayedWorks); }} type="button">
+        {pending ? `正在收藏 (${pending})` : `批量收藏 (${(batch || displayedWorks).length})`}
       </button>
-      {open ? (
+      {failed && <span role="alert">未能完成批量收藏，请刷新列表后重试。</span>}
+      {batch ? (
         <ul className="dropdown-menu">
+          <li className="batch-collection-scope">将 {batch.length} 部作品加入</li>
           {collections.map((col) => (
             <li key={col.id}>
-              <button
-                onClick={() => {
-                  onAddAllToCollection(col.id, displayedWorks);
-                  setOpen(false);
-                }}
-                type="button"
-              >
+              <button onClick={() => void submit(col.id)} type="button">
                 {col.name}
               </button>
             </li>

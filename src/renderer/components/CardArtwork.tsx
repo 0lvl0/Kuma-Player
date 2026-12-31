@@ -9,6 +9,7 @@ interface ArtworkProps {
   alt: string;
   className?: string;
   eager?: boolean;
+  prepare?: boolean;
   recycle?: boolean;
 }
 
@@ -41,9 +42,9 @@ export function PlayerCover({ url, fallback = appIcon, className, lazy }: {
     : <img alt="" className={className} src={fallback} />;
 }
 
-function Artwork({url, alt, className, eager = false, recycle}: ArtworkProps) {
+function Artwork({url, alt, className, eager = false, recycle, prepare}: ArtworkProps) {
   const { container, image, attempt, ready, failed, decode, fail, shouldRequest, near, slot } =
-    useComicCoverImage(url, eager, { card: true, recycle, style: { alt, className } });
+    useComicCoverImage(url, eager, { card: true, recycle, prepare, style: { alt, className } });
   return <span ref={container} className="card-artwork">
     {slot ? <span ref={slot} style={{ display: "contents" }} /> : shouldRequest && <img key={attempt} ref={image} alt={alt} src={url} className={className}
       loading={eager || window.dlsitePlayer?.isMobile ? "eager" : "lazy"} decoding="async" data-artwork={ready ? "ready" : "loading"}

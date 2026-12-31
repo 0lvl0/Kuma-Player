@@ -1,14 +1,14 @@
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { mobileManifestGc, watchMobileManifests } from "../../../src/renderer/mobile/manifestCache";
+import { manifestRetention, watchManifestCache } from "../../../src/renderer/mobile/manifestCache";
 
 const key = (id: number) => ["kikoeru", 1, "https://catalog.invalid", "tracks", String(id)];
 const album = (tracks: number) => ({ mediaFiles: Array(tracks).fill({}), subtitleFiles: [] });
 let client: QueryClient, dispose: () => void;
 beforeEach(() => {
   vi.useFakeTimers();
-  client = new QueryClient({ defaultOptions: { queries: mobileManifestGc } });
-  dispose = watchMobileManifests(client);
+  client = new QueryClient({ defaultOptions: { queries: manifestRetention } });
+  dispose = watchManifestCache(client, true);
 });
 afterEach(() => {
   dispose();
@@ -31,8 +31,29 @@ it("万轨目录有使用者时保留，脱离页面后释放，大量小目录�
   off();
   vi.advanceTimersByTime(500);
   expect(client.getQueryData(key(0))).toBeUndefined();
-  vi.advanceTimersByTime(20_000);
+  vi.advanceTimersByTime(20_400);
+  expect(client.getQueryCache().getAll()).toHaveLength(8);
+  window.dispatchEvent(new CustomEvent("kuma:audio-session", { detail: "memory-warning" }));
   expect(client.getQueryCache().getAll()).toHaveLength(0);
+});
+
+it("在本机和在线目录间来回切换，复用大目录并按最后访问顺序释放", () => {
+  const local = ["library:workFiles", "local:recent"];
+  client.setQueryData(local, album(5));
+  for (let id = 1; id < 8; id++) client.setQueryData(key(id), album(20));
+  const off = new QueryObserver(client, { queryKey: local, enabled: false }).subscribe(() => {});
+  off();
+  client.setQueryData(key(8), album(20));
+  client.setQueryData(key(9), album(2050));
+  vi.advanceTimersByTime(21_000);
+  expect(client.getQueryData(local)).toBeDefined();
+  expect(client.getQueryData(key(9))).toBeDefined();
+  expect(client.getQueryData(key(1))).toBeUndefined();
+  client.setQueryData(key(10), album(3000));
+  vi.advanceTimersByTime(500);
+  expect(client.getQueryData(key(9))).toBeUndefined();
+  expect(client.getQueryData(key(10))).toBeDefined();
+  expect(client.getQueryData(local)).toBeDefined();
 });
 
 it("作品元数据也有限额，独立于文件目录，内存警告时只释放闲置详情", () => {
@@ -76,5 +97,8 @@ it("缓存按文件总量限制，内存压力只回收空闲目录，不删除�
   expect(client.getQueryData(["kikoeru-accounts"])).toEqual(["local"]);
   finish();
   await expect(request).resolves.toEqual(album(1));
+  vi.advanceTimersByTime(500);
+  expect(client.getQueryData(key(4))).toBeUndefined();
+  expect(client.getQueryData(key(3))).toBeDefined();
   off();
 });

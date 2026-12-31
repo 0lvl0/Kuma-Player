@@ -20,7 +20,8 @@ import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } fr
 import { useCoverConnection } from "../hooks/useCoverConnection";
 import { useHideCoverBadges } from "../hooks/useCompactMobileLayout";
 import { useWorkAction } from "../hooks/useWorkAction";
-import { ScrollFeedEnd, type ScrollFeed } from "../hooks/useScrollFeed";
+import { ScrollFeedEnd } from "../hooks/useScrollFeed";
+import type { KikoeruFeed } from "../hooks/useKikoeruFeed";
 import { isAsmrServerUrl, kikoeruImageUrl } from "../../shared/kikoeruProvider";
 import type { KikoeruTag } from "../../shared/kikoeru";
 import type { LibraryRootSummary, LibraryWorkSummary } from "../../shared/types";
@@ -58,8 +59,9 @@ export interface KikoeruLibraryViewProps {
   currentPage?: number;
   requestedPage?: number;
   totalPages?: number;
-  scrollFeed?: ScrollFeed;
+  scrollFeed?: KikoeruFeed;
   connectionStatus?: KikoeruConnectionStatus;
+  authRequired?: boolean;
   status?: KikoeruLibraryStatus;
   error?: string | null;
   searchQuery: string;
@@ -69,6 +71,7 @@ export interface KikoeruLibraryViewProps {
   activeTags?: KikoeruTag[];
   otherTagRoot?: LibraryRootSummary | null;
   returnPosition?: RefObject<{ id: string; top: number } | null>;
+  pendingPlayId?: string | null;
   playback?: { workId: string; playing: boolean; toggle: () => void };
   onSearchQueryChange: (query: string) => void;
   onSortModeChange?: (mode: KikoeruSortMode) => void;
@@ -113,6 +116,7 @@ export function KikoeruLibraryView({
   totalPages = 1,
   scrollFeed,
   connectionStatus,
+  authRequired = false,
   status = "ready",
   error: serverError = null,
   searchQuery,
@@ -123,6 +127,7 @@ export function KikoeruLibraryView({
   otherTagRoot,
   returnPosition,
   playback,
+  pendingPlayId,
   onSearchQueryChange,
   onSortModeChange,
   onSubtitleFilterChange,
@@ -157,16 +162,36 @@ export function KikoeruLibraryView({
   useCatalogSnapshot(results, ".fs-work-card-button", returnPosition);
   const [popupHidden, setPopupHidden] = useState(false);
   useLayoutEffect(() => setPopupHidden(false), [requestedPage, resolvedConnectionStatus, error]);
-  const scrollReset = scrollFeed?.resetKey ?? currentPage;
-  const covers = useCoverConnection(results, JSON.stringify([root?.id, root?.path, searchQuery, sortMode, subtitleFilter]));
-  const pageTags = scrollFeed ? undefined : activeTags;
+  // A scroll feed owns its committed filters. Raw keystrokes and a
+  // first-page check must not reset the grid or its cover error tracking.
+  const scrollReset = scrollFeed?.resetKey ?? JSON.stringify([currentPage, sortMode, searchQuery, subtitleFilter, activeTags]);
+  const covers = useCoverConnection(results, JSON.stringify([root?.id, root?.path, scrollReset]));
+  const position = scrollFeed?.position;
+  const pending = scrollFeed?.pending;
+  const replacing = Boolean(!authRequired && pending && pending !== "typing");
   useLayoutEffect(() => {
-    if (results.current) results.current.scrollTop = 0;
-  }, [scrollReset, sortMode, searchQuery, subtitleFilter, pageTags, sourceScope]);
+    if (results.current) results.current.scrollTop = position?.current?.top ?? 0;
+  }, [scrollReset, position, sourceScope]);
+
+  useLayoutEffect(() => {
+    const list = results.current;
+    if (!list || !position || replacing) return;
+    const remember = () => {
+      const top = list.scrollTop;
+      const grid = list.firstElementChild as HTMLElement | null;
+      const pitch = Number(grid?.dataset.rowPitch);
+      const columns = Number(grid?.dataset.columns);
+      const index = pitch && columns ? Math.floor(top / pitch) * columns : 0;
+      const work = works[index];
+      position.current = top > 0 && work ? { top, id: work.id } : null;
+    };
+    list.addEventListener("scroll", remember, { passive: true });
+    return () => list.removeEventListener("scroll", remember);
+  }, [position, works, replacing]);
 
   useLayoutEffect(() => {
     const position = returnPosition?.current;
-    if (!returnPosition || !position || !results.current || status !== "ready") return;
+    if (!returnPosition || !position || !results.current || status !== "ready" || replacing) return;
     returnPosition.current = null;
     const card = Array.from(results.current.querySelectorAll<HTMLButtonElement>(".fs-work-card-button"))
       .find(button => button.dataset.workId === position.id);
@@ -174,17 +199,23 @@ export function KikoeruLibraryView({
     results.current.scrollTop = position.top;
     card.focus({ preventScroll: true });
     card.scrollIntoView?.({ block: "nearest" });
-  }, [returnPosition, status, works]);
+  }, [returnPosition, status, works, replacing]);
 
-  const showBrowseControls = !hideLibraryFilters && !needsConnection;
+  const showBrowseControls = !hideLibraryFilters && !needsConnection && !authRequired;
   const showRefresh = showBrowseControls && root && scrollFeed && onRetry;
   const refresh = useLibraryRefresh("刷新");
   const showAccount = isAsmrLibrary && onOpenAsmrAccount;
-  const showPlaylists = isAsmrLibrary && onOpenAsmrPlaylists;
+  const showPlaylists = isAsmrLibrary && onOpenAsmrPlaylists && !authRequired;
   const showActions = headerActions || showRefresh || showAccount || showPlaylists || onConfigureServer;
   const checking = resolvedConnectionStatus === "checking";
-  const showCachedPage = status === "ready" && (scrollFeed ? error : requestedPage !== undefined && (checking || error));
+  const showCachedPage = status === "ready" && !authRequired && !replacing
+    && (scrollFeed ? error : requestedPage !== undefined && (checking || error));
   const pageMessage = checking ? `正在${error ? "重试" : "加载"}第 ${requestedPage} 页…` : error;
+  const update = scrollFeed?.acceptUpdate;
+  const transition = authRequired ? <span>需要登录</span> : replacing ? <span role="status" className="library-refresh-feedback">
+    {pending === "offline" ? "等待网络恢复" : pending === "search" ? "正在搜索…" : "正在更新作品…"}
+  </span> : update ? <span><button type="button" className="fs-connection media-reconnect library-refresh-feedback"
+    onClick={update}><ArrowsClockwise size={16} aria-hidden="true" />查看更新</button></span> : null;
 
   return (
     <section className="fs-library-view catalog-page"
@@ -192,7 +223,7 @@ export function KikoeruLibraryView({
       <LibraryPageHeader
         title={libraryTitle}
         meta={<>
-          {refresh.feedback ?? (covers.failed && resolvedConnectionStatus === "online" && status === "ready" ?
+          {transition ?? refresh.feedback ?? (covers.failed && resolvedConnectionStatus === "online" && status === "ready" ?
             <span><button type="button" className="fs-connection fs-offline media-reconnect"
               onClick={covers.reconnect}><ArrowsClockwise size={16} aria-hidden="true" />封面加载失败，重试</button></span>
             : headerMeta ?? <ConnectionStatus
@@ -201,13 +232,13 @@ export function KikoeruLibraryView({
             status={resolvedConnectionStatus}
             fallbackName={sourceName}
           />)}
-          {!needsConnection && status === "ready" && <span>{formatInteger(totalCount)} 部作品</span>}
+          {!needsConnection && !authRequired && status === "ready" && !replacing && <span>{formatInteger(totalCount)} 部作品</span>}
         </>}
         actions={showActions && <>
           {headerActions}
           {showRefresh && (
             <button className="library-header-action" type="button" title="刷新作品" aria-label="刷新作品"
-              aria-busy={refresh.pending} disabled={status !== "ready" || checking || scrollFeed?.loading || refresh.pending}
+              aria-busy={refresh.pending} disabled={status !== "ready" || checking || !!pending || refresh.pending}
               onClick={() => { covers.reconnect(); void refresh.run(onRetry); }}>
               {refresh.icon()}
             </button>
@@ -277,7 +308,7 @@ export function KikoeruLibraryView({
           {root && <KikoeruTagPicker key={`${root.id}:${root.path}`} root={root} activeTags={activeTags}
             otherRoot={otherTagRoot} onApply={tags => onTagFilterChange?.(tags)} />}
         </>}
-        notice={headerNotice ?? (!hideLibraryFilters && activeTags.length > 0 && (
+        notice={headerNotice ?? (showBrowseControls && activeTags.length > 0 && (
           <div className="fs-active-filter" aria-label="当前标签筛选">
             <span><Tag aria-hidden="true" size={15} />{activeTags.length > 1 ? "同时包含" : "标签筛选"}</span>
             {activeTags.map(tag => (
@@ -290,12 +321,17 @@ export function KikoeruLibraryView({
           </div>
         ))}
       />
-      <div className="fs-library-results" ref={results}>
+      <div className="fs-library-results" ref={results} inert={replacing}
+        aria-busy={replacing || undefined} style={replacing ? { opacity: 0.6 } : undefined}>
         {status === "loading" && scrollFeed?.loading && (
-          <SlowCatalogRequest key={scrollFeed.resetKey} sourceName={sourceName} />
+          <SlowCatalogRequest key={`slow-${scrollFeed.resetKey}`} sourceName={sourceName} />
         )}
-        <LibraryResults
-          restore={returnPosition?.current ?? undefined}
+        {authRequired ? <ResultState icon="warning" title={`请重新登录 ${sourceName}`}
+          description="服务器要求验证账号，登录后可以继续浏览作品。"
+          actionLabel="重新登录" onAction={isAsmrLibrary && onOpenAsmrAccount ? onOpenAsmrAccount : onConfigureServer} />
+        : <LibraryResults
+          key={scrollFeed?.resetKey}
+          restore={returnPosition?.current ?? position?.current ?? undefined}
           totalCount={totalCount}
           hasTagFilter={activeTags.length > 0}
           error={error}
@@ -309,17 +345,21 @@ export function KikoeruLibraryView({
             if (playback?.workId === work.id) playback.toggle();
             else onContinuePlay(work);
           })}
+          pendingPlayId={pendingPlayId}
           playingId={playback?.playing ? playback.workId : undefined}
-          searchQuery={searchQuery}
+          searchQuery={scrollFeed?.committedSearch ?? searchQuery}
           sourceName={sourceName}
           emptyState={emptyState}
           status={status}
           works={works}
           summarizeWork={summarizeWork}
-        />
+        />}
 
-        {status === "ready" && works.length > 0 ? (
-          scrollFeed ? <ScrollFeedEnd loaded={works.length} feed={scrollFeed} /> : <FocusedPagination
+        {!authRequired && status === "ready" && works.length > 0 ? (
+          update ? <div className="library-feed-end"><button type="button" className="library-header-action"
+            onClick={update}>列表已变化，查看最新作品</button></div>
+          : pending || scrollFeed?.refreshing ? <div className="library-feed-end" />
+          : scrollFeed ? <ScrollFeedEnd loaded={works.length} feed={scrollFeed} /> : <FocusedPagination
             currentPage={currentPage}
             onPageChange={onPageChange}
             totalPages={totalPages}
@@ -447,6 +487,7 @@ function LibraryResults({
   onRetry,
   onQuickPlay,
   playingId,
+  pendingPlayId,
   searchQuery,
   sourceName,
   emptyState,
@@ -463,6 +504,7 @@ function LibraryResults({
   onRetry?: () => void;
   onQuickPlay?: (work: LibraryWorkSummary) => void;
   playingId?: string;
+  pendingPlayId?: string | null;
   searchQuery: string;
   sourceName: string;
   emptyState?: KikoeruLibraryViewProps["emptyState"];
@@ -519,6 +561,7 @@ function LibraryResults({
           eagerCover={index < 8}
           hideBadges={hideBadges}
           playing={playingId === work.id}
+          preparing={pendingPlayId === work.id}
           onQuickPlay={onQuickPlay && quickPlay}
           key={work.id}
           onOpenDetails={stableOpenDetails}
@@ -536,6 +579,7 @@ const WorkCard = memo(function WorkCard({
   eagerCover,
   hideBadges,
   playing,
+  preparing,
   onQuickPlay,
   onOpenDetails,
   work: card,
@@ -546,6 +590,7 @@ const WorkCard = memo(function WorkCard({
   eagerCover: boolean;
   hideBadges: boolean;
   playing: boolean;
+  preparing: boolean;
   onQuickPlay?: (work: LibraryWorkSummary) => void;
   onOpenDetails: (work: LibraryWorkSummary) => void;
   work: LibraryWorkSummary;
@@ -592,9 +637,10 @@ const WorkCard = memo(function WorkCard({
       <FavoriteButton work={work} />
       <AsmrPlaylistButton placement="card" work={work} />
       {onQuickPlay && (
-        <button type="button" className="fs-quick-play" data-context-action={playing ? "pause" : "play"} aria-label={`${playing ? "暂停作品" : "播放作品"} ${title}`}
-          title={window.dlsitePlayer?.isTauri ? undefined : playing ? "暂停" : "播放"} onClick={() => onQuickPlay(work)}>
-          {playing ? <Pause size={18} weight="fill" /> : <Play size={18} weight="fill" />}
+        <button type="button" className="fs-quick-play" data-context-action={playing ? "pause" : "play"} aria-busy={preparing || undefined}
+          aria-label={`${preparing ? "取消准备播放" : playing ? "暂停作品" : "播放作品"} ${title}`}
+          title={preparing ? "正在准备播放，点击取消" : window.dlsitePlayer?.isTauri ? undefined : playing ? "暂停" : "播放"} onClick={() => onQuickPlay(work)}>
+          {preparing ? <SpinnerGap className="fs-spin" aria-hidden="true" size={18} /> : playing ? <Pause size={18} weight="fill" /> : <Play size={18} weight="fill" />}
         </button>
       )}
     </article>

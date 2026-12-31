@@ -3,7 +3,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { isIpcEventChannel, isIpcInvokeChannel } from "../../main/ipc/channels";
 import type { RendererApi } from "../../shared/rendererApi";
 import { gallerySwipeRouter, type GallerySwipe } from "../hooks/reelGesture";
-import { imageChanged } from "../hooks/coverPool";
+import { trimCoverPool, imageChanged } from "../hooks/coverPool";
+import { trimSubtitleCache } from "../hooks/remoteSubtitles";
 import { markTransientFailure, watchGateway } from "./mediaRecovery";
 import { nativeTransport, queueHistoryTransport, request, subscribe } from "./transport";
 
@@ -15,6 +16,7 @@ const platform = mobile ?? (navigator.platform.startsWith("Mac") ? "darwin"
 const bridge: RendererApi = {
   queueHistory: queueHistoryTransport(),
   offline: {
+    summary: verify => request("library:offline", { op: "summary", verify }),
     list: workId => request("library:offline", { op: "list", workId }),
     download: input => request("library:offline", { op: "download", ...input }),
     progress: () => request("library:offline", { op: "progress" }),
@@ -72,8 +74,14 @@ const gateway = watchGateway();
 const unlistenResume = mobile ? subscribe("kuma:resumed", gateway.resume) : undefined;
 const unlistenMedia = subscribe("mediaCache:transientFailure", markTransientFailure);
 const unlistenImages = subscribe("mediaCache:imageChanged", imageChanged);
-const unlistenSession = mobile === "ios"
-  ? subscribe("kuma:ios-playback", gateway.deviceEvent) : undefined;
+const unlistenSession = mobile
+  ? subscribe<string>(mobile === "ios" ? "kuma:ios-playback" : "kuma:android-resource", name => {
+    if (name === "memory-warning") {
+      trimCoverPool();
+      trimSubtitleCache();
+    }
+    gateway.deviceEvent(name);
+  }) : undefined;
 if (import.meta.hot) import.meta.hot.dispose(() => {
   document.removeEventListener("visibilitychange", publishVisibility);
   gateway.dispose();

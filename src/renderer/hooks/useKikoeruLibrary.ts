@@ -1,4 +1,4 @@
-import { type QueryClient, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { onlineManager, type QueryClient, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { channels } from "../../main/ipc/channels";
@@ -7,8 +7,8 @@ import { isAsmrServerUrl } from "../../shared/kikoeruProvider";
 import type { LibraryRootSummary, LibraryWorkSummary } from "../../shared/types";
 import { api } from "../api/client";
 import type { KikoeruSortMode, KikoeruSubtitleFilter } from "../components/KikoeruLibraryView";
-import type { ScrollFeed } from "./useScrollFeed";
-import { mobileManifestGc } from "../mobile/manifestCache";
+import { useKikoeruFeed, firstPage, reconcilePage, type CatalogPage } from "./useKikoeruFeed";
+import { manifestRetention } from "../mobile/manifestCache";
 
 interface KikoeruConnectResult {
   root: LibraryRootSummary;
@@ -33,61 +33,14 @@ interface UseKikoeruLibraryOptions {
 const accountsQueryKey = ["kikoeru-accounts"] as const;
 
 type WorksRequest = KikoeruWorksPageParams & { rootId: number; pageSize: number };
-type CatalogPage = KikoeruWorksPage & {
-  cursor?: { nextPage: number | null; overflow: LibraryWorkSummary[]; generation: number };
-};
+type AuthFailure = { source: string; at: number; error: Error };
 
-function batchRemaining(size: number, shown: number) {
-  return size - shown % size;
+export function isKikoeruAuthRequired(error: unknown) {
+  return String(error).includes("KIKOERU_ERROR:auth_required:");
 }
 
-function requestPage(request: WorksRequest, page: number) {
-  return api.invoke<KikoeruWorksPage>(channels.kikoeruListWorks, { ...request, page });
-}
-
-// Some servers enforce their own page size. Keep the request size constant
-// and advance by upstream page, splitting or combining pages for the grid.
-async function readBatch(
-  request: WorksRequest, generation: number, signal: AbortSignal, previous?: CatalogPage, singlePage = false,
-  readPage = (page: number) => requestPage(request, page),
-): Promise<CatalogPage> {
-  const items = previous?.items ?? [];
-  const remaining = batchRemaining(request.pageSize, items.length);
-  // Servers may return more than requested. Show the saved rows immediately,
-  // even when they cannot fill the next batch on their own.
-  if (previous?.cursor?.overflow.length) {
-    const { overflow } = previous.cursor;
-    return {
-      ...previous,
-      items: items.concat(overflow.slice(0, remaining)),
-      cursor: { ...previous.cursor, overflow: overflow.slice(remaining) },
-    };
-  }
-  const pending: LibraryWorkSummary[] = [];
-  const seen = new Set<string>();
-  for (const work of items) seen.add(work.id);
-  let nextPage = previous?.cursor ? previous.cursor.nextPage : 1;
-  let page = previous;
-  while (nextPage !== null && pending.length < remaining) {
-    if (signal.aborted) throw new DOMException("已取消加载", "AbortError");
-    page = await readPage(nextPage);
-    if (signal.aborted) throw new DOMException("已取消加载", "AbortError");
-    const before = seen.size;
-    for (const work of page.items) {
-      if (seen.has(work.id)) continue;
-      seen.add(work.id);
-      pending.push(work);
-    }
-    // Stop on a repeated page even if the server advertises more results.
-    nextPage = seen.size > before && seen.size < page.totalCount && nextPage < page.totalPages
-      ? nextPage + 1 : null;
-    if (singlePage) break;
-  }
-  return {
-    ...page!,
-    items: items.concat(pending.splice(0, remaining)),
-    cursor: { nextPage, overflow: pending, generation },
-  };
+function retryRead(failures: number, error: unknown) {
+  return failures < 1 && !isKikoeruAuthRequired(error);
 }
 
 export async function refreshKikoeruAccounts(client: QueryClient) {
@@ -111,10 +64,9 @@ export function useKikoeruLibrary({
 }: UseKikoeruLibraryOptions) {
   const queryClient = useQueryClient();
   const search = searchQuery.trim();
-  const debouncedSearch = useDebouncedValue(search, 260);
-  // In scroll mode retire the old feed immediately. Only the new request waits for typing to stop.
-  const effectiveSearch = batchSize || !search ? search : debouncedSearch;
-  const waitingForSearch = Boolean(batchSize && effectiveSearch && effectiveSearch !== debouncedSearch);
+  // Keep the current query (including a pending first page) until the input settles.
+  const effectiveSearch = useDebouncedSearch(search);
+  const waitingForSearch = Boolean(batchSize && search !== effectiveSearch);
   const isAsmr = isAsmrServerUrl(root?.path ?? "");
   const effectiveSubtitleFilter = subtitleFilter === "without" && isAsmr ? "all" : subtitleFilter;
   const tags = [...activeTags].sort((a, b) => a.id - b.id);
@@ -127,6 +79,9 @@ export function useKikoeruLibrary({
   sourceScopeRef.current = sourceScope;
   const accountGeneration = useRef(0);
   const currentAccount = accountGeneration.current;
+  const denied = useRef<AuthFailure | undefined>(undefined);
+  const [failure, setFailure] = useState<AuthFailure>();
+  const authFailure = failure?.source === sourceScope ? failure : undefined;
   const [tracksTarget, setTracksTarget] = useState<{ workId: string; source: string } | null>(null);
   const selectedUpstreamId = selectedWork ? upstreamWorkId(selectedWork) : null;
   const mobile = !!window.dlsitePlayer?.isMobile;
@@ -137,7 +92,7 @@ export function useKikoeruLibrary({
 
   const accountsQuery = useQuery({
     queryKey: accountsQueryKey,
-    enabled,
+    enabled, networkMode: "always",
     staleTime: 30_000,
     queryFn: async () => {
       const accounts = await api.invoke<KikoeruAccountSummary[]>(channels.kikoeruAccounts);
@@ -164,58 +119,83 @@ export function useKikoeruLibrary({
     order: "desc",
     subtitle: effectiveSubtitleFilter,
   };
-  const canRead = enabled && catalogEnabled && Boolean(root && root.status !== "removed") && !waitingForSearch;
-  const generation = useRef(0);
+  const canRead = enabled && !authFailure && catalogEnabled && Boolean(root && root.status !== "removed");
   const listQuery = useQuery<CatalogPage>({
     queryKey,
-    enabled: canRead,
-    placeholderData: batchSize ? undefined : isAsmr ? previousPage : (previous, previousQuery) => !tagFilter
+    enabled: query => canRead && (!waitingForSearch || !!query.state.data || query.state.fetchStatus === "fetching"),
+    placeholderData: authFailure ? undefined : batchSize ? (previous, previousQuery) =>
+      canRead && previous?.items.length && previous.cursor?.session.account === currentAccount
+        && previousQuery?.queryKey[1] === root?.id && previousQuery?.queryKey[2] === root?.path
+        && previousQuery?.queryKey[5] === batchSize && !previousQuery.state.isInvalidated ? previous : undefined
+      : isAsmr ? previousPage : (previous, previousQuery) => !tagFilter
       && previousQuery?.queryKey[1] === root?.id && previousQuery?.queryKey[2] === root?.path
       && !previousQuery?.queryKey[6] && previousQuery?.queryKey[8] === effectiveSubtitleFilter
       ? previous : undefined,
     staleTime: 30_000,
     // ASMR.ONE can take the full upstream timeout to report an unavailable origin.
-    retry: batchSize && isAsmr ? false : 1,
-    ...(batchSize ? { gcTime: 30_000, structuralSharing: false, refetchOnWindowFocus: false, refetchOnReconnect: false } : {}),
-    queryFn: context => batchSize
-      ? readBatch(request, ++generation.current, context.signal, undefined, isAsmr)
-      : api.invoke<KikoeruWorksPage>(channels.kikoeruListWorks, { ...request, page }),
+    retry: batchSize && isAsmr ? false : retryRead,
+    ...(batchSize ? { gcTime: Infinity, structuralSharing: reconcilePage, refetchOnWindowFocus: false, refetchOnReconnect: false } : {}),
+    // IPC has no abort transport. Let TanStack share a pending first page on
+    // a round trip. Resetting the query on account changes still discards it.
+    queryFn: async () => {
+      const account = accountGeneration.current;
+      const response = await api.invoke<KikoeruWorksPage>(channels.kikoeruListWorks, { ...request, page: batchSize ? 1 : page });
+      return batchSize ? firstPage(response, batchSize, account) : response;
+    },
   });
 
-  // Keep the current feed plus two recently visited filters. TanStack owns
-  // the data and freshness timers. Count overflow too, and never pin a long
-  // scrolling session or carry rows across a source or page-size change.
+  // Freshness is independent of retention. Count buffered and pending pages
+  // against the inactive budget, keeping the most recently visited filters first.
   const recentFilters = useRef<NonNullable<typeof scrollKey>[]>([]);
   useEffect(() => {
     const cache = queryClient.getQueryCache();
-    const keep = scrollKey ? [scrollKey] : [];
-    let remaining = mobile ? 120 : 240;
-    for (const key of recentFilters.current) {
-      const query = cache.find<CatalogPage>({ queryKey: key });
-      if (!query || query.getObserversCount()) continue;
-      const { data, isInvalidated, status } = query.state;
-      const count = data ? data.items.length + (data.cursor?.overflow.length ?? 0) : 0;
-      if (!scrollKey || key[1] !== scrollKey[1] || key[2] !== scrollKey[2] || key[5] !== scrollKey[5]
-        || !data || isInvalidated || status !== "success" || count > remaining || keep.length >= 3) {
-        cache.remove(query);
-      } else {
-        remaining -= count;
-        keep.push(key);
+    const budget = mobile ? 1200 : 2400;
+    const trim = (pressure = false) => {
+      const keep = scrollKey ? [scrollKey] : [];
+      let remaining = budget;
+      const slots = mobile ? 6 : 10;
+      for (const key of recentFilters.current) {
+        const query = cache.find<CatalogPage>({ queryKey: key });
+        if (!query || query.getObserversCount()) continue;
+        const { data, fetchStatus, isInvalidated } = query.state;
+        const count = data ? data.items.length + (data.cursor?.overflow.length ?? 0)
+          + (data.cursor?.session.pages.size ?? 0) * data.pageSize + (data.update?.pageSize ?? 0) : key[5];
+        if (pressure || !scrollKey || key[1] !== scrollKey[1] || key[2] !== scrollKey[2] || key[5] !== scrollKey[5]
+          || (!data && fetchStatus !== "fetching") || isInvalidated || count > remaining || keep.length > slots) {
+          cache.remove(query);
+        } else {
+          remaining -= count;
+          keep.push(key);
+        }
       }
-    }
-    recentFilters.current = keep;
-    if (!mobile || !scrollKey) return;
+      recentFilters.current = keep;
+    };
+    trim();
+    if (!scrollKey) return;
+    // An unobserved IPC request can still finish with a much larger page
+    // than requested. Apply the real size even when the reader stays away.
+    const unsubscribe = cache.subscribe(event => {
+      if (event.type !== "updated" || event.action.type !== "success" || event.query.getObserversCount()) return;
+      const key = event.query.queryKey;
+      if (key[0] === "kikoeru" && key[1] === scrollKey[1] && key[2] === scrollKey[2] && key[4] === "scroll") trim();
+    });
     const onPressure = (event: Event) => {
       if ((event as CustomEvent).detail !== "memory-warning") return;
-      for (const key of recentFilters.current.slice(1)) {
-        const query = cache.find({ queryKey: key });
-        if (query && !query.getObserversCount()) cache.remove(query);
-      }
-      recentFilters.current = [scrollKey];
+      trim(true);
+      // A hidden mobile tab still owns a disabled observer. Drop its
+      // speculative reads first, retaining normal-sized visited lists.
+      const hidden = cache.find<CatalogPage>({ queryKey: scrollKey });
+      const data = hidden?.state.data;
+      if (canRead || !hidden || hidden.isActive() || !data?.cursor) return;
+      data.cursor.session.pages.clear();
+      if (data.items.length + data.cursor.overflow.length > budget) hidden.reset();
     };
     window.addEventListener("kuma:audio-session", onPressure);
-    return () => window.removeEventListener("kuma:audio-session", onPressure);
-  }, [queryClient, scrollKey, mobile]);
+    return () => {
+      unsubscribe();
+      window.removeEventListener("kuma:audio-session", onPressure);
+    };
+  }, [queryClient, scrollKey, mobile, canRead]);
 
   // Reading an older page from the query cache says nothing about the current connection.
   const [lastCheck, setLastCheck] = useState<{ source: string; at: number; error: Error | null }>();
@@ -223,113 +203,50 @@ export function useKikoeruLibrary({
   const checkedAt = error ? errorUpdatedAt : dataUpdatedAt;
   const hasNewerCheck = lastCheck?.source === sourceScope && lastCheck.at > checkedAt;
   useEffect(() => {
-    if (!isAsmr || isPlaceholderData) return;
+    if (!isAsmr || isPlaceholderData || authFailure) return;
     if (data && !batchSize) setLastPage({ catalog, data });
     if (checkedAt && !hasNewerCheck) setLastCheck({ source: sourceScope, at: checkedAt, error });
-  }, [batchSize, catalog, checkedAt, data, error, isAsmr, isPlaceholderData, sourceScope, hasNewerCheck]);
+  }, [batchSize, catalog, checkedAt, data, error, isAsmr, isPlaceholderData, sourceScope, hasNewerCheck, authFailure]);
 
-  const cursor = data?.cursor;
-  const currentCursor = useRef(cursor);
-  currentCursor.current = canRead ? cursor : undefined;
-  const resetKey = JSON.stringify([catalog, batchSize, cursor?.generation]);
-  const activeAppend = useRef<AbortController | null>(null);
-  const [append, setAppend] = useState<{ key: string; loading: boolean; error: string | null }>();
-  const hasMore = Boolean(cursor && (cursor.nextPage !== null || cursor.overflow.length));
-  useEffect(() => {
-    setAppend(undefined);
-    return () => {
-      activeAppend.current?.abort();
-      activeAppend.current = null;
-    };
-  }, [resetKey, canRead, listQuery.isFetching]);
-
-  // Scope speculative reads to one catalog generation. Only appendBatch
-  // publishes them, in cursor order, even when the later page arrives first.
-  const pages = useMemo(() => new Map<number, Promise<KikoeruWorksPage>>(),
-    [resetKey, canRead, listQuery.isFetching]);
-  function pageAt(number: number) {
-    const cached = pages.get(number);
-    if (cached) return cached;
-    const pending = requestPage(request, number);
-    pages.set(number, pending);
-    // A speculative failure must not show an error above readable content.
-    // Demand can try again without losing a later successful page.
-    void pending.catch(() => pages.delete(number));
-    return pending;
-  }
-  function prepare(depth: 1 | 2) {
-    if (!data || !cursor || currentCursor.current !== cursor || cursor.nextPage === null
-        || cursor.overflow.length >= request.pageSize) return;
-    const state = queryClient.getQueryState<CatalogPage>(queryKey);
-    if (state?.data !== data || state.fetchStatus !== "idle") return;
-    // Public ASMR pages can contain just 20 works although the UI batch
-    // is 40. Size the pipeline in works; keep the upstream offsets intact.
-    const needed = depth * request.pageSize - cursor.overflow.length;
-    const ahead = Math.min(4, Math.ceil(needed / (data.pageSize || request.pageSize)));
-    for (let n = cursor.nextPage; n < cursor.nextPage + ahead && n <= data.totalPages; n++) {
-      void pageAt(n);
+  // The host has already tried renewal before signaling auth_required.
+  // Reset the source without the automatic refetch performed by resetQueries.
+  const rootId = root?.id;
+  const path = root?.path;
+  const requireLogin = useCallback((cause: unknown, account: number) => {
+    if (!isKikoeruAuthRequired(cause) || rootId == null || sourceScopeRef.current !== sourceScope
+        || denied.current?.source === sourceScope || accountGeneration.current !== account) return;
+    const problem = { source: sourceScope, at: Date.now(), error: cause instanceof Error ? cause : new Error(String(cause)) };
+    denied.current = problem;
+    accountGeneration.current++;
+    setFailure(problem);
+    setLastPage(undefined);
+    setLastCheck(undefined);
+    setTracksTarget(null);
+    const cache = queryClient.getQueryCache();
+    for (const query of cache.findAll({ queryKey: ["kikoeru", rootId, path] })) {
+      query.reset();
+      if (!query.getObserversCount()) cache.remove(query);
     }
-  }
-
-  async function appendBatch() {
-    if (!data || !hasMore || !cursor || currentCursor.current !== cursor || activeAppend.current) return;
-    let displayed = data;
-    // A refresh, filter change or second scroll event may have superseded this render.
-    const current = () => {
-      const state = queryClient.getQueryState<CatalogPage>(queryKey);
-      return state?.data === displayed && state.fetchStatus === "idle";
-    };
-    if (!current()) return;
-    const controller = new AbortController();
-    activeAppend.current = controller;
-    setAppend({ key: resetKey, loading: true, error: null });
-    try {
-      // Publish each upstream page as it arrives. If the next one fails,
-      // retry from the last visible cursor, still targeting the same batch.
-      const target = data.items.length + batchRemaining(request.pageSize, data.items.length);
-      do {
-        const buffered = displayed.cursor?.overflow.length;
-        const next = await readBatch(request, cursor.generation, controller.signal, displayed, true, pageAt);
-        if (controller.signal.aborted || !current()) break;
-        if (!buffered && displayed.cursor?.nextPage != null) pages.delete(displayed.cursor.nextPage);
-        if (next.cursor?.nextPage == null) pages.clear();
-        queryClient.setQueryData(queryKey, next, buffered ? { updatedAt: dataUpdatedAt } : undefined);
-        displayed = next;
-      } while (displayed.items.length < target && displayed.cursor?.nextPage != null);
-      if (!controller.signal.aborted) setAppend(undefined);
-    } catch (cause) {
-      if (!controller.signal.aborted && current()) {
-        const message = isAsmr && /HTTP 522\b/.test(String(cause))
-          ? "ASMR.ONE 服务器连接超时（HTTP 522），请稍后重试。"
-          : "加载更多作品失败，请重试。";
-        setAppend({ key: resetKey, loading: false, error: message });
-      }
-    } finally {
-      if (activeAppend.current === controller) activeAppend.current = null;
+  }, [queryClient, rootId, path, sourceScope]);
+  useEffect(() => queryClient.getQueryCache().subscribe(event => {
+    if (event.type !== "updated" || event.action.type !== "error") return;
+    const [kind, id, url, endpoint] = event.query.queryKey;
+    if (kind === "kikoeru" && id === rootId && url === path
+        && (endpoint === "works" || endpoint === "work" || endpoint === "tracks")) {
+      requireLogin(event.action.error, accountGeneration.current);
     }
-  }
-  // Show the first public page immediately, then fill the configured batch
-  // without losing its visible cards if the next upstream page is slow or fails.
-  const fillFirstBatch = Boolean(batchSize && isAsmr && data && data.items.length < batchSize
-    && canRead && hasMore && !append && !listQuery.isFetching && !error);
-  useEffect(() => {
-    if (fillFirstBatch) void appendBatch();
-  }, [fillFirstBatch, data]);
-  const scrollFeed: ScrollFeed | undefined = batchSize ? {
-    resetKey,
-    hasMore: canRead && hasMore,
-    loading: listQuery.isFetching || (append?.key === resetKey && append.loading),
-    error: append?.key === resetKey ? append.error : null,
-    batchSize, prepare,
-    loadMore: appendBatch,
-  } : undefined;
+  }), [queryClient, requireLogin, rootId, path]);
+
+  const { scrollFeed, refetch, stopAppend } = useKikoeruFeed({
+    queryKey, request, batchSize, listQuery, isAsmr, canRead, waitingForSearch, requireLogin,
+  });
 
   const detailQuery = useQuery({
     queryKey: ["kikoeru", root?.id, root?.path, "work", selectedUpstreamId],
-    enabled: enabled && Boolean(root && selectedUpstreamId),
+    enabled: enabled && !authFailure && Boolean(root && selectedUpstreamId),
     staleTime: 5 * 60_000,
-    ...(mobile && mobileManifestGc),
-    retry: 1,
+    ...manifestRetention,
+    retry: retryRead,
     queryFn: () => api.invoke<LibraryWorkSummary>(channels.kikoeruGetWork, {
       rootId: root!.id,
       workId: selectedUpstreamId!,
@@ -338,10 +255,10 @@ export function useKikoeruLibrary({
 
   const tracksQuery = useQuery({
     queryKey: ["kikoeru", root?.id, root?.path, "tracks", tracksWorkId],
-    enabled: enabled && Boolean(root && tracksWorkId),
+    enabled: enabled && !authFailure && Boolean(root && tracksWorkId),
     staleTime: 15 * 60_000,
-    ...(mobile && mobileManifestGc),
-    retry: 1,
+    ...manifestRetention,
+    retry: retryRead,
     queryFn: () => api.invoke<KikoeruTrackResult>(channels.kikoeruGetTracks, {
       rootId: root!.id,
       workId: tracksWorkId!,
@@ -370,9 +287,11 @@ export function useKikoeruLibrary({
   }, [history, queryClient, root, tracksQuery.data, tracksWorkId]);
 
   const connectMutation = useMutation({
+    networkMode: "always",
     // Take the identity before connecting, as the account list can reload during login.
     onMutate: () => accountsQuery.isSuccess ? accountsQuery.data : [],
     mutationFn: (connection: { serverUrl: string; username?: string; password?: string }) => {
+      if (!onlineManager.isOnline()) return Promise.reject(new Error("网络已断开，恢复后请重新连接。"));
       if (!enabled) return Promise.reject(new Error("远程资料库已关闭。"));
       return api.invoke<KikoeruConnectResult>(channels.kikoeruConnect, {
         ...connection,
@@ -383,10 +302,15 @@ export function useKikoeruLibrary({
     onSuccess: ({ root: connectedRoot }, { username }, previousAccounts) => {
       const previousUser = previousAccounts.find(account => account.serverUrl === connectedRoot.path)?.username;
       const source = { queryKey: ["kikoeru", connectedRoot.id] };
-      if (username !== undefined && username.trim() !== previousUser) {
+      const restored = denied.current?.source === `${connectedRoot.id}:${connectedRoot.path}`;
+      if (restored) {
+        denied.current = undefined;
+        setFailure(undefined);
+      }
+      if (restored || (username !== undefined && username.trim() !== previousUser)) {
         // Invalidation keeps old rows during a refetch (even on failure) and can
         // reuse an in-flight first page. Reset hidden mobile observers as well.
-        activeAppend.current?.abort();
+        stopAppend();
         accountGeneration.current++;
         setLastPage(undefined);
         setLastCheck(undefined);
@@ -409,12 +333,18 @@ export function useKikoeruLibrary({
     const queryKey = ["kikoeru", root.id, root.path, "tracks", workId];
     // A cancelled fetch can adopt the replacement fetch for the same query key.
     const checkSource = () => {
+      if (denied.current?.source === sourceScope) throw denied.current.error;
       if (sourceScopeRef.current !== sourceScope || accountGeneration.current !== currentAccount) {
         throw new Error("Kikoeru 来源已切换，请重新打开作品。");
       }
     };
     // A refresh must supersede any older request for this exact work and source.
     checkSource();
+    if (!onlineManager.isOnline()) {
+      const cached = queryClient.getQueryData<KikoeruTrackResult>(queryKey);
+      if (cached && !options.force) return cached;
+      throw new Error("网络已断开，恢复后请刷新文件。");
+    }
     if (options.force) {
       await queryClient.cancelQueries({ queryKey, exact: true });
       checkSource();
@@ -422,25 +352,34 @@ export function useKikoeruLibrary({
     setTracksTarget({ workId, source: sourceScope });
     const result = await queryClient.fetchQuery({
       queryKey,
-      staleTime: options.force ? 0 : 15 * 60_000,
-      ...(mobile && mobileManifestGc),
+      networkMode: "always", staleTime: options.force ? 0 : 15 * 60_000,
+      ...manifestRetention,
       retry: false,
       queryFn: () => api.invoke<KikoeruTrackResult>(channels.kikoeruGetTracks, { rootId: root.id, workId }),
-    });
+    }).catch(cause => { checkSource(); throw cause; });
     checkSource();
     return result;
   }
 
   return {
     accounts: accountsQuery.data ?? [],
+    authRequired: Boolean(authFailure),
     summarizeWork,
     connect: connectMutation.mutateAsync,
     connectError: connectMutation.error,
     isConnecting: connectMutation.isPending,
-    listQuery,
+    // Pick the public fields instead of spreading the TanStack observer and
+    // subscribing the application to every internal state transition.
+    listQuery: {
+      data, dataUpdatedAt, error: authFailure?.error ?? error, errorUpdatedAt: authFailure?.at ?? errorUpdatedAt,
+      isPlaceholderData, refetch: authFailure ? async () => listQuery : refetch,
+      isFetching: listQuery.isFetching, isPaused: listQuery.isPaused, isStale: listQuery.isStale,
+      isPending: !authFailure && listQuery.isPending, isError: Boolean(authFailure) || listQuery.isError,
+      isSuccess: !authFailure && listQuery.isSuccess, failureReason: authFailure?.error ?? listQuery.failureReason,
+    },
     scrollFeed,
-    pageData: data ?? previousPage,
-    lastListCheck: hasNewerCheck ? lastCheck : { at: checkedAt, error },
+    pageData: authFailure ? undefined : data ?? previousPage,
+    lastListCheck: authFailure ?? (hasNewerCheck ? lastCheck : { at: checkedAt, error }),
     detailQuery,
     tracksQuery,
     tracksWorkId,
@@ -464,15 +403,20 @@ export function upstreamWorkId(work: LibraryWorkSummary): string {
   return work.id.split(":").pop() ?? work.id;
 }
 
-function useDebouncedValue<T>(value: T, delayMs: number): T {
+function useDebouncedSearch(value: string) {
   const [debounced, setDebounced] = useState(value);
 
   useEffect(() => {
-    const timer = window.setTimeout(() => setDebounced(value), delayMs);
+    if (!value) {
+      setDebounced("");
+      return;
+    }
+    if (value === debounced) return;
+    const timer = window.setTimeout(() => setDebounced(value), 260);
     return () => window.clearTimeout(timer);
-  }, [delayMs, value]);
+  }, [debounced, value]);
 
-  return debounced;
+  return value ? debounced : "";
 }
 
 function normalizeSourceUrl(value: string): string | null {

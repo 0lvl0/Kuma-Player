@@ -3,7 +3,8 @@ import { gatewayReady } from "../tauri/mediaRecovery";
 import { Fragment, useEffectEvent, useLayoutEffect, useMemo, useReducer, useRef, useState, type PointerEvent } from "react";
 import { flushSync } from "react-dom";
 import fallbackCover from "../../../build/icon-source.png";
-import { galleryPan, reelAxis, type GalleryPan } from "../hooks/reelGesture";
+import { consumePanWheel, galleryPan, macTrackpad, reelAxis, type GalleryPan } from "../hooks/reelGesture";
+import { dragVelocity, releaseProgress, releaseSlope } from "../hooks/gestureMotion";
 import { useArtworkZoom } from "../hooks/useArtworkZoom";
 import { ArtworkPreview } from "./ArtworkPreview";
 import { WorkImage } from "./WorkImageTile";
@@ -34,7 +35,7 @@ type DetailTouch = {
   velocity: number;
 };
 
-type Pan = { origin: number; width: number; time: number; reduced: boolean };
+type Pan = { origin: number; width: number; time: number; reduced: boolean; velocity: ReturnType<typeof dragVelocity> };
 type Drag = Pan & {
   touch: DetailTouch | null;
   id: number; x: number; y: number; canPage: boolean; moved: boolean;
@@ -59,6 +60,7 @@ export function ArtworkReel({ images, index, offset: step, move, detailTitle, fa
   const current = useRef<HTMLImageElement>(null);
   const drag = useRef<Drag | null>(null);
   const trackpad = useRef<Pan | null>(null);
+  const releaseSpeed = useRef<number | undefined>(undefined);
   const position = useRef(0);
   const animation = useRef(0);
   const inertia = useRef(0);
@@ -69,7 +71,7 @@ export function ArtworkReel({ images, index, offset: step, move, detailTitle, fa
   const [band, setBand] = useState(0);
   const [outgoing, setOutgoing] = useState<Map<number, string> | null>(null);
   const count = images.length;
-  const urls = useMemo(() => new Set(images.map(image => image.url)), [images]);
+  const urls = useMemo(() => new Map(images.map((image, i) => [image.url, i])), [images]);
   const [decoded, setDecoded] = useState<DecodedPhoto[]>([]);
   const [missingCover, setMissingCover] = useState<string | null>(null);
   const cover = selected.cover ? selected.url : null;
@@ -103,7 +105,7 @@ export function ArtworkReel({ images, index, offset: step, move, detailTitle, fa
     animation.current = 0;
   }
 
-  function settle() {
+  function settle(velocity?: number) {
     stop();
     const start = position.current;
     const finish = () => {
@@ -112,13 +114,13 @@ export function ArtworkReel({ images, index, offset: step, move, detailTitle, fa
       animation.current = 0;
     };
     if (!start || reducedMotion()) return finish();
-    // Same remaining-distance timing and ease-out as the mobile CoverReel.
     const duration = 120 + 150 * Math.min(1, Math.abs(start));
+    const slope = releaseSlope(-start, duration, velocity);
     const since = performance.now();
     const tick = (now: number) => {
       const t = Math.max(0, (now - since) / duration);
       if (t >= 1) return finish();
-      place(start * (1 - t) ** 3, true);
+      place(start * (1 - releaseProgress(t, slope)), true);
       animation.current = requestAnimationFrame(tick);
     };
     animation.current = requestAnimationFrame(tick);
@@ -142,7 +144,8 @@ export function ArtworkReel({ images, index, offset: step, move, detailTitle, fa
       setOutgoing(leaving);
     }
     place(step ? position.current - step : 0);
-    settle();
+    settle(releaseSpeed.current);
+    releaseSpeed.current = undefined;
   }, [selected.url]);
 
   useLayoutEffect(() => {
@@ -268,21 +271,24 @@ export function ArtworkReel({ images, index, offset: step, move, detailTitle, fa
     stopScroll();
     if (trackpad.current) {
       trackpad.current = null;
-      settle();
+      settle(0);
     }
     const held = drag.current;
     if (!held) return;
     drag.current = null;
     suppressClick.current = !!held.touch;
-    if (held.canPage && (!held.touch || held.touch.axis === "page")) settle();
+    if (held.canPage && (!held.touch || held.touch.axis === "page")) settle(0);
   }
 
   const pan = useEffectEvent(({ phase, distance }: GalleryPan) => {
+    const time = performance.now();
     if (phase === "start") {
-      const width = surface.current?.getBoundingClientRect().width;
-      if (drag.current || count < 2 || !width) return;
+      const reel = surface.current;
+      const width = reel?.getBoundingClientRect().width;
+      if (drag.current || count < 2 || !reel || !width) return;
       stop();
-      trackpad.current = { origin: position.current, width, time: performance.now(), reduced: reducedMotion() };
+      trackpad.current = { origin: position.current, width, time, reduced: reducedMotion(),
+        velocity: dragVelocity(time, distance) };
     }
     const held = trackpad.current;
     if (!held) return;
@@ -290,18 +296,24 @@ export function ArtworkReel({ images, index, offset: step, move, detailTitle, fa
     // AppKit sends cumulative points, including reversals, but never momentum.
     // One stroke can cross at most one photo, even on the compact cover.
     if (!held.reduced) place(held.origin + Math.max(-1, Math.min(1, distance / held.width)), true);
-    if (phase !== "end") return;
+    if (phase !== "end") return held.velocity.sample(distance, time);
     trackpad.current = null;
+    const velocity = held.velocity.at(time) / held.width;
     const travel = Math.abs(distance);
-    if (travel > Math.min(held.width * .3, 110) || flicked(travel, performance.now() - held.time)) {
+    if (travel > Math.min(held.width * .3, 110) || flicked(travel, time - held.time)) {
+      releaseSpeed.current = velocity;
       flushSync(() => move(Math.sign(distance)));
-    } else settle();
+    } else settle(velocity);
   });
 
   useLayoutEffect(() => {
     const reel = surface.current;
     const onPan = (event: Event) => pan((event as CustomEvent<GalleryPan>).detail);
     reel?.addEventListener(galleryPan, onPan);
+    // In the top layer WebKit can choose non-cancelable wheel events for
+    // the whole gesture if it sees no listener at first contact.
+    const wheel = (event: WheelEvent) => { if (trackpad.current) consumePanWheel(event); };
+    if (macTrackpad()) reel?.addEventListener("wheel", wheel, { passive: false });
     const interrupt = (event: globalThis.PointerEvent) => {
       if (event.pointerType === "touch" && !event.isPrimary && drag.current?.touch) cancelDrag();
       else if (!(event.target instanceof Node) || !surface.current?.contains(event.target)) stopScroll();
@@ -313,6 +325,7 @@ export function ArtworkReel({ images, index, offset: step, move, detailTitle, fa
     }
     return () => {
       reel?.removeEventListener(galleryPan, onPan);
+      reel?.removeEventListener("wheel", wheel);
       window.removeEventListener("blur", cancelDrag);
       window.removeEventListener("pointerdown", interrupt, true);
       window.removeEventListener("wheel", stopScroll);
@@ -339,7 +352,7 @@ export function ArtworkReel({ images, index, offset: step, move, detailTitle, fa
     if (canPage && !touch) stop();
     drag.current = { id: event.pointerId, x: event.clientX, y: event.clientY, time: event.timeStamp,
       origin: position.current, width: event.currentTarget.getBoundingClientRect().width,
-      canPage, reduced: reducedMotion(), moved: stoppingScroll, touch };
+      canPage, reduced: reducedMotion(), moved: stoppingScroll, touch, velocity: dragVelocity(event.timeStamp) };
   }
 
   function track(event: PointerEvent<HTMLDivElement>) {
@@ -369,18 +382,21 @@ export function ArtworkReel({ images, index, offset: step, move, detailTitle, fa
       // Once a pan has started, keep tracking through zero on a reversal.
       if (!held.canPage || !held.width || held.reduced) return;
       if (!horizontal && (touch || position.current === held.origin)) return;
+      held.velocity.sample(dx, event.timeStamp);
       place(held.origin + dx / held.width, true);
       return;
     }
     if (!held.canPage || (touch && !horizontal)) return;
     const flick = flicked(distance, event.timeStamp - held.time);
     const dragged = held.width ? distance > held.width * .3 : distance >= swipeThreshold;
-    if (!horizontal || (!flick && !dragged)) return settle();
+    const velocity = held.width ? held.velocity.at(event.timeStamp) / held.width : 0;
+    if (!horizontal || (!flick && !dragged)) return settle(velocity);
     const pages = Math.sign(dx) * (held.width ? Math.max(1, Math.round(distance / held.width)) : 1);
     if (pages % count === 0) {
       place(position.current - pages);
-      return settle();
+      return settle(velocity);
     }
+    releaseSpeed.current = velocity;
     move(pages);
   }
 
@@ -423,6 +439,9 @@ export function ArtworkReel({ images, index, offset: step, move, detailTitle, fa
     ? index === 0 ? `${detailTitle} 封面` : `${detailTitle} 图片 ${index + 1}`
     : selected.cover ? "作品封面" : `作品图片 ${index + 1}`;
 
+  // Reordering the outgoing image at release recreates its WebKit layer.
+  // Only sort the mounted pair and bounded set of retained neighbours.
+  const mounted = [...pages].sort(([a], [b]) => (urls.get(a) ?? -1) - (urls.get(b) ?? -1));
   return (
     <div className={detail ? "artwork-viewer work-detail-cover-view" : "artwork-viewer"}
       popover={fullscreen ? "manual" : undefined}
@@ -455,7 +474,7 @@ export function ArtworkReel({ images, index, offset: step, move, detailTitle, fa
         onPointerDown={begin} onPointerMove={track} onPointerUp={track} onPointerCancel={track} onLostPointerCapture={track}
         onWheel={event => { if (drag.current) event.stopPropagation(); }}>
         {preview && !failed?.has(selected.url) && <ArtworkPreview url={selected.url} />}
-        {[...pages].map(([url, page]) => {
+        {mounted.map(([url, page]) => {
           const active = url === selected.url;
           const style = page === null ? undefined : {
             transform: `translate3d(calc(${page * 100}% + var(--reel-shift, 0%)), 0, 0)`,

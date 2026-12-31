@@ -1,12 +1,14 @@
 import { flushSync } from "react-dom";
-import { QueryClient, QueryClientProvider, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
+import { onlineManager, QueryClient, QueryClientProvider, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { channels } from "../main/ipc/channels";
 import type { LibraryScanPayload, LibraryScanResponse } from "../main/ipc/libraryHandlers";
 import { api } from "./api/client";
 import connectionArt from "./assets/kuma-dusk.jpg";
 import { useImageLightbox } from "./hooks/useImageLightbox";
-import { clearRemoteSubtitles } from "./hooks/remoteSubtitles";
+import { clearCoverPool, clearLocalCovers, prepareCatalogCovers } from "./hooks/coverPool";
+import { cardPreview } from "./components/CardArtwork";
+import { clearLocalSubtitles, clearRemoteSubtitles, clearSourceSubtitles } from "./hooks/remoteSubtitles";
 import { useCachedMediaUrl } from "./hooks/useCachedMediaUrl";
 import { usePlaybackPlan } from "./hooks/usePlaybackPlan";
 import { useLibraryPageSize } from "./hooks/useLibraryPageSize";
@@ -20,7 +22,7 @@ import { AppShell } from "./components/AppShell";
 import { OfflineDownloadPicker, OfflineEmpty, OfflineFileManager, useOfflineDownloads } from "./components/OfflineLibrary";
 import { WindowsTitleBar } from "./components/WindowsTitleBar";
 import { RecentStart, type SetupService } from "./components/RecentStart";
-import { LibraryGrid } from "./components/LibraryGrid";
+import { createLibraryPositions, LibraryGrid } from "./components/LibraryGrid";
 import { MediaViewer } from "./components/MediaViewer";
 import { ClearPendingMetadataWorksDialog, ClearRootIndexDialog, LibraryDepthDialog, ManageCollectionDialog, ManageImportDialog, UrlInputDialog, type CollectionChange } from "./components/Dialogs";
 import { NowPlayingView } from "./components/NowPlayingView";
@@ -52,21 +54,21 @@ import { isAsmrServerUrl, normalizeKikoeruBaseUrl } from "../shared/kikoeruProvi
 import { asmrAutoSelectSettingKey, asmrServers } from "../shared/asmrServers";
 import { useAsmrServers } from "./hooks/useAsmrServers";
 import type { ScanProgress } from "../main/library/libraryScanner";
-import { loadPlayback, rememberWebPlayback, resumeTarget } from "./playbackHistory";
+import { loadPlayback, rememberPlayback, rememberWebPlayback, resumeTarget } from "./playbackHistory";
 import type { SavedQueue } from "../shared/queueHistory";
 import { type EnqueueFile, usePlaybackSession } from "./hooks/usePlaybackSession";
 import { usePlaybackSubtitles } from "./hooks/usePlaybackSubtitles";
 import { SleepTimerContext, useSleepTimer } from "./hooks/useSleepTimer";
-import { isWorkFromKikoeruRoot, refreshKikoeruAccounts, useKikoeruLibrary } from "./hooks/useKikoeruLibrary";
+import { isWorkFromKikoeruRoot, refreshKikoeruAccounts, upstreamWorkId, useKikoeruLibrary } from "./hooks/useKikoeruLibrary";
 import { readPlaybackSeekIntervals } from "./playbackPreferences";
 import { voiceComicEnabledSettingKey } from "../shared/voiceComics";
 import { DismissPane, MobilePages, DesktopPages, keepDesktopCatalog, MobilePage } from "./mobile/MobilePages";
 import { macTrackpad } from "./hooks/reelGesture";
-import { pauseStream, retryFailedStream } from "./tauri/mediaRecovery";
+import { interruptsPlayback, isReconnecting, pauseStream, retryFailedStream } from "./tauri/mediaRecovery";
 import { useNativeAudio } from "./mobile/useNativeAudio";
 import { MobileMini } from "./mobile/MobileMini";
 import { MobileLists } from "./mobile/MobileLists";
-import { watchMobileManifests } from "./mobile/manifestCache";
+import { manifestRetention, watchManifestCache } from "./mobile/manifestCache";
 import { useMobileBack } from "./mobile/useMobileBack";
 import { useVoiceComicLibrary } from "./hooks/useVoiceComicLibrary";
 import { isVoiceComicWork } from "./voiceComicAppCatalog";
@@ -224,7 +226,7 @@ export default function App() {
     defaultOptions: { queries: { refetchOnWindowFocus: false } },
   }));
   useEffect(() => {
-    if (desktop?.isMobile) return watchMobileManifests(queryClient);
+    return watchManifestCache(queryClient, !!desktop?.isMobile);
   }, [desktop?.isMobile, queryClient]);
   return (
     <QueryClientProvider client={queryClient}>
@@ -246,9 +248,25 @@ function indexedFiles(id: string) {
     queryFn: () => api.invoke<WorkFiles>(channels.libraryWorkFiles, id),
     networkMode: "always" as const,
     retry: false,
-    staleTime: Infinity,
-    gcTime: 0,
+    staleTime: id.startsWith("local:offline:") ? 30_000 : Infinity,
+    ...manifestRetention,
   };
+}
+
+// A changed index must not reuse a pending read from before the edit.
+// Unrelated albums, including the active decoder's directory, stay warm.
+async function refreshDirectories(client: QueryClient, changed: (id: string) => boolean) {
+  const filters = { queryKey: [channels.libraryWorkFiles],
+    predicate: ({queryKey}: { queryKey: readonly unknown[] }) => Boolean(queryKey[1]) && changed(String(queryKey[1])) };
+  await client.cancelQueries(filters);
+  const images: string[] = [];
+  for (const [key, directory] of client.getQueriesData<WorkFiles>(filters)) {
+    clearLocalSubtitles(String(key[1]));
+    for (const row of directory?.mediaFiles ?? []) if (row.type === "image") images.push(row.url);
+  }
+  if (images.length) clearLocalCovers(images);
+  client.removeQueries({ ...filters, type: "inactive" });
+  await client.invalidateQueries(filters);
 }
 
 // The open detail and the playing work can share one directory, even offline.
@@ -298,14 +316,22 @@ function AppContent() {
   const [showLocalLibrary, setShowLocalLibrary] = useState(() =>
     !mobile || readPreference(showLocalLibraryStorageKey) === "true");
   const [activeView, setActiveView] = useState("recent");
+  // A completed write still updates its data after navigation. It only owns
+  // the destination until the next deliberate interaction, including edits
+  // to a different form within the same desktop settings page.
+  const navigation = useRef(0);
+  const noteInteraction = useCallback(() => { navigation.current++; }, []);
   const [scanMessage, setScanMessage] = useState<string | null>(null);
   const [routeNotice, setRouteNotice] = useState<string | null>(null);
+  const [nextNode, setNextNode] = useState<string | null>(null);
   const favorites = useWorkFavorites(setScanMessage);
   const showingFavorites = activeView === "favorites";
   const [works, setWorks] = useState<WorkSummary[]>([]);
   // Playback checkpoints update cards without changing searchable file names.
   const [mediaRevision, setMediaRevision] = useState(0);
   const [storedCollections, setCollections] = useState<CollectionSummary[]>([]);
+  const collectionsRevision = useRef(0);
+  const [creatingList, setCreatingList] = useState(false);
   const [managedCollection, setManagedCollection] = useState<(CollectionSummary & { confirmDelete?: boolean }) | null>(null);
   const activeCollection = storedCollections.find((list) => activeView === `collection:${list.id}`);
   const collectionComicIds = useMemo(
@@ -324,7 +350,9 @@ function AppContent() {
   const [historyOnly, setHistoryOnly] = useState(historyFirst);
   const setupComic = activeView === "settings" && settingsServer === "voice-comic"
     && (voiceComicEnabled || window.dlsitePlayer?.isTauri === true);
+  const [selectedCard, setSelectedWork] = useState<WorkSummary | null>(null);
   const voiceComic = useVoiceComicLibrary({
+    detail: selectedCard && isVoiceComicWork(selectedCard) ? selectedCard : null,
     batchSize,
     enabled: voiceComicEnabled,
     showCatalog: activeView === "voice-comic",
@@ -363,7 +391,6 @@ function AppContent() {
       workIds: collection.workIds.filter((id) => isVoiceComicWork({ id }) ? voiceComicEnabled : historyOnly || indexedIds.has(id)),
     }));
   }, [storedCollections, indexedIds, voiceComicEnabled, historyOnly]);
-  const [selectedCard, setSelectedWork] = useState<WorkSummary | null>(null);
   const offline = window.dlsitePlayer?.offline;
   const showingOffline = !!offline && activeView === "offline";
   const [location, setLocation] = useState<{
@@ -376,17 +403,19 @@ function AppContent() {
   }, [location, selectedCard?.id]);
   const { work: selectedWork, query: directory } = useIndexedFiles(selectedCard);
   const comicId = selectedWork && isVoiceComicWork(selectedWork) ? selectedWork.id : null;
-  const comicDetail = useMemo(() => comicId ? voiceComic.displayWorks.find(work => work.id === comicId) : undefined,
-    [comicId, voiceComic.displayWorks]);
+  const comicDetail = voiceComic.detail;
   useEffect(() => {
-    if (comicId && !comicDetail && !voiceComic.isPending) {
+    // A catalog refresh can move a work outside the current page or filter.
+    // Only dismiss the detail when its source is no longer available.
+    if (comicId && (!voiceComicEnabled || (!comicDetail && !voiceComic.isPending))) {
       setSelectedWork(current => current?.id === comicId ? null : current);
     }
-  }, [comicId, comicDetail, voiceComic.isPending]);
+  }, [comicId, comicDetail, voiceComicEnabled, voiceComic.isPending]);
   const [remoteBrowse, setRemoteBrowse] = useState({ kikoeru: { ...initialRemoteBrowse, sortMode: "release" as KikoeruSortMode }, asmr: initialRemoteBrowse });
   const updateRemoteBrowse = useCallback((view: RemoteLibraryView, update: Partial<typeof initialRemoteBrowse>) => {
     setRemoteBrowse((current) => ({ ...current, [view]: { ...current[view], ...update } }));
   }, []);
+  const [libraryPositions] = useState(createLibraryPositions);
   const catalogReturn = useRef<{ id: string; top: number } | null>(null);
   const catalogSnapshot = useRef<(() => void) | null>(null);
   const connectionInFlightRef = useRef(new Set<RemoteLibraryView>());
@@ -400,11 +429,9 @@ function AppContent() {
   const [isScanPaused, setIsScanPaused] = useState(false);
   const [reconnectingRootId, setReconnectingRootId] = useState<number | null>(null);
   const [successNotice, setSuccessNotice] = useState<{ text: string; destination?: string } | null>(null);
-  useEffect(() => {
-    if (!successNotice) return;
-    const timeout = window.setTimeout(() => setSuccessNotice(null), 3000);
-    return () => window.clearTimeout(timeout);
-  }, [successNotice]);
+  const [offlineError, setOfflineError] = useState<string | null>(null);
+  const [quickPlayError, setQuickPlayError] = useState<string | null>(null);
+  const [playlistError, setPlaylistError] = useState<string | null>(null);
   useEffect(() => setSuccessNotice((notice) => notice?.destination === activeView ? notice : null), [activeView]);
   const [playbackErrorMessage, setPlaybackErrorMessage] = useState<string | null>(null);
   const clearPlaybackError = useCallback(() => setPlaybackErrorMessage(null), []);
@@ -435,6 +462,9 @@ function AppContent() {
     setSearchQueries((prev) => ({ ...prev, [activeView]: query }));
   }, [activeView]);
   const [currentTimeSeconds, setCurrentTimeSeconds] = useState(0);
+  // A drag previews another cue in the player while the floating window
+  // continues to follow the media that is actually playing.
+  const [overlayTime, setOverlayTime] = useState(0);
   const sessionVolume = useRef(1);
   const [webTransport, setWebTransport] = useState<PlaybackTransportState>({
     playing: false,
@@ -457,7 +487,35 @@ function AppContent() {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   // A slow track listing or NAS reconnect must never override a new selection or an explicit pause.
   const playbackRequestRef = useRef(0);
-  const cancelPendingPlayback = useCallback(() => { playbackRequestRef.current++; }, []);
+  const preparing = useRef<string | null>(null);
+  const [pendingPlayId, setPendingPlayId] = useState<string | null>(null);
+  const canAutoAdvance = useCallback(() => !preparing.current, []);
+  const preparePlayback = useCallback((id: string | null) => {
+    preparing.current = id;
+    setPendingPlayId(id);
+  }, []);
+  useLayoutEffect(noteInteraction, [activeView, selectedCard?.id, settingsRoute, nowPlayingOpen, noteInteraction]);
+  const cancelPendingPlayback = useCallback(() => {
+    preparePlayback(null);
+    return ++playbackRequestRef.current;
+  }, [preparePlayback]);
+  useEffect(() => {
+    const offline = () => {
+      if (!preparing.current?.startsWith("kikoeru:")) return;
+      cancelPendingPlayback();
+      setSuccessNotice(null);
+      setQuickPlayError("网络已断开，恢复后请重新点播。");
+    };
+    const suspend = (event: Event) => {
+      if (preparing.current && interruptsPlayback(event)) cancelPendingPlayback();
+    };
+    window.addEventListener("offline", offline);
+    window.addEventListener("kuma:audio-session", suspend);
+    return () => {
+      window.removeEventListener("offline", offline);
+      window.removeEventListener("kuma:audio-session", suspend);
+    };
+  }, [cancelPendingPlayback]);
   const lastSubtitleTextRef = useRef<string | null>(null);
   const playback = usePlaybackSession();
   const selectedWorkRef = useRef<WorkSummary | null>(null);
@@ -469,12 +527,12 @@ function AppContent() {
     mutationFn: (enabled: boolean) => api.invoke(channels.settingsUpdate, { key: voiceComicEnabledSettingKey, value: enabled }),
     onSuccess: (_, enabled) => {
       queryClient.setQueryData([voiceComicEnabledSettingKey], enabled);
-      if (!enabled && playbackWork && isVoiceComicWork(playbackWork)) {
-        playback.stop();
-        setNowPlayingOpen(false);
-      }
+      if (!enabled) playback.detachSource(isVoiceComicWork);
     },
   });
+  useEffect(() => {
+    if (!playbackWork) setNowPlayingOpen(false);
+  }, [playbackWork]);
   const playingMedia = playback.session?.track ?? null;
   const playingComic = Boolean(playbackWork && isVoiceComicWork(playbackWork));
   const subtitleVisible = subtitleEnabled && !playingComic;
@@ -490,11 +548,12 @@ function AppContent() {
   }, []);
   const native = useNativeAudio(playback, {
     volume: sessionVolume,
+    onPlaybackIntent: () => { if (preparing.current) cancelPendingPlayback(); },
     onAudioFallback: () => { sleepTimer.handoffWebTrack(); },
     onError: setPlaybackErrorMessage,
     onProgress: handleProgressSaved,
     onStopped: () => {
-      playbackRequestRef.current++;
+      cancelPendingPlayback();
       playback.stop();
       setNowPlayingOpen(false);
       setActiveMedia(null);
@@ -506,17 +565,31 @@ function AppContent() {
   // its own selection, including media keys and automatic background skips.
   const webSession = native.active ? null : playback.session;
   const webSource = webSession?.webSource ?? webSession?.track ?? null;
+  // Resolving an address or selecting a row can fail before a decoder starts.
+  // Keep the last successful cursor until the selected source actually plays.
+  // Metadata refreshes can rebuild a row without changing the decoder.
+  const webTrackKey = useMemo(() => webSource && JSON.stringify([
+    playbackWork?.id, webSource.type, webSource.id, webSource.path, webSource.url, webSource.streamUrl,
+  ]), [playbackWork?.id, webSource]);
+  const [startedWebTrack, setStartedWebTrack] = useState<string | null>(null);
+  if (startedWebTrack && startedWebTrack !== webTrackKey) setStartedWebTrack(null);
+  const playbackStarted = native.active ? native.started : !!webTrackKey && startedWebTrack === webTrackKey;
   const written = useRef<typeof webSession>(null);
   useEffect(() => {
     const previous = written.current;
+    if (!playbackStarted || !webSession) {
+      if (previous?.queue !== webSession?.queue) written.current = null;
+      return;
+    }
+    if (previous === webSession) return;
     written.current = webSession;
-    if (!webSession || !window.dlsitePlayer?.queueHistory) return;
+    if (!window.dlsitePlayer?.queueHistory) return rememberPlayback(webSession);
     const sameLayout = previous?.queue === webSession.queue && previous.beforeShuffle === webSession.beforeShuffle
       && previous.work.id === webSession.work.id && previous.queueMode === webSession.queueMode;
     void rememberWebPlayback(webSession, sameLayout).catch(() => {
       if (written.current === webSession) written.current = null;
     });
-  }, [webSession]);
+  }, [webSession, playbackStarted]);
 
   const playbackTransport = native.active ? {
     playing: native.playing, buffering: native.busy, durationSeconds: native.duration, volume: native.volume,
@@ -532,30 +605,33 @@ function AppContent() {
     ? () => playback.playAt(webSession.queueIndex) : retryLookup;
   // Only an explicit play request overrides a paused WebView on URL renewal.
   const retryHandoff = useRef<typeof native.fallback>(null);
-  const retryMedia = retrySource && native.fallback ? () => {
-    retryHandoff.current = native.fallback;
+  const autoplayBlocked = useRef(false);
+  const retryMedia = retrySource ? () => {
+    cancelPendingPlayback();
+    autoplayBlocked.current = false;
+    if (native.fallback) retryHandoff.current = native.fallback;
     retrySource();
-  } : retrySource;
+  } : undefined;
   // A non-null UI identity enables the timeline. It never becomes a media src.
   const currentMediaUrl = native.active ? "native:" + native.key : webUrl;
-  const playbackPlan = usePlaybackPlan(native.active ? null : playback.session, audioRef, webUrl);
+  const playbackPlan = usePlaybackPlan(native.active ? null : playback.session, audioRef, pendingPlayId ? null : webUrl);
   const scrub = useMemo<PlaybackScrubScope>(() => ({
     mediaUrl: currentMediaUrl, transport: { current: native.active ? native.clock.transport : null },
   }), [currentMediaUrl, native.active, native.clock]);
   const previousTrack = useCallback(() => {
-    playbackRequestRef.current++;
+    cancelPendingPlayback();
     if (native.active) return native.issue({ op: "previous" });
     if (playbackPlan) {
       if (playbackPlan.previousIndex != null) playback.playAt(playbackPlan.previousIndex);
     } else playback.previous();
-  }, [native.active, native.issue, playbackPlan, playback.playAt, playback.previous]);
+  }, [cancelPendingPlayback, native.active, native.issue, playbackPlan, playback.playAt, playback.previous]);
   const nextTrack = useCallback(() => {
-    playbackRequestRef.current++;
+    cancelPendingPlayback();
     if (native.active) return native.issue({ op: "next" });
     if (playbackPlan) {
       if (playbackPlan.nextIndex != null) playback.playAt(playbackPlan.nextIndex);
     } else playback.next();
-  }, [native.active, native.issue, playbackPlan, playback.next, playback.playAt]);
+  }, [cancelPendingPlayback, native.active, native.issue, playbackPlan, playback.next, playback.playAt]);
   const canPrevious = native.active ? native.canPrevious : playback.canPrevious;
   const canNext = native.active ? native.canNext : playback.canNext;
   const currentFilePath = (webSource ?? playingMedia)?.path ?? null;
@@ -571,6 +647,7 @@ function AppContent() {
     return null;
   }, [currentMediaType]);
   const resumeCurrent = useCallback(() => {
+    autoplayBlocked.current = false;
     if (native.active) return native.issue({ op: "play" });
     if (retryMedia) return retryMedia();
     const element = getActivePlaybackElement();
@@ -578,28 +655,29 @@ function AppContent() {
     const requestId = playbackRequestRef.current;
     void Promise.resolve(element.play()).catch((error) => {
       const message = describePlayRejection(error);
-      if (message && playbackRequestRef.current === requestId) reportWebFailure(message);
+      if (message && playbackRequestRef.current === requestId && !isReconnecting(element)) reportWebFailure(message);
     });
   }, [currentMediaUrl, getActivePlaybackElement, native.active, native.issue, retryMedia, reportWebFailure]);
   const handlePlayQueueItem = useCallback((index: number) => {
-    playbackRequestRef.current++;
+    cancelPendingPlayback();
     if (playback.session?.queueIndex === index) resumeCurrent();
     else if (native.active) native.issue({ op: "select", index });
     else playback.playAt(index);
-  }, [native.active, native.issue, playback.playAt, playback.session?.queueIndex, resumeCurrent]);
+  }, [cancelPendingPlayback, native.active, native.issue, playback.playAt, playback.session?.queueIndex, resumeCurrent]);
   const {
-    cues: subtitleCues, path: currentSubtitlePath, error: subtitleMessage, feedback: detailSubtitleFeedback,
+    cues: subtitleCues, path: currentSubtitlePath, selection: subtitleSelection, feedback: detailSubtitleFeedback,
     select: handleSelectSubtitle, selectForDetail: handleSelectDetailSubtitle, timing: subtitleTiming,
   } = usePlaybackSubtitles(playbackWork?.id, playingComic ? null : playingMedia, selectedWork?.id, playbackWork);
   const audioDetail = nowPlayingOpen && currentMediaType === "audio";
-  const waitingForLyrics = Boolean(playingMedia?.matchedSubtitle && !currentSubtitlePath && !subtitleMessage);
+  const waitingForLyrics = Boolean(subtitleSelection?.pendingPath && !currentSubtitlePath);
   const detailQueue = useNowPlayingQueue({
     enabled: audioDetail,
     hasLyrics: subtitleCues.length > 0 || waitingForLyrics,
     queueLength: playback.session?.queue.length ?? 0,
     canRestore: Boolean(playback.queueActions?.restore),
   });
-  const activeDetailVideo = currentMediaType === "video" && playbackWork?.id === selectedWork?.id
+  const detailHasPlayer = playbackWork?.id === selectedWork?.id && (playbackStarted || Boolean(location && !native.failed && !webFailed && !retryLookup));
+  const activeDetailVideo = currentMediaType === "video" && detailHasPlayer
     ? playingMedia
     : null;
   const kikoeruRoot = activeRemoteRoot(libraryRoots, "kikoeru");
@@ -640,6 +718,15 @@ function AppContent() {
     root: startupAsmrPending ? null : asmrRoot,
     selectedWork: detailRoot && detailRoot === asmrRoot ? selectedWork : null,
   });
+  useEffect(() => {
+    if (mobile || !window.dlsitePlayer?.isTauri || activeView !== "recent" || loadingHistory ||
+        selectedWork || nowPlayingOpen) return;
+    const covers = [showKikoeru && kikoeru.pageData, asmrLibrary.pageData].flatMap(page =>
+      page ? page.items.slice(0, 8).map(work => cardPreview(work.coverPath ?? "")) : []);
+    if (voiceComicEnabled) covers.push(...voiceComic.displayWorks.slice(0, 8).map(work => work.coverUrl ?? ""));
+    return prepareCatalogCovers(covers);
+  }, [mobile, activeView, loadingHistory, selectedWork, nowPlayingOpen, showKikoeru, kikoeru.pageData,
+    asmrLibrary.pageData, voiceComicEnabled, voiceComic.displayWorks]);
   const remoteDetail = kikoeru.detailQuery.data ?? asmrLibrary.detailQuery.data;
   useEffect(() => {
     if (!remoteDetail) return;
@@ -653,11 +740,19 @@ function AppContent() {
   const asmr = useAsmrServers();
   const asmrUsername = kikoeru.accounts.find((account) => account.serverUrl === asmrRoot?.path)?.username ?? null;
 
-  const openServerSettings = (view: RemoteLibraryView | SetupService, openPlaylistsAfterLogin = false) => {
+  useLayoutEffect(() => {
+    setPlaylistError(null);
+    setNextNode(null);
+  }, [asmrUsername, asmrRoot?.id, asmrRoot?.path]);
+
+  const openServerSettings = useCallback((view: RemoteLibraryView | SetupService, openPlaylistsAfterLogin = false) => {
     openPlaylistsAfterLoginRef.current = openPlaylistsAfterLogin;
+    cancelPendingPlayback();
+    setSelectedWork(null);
+    setActiveMedia(null);
     setSettingsRoute({ server: view });
     setActiveView("settings");
-  };
+  }, [cancelPendingPlayback]);
 
   const refreshLibraryRoots = useCallback(async (): Promise<LibraryRootSummary[]> => {
     const roots = await api.invoke<LibraryRootSummary[]>(channels.libraryListRoots);
@@ -666,7 +761,7 @@ function AppContent() {
     return validRoots;
   }, []);
 
-  const refreshWorks = useCallback(async (recentOnly = false): Promise<WorkSummary[]> => {
+  const refreshWorks = useCallback(async (recentOnly = false, changed?: (id: string) => boolean): Promise<WorkSummary[]> => {
     const revision = ++historyRevision.current;
     const updatedWorks = recentOnly
       ? await api.invoke<WorkSummary[]>(channels.libraryListWorks, { recentOnly: true })
@@ -674,27 +769,32 @@ function AppContent() {
     const validWorks = Array.isArray(updatedWorks) ? updatedWorks.filter(isWorkSummary) : [];
     if (revision === historyRevision.current) {
       setWorks(validWorks);
-      setMediaRevision(value => value + 1);
+      if (changed) setMediaRevision(value => value + 1);
       setHistoryOnly(recentOnly);
       setLoadingHistory(false);
     }
     // A rescan or a remounted share can change paths without changing the work ID.
-    await queryClient.invalidateQueries({ queryKey: [channels.libraryWorkFiles] });
+    if (changed) await refreshDirectories(queryClient, changed);
     return validWorks;
   }, [queryClient]);
 
-  const downloads = useOfflineDownloads(offline, showingOffline, (text, failed) => {
-    if (failed) setScanMessage(text);
-    else setSuccessNotice({ text });
-    void refreshWorks().then(updated => {
-      setSelectedWork(current => current?.id.startsWith("local:offline:")
-        ? updated.find(work => work.id === current.id) ?? null : current);
-    }).catch(() => setScanMessage("离线目录刷新失败，请重新打开。"));
+  const downloads = useOfflineDownloads(offline, showingOffline, (text, failed, affectedId, updated) => {
+    setOfflineError(failed ? text : null);
+    setSuccessNotice(failed ? null : { text });
+    if (!affectedId) return;
+    if (updated !== undefined) {
+      setWorks(current => updated ? upsertWorkSummary(current, updated) : current.filter(work => work.id !== affectedId));
+      setSelectedWork(current => current?.id === affectedId ? updated : current);
+      setMediaRevision(value => value + 1);
+    }
+    const cover = updated?.coverPath ?? works.find(work => work.id === affectedId)?.coverPath;
+    if (cover) clearLocalCovers([cover]);
+    void refreshDirectories(queryClient, id => id === affectedId);
   }, (id, paths) => {
     const removed = new Set(paths);
     playback.detachSource((work, track) => work.id === id && removed.has(track.relativePath));
   });
-  const { setManaging: setOfflineManager } = downloads;
+  const { setManaging: setOfflineManager, setSource: setDownloadSource } = downloads;
   const needsIndex = activeView === "library" || showingFavorites || activeView.startsWith("collection:");
   useEffect(() => {
     if (!historyOnly || !needsIndex) return;
@@ -706,8 +806,9 @@ function AppContent() {
   }, [historyOnly, needsIndex, refreshWorks]);
 
   const refreshCollections = useCallback(async () => {
+    const revision = ++collectionsRevision.current;
     const updatedCollections = await api.invoke<CollectionSummary[]>(channels.collectionList);
-    if (Array.isArray(updatedCollections)) {
+    if (revision === collectionsRevision.current && Array.isArray(updatedCollections)) {
       setCollections(updatedCollections.filter(isCollectionSummary));
     }
   }, []);
@@ -767,7 +868,7 @@ function AppContent() {
       setLibraryRoots((current) => [result.root, ...current.filter((item) => item.id !== result.root.id)]);
       if (result.connected) {
         setLibraryRoot(result.root.path);
-        if (refreshOnSuccess) await refreshWorks();
+        if (refreshOnSuccess) await refreshWorks(false, id => id.startsWith(`local:root-${root.id}:`));
       }
       setScanMessage(result.message);
       return result;
@@ -819,7 +920,7 @@ function AppContent() {
       // The live player already exposes the selected track. Updating the
       // entire history (and the indexes derived from it) on every skip is
       // unnecessary. Preserve the final selection when leaving this work.
-      previous.path = playingMedia.relativePath;
+      if (playbackStarted) previous.path = playingMedia.relativePath;
       return;
     }
     remembered.current = null;
@@ -832,7 +933,7 @@ function AppContent() {
           : upsertWorkSummary(current, { ...card, lastPlayedRelativePath: path });
       });
     }
-    if (playback.session?.waitingForPlay || !playbackRoot || !playbackWork || !playingMedia) return;
+    if (!playbackStarted || playback.session?.waitingForPlay || !playbackRoot || !playbackWork || !playingMedia) return;
 
     const entry = native.active
       ? { rootId: playbackRoot.id, work: playbackWork, path: playingMedia.relativePath } : null;
@@ -846,7 +947,7 @@ function AppContent() {
       setMediaRevision(value => value + 1);
       setWorks(current => upsertWorkSummary(current, {
         ...playbackWork,
-        ...(entry ? { mediaFiles: [], subtitleFiles: [], filesDeferred: true, hasRemoteMedia: true } : {}),
+        ...(entry || window.dlsitePlayer?.isTauri ? { mediaFiles: [], subtitleFiles: [], filesDeferred: true, hasRemoteMedia: true } : {}),
         progress: current.find(work => work.id === playbackWork.id)?.progress ?? playbackWork.progress,
         lastPlayedAt: result.lastPlayedAt,
         lastPlayedRelativePath: path,
@@ -855,17 +956,17 @@ function AppContent() {
       if (remembered.current === entry) remembered.current = null;
     });
     return () => { disposed = true; };
-  }, [playback.session?.waitingForPlay, playbackRoot?.id, playbackWork?.id, native.active,
+  }, [playbackStarted, playback.session?.waitingForPlay, playbackRoot?.id, playbackWork?.id, native.active,
     native.active ? playbackWork : null, playingMedia?.id, playingMedia?.path]);
 
   useEffect(() => {
-    if (playback.session?.waitingForPlay || !voiceComicEnabled || !playbackWork || !isVoiceComicWork(playbackWork) || !playingMedia?.id) return;
+    if (!playbackStarted || playback.session?.waitingForPlay || !voiceComicEnabled || !playbackWork || !isVoiceComicWork(playbackWork) || !playingMedia?.id) return;
     let disposed = false;
     void voiceComic.remember(playbackWork, playingMedia.id).catch(() => {
       if (!disposed) setScanMessage("当前视频仍可播放，但最近播放记录未能保存，请稍后重试。");
     });
     return () => { disposed = true; };
-  }, [playback.session?.waitingForPlay, voiceComicEnabled, voiceComic.remember, playbackWork?.id, playingMedia?.id]);
+  }, [playbackStarted, playback.session?.waitingForPlay, voiceComicEnabled, voiceComic.remember, playbackWork?.id, playingMedia?.id]);
 
   useEffect(() => {
     let disposed = false;
@@ -895,7 +996,12 @@ function AppContent() {
           setLibraryRoot(rootPathResult.value);
         }
         if (collectionsResult.status === "fulfilled" && Array.isArray(collectionsResult.value)) {
-          setCollections(collectionsResult.value.filter(isCollectionSummary));
+          const restored = collectionsResult.value.filter(isCollectionSummary);
+          setCollections(current => {
+            if (!collectionsRevision.current) return restored;
+            const known = new Set(current.map(list => list.id));
+            return [...restored.filter(list => !known.has(list.id)), ...current];
+          });
         }
       });
 
@@ -1039,7 +1145,9 @@ function AppContent() {
         }
       }
 
-      const refreshed = await Promise.allSettled([refreshWorks(), refreshLibraryRoots(), refreshCollections()]);
+      const changed = new Set(scanned.map(work => work.id));
+      clearLocalCovers(scanned.flatMap(work => work.coverPath ? [work.coverPath] : []));
+      const refreshed = await Promise.allSettled([refreshWorks(false, id => changed.has(id)), refreshLibraryRoots(), refreshCollections()]);
       if (refreshed[0].status === "fulfilled" && !refreshed[0].value.length && scanned.length) setWorks(scanned);
       if (refreshed.some((result) => result.status === "rejected")) failures.push("界面刷新未完成，请刷新重试。");
       const summary = requests.length === 1
@@ -1074,9 +1182,43 @@ function AppContent() {
   }, [refreshCollections, refreshWorks, voiceComicEnabled, collectionComicIds, voiceComic.refreshCollection,
     showingFavorites, favorites.refetch]);
 
+  const releaseSource = useCallback((root: LibraryRootSummary) => {
+    const matches = (work: WorkSummary) => isKikoeruWork(work) && isWorkFromKikoeruRoot(work, root);
+    if (preparing.current?.startsWith(`kikoeru:root-${root.id}:`)) cancelPendingPlayback();
+    if (selectedWorkRef.current && matches(selectedWorkRef.current)) {
+      fileRefreshRequestRef.current++;
+      setFileRefresh(null);
+      setActiveMedia(null);
+      lightbox.closeLightbox();
+    }
+    setDownloadSource(current => current && matches(current) ? null : current);
+    setLocation(current => current?.origin && matches(current.origin.work)
+      ? { ...current, origin: undefined } : current);
+    setMediaRevision(value => value + 1);
+    clearSourceSubtitles(root.id);
+    clearCoverPool();
+    queryClient.removeQueries({ queryKey: ["kikoeru", root.id, root.path], type: "inactive" });
+    playback.detachSource(matches);
+    setSelectedWork(current => current && matches(current) ? null : current);
+  }, [cancelPendingPlayback, lightbox.closeLightbox, playback.detachSource, queryClient, setDownloadSource]);
+
+  const expiredKikoeru = kikoeru.authRequired ? kikoeruRoot : null;
+  const expiredAsmr = asmrLibrary.authRequired ? asmrRoot : null;
+  const handleExpired = useEffectEvent((root: LibraryRootSummary | null) => {
+    if (!root) return;
+    const view = remoteLibraryView(root.path);
+    if (activeView !== view && activeView !== "settings" && selectedWork && isWorkFromKikoeruRoot(selectedWork, root)) {
+      setQuickPlayError(`${view === "asmr" ? "ASMR.ONE" : "Kikoeru"} 需要重新登录，请在设置中连接。`);
+    }
+    releaseSource(root);
+  });
+  useEffect(() => handleExpired(expiredKikoeru), [expiredKikoeru?.id, expiredKikoeru?.path]);
+  useEffect(() => handleExpired(expiredAsmr), [expiredAsmr?.id, expiredAsmr?.path]);
+
   const connectKikoeruLibrary = useCallback(async (
     serverUrl: string,
     credentials?: { username: string; password: string },
+    destination = navigation.current,
   ): Promise<void> => {
     const url = normalizeKikoeruBaseUrl(serverUrl.trim());
     const view = remoteLibraryView(url);
@@ -1085,6 +1227,7 @@ function AppContent() {
       throw new Error("正在连接服务器，请稍候。");
     }
     connecting.add(view);
+    if (view === "asmr") setNextNode(null);
     const openPlaylistsAfterLogin = openPlaylistsAfterLoginRef.current;
     setScanMessage(null);
     try {
@@ -1093,22 +1236,17 @@ function AppContent() {
       const connect = view === "asmr" ? asmrLibrary.connect : kikoeru.connect;
       const result = await connect({ serverUrl: url, ...credentials });
       if (view === "asmr") setRouteNotice(null);
+      setQuickPlayError(null);
       setLibraryRoots((current) => storeConnectedRoot(current, result.root));
       const changedAccount = credentials && credentials.username.trim() !== previousUser;
       if (changedAccount || result.root.path !== previousRoot?.path || result.root.id !== previousRoot?.id) {
-        if (previousRoot) {
-          playbackRequestRef.current++;
-          fileRefreshRequestRef.current++;
-          setFileRefresh(null);
-          playback.detachSource(work => isKikoeruWork(work) && isWorkFromKikoeruRoot(work, previousRoot));
-          setSelectedWork((current) => current && isWorkFromKikoeruRoot(current, previousRoot) ? null : current);
-        }
+        if (previousRoot) releaseSource(previousRoot);
         // ASMR.ONE mirrors share one catalog. Kikoeru tag IDs belong to a particular server.
         if (view === "kikoeru") updateRemoteBrowse(view, { ...initialRemoteBrowse, sortMode: "release" });
-        catalogReturn.current = null;
+        if (navigation.current === destination) catalogReturn.current = null;
       }
       setActiveView((current) => {
-        if (current !== activeView || current === "asmr-playlists") return current;
+        if (navigation.current !== destination || current !== activeView || current === "asmr-playlists") return current;
         if (current === "settings" && settingsServer !== "kikoeru" && view === "kikoeru") return current;
         return view === "asmr" && (credentials || openPlaylistsAfterLogin && asmrUsername)
           ? "asmr-playlists" : view;
@@ -1122,8 +1260,36 @@ function AppContent() {
     } finally {
       connecting.delete(view);
     }
-  }, [activeView, asmrLibrary.connect, asmrRoot, asmrUsername, kikoeru.connect, kikoeru.accounts, kikoeruRoot, playback.detachSource,
+  }, [activeView, asmrLibrary.connect, asmrRoot, asmrUsername, kikoeru.connect, kikoeru.accounts, kikoeruRoot, releaseSource,
     refreshWorks, settingsServer, startupAsmrPending, startupConnectionPending, updateRemoteBrowse]);
+
+  const switchingPlayback = Boolean(asmrRoot && playbackRoot === asmrRoot && !playback.session?.waitingForPlay);
+  const switchNode = async (serverUrl: string, background = false) => {
+    const destination = background ? -1 : navigation.current;
+    const automatic = asmr.autoSelect;
+    setNextNode(null);
+    // The host ranks alternate mirrors when automatic selection is enabled.
+    // A rejected manual connection must leave the previous preference intact.
+    if (automatic) await asmr.setAutoSelect(false);
+    try {
+      await connectKikoeruLibrary(serverUrl, undefined, destination);
+    } catch (error) {
+      if (automatic) await asmr.setAutoSelect(true);
+      throw error;
+    }
+  };
+  const applyNextNode = useEffectEvent((serverUrl: string) => {
+    void switchNode(serverUrl, true).then(() => setSuccessNotice({ text: "已切换 ASMR.ONE 节点。" }))
+      .catch(() => setRouteNotice("ASMR.ONE 节点切换未完成，请在设置中检查连接。"));
+  });
+  useEffect(() => {
+    if (!nextNode || pendingPlayId || !asmrRoot || asmrLibrary.isConnecting) return;
+    // Pausing is not the end of a session. Wait for the last track, an
+    // explicit stop or playback of another source, without redirecting.
+    if (switchingPlayback && !(native.active ? native.ended : currentMediaUrl && getActivePlaybackElement()?.ended)) return;
+    applyNextNode(nextNode);
+  }, [nextNode, pendingPlayId, asmrRoot, asmrLibrary.isConnecting, switchingPlayback, native.active,
+    native.ended, currentMediaUrl, getActivePlaybackElement, playbackTransport.playing]);
 
   const syncKikoeruLibrary = useCallback(async (serverUrl?: string): Promise<void> => {
     if (serverUrl) {
@@ -1138,7 +1304,9 @@ function AppContent() {
       const roots = await api.invoke<LibraryRootSummary[]>(channels.libraryClearRootIndex, { rootId: root.id });
       setLibraryRoots(Array.isArray(roots) ? roots.filter(isLibraryRootSummary) : []);
       setLibraryRoot((current) => current === root.path ? null : current);
-      const refreshed = await Promise.allSettled([refreshWorks(), refreshCollections()]);
+      const refreshed = await Promise.allSettled([
+        refreshWorks(false, id => id.startsWith(`local:root-${root.id}:`)), refreshCollections(),
+      ]);
       const warning = refreshed.some((result) => result.status === "rejected") ? "，界面刷新未完成，请刷新重试。" : "";
       setScanMessage(`已清除来源索引：${root.name}${warning}`);
     } catch (error) {
@@ -1161,8 +1329,9 @@ function AppContent() {
       return;
     }
 
+    const cleared = new Set(stableIds);
     const refreshResults = await Promise.allSettled([
-      refreshWorks(),
+      refreshWorks(false, id => cleared.has(id)),
       refreshLibraryRoots(),
       refreshCollections(),
     ]);
@@ -1199,8 +1368,10 @@ function AppContent() {
     const queue = isVoiceComicWork(work) ? [media] : folderQueue;
     const start = (history?: SavedQueue | null) => {
       if (requestId !== playbackRequestRef.current) return;
+      preparePlayback(null);
       if (!sameTrack) {
         setCurrentTimeSeconds(0);
+        setOverlayTime(0);
         setPlaybackErrorMessage(null);
       }
       playback.start({ work, track: media, saved: history, queue, fromFileTree: !!folderQueue,
@@ -1208,13 +1379,14 @@ function AppContent() {
     };
     if (!queue && saved === undefined && window.dlsitePlayer?.queueHistory
       && (playback.session?.work.id !== work.id || playback.session.queueMode === "selection")) {
+      preparePlayback(work.id);
       void loadPlayback(work).then(start);
     } else start(saved);
-  }, [playback]);
+  }, [playback, preparePlayback]);
 
   const startMediaPlayback = useCallback((work: WorkSummary, media: LibraryMediaItem, options: StartMediaOptions = {}) => {
     if (media.type !== "audio" && media.type !== "video") return;
-    const requestId = ++playbackRequestRef.current;
+    const requestId = cancelPendingPlayback();
     if (samePlaybackMedia(work, media, playbackWork?.id, playingMedia)) {
       // A file click can narrow the current queue without restarting the decoder.
       // The header's Continue action, unlike a track row, keeps the active queue.
@@ -1239,7 +1411,9 @@ function AppContent() {
 
     const reconnectAndPlay = async (mountUrl?: string): Promise<void> => {
       const result = await performLibraryRootReconnect(reconnectRoot, mountUrl, true, false);
-      if (!result || requestId !== playbackRequestRef.current) return;
+      if (requestId !== playbackRequestRef.current) return;
+      if (!result || !result.connected) preparePlayback(null);
+      if (!result) return;
       if (result.needsConfiguration) {
         setUrlInputDialog({
           title: `设置 ${reconnectRoot.name} 自动连接`,
@@ -1252,7 +1426,7 @@ function AppContent() {
       }
       if (!result.connected) return;
 
-      const refreshedWorks = await refreshWorks();
+      const refreshedWorks = await refreshWorks(false, id => id === work.id || id.startsWith(`local:root-${reconnectRoot.id}:`));
       if (requestId !== playbackRequestRef.current) return;
       const card = refreshedWorks.find(candidate => candidate.id === work.id);
       if (!card) throw new Error("重连后未找到原作品，请刷新资料库。");
@@ -1276,12 +1450,16 @@ function AppContent() {
     };
 
     function reconnect(mountUrl?: string) {
+      if (requestId !== playbackRequestRef.current) return;
+      preparePlayback(work.id);
       void reconnectAndPlay(mountUrl).catch(error => {
-        if (requestId === playbackRequestRef.current) setScanMessage(formatDesktopError(error, "重新读取文件失败。"));
+        if (requestId !== playbackRequestRef.current) return;
+        preparePlayback(null);
+        setScanMessage(formatDesktopError(error, "重新读取文件失败。"));
       });
     }
     reconnect();
-  }, [libraryRoots, performLibraryRootReconnect, playback.session?.fromFileTree, playbackWork?.id, playingMedia, queryClient, refreshWorks, resumeCurrent, startMediaPlaybackNow]);
+  }, [cancelPendingPlayback, preparePlayback, libraryRoots, performLibraryRootReconnect, playback.session?.fromFileTree, playbackWork?.id, playingMedia, queryClient, refreshWorks, resumeCurrent, startMediaPlaybackNow]);
 
   const handleSelectMedia = useCallback((media: LibraryMediaItem, selection?: MediaSelection) => {
     setActiveMedia(media);
@@ -1324,7 +1502,7 @@ function AppContent() {
 
   const handleToggleSubtitle = useCallback(() => {
     const element = getActivePlaybackElement();
-    if (element && Number.isFinite(element.currentTime)) setCurrentTimeSeconds(element.currentTime);
+    if (element && Number.isFinite(element.currentTime)) setOverlayTime(element.currentTime);
     setSubtitleEnabled((visible) => !visible);
   }, [getActivePlaybackElement]);
 
@@ -1337,7 +1515,7 @@ function AppContent() {
       }
       return;
     }
-    const text = currentSubtitleText(subtitleCues, currentTimeSeconds, subtitleTiming.delayMs);
+    const text = currentSubtitleText(subtitleCues, overlayTime, subtitleTiming.delayMs);
     const dedupeKey = `${subtitleFontScale}|${text}`;
     if (lastSubtitleTextRef.current === dedupeKey) return;
     const opening = lastSubtitleTextRef.current === null;
@@ -1351,7 +1529,7 @@ function AppContent() {
       setSubtitleEnabled(false);
       setScanMessage("字幕浮窗更新失败，请重新打开。");
     });
-  }, [subtitleVisible, subtitleCues, currentTimeSeconds, subtitleFontScale, subtitleTiming.delayMs]);
+  }, [subtitleVisible, subtitleCues, overlayTime, subtitleFontScale, subtitleTiming.delayMs]);
 
   const setNowPlayingVisible = useCallback((open: boolean) => {
     if (open) catalogSnapshot.current?.();
@@ -1364,6 +1542,8 @@ function AppContent() {
   }, [getActivePlaybackElement]);
 
   const handleNavigate = useCallback((view: string) => {
+    cancelPendingPlayback();
+    setQuickPlayError(null);
     catalogReturn.current = null;
     setOfflineManager("");
     openPlaylistsAfterLoginRef.current = false;
@@ -1379,7 +1559,7 @@ function AppContent() {
         setScanMessage(error instanceof Error ? error.message : "刷新最近播放失败。");
       });
     }
-  }, [refreshWorks, setNowPlayingVisible, historyOnly, voiceComicEnabled, voiceComic.refreshRecent, setOfflineManager]);
+  }, [cancelPendingPlayback, refreshWorks, setNowPlayingVisible, historyOnly, voiceComicEnabled, voiceComic.refreshRecent, setOfflineManager]);
 
   const transitionPlayer = usePlayerTransition(currentMediaType === "audio", setNowPlayingVisible,
     mobile ? setPreviewing : undefined);
@@ -1414,6 +1594,7 @@ function AppContent() {
   };
 
   const closeWork = () => {
+    cancelPendingPlayback();
     if (origin) {
       setLocation(undefined);
       setSelectedWork(origin.work);
@@ -1440,14 +1621,15 @@ function AppContent() {
   }, onPlayerPull);
 
   const handleStopPlayback = useCallback(() => {
-    playbackRequestRef.current++;
+    cancelPendingPlayback();
     pauseStream(getActivePlaybackElement());
     playback.stop();
     setNowPlayingOpen(false);
     setActiveMedia(null);
     setCurrentTimeSeconds(0);
+    setOverlayTime(0);
     setPlaybackErrorMessage(null);
-  }, [getActivePlaybackElement, playback.stop]);
+  }, [cancelPendingPlayback, getActivePlaybackElement, playback.stop]);
   const sleepTimer = useSleepTimer(handleStopPlayback, playingMedia &&
     [playbackWork?.id, playingMedia.type, playingMedia.id, playingMedia.relativePath].join("\0"), native.active);
 
@@ -1457,6 +1639,7 @@ function AppContent() {
     if (retryMedia) return retryMedia();
     const element = getActivePlaybackElement();
     if (!element) return;
+    if (isReconnecting(element)) return pauseStream(element);
     if (retryFailedStream(element)) return;
     if (element.paused) {
       resumeCurrent();
@@ -1466,6 +1649,7 @@ function AppContent() {
   }, [cancelPendingPlayback, getActivePlaybackElement, native.active, native.toggle, resumeCurrent, retryMedia]);
 
   const handleSeekBy = useCallback((offsetSeconds: number) => {
+    if (preparing.current) cancelPendingPlayback();
     if (native.active) return native.seek(native.clock.position() + offsetSeconds);
     const element = getActivePlaybackElement();
     if (!element) return;
@@ -1476,9 +1660,11 @@ function AppContent() {
     if (scrub.transport.current) return scrub.transport.current.seek(nextTime);
     element.currentTime = nextTime;
     setCurrentTimeSeconds(nextTime);
-  }, [getActivePlaybackElement, native.active, native.clock, native.seek, scrub]);
+    setOverlayTime(nextTime);
+  }, [cancelPendingPlayback, getActivePlaybackElement, native.active, native.clock, native.seek, scrub]);
 
   const handleSeekTo = useCallback((timeSeconds: number) => {
+    if (preparing.current) cancelPendingPlayback();
     if (native.active) return native.seek(timeSeconds);
     const element = getActivePlaybackElement();
     if (!element || !Number.isFinite(timeSeconds)) return;
@@ -1489,7 +1675,8 @@ function AppContent() {
     if (scrub.transport.current) return scrub.transport.current.seek(nextTime);
     element.currentTime = nextTime;
     setCurrentTimeSeconds(nextTime);
-  }, [getActivePlaybackElement, native.active, native.seek, scrub]);
+    setOverlayTime(nextTime);
+  }, [cancelPendingPlayback, getActivePlaybackElement, native.active, native.seek, scrub]);
 
   const handlePlaybackVolumeChange = useCallback((nextVolume: number) => {
     const element = getActivePlaybackElement();
@@ -1515,6 +1702,7 @@ function AppContent() {
         }
         return;
       }
+      if (selectedWork.coverPath) clearLocalCovers([selectedWork.coverPath]);
       await refreshWorks();
       if (selectedWorkRef.current?.id === selectedWork.id) setSuccessNotice({ text: "作品元数据已更新。" });
     } catch (error) {
@@ -1567,17 +1755,25 @@ function AppContent() {
 
   const handleCreateCollection = useCallback(async (rawName: string) => {
     const name = rawName.trim();
-    if (!name) return;
+    if (!name || creatingList) return;
+    const destination = navigation.current;
+    setCreatingList(true);
     try {
       const created = await api.invoke<CollectionSummary>(channels.collectionCreate, { name });
-      await refreshCollections();
-      setActiveView(`collection:${created.id}`);
-      setSelectedWork(null);
-      setActiveMedia(null);
+      if (!isCollectionSummary(created)) throw new Error("暂时无法确认新列表，请刷新后检查。");
+      collectionsRevision.current++;
+      setCollections(current => current.some(list => list.id === created.id) ? current : [...current, created]);
+      if (navigation.current !== destination) {
+        setSuccessNotice({ text: `已创建列表「${created.name}」` });
+        return;
+      }
+      handleNavigate(`collection:${created.id}`);
     } catch (error) {
       setScanMessage(error instanceof Error ? error.message : "创建列表失败。");
+    } finally {
+      setCreatingList(false);
     }
-  }, [refreshCollections]);
+  }, [creatingList, handleNavigate]);
 
   const handleCollectionChange = useCallback(async (change: CollectionChange) => {
     if (!managedCollection) throw new Error("请选择要管理的列表。");
@@ -1775,6 +1971,7 @@ function AppContent() {
     });
     setHandler("pause", () => {
       cancelPendingPlayback();
+      autoplayBlocked.current = true;
       pauseStream(getActivePlaybackElement());
     });
     setHandler("previoustrack", canPrevious ? previousTrack : null);
@@ -1839,37 +2036,59 @@ function AppContent() {
     return (remoteLibraryView(root.path) === "asmr" ? asmrLibrary : kikoeru).ensureTracks(work, options);
   };
 
-  const handleKikoeruContinue = useCallback(async (work: WorkSummary) => {
-    const requestId = ++playbackRequestRef.current;
+  const playFromHistory = async (work: WorkSummary, requestId: number) => {
+    const saved = window.dlsitePlayer?.queueHistory ? await loadPlayback(work) : undefined;
+    if (requestId !== playbackRequestRef.current) return;
+    const track = resumeTarget(work, null, remoteHistory.get(work.id)?.lastPlayedRelativePath, saved)?.track
+      ?? work.mediaFiles.find(media => media.type === "audio")
+      ?? work.mediaFiles.find(media => media.type === "video");
+    if (!track) {
+      preparePlayback(null);
+      setScanMessage("这部作品没有可播放的音频或视频。");
+      return;
+    }
+    startMediaPlayback(work, track, { saved, resume: true });
+  };
+  const resolveDetailPlayback = () => {
+    const cancel = preparing.current === selectedWork?.id;
+    const requestId = cancelPendingPlayback();
+    if (cancel || !selectedWork) return;
+    preparePlayback(selectedWork.id);
+    void playFromHistory(selectedWork, requestId);
+  };
+  const handleKikoeruContinue = async (work: WorkSummary) => {
+    const cancel = preparing.current === work.id;
+    setQuickPlayError(null);
+    const requestId = cancelPendingPlayback();
+    if (cancel) return;
     if (playbackWork?.id === work.id && playingMedia) {
       resumeCurrent();
       return;
     }
+    if (!onlineManager.isOnline()) {
+      setSuccessNotice(null);
+      setQuickPlayError("网络已断开，恢复后请重新点播。");
+      return;
+    }
+    preparePlayback(work.id);
     try {
       const tracks = await ensureWorkTracks(work);
       if (requestId !== playbackRequestRef.current) return;
-      const playableWork = mergeKikoeruTracks(work, tracks);
-      const saved = window.dlsitePlayer?.queueHistory ? await loadPlayback(playableWork) : undefined;
-      if (requestId !== playbackRequestRef.current) return;
-      const track = resumeTarget(playableWork, null, remoteHistory.get(work.id)?.lastPlayedRelativePath, saved)?.track
-        ?? playableWork.mediaFiles.find(media => media.type === "audio" || media.type === "video");
-      if (!track) {
-        setScanMessage("这部作品没有可播放的音频或视频。");
-        return;
-      }
-      startMediaPlayback(playableWork, track, { saved });
+      await playFromHistory(mergeKikoeruTracks(work, tracks), requestId);
     } catch (error) {
-      if (requestId === playbackRequestRef.current) setScanMessage(formatKikoeruError(error));
+      if (requestId === playbackRequestRef.current) setQuickPlayError(formatKikoeruError(error));
+    } finally {
+      if (requestId === playbackRequestRef.current) preparePlayback(null);
     }
-  }, [ensureWorkTracks, playbackWork?.id, playingMedia, remoteHistory, resumeCurrent, startMediaPlayback]);
+  };
 
-  const handleRefreshKikoeruFiles = useCallback(async (work: WorkSummary, force = true) => {
+  const handleRefreshKikoeruFiles = useCallback(async (work: WorkSummary, force = true, warm = false) => {
     const requestId = ++fileRefreshRequestRef.current;
-    setFileRefresh({ workId: work.id, loading: true, error: null });
+    setFileRefresh(warm ? null : { workId: work.id, loading: true, error: null });
     try {
       const tracks = await ensureWorkTracks(work, { force });
-      if (force) clearRemoteSubtitles(work.id);
       if (requestId !== fileRefreshRequestRef.current) return;
+      if (force) clearRemoteSubtitles(work.id);
       setSelectedWork((current) => current?.id === work.id ? mergeKikoeruTracks(current, tracks) : current);
       // Resolve the selection at commit time. A user may have changed
       // tracks while the server was renewing the rest of the manifest.
@@ -1883,11 +2102,22 @@ function AppContent() {
   }, [ensureWorkTracks, playback.reconcileWorks]);
 
   const handleOpenKikoeruDetails = useCallback(async (work: WorkSummary) => {
-    setSelectedWork(work);
-    // Tauri hosts can reuse the current manifest and its image handles.
-    // The explicit Refresh Files action still fetches the latest directory.
-    await handleRefreshKikoeruFiles(work, !window.dlsitePlayer?.isTauri);
-  }, [handleRefreshKikoeruFiles]);
+    cancelPendingPlayback();
+    const root = resolveWorkRoot(work);
+    if (root && (root === expiredAsmr || root === expiredKikoeru)) {
+      openServerSettings(remoteLibraryView(root.path));
+      return;
+    }
+    const state = window.dlsitePlayer?.isTauri && root
+      ? queryClient.getQueryState<KikoeruTrackResult>(["kikoeru", root.id, root.path, "tracks", upstreamWorkId(work)])
+      : undefined;
+    const warm = state?.isInvalidated ? undefined : state?.data;
+    // Paint the authorized directory in the first render. A background
+    // freshness check must not replace playable rows with a placeholder.
+    const detail = warm ? mergeKikoeruTracks(work, warm) : { ...work, filesDeferred: false };
+    setSelectedWork(detail);
+    await handleRefreshKikoeruFiles(detail, !window.dlsitePlayer?.isTauri, !!warm);
+  }, [cancelPendingPlayback, handleRefreshKikoeruFiles, queryClient, resolveWorkRoot, expiredAsmr, expiredKikoeru, openServerSettings]);
 
   const listPaused = remote.listQuery.isPaused;
   const remoteListStatus = pageData ? "ready"
@@ -1912,6 +2142,7 @@ function AppContent() {
   const remoteLibrary = (
     <KikoeruLibraryView
       key={remoteView}
+      authRequired={remote.authRequired}
       scrollFeed={remote.scrollFeed}
       asmrUsername={asmrUsername}
       onOpenAsmrAccount={() => openServerSettings("asmr", true)}
@@ -1920,6 +2151,7 @@ function AppContent() {
       activeTags={browse.activeTags}
       otherTagRoot={isAsmrView ? (showKikoeru ? kikoeruRoot : null) : asmrRoot}
       playback={cardPlayback}
+      pendingPlayId={pendingPlayId}
       returnPosition={catalogReturn}
       connectionStatus={remotePending || checkingList ? "checking" : remoteRoot && !listError ? "online" : "offline"}
       headerMeta={staleCatalog ? <span>上次更新 {new Date(remote.listQuery.dataUpdatedAt).toLocaleTimeString()}</span> : undefined}
@@ -2002,12 +2234,13 @@ function AppContent() {
           ? `当前节点最近一次${asmrOperation}${/HTTP 522\b/.test(String(asmrIssue)) ? "超时（HTTP 522）" : "请求失败"}，可在作品库重试。`
           : null}
         onMeasureAsmr={() => asmr.measure(true)}
-        onAsmrAutoSelectChange={asmr.setAutoSelect}
-        onSelectAsmrServer={async (serverUrl) => {
-          // A deliberate node choice takes precedence over the automatic preference.
-          await asmr.setAutoSelect(false);
-          await connectKikoeruLibrary(serverUrl);
+        onAsmrAutoSelectChange={async enabled => {
+          setNextNode(null);
+          await asmr.setAutoSelect(enabled);
         }}
+        deferNode={switchingPlayback ? setNextNode : undefined}
+        nextNode={nextNode}
+        onSelectAsmrServer={switchNode}
         kikoeruAccounts={kikoeru.accounts}
         showLocalLibrary={showLocalLibrary}
         onLocalLibraryVisibilityChange={visible => {
@@ -2035,16 +2268,16 @@ function AppContent() {
           : undefined}
         voiceComicConnection={voiceComicEnabled || setupComic ? voiceComic.connection : undefined}
         onSetupVoiceComic={(voiceComicEnabled || setupComic) ? async input => {
+          const destination = navigation.current;
           const saved = await voiceComic.setup(input);
-          if (saved.serviceUrl !== voiceComic.connection?.serviceUrl && playbackWork && isVoiceComicWork(playbackWork)) {
-            playback.stop();
-            setNowPlayingOpen(false);
+          if (saved.serviceUrl !== voiceComic.connection?.serviceUrl) {
+            playback.detachSource(isVoiceComicWork);
           }
           if (!voiceComicEnabled) {
             try { await toggleComics.mutateAsync(true); }
             catch { throw new Error("连接已保存，请重新开启音声漫画。"); }
           }
-          if (setupComic) setActiveView(current => current === "settings" ? "voice-comic" : current);
+          if (setupComic && navigation.current === destination) setActiveView(current => current === "settings" ? "voice-comic" : current);
         } : undefined}
         onBackgroundSaveError={setScanMessage}
         onPlaybackSeekIntervalsChange={setPlaybackSeekIntervals}
@@ -2058,7 +2291,9 @@ function AppContent() {
         nativeClock={native.active ? native.clock : undefined}
         onPlayerPull={mobile ? onPlayerPull : undefined}
         buffering={playbackTransport.buffering}
+        reconnecting={webTransport.reconnecting && !native.active}
         subtitlePending={waitingForLyrics}
+        subtitleSelection={subtitleSelection}
         videoDocked={videoDocked}
         detailQueue={detailQueue}
         canNext={canNext}
@@ -2144,9 +2379,11 @@ function AppContent() {
           onMetadataFilter={detailCatalogHidden ? undefined : handleMetadataFilter}
           onTagFilter={detailCatalogHidden ? undefined : (name) => handleMetadataFilter(name, true)}
           onSelectMedia={handleSelectMedia}
+          onResolvePlayback={resolveDetailPlayback}
+          preparingPlayback={pendingPlayId === selectedWork.id}
           onSelectSubtitle={(subtitle) => void handleSelectDetailSubtitle(subtitle)}
           onUpdateWork={(data) => void handleUpdateWork(data)}
-          activeAudio={playbackWork?.id === selectedWork.id && playingMedia?.type === "audio" ? playingMedia : null}
+          activeAudio={detailHasPlayer && playingMedia?.type === "audio" ? playingMedia : null}
           activeVideo={activeDetailVideo}
           work={selectedWork}
         />
@@ -2190,7 +2427,7 @@ function AppContent() {
     ) : activeView === "asmr-playlists" ? (
       <AsmrPlaylistsView
         root={startupAsmrPending ? null : asmrRoot}
-        username={asmrUsername}
+        username={expiredAsmr ? null : asmrUsername}
         onBack={() => dismissPage(() => handleNavigate("asmr"))}
         onLogin={() => openServerSettings("asmr", true)}
         onConnectAsmr={() => {
@@ -2198,7 +2435,7 @@ function AppContent() {
         }}
         libraryProps={{
           summarizeWork: asmrLibrary.summarizeWork,
-          playback: cardPlayback,
+          playback: cardPlayback, pendingPlayId,
           returnPosition: catalogReturn,
           onContinuePlay: (work) => void handleKikoeruContinue(work),
           onOpenDetails: (work) => void handleOpenKikoeruDetails(work),
@@ -2208,7 +2445,9 @@ function AppContent() {
       remoteLibrary
     ) : (
       <LibraryGrid
-        loading={showingOffline ? downloads.index.isPending : loadingHistory && !filteredWorks.length}
+        positions={libraryPositions}
+        loading={showingOffline ? downloads.index.isPending
+          : (loadingHistory || showingFavorites && favorites.isPending) && !filteredWorks.length}
         onBack={mobile && (showingOffline || showingFavorites || activeCollection)
           ? () => dismissPage(() => handleNavigate("recent")) : undefined}
         offline={showingOffline ? {
@@ -2220,7 +2459,7 @@ function AppContent() {
             failed={downloads.index.isError} retry={() => void downloads.index.refetch()} />,
         } : undefined}
         recentEmpty={startHere}
-        recentActions={mobile && <MobileLists collections={collections} favoriteCount={favoriteCount} showOffline={!!offline}
+        recentActions={mobile && <MobileLists creating={creatingList} collections={collections} favoriteCount={favoriteCount} showOffline={!!offline}
           onNavigate={handleNavigate} onCreate={handleCreateCollection} onManage={setManagedCollection} />}
         returnPosition={catalogReturn}
         activeCollectionId={activeCollection?.id ?? null}
@@ -2284,16 +2523,27 @@ function AppContent() {
   const showMediaCacheWarning = Boolean(mediaCacheWarning && !playbackErrorMessage && !scanMessage
     && !remoteError);
   const showRecentError = voiceComicEnabled && activeView === "recent" && voiceComic.recentError;
-  const shellNotice = playbackErrorMessage
-    ? { kind: "error" as const, text: playbackErrorMessage }
-    : showRecentError
-      ? { kind: "error" as const, text: showRecentError }
-    : !libraryStatusVisible && scanMessage
-      ? { kind: "info" as const, text: scanMessage }
-      : showMediaCacheWarning
-        ? { kind: "info" as const, text: mediaCacheWarning! }
-        : routeNotice ? { kind: "info" as const, text: routeNotice }
-        : successNotice ? { kind: "info" as const, text: successNotice.text } : null;
+  // A compacted background warning shouldn't hide confirmation of a new
+  // action. Preserve the warning, and start the timer only while visible.
+  const notice = (text: string, dismiss: () => void, kind: "info" | "error" = "info") => ({ text, dismiss, kind });
+  const hideNotice = nowPlayingOpen && currentMediaType === "video";
+  const miniNetworkError = native.networkError && !playerOpen;
+  const showSuccess = successNotice && !hideNotice && (!playbackErrorMessage || miniNetworkError);
+  const shellNotice = hideNotice ? (showMediaCacheWarning ? notice(mediaCacheWarning!, dismissMediaCacheWarning) : null)
+    : playbackErrorMessage && !miniNetworkError ? notice(playbackErrorMessage, clearPlaybackError, "error")
+    : showSuccess ? notice(successNotice.text, () => setSuccessNotice(null))
+    : quickPlayError ? notice(quickPlayError, () => setQuickPlayError(null), "error")
+    : playlistError ? notice(playlistError, () => setPlaylistError(null), "error")
+    : offlineError ? notice(offlineError, () => setOfflineError(null), "error")
+    : showRecentError ? notice(showRecentError, voiceComic.dismissRecentError, "error")
+    : !libraryStatusVisible && scanMessage ? notice(scanMessage, () => setScanMessage(null))
+    : showMediaCacheWarning ? notice(mediaCacheWarning!, dismissMediaCacheWarning)
+    : routeNotice ? notice(routeNotice, () => setRouteNotice(null)) : null;
+  useEffect(() => {
+    if (!showSuccess) return;
+    const timeout = window.setTimeout(() => setSuccessNotice(null), 3000);
+    return () => window.clearTimeout(timeout);
+  }, [showSuccess, successNotice]);
 
   const enqueueFile: EnqueueFile = (file, placement) => {
     const work = selectedWork;
@@ -2316,6 +2566,8 @@ function AppContent() {
 
   const appShell = (
     <AppShell
+      creatingList={creatingList}
+      onInteraction={noteInteraction}
       onEnqueue={enqueueFile}
       showOffline={!!offline}
       onManageCollection={(collection, action) => setManagedCollection({ ...collection, confirmDelete: action === "delete" })}
@@ -2325,15 +2577,8 @@ function AppContent() {
       activeView={activeView}
       favoriteCount={favoriteCount}
       collections={collections}
-      notice={nowPlayingOpen && currentMediaType === "video" && !showMediaCacheWarning ? null : shellNotice}
-      onDismissNotice={() => {
-        if (playbackErrorMessage) setPlaybackErrorMessage(null);
-        else if (showRecentError) voiceComic.dismissRecentError();
-        else if (!libraryStatusVisible && scanMessage) setScanMessage(null);
-        else if (showMediaCacheWarning) dismissMediaCacheWarning();
-        else if (routeNotice) setRouteNotice(null);
-        else setSuccessNotice(null);
-      }}
+      notice={shellNotice}
+      onDismissNotice={shellNotice?.dismiss}
       onNavigate={handleNavigate}
       onCreateCollection={(name) => void handleCreateCollection(name)}
       playerExpanded={playerOpen}
@@ -2343,15 +2588,19 @@ function AppContent() {
         <MobileMini nativeClock={native.clock} currentMediaType="audio" currentMediaUrl={currentMediaUrl}
           workId={playbackWork?.id} workTitle={playbackWork?.title ?? null} creator={artist}
           trackName={playingMedia?.relativePath ?? null} coverPath={artwork} hideWorkInfo={playerOpen && !preview}
+          retryMedia={native.networkError ? handleTogglePlayback : undefined}
           playing={native.playing} buffering={native.busy} currentTime={0} durationSeconds={native.duration}
           canNext={canNext} onNext={nextTrack} onStop={handleStopPlayback} togglePlay={handleTogglePlayback}
           onOpenNowPlaying={() => transitionPlayer(true)} />
       ) : (
         <PlayerBar
           onPlaybackIntent={cancelPendingPlayback}
+          onPlaybackStarted={() => setStartedWebTrack(webTrackKey)}
+          canAutoAdvance={canAutoAdvance}
           initialVolume={sessionVolume.current}
           handoff={native.fallback}
           retryHandoff={retryHandoff}
+          autoplayBlocked={autoplayBlocked}
           playbackPlan={playbackPlan}
           retryMedia={retryMedia}
           detailQueue={audioDetail ? detailQueue : undefined}
@@ -2368,7 +2617,8 @@ function AppContent() {
           coverPath={playbackWork?.coverPath ?? null}
           creator={playbackWorkMetadata?.circle ?? playbackWork?.creator ?? null}
           trackName={playingMedia?.relativePath ?? null}
-          onTimeUpdate={nowPlayingOpen || subtitleVisible ? setCurrentTimeSeconds : undefined}
+          onTimeUpdate={nowPlayingOpen ? setCurrentTimeSeconds : undefined}
+          onPlaybackTime={subtitleVisible && !mobile ? setOverlayTime : undefined}
           onProgressSaved={handleProgressSaved}
           onOpenNowPlaying={playbackWork ? () => transitionPlayer(true) : undefined}
           onCloseNowPlaying={handleCloseNowPlaying}
@@ -2408,7 +2658,8 @@ function AppContent() {
 
   return (
     <>
-      <AsmrPlaylistEditor root={startupAsmrPending ? null : asmrRoot} username={asmrUsername}
+      <AsmrPlaylistEditor root={startupAsmrPending || expiredAsmr ? null : asmrRoot} username={asmrUsername}
+        onBackgroundError={message => { setSuccessNotice(null); setPlaylistError(message); }}
         onLogin={() => openServerSettings("asmr", true)}>
         <FavoriteContext.Provider value={favorites.controls}>
           <SleepTimerContext.Provider value={sleepTimer}>
@@ -2469,11 +2720,11 @@ function AppContent() {
             const root = clearRootIndexDialogRoot;
             await manageImport(root.id, op);
             if (op === "hide") {
-              playbackRequestRef.current++;
+              cancelPendingPlayback();
               playback.detachSource(work => work.id.startsWith(`local:root-${root.id}:`));
               setLibraryRoot(current => current === root.path ? null : current);
             }
-            const results = await Promise.allSettled([refreshWorks(), refreshLibraryRoots(), refreshCollections(),
+            const results = await Promise.allSettled([refreshWorks(false, id => id.startsWith(`local:root-${root.id}:`)), refreshLibraryRoots(), refreshCollections(),
               ...(op === "delete" ? [favorites.refetch()] : [])]);
             setScanMessage(results.some(result => result.status === "rejected")
               ? "操作已完成，请重新打开本机资料库以刷新。" : null);

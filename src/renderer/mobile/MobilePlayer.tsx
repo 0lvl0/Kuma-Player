@@ -10,6 +10,7 @@ import { useCompactMobileLayout } from "../hooks/useCompactMobileLayout";
 import { transcriptPosition } from "../subtitleTimeline";
 import { useComicCoverImage } from "../hooks/useComicCoverImage";
 import { useWorkGallery } from "../hooks/useWorkGallery";
+import { dragVelocity, releaseProgress, releaseSlope } from "../hooks/gestureMotion";
 import { MobileVideo } from "./MobileVideo";
 import fallbackArt from "../assets/kuma-dusk.jpg";
 import "./player.css";
@@ -52,25 +53,34 @@ function TimedLyrics({ player, scrubbing }: { player: MobilePlayerProps; scrubbi
 
 // The shared loader bounds retries, checks decode completion and resumes
 // on reconnect. A fixed slide holds its place between network attempts.
-function SlideArt({ url, alt, priority, measured }: {
+function SlideArt({ url, alt, current, copy, measured }: {
   url: string;
   alt: string;
-  priority: boolean;
+  current: boolean;
+  copy: boolean;
   measured: (url: string, ratio: number) => void;
 }) {
-  const { image, ready, failed, decode, fail, shouldRequest, attempt } = useComicCoverImage(url, true);
+  const priority = current && !copy;
+  const { image, ready, failed, decode, fail, shouldRequest, attempt, slot } =
+    useComicCoverImage(url, true, { style: { alt, slide: copy ? "wrap" : "main", current } });
+  const reportSize = useEffectEvent((node: HTMLImageElement) => measured(url, node.naturalWidth / node.naturalHeight));
+  useLayoutEffect(() => {
+    const node = image.current;
+    if (!node || !ready) return;
+    const measure = () => reportSize(node);
+    measure();
+    node.addEventListener("load", measure);
+    return () => node.removeEventListener("load", measure);
+  }, [image, ready, url, attempt]);
   return <>
     {priority && !failed && <ArtworkPreview url={url} ready={ready} />}
     {!ready && <span className="mobile-art-placeholder" role={failed ? "status" : undefined} aria-hidden={!failed}>
       {failed ? <><ImageBroken size={34} weight="light" />图片暂时无法载入</>
         : <MusicNotes size={36} weight="duotone" />}
     </span>}
-    {shouldRequest && <img key={attempt} ref={image} src={url} decoding="async" fetchPriority={priority ? "high" : "low"}
+    {slot ? <span ref={slot} style={{ display: "contents" }} /> : shouldRequest && <img key={attempt} ref={image} src={url} decoding="async" fetchPriority={priority ? "high" : "low"}
       alt={alt} draggable={false} data-ready={ready || undefined} onError={event => fail(event.currentTarget)}
-      onLoad={({ currentTarget }) => {
-        measured(url, currentTarget.naturalWidth / currentTarget.naturalHeight);
-        void decode(currentTarget);
-      }} />}
+      onLoad={({ currentTarget }) => void decode(currentTarget)} />}
   </>;
 }
 
@@ -127,7 +137,7 @@ const CoverReel = memo(function CoverReel({ images, index, select, activate, lab
     const pageLeft = (page: number) => windowed ? Math.round(page * pitch()) : (strip.children[page] as HTMLElement).offsetLeft;
     const position = () => strip.scrollLeft / pitch();
     const nearestPage = () => Math.max(0, Math.min(length - 1, Math.round(position())));
-    let drag: { page: number; left: number } | null = null;
+    let drag: { page: number; left: number; velocity: ReturnType<typeof dragVelocity> } | null = null;
     let destination: number | null = null;
     let frame = 0;
     let alignedWidth = 0;
@@ -156,9 +166,7 @@ const CoverReel = memo(function CoverReel({ images, index, select, activate, lab
       select(image);
       reset();
     };
-    // Animate the remaining distance with immediate deceleration. Repeated
-    // short flicks would otherwise restart native easing before it speeds up.
-    const turnTo = (page: number) => {
+    const turnTo = (page: number, velocity?: number) => {
       window.clearTimeout(idle);
       window.cancelAnimationFrame(frame);
       drag = null;
@@ -168,11 +176,12 @@ const CoverReel = memo(function CoverReel({ images, index, select, activate, lab
       const distance = pageLeft(page) - from;
       if (Math.abs(distance) <= 1 || getComputedStyle(strip).scrollBehavior !== "smooth") return finish(page);
       const duration = 120 + 150 * Math.min(1, Math.abs(distance) / alignedWidth);
+      const slope = releaseSlope(distance, duration, velocity);
       const start = performance.now();
       const step = (now: number) => {
         const t = Math.max(0, (now - start) / duration);
         if (t >= 1) return finish(page);
-        strip.scrollTo({ left: from + distance * (1 - (1 - t) ** 3), behavior: "instant" });
+        strip.scrollTo({ left: from + distance * releaseProgress(t, slope), behavior: "instant" });
         frame = requestAnimationFrame(step);
       };
       frame = requestAnimationFrame(step);
@@ -198,7 +207,7 @@ const CoverReel = memo(function CoverReel({ images, index, select, activate, lab
     };
     pan.current = {
       turning: () => destination !== null,
-      begin() {
+      begin(time) {
         if (!alignedWidth || strip.clientWidth !== alignedWidth) return;
         window.clearTimeout(idle);
         // Keep the interrupted frame under the finger but count the next swipe
@@ -207,20 +216,21 @@ const CoverReel = memo(function CoverReel({ images, index, select, activate, lab
         const from = destination ?? nearestPage();
         const page = first + imageAt(from);
         const left = strip.scrollLeft + pageLeft(page) - pageLeft(from);
-        drag = { page, left };
+        drag = { page, left, velocity: dragVelocity(time) };
         strip.dataset.panning = "true";
       },
-      move(dx) {
+      move(dx, time) {
         if (!drag) return;
         const distance = Math.max(-alignedWidth, Math.min(alignedWidth, dx));
+        drag.velocity.sample(distance, time);
         strip.scrollTo({ left: drag.left + distance, behavior: "instant" });
       },
-      end(dx, elapsed, cancelled) {
+      end(dx, elapsed, cancelled, time) {
         if (!drag) return;
         const distance = Math.abs(dx);
         const flick = distance >= 32 && distance > elapsed * .45;
         const turn = !cancelled && (flick || distance > alignedWidth * .3);
-        turnTo(drag.page + (turn ? Math.sign(dx) : 0));
+        turnTo(drag.page + (turn ? Math.sign(dx) : 0), cancelled ? 0 : drag.velocity.at(time));
       },
     };
     const listeners = new AbortController();
@@ -262,7 +272,7 @@ const CoverReel = memo(function CoverReel({ images, index, select, activate, lab
           return <div key={copy ? `copy:${page}:${url}` : url} className="mobile-slide"
               style={{ "--ratio": ratios[url], "--page": windowed ? page : undefined } as CSSProperties}
               aria-hidden={copy || undefined} data-current={!copy && i === index}>
-            {Math.min(distance, count - distance) <= 1 && <SlideArt url={url} measured={measured} priority={!copy && i === index}
+            {Math.min(distance, count - distance) <= 1 && <SlideArt url={url} measured={measured} copy={copy} current={i === index}
               alt={copy ? "" : i === 0 ? "作品封面" : "作品图片 " + (i + 1)} />}
           </div>;
         })}

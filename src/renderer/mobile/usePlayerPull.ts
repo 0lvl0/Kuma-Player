@@ -1,11 +1,12 @@
 import { useEffectEvent, useLayoutEffect, useRef, type RefObject } from "react";
 import { reelAxis } from "../hooks/reelGesture";
+import { releaseEasing } from "../hooks/gestureMotion";
 
 export interface ReelPan {
   turning(): boolean;
-  begin(): void;
-  move(dx: number): void;
-  end(dx: number, elapsed: number, cancelled: boolean): void;
+  begin(time: number): void;
+  move(dx: number, time: number): void;
+  end(dx: number, elapsed: number, cancelled: boolean, time: number): void;
 }
 
 interface PullOptions {
@@ -100,13 +101,14 @@ function attach(section: HTMLElement, options: () => PullOptions) {
     const duration = Math.max(105, Math.min(close ? 285 : 240, 115 + distance / (2.65 + velocity)));
     motion = section.animate([
       { translate: "0 " + offset + "px" }, { translate: "0 " + destination + "px" },
-    ], { duration, fill: "both", easing: close ? "cubic-bezier(.22,.66,.27,1)" : "cubic-bezier(.2,.75,.25,1)" });
+    ], { duration, fill: "both", easing: releaseEasing(distance, duration, velocity) });
+    motion.startTime = performance.now();
     motion.onfinish = finish;
   }
 
   function interrupt() {
     if (!touch && !preview && !committed) return;
-    if (touch?.axis === "page") touch.paging?.end(0, 0, true);
+    if (touch?.axis === "page") touch.paging?.end(0, 0, true, touch.time);
     touch = null;
     if (section.dataset.pulling !== "button") clear();
   }
@@ -151,7 +153,7 @@ function attach(section: HTMLElement, options: () => PullOptions) {
       options().cancelTap?.();
       if (touch.axis === "ignore") return;
       section.setPointerCapture?.(touch.id);
-      if (touch.axis === "page") touch.paging?.begin();
+      if (touch.axis === "page") touch.paging?.begin(touch.time);
       else if (!preview) {
         height = Math.max(window.innerHeight, window.visualViewport?.height ?? 0, section.offsetHeight);
         // Wait for vertical intent so a tap or a horizontal pan never stops the slide.
@@ -164,7 +166,7 @@ function attach(section: HTMLElement, options: () => PullOptions) {
         options().onPlayerPull?.("start");
       }
     }
-    if (touch.axis === "page") touch.paging?.move(dx);
+    if (touch.axis === "page") touch.paging?.move(dx, event.timeStamp);
     if (touch.axis !== "pull") return;
     const elapsed = event.timeStamp - touch.lastTime;
     if (elapsed >= 8) {
@@ -180,7 +182,7 @@ function attach(section: HTMLElement, options: () => PullOptions) {
     const cancelled = event.type !== "pointerup";
     const last = touch;
     touch = null;
-    if (last.axis === "page") last.paging?.end(last.x - event.clientX, event.timeStamp - last.time, cancelled);
+    if (last.axis === "page") last.paging?.end(last.x - event.clientX, event.timeStamp - last.time, cancelled, event.timeStamp);
     if (!preview) return;
     if (cancelled || last.axis !== "pull") return settle(false, 0);
     const distance = Math.max(0, last.origin + event.clientY - last.y);

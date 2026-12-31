@@ -9,13 +9,14 @@ const preferenceKey = ["asmr-auto-select"];
 export function useAsmrServers(enabled = true) {
   const queryClient = useQueryClient();
   const preference = useQuery({
-    queryKey: preferenceKey,
+    queryKey: preferenceKey, networkMode: "always",
     enabled,
     queryFn: async () => (await api.invoke(channels.settingsGet, asmrAutoSelectSettingKey)) === true,
     staleTime: 0,
     retry: false,
   });
   const updatePreference = useMutation({
+    networkMode: "always",
     mutationFn: async (nextEnabled: boolean) => {
       if (!enabled) return;
       await api.invoke(channels.settingsUpdate, { key: asmrAutoSelectSettingKey, value: nextEnabled });
@@ -23,6 +24,7 @@ export function useAsmrServers(enabled = true) {
     },
   });
   const probe = useMutation({
+    networkMode: "always",
     mutationFn: (force: boolean) => enabled
       ? api.invoke<AsmrServerLatency[]>(channels.kikoeruAsmrProbe, { force }) : Promise.resolve([]),
   });

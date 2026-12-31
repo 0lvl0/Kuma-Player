@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { useState } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AppShell } from "../../../src/renderer/components/AppShell";
+import { PlayerNotice } from "../../../src/renderer/components/PlayerNotice";
 
 const message = "ASMR.ONE 自动选线超时（HTTP 522），已保留原节点。";
 const advance = (ms: number) => act(() => { vi.advanceTimersByTime(ms); });
@@ -70,6 +71,51 @@ it("缩小后也可以点击展开的提示文字确认", () => {
   fireEvent.mouseEnter(marker()!);
   fireEvent.click(screen.getByRole("tooltip"));
   expect(marker()).toBeNull();
+  expect(screen.queryByText(message)).toBeNull();
+});
+
+it.each([false, true])("触屏首点保留提示，正文与重试都不会确认，移动端 %s", mobile => {
+  vi.stubGlobal("dlsitePlayer", { isTauri: true, isMobile: mobile });
+  const onDismiss = vi.fn();
+  const retry = vi.fn();
+  render(<PlayerNotice text={message} className="app-notice" role="alert" onDismiss={onDismiss}
+    retry={<button onClick={retry}>重试</button>} />);
+  advance(4000);
+  advance(240);
+  const trigger = screen.getByRole("button", { name: mobile ? "查看提示" : "确认并关闭提示" });
+  const down = new MouseEvent("pointerdown", { bubbles: true });
+  Object.defineProperty(down, "pointerType", { value: "touch" });
+  fireEvent(trigger, down);
+  fireEvent.mouseEnter(trigger);
+  fireEvent.focus(trigger);
+  fireEvent.click(trigger);
+  fireEvent.mouseLeave(trigger);
+  fireEvent.blur(trigger);
+  advance(10000);
+  expect(trigger).toHaveAttribute("aria-expanded", "true");
+  expect(screen.getByRole("tooltip")).toHaveTextContent(message);
+  fireEvent.click(screen.getByText(message));
+  fireEvent.click(screen.getByRole("button", { name: "重试" }));
+  expect(retry).toHaveBeenCalledOnce();
+  expect(onDismiss).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "确认并关闭提示" }));
+  expect(onDismiss).toHaveBeenCalledOnce();
+});
+
+it("移动端可以收起后再查看，点到其他操作时只收起", () => {
+  vi.stubGlobal("dlsitePlayer", { isTauri: true, isMobile: true });
+  render(<Shell />);
+  advance(4000);
+  advance(240);
+  const trigger = screen.getByRole("button", { name: "查看提示" });
+  fireEvent.click(trigger);
+  fireEvent.click(screen.getByRole("button", { name: "收起提示" }));
+  expect(screen.queryByRole("tooltip")).toBeNull();
+  fireEvent.click(trigger);
+  fireEvent.pointerDown(screen.getByText("作品详情"));
+  expect(screen.queryByRole("tooltip")).toBeNull();
+  fireEvent.click(trigger);
+  fireEvent.click(screen.getByRole("button", { name: "确认并关闭提示" }));
   expect(screen.queryByText(message)).toBeNull();
 });
 

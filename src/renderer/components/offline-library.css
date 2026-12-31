@@ -38,6 +38,9 @@
   line-height: 1.45;
 }
 .offline-dialog small { display: block; color: var(--fs-text-muted); font-size: 12px; margin-top: 4px; }
+.offline-read-issue { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: 14px; }
+.offline-read-issue button { flex: none; }
+.mobile-app .offline-read-issue button { min-height: 44px; }
 .offline-progress { width: 100%; padding: 12px; background: var(--fs-accent-soft); border-radius: var(--fs-radius-md); }
 .offline-progress small { color: var(--fs-text-muted); }
 .offline-progress span { overflow-wrap: anywhere; }

@@ -15,6 +15,49 @@ async function searchFiles(terms: string[]): Promise<FileHits> {
   return new Map(rows);
 }
 
+interface FileSearch {
+  request: Promise<FileHits | null>;
+  files?: FileHits;
+  bytes: number;
+  discard?: boolean;
+}
+
+// The host searches the whole index. Share only file hits across views;
+// each view still applies its current works, metadata and ordering below.
+function readIndex(cache: Map<string, FileSearch>, key: string, terms: string[]) {
+  const existing = cache.get(key);
+  if (existing) {
+    cache.delete(key);
+    cache.set(key, existing);
+    return existing;
+  }
+  const mobile = window.dlsitePlayer?.isMobile;
+  const budget = (mobile ? 2 : 8) * 1024 * 1024;
+  const entry: FileSearch = { request: searchFiles(terms).catch(() => null), bytes: 0 };
+  cache.set(key, entry);
+  if (cache.size > (mobile ? 8 : 16)) cache.delete(cache.keys().next().value!);
+  void entry.request.then(files => {
+    if (cache.get(key) !== entry) return;
+    if (!files || entry.discard) {
+      cache.delete(key);
+      return;
+    }
+    entry.files = files;
+    entry.bytes = key.length * 2;
+    for (const [id, hits] of files) {
+      entry.bytes += 128 + id.length * 2;
+      for (const [, name] of hits) entry.bytes += 96 + (name?.length ?? 0) * 2;
+      if (entry.bytes > budget) break;
+    }
+    let remaining = budget;
+    for (const [word, item] of [...cache].reverse()) {
+      if (item.bytes > remaining) cache.delete(word);
+      else remaining -= item.bytes;
+    }
+  });
+  return entry;
+}
+
 function matchWork(work: WorkSummary, terms: string[], files?: FileHit[]): Match | null {
   const metadata = normalizeWorkMetadata(work);
   const title = work.title?.trim().toLowerCase() ?? "";
@@ -44,10 +87,26 @@ function matchWork(work: WorkSummary, terms: string[], files?: FileHit[]): Match
   return match;
 }
 
+export function librarySearchKey(query: string) {
+  return [...new Set(query.toLowerCase().trim().split(/\s+/u))].join(" ");
+}
+
 export function useLibrarySearch(works: WorkSummary[], query: string, revision: number) {
-  const key = query.toLowerCase().trim().replace(/\s+/gu, " ");
-  const terms = useMemo(() => key ? [...new Set(key.split(" "))] : [], [key]);
+  const key = useMemo(() => librarySearchKey(query), [query]);
+  const terms = useMemo(() => key ? key.split(" ") : [], [key]);
   const deferred = useMemo(() => !!key && works.some(work => work.filesDeferred), [works, key]);
+  const cache = useMemo(() => new Map<string, FileSearch>(), [revision]);
+  useEffect(() => {
+    const trim = (event: Event) => {
+      if ((event as CustomEvent).detail !== "memory-warning") return;
+      for (const [word, entry] of cache) {
+        if (entry.files) cache.delete(word);
+        else entry.discard = true;
+      }
+    };
+    window.addEventListener("kuma:audio-session", trim);
+    return () => { window.removeEventListener("kuma:audio-session", trim); cache.clear(); };
+  }, [cache]);
   const [result, setResult] = useState<{ terms: string[]; revision: number; files: FileHits | null }>();
   useEffect(() => {
     if (!deferred) {
@@ -58,10 +117,26 @@ export function useLibrarySearch(works: WorkSummary[], query: string, revision: 
     const finish = (files: FileHits | null) => {
       if (!cancelled) setResult({ terms, revision, files });
     };
-    const timer = setTimeout(() => void searchFiles(terms).then(finish, () => finish(null)), 120);
+    const read = () => {
+      const entry = readIndex(cache, key, terms);
+      if (entry.files) finish(entry.files);
+      else void entry.request.then(finish);
+    };
+    if (cache.has(key)) {
+      read();
+      return () => { cancelled = true; };
+    }
+    // A scan can update the index several times while the user reads a
+    // result. Keep only the last completed hits for this same active query
+    // until replacement; the current works still determine what is visible.
+    setResult(previous => previous?.terms === terms && previous.files ? previous : undefined);
+    const timer = setTimeout(read, 120);
     return () => { cancelled = true; clearTimeout(timer); };
-  }, [terms, deferred, revision]);
-  const files = deferred && result?.terms === terms && result.revision === revision ? result.files : undefined;
+  }, [cache, key, terms, deferred, revision]);
+  const current = result?.terms === terms ? result : undefined;
+  const latest = !deferred ? undefined : current?.revision === revision ? current.files : cache.get(key)?.files;
+  const pending = deferred && latest === undefined;
+  const files = pending && current?.files ? current.files : latest;
   return useMemo(() => {
     if (!terms.length) return { works };
     const matches = new Map<string, Match>();
@@ -70,6 +145,6 @@ export function useLibrarySearch(works: WorkSummary[], query: string, revision: 
       if (match) matches.set(work.id, match);
       return !!match;
     });
-    return { works: filtered, matches, pending: deferred && files === undefined, failed: files === null };
-  }, [works, terms, files, deferred]);
+    return { works: filtered, matches, pending, failed: files === null };
+  }, [works, terms, files, pending]);
 }

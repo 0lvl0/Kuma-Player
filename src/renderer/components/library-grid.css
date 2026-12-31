@@ -10,3 +10,26 @@
   align-items: center;
 }
 .library-feed-item .work-metadata-status { line-height: 1.2; padding: 2px 4px; }
+
+/* Keep the list's top scroll fade below the open menus. */
+.local-library-page > .library-page-header { z-index: 3; }
+.batch-collection-dropdown .dropdown-menu {
+  overscroll-behavior: contain;
+  padding-top: 0;
+  scroll-padding-top: 36px;
+}
+:root:not(.mobile-app) .batch-collection-dropdown .dropdown-menu { max-width: min(320px, 80vw); }
+.batch-collection-scope {
+  position: sticky;
+  top: 0;
+  padding: 10px 12px 6px;
+  border-bottom: 1px solid var(--fs-border);
+  color: var(--fs-text-muted);
+  background: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.batch-collection-dropdown .dropdown-menu li button { overflow-wrap: anywhere; }
+@media (any-pointer: coarse) {
+  .batch-collection-dropdown .dropdown-menu li button { min-height: 44px; }
+}

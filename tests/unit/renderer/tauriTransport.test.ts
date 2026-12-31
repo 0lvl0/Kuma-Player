@@ -1,6 +1,8 @@
 import { beforeEach, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { clearCoverPool, coverGeneration } from "../../../src/renderer/hooks/coverPool";
+import { clearRemoteSubtitles, readSubtitle } from "../../../src/renderer/hooks/remoteSubtitles";
 import { nativeTransport, request } from "../../../src/renderer/tauri/transport";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
@@ -37,6 +39,33 @@ it.each([
   } finally {
     vi.unstubAllGlobals();
   }
+});
+
+it("取消选择、本地编辑和零变更不打断正在读取的在线字幕或清空图片池", async () => {
+  clearCoverPool();
+  clearRemoteSubtitles();
+  const generation = coverGeneration();
+  const file = { id: "s", path: "/a.srt", relativePath: "a.srt", url: "https://media.invalid/s" };
+  let finish!: (data: unknown) => void;
+  const invokeSubtitle = vi.fn(() => new Promise(resolve => { finish = resolve; }));
+  vi.stubGlobal("dlsitePlayer", { invoke: invokeSubtitle });
+  try {
+    const pending = readSubtitle("kikoeru:root-34:1", file);
+    vi.mocked(invoke).mockResolvedValueOnce({cancelled:true});
+    await request("library:scan");
+    vi.mocked(invoke).mockResolvedValueOnce({updated:true});
+    await request("library:refreshMetadata", {stableId:"local:1"});
+    await request("library:offline", {op:"remove",id:"local:offline:b"});
+    expect(coverGeneration()).toBe(generation);
+    finish([]);
+    await pending.request;
+    expect(pending.invalidated).toBeFalsy();
+    expect(readSubtitle("kikoeru:root-34:1",file)).toBe(pending);
+    expect(invokeSubtitle).toHaveBeenCalledOnce();
+    await request("mediaCache:clear");
+    expect(coverGeneration()).toBeGreaterThan(generation);
+    expect(pending.invalidated).toBe(true);
+  } finally { vi.unstubAllGlobals(); }
 });
 
 it("命令只请求一次回复，多处订阅共享原生通道，快照不广播", async () => {

@@ -6,6 +6,7 @@ import type { CollectionSummary } from "../components/types";
 
 interface MobileListsProps {
   showOffline?: boolean;
+  creating?: boolean;
   favoriteCount: number;
   collections: CollectionSummary[];
   onNavigate: (view: string) => void;
@@ -13,7 +14,7 @@ interface MobileListsProps {
   onManage: (collection: CollectionSummary) => void;
 }
 
-export function MobileLists({ favoriteCount, collections, onNavigate, onCreate, onManage, showOffline }: MobileListsProps) {
+export function MobileLists({ creating = false, favoriteCount, collections, onNavigate, onCreate, onManage, showOffline }: MobileListsProps) {
   const title = useId();
   const [open, setOpen] = useState(false);
   const [name, setName] = useState("");
@@ -38,13 +39,13 @@ export function MobileLists({ favoriteCount, collections, onNavigate, onCreate, 
       </button></div>}
       <form onSubmit={event => {
         event.preventDefault();
-        if (!name.trim()) return;
+        if (creating || !name.trim()) return;
         void onCreate(name.trim());
         setName("");
         close();
       }}>
         <input placeholder="新列表名称" aria-label="新列表名称" value={name} onChange={e => setName(e.target.value)} />
-        <button type="submit" disabled={!name.trim()}>新建列表</button>
+        <button type="submit" disabled={creating || !name.trim()}>{creating ? "正在创建…" : "新建列表"}</button>
       </form>
       {collections.map(collection => <div key={collection.id}>
         <button type="button" onClick={() => navigate("collection:" + collection.id)}>

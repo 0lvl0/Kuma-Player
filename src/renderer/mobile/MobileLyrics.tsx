@@ -91,6 +91,12 @@ export const MobileLyrics = memo(function MobileLyrics({
     active.current = rows.rowAt(anchor) ?? null;
   }, [anchor, cues, rows.rowAt, rows.currentRow?.index]);
   useLayoutEffect(() => center(false), [size, cues, padding, center]);
+  // Keep the previewed cue clear through release. Re-enable its entrance
+  // on the next cue change, independently of virtual row measurements.
+  const cue = cues[index];
+  useLayoutEffect(() => {
+    pane.current?.toggleAttribute("data-scrubbed", hideFuture && (scrubbing || wasScrubbing.current));
+  }, [cue, hideFuture, scrubbing]);
   // Deliberately moving the timeline takes over from manual lyric browsing.
   useLayoutEffect(() => {
     if (!scrubbing) return;

@@ -18,7 +18,7 @@ import { usePlaybackScrub } from "../hooks/usePlaybackScrub";
 import { SleepTimerContext } from "../hooks/useSleepTimer";
 import type { NowPlayingQueue } from "../hooks/useNowPlayingQueue";
 import { defaultPlaybackSeekSeconds } from "../playbackPreferences";
-import { isGatewayUrl, pauseStream, recentFailure, retryFailedStream, watchStream } from "../tauri/mediaRecovery";
+import { interruptsPlayback, isGatewayUrl, isReconnecting, pauseStream, recentFailure, retryFailedStream, watchStream } from "../tauri/mediaRecovery";
 import { MobileMini } from "../mobile/MobileMini";
 import { PlayerCover } from "./CardArtwork";
 import { sharedImage } from "../hooks/workImages";
@@ -40,6 +40,7 @@ function isPlainClick(event: MouseEvent) {
 
 export interface PlaybackTransportState {
   buffering?: boolean;
+  reconnecting?: boolean;
   playing: boolean;
   durationSeconds: number;
   volume: number;
@@ -51,6 +52,7 @@ export interface PlayerBarProps {
   initialVolume?: number;
   handoff?: Handoff | null;
   retryHandoff?: RefObject<Handoff | null>;
+  autoplayBlocked?: RefObject<boolean>;
   playbackPlan?: PlaybackPlan;
   retryMedia?: () => void;
   audioRef: RefObject<HTMLAudioElement | null>;
@@ -69,10 +71,15 @@ export interface PlayerBarProps {
   onOpenNowPlaying?: () => void;
   onCloseNowPlaying?: () => void;
   hideWorkInfo?: boolean;
+  /** Player display time, including uncommitted drag previews. */
   onTimeUpdate?: (currentTimeSeconds: number) => void;
+  /** Decoder time and committed seeks only, including while previewing. */
+  onPlaybackTime?: (seconds: number) => void;
   onComicProgress?: (workId: string, path: string, positionMs: number, durationMs: number | null) => void;
   onProgressSaved?: (workId: string, progress: number) => void;
   onPlaybackIntent?: () => void;
+  onPlaybackStarted?: () => void;
+  canAutoAdvance?: () => boolean;
   onStop?: () => void;
   onPrevious?: () => void;
   onNext?: () => void;
@@ -138,6 +145,7 @@ export function PlayerBar({
   initialVolume = 1,
   handoff,
   retryHandoff,
+  autoplayBlocked,
   playbackPlan,
   retryMedia,
   audioRef,
@@ -157,9 +165,12 @@ export function PlayerBar({
   onCloseNowPlaying,
   hideWorkInfo = false,
   onTimeUpdate,
+  onPlaybackTime,
   onComicProgress,
   onProgressSaved,
   onPlaybackIntent,
+  onPlaybackStarted,
+  canAutoAdvance,
   onStop,
   onPrevious,
   onNext,
@@ -177,7 +188,9 @@ export function PlayerBar({
   seekBackwardSeconds = defaultPlaybackSeekSeconds,
   seekForwardSeconds = defaultPlaybackSeekSeconds,
 }: PlayerBarProps) {
-  const [playing, setPlaying] = useState(false);
+  const [running, setPlaying] = useState(false);
+  const [reconnecting, setReconnecting] = useState(false);
+  const playing = running || reconnecting;
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [volume, setVolume] = useState(initialVolume);
@@ -186,19 +199,41 @@ export function PlayerBar({
   const currentTimeRef = useRef(0);
   const onTimeUpdateRef = useRef(onTimeUpdate);
   onTimeUpdateRef.current = onTimeUpdate;
+  const playbackTimeRef = useRef(onPlaybackTime);
+  playbackTimeRef.current = onPlaybackTime;
   const restartPathRef = useRef<string | null>(null);
   const mediaIdentityRef = useRef<string | null>(null);
   const webResume = useRef<(Handoff & { source: Handoff }) | null>(null);
   const saveTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const playbackIntent = useRef(onPlaybackIntent);
+  playbackIntent.current = onPlaybackIntent;
+  const started = useRef(onPlaybackStarted);
+  started.current = onPlaybackStarted;
   const queuedPlay = useRef(onQueuedPlay);
   queuedPlay.current = onQueuedPlay;
   const activePlaybackRef = useRef<{
     element: HTMLMediaElement;
     filePath: string | null;
     restoring: boolean;
+    canSave: boolean;
     pending?: () => void;
+    confirm: () => void;
+    fail: (message: string) => void;
   } | null>(null);
   const loadRequestRef = useRef(0);
+  // Headphones may disappear before a URL exists, or before a native track
+  // hands off to WebView. No element can receive pause() during that gap.
+  const localBlock = useRef(false);
+  const holdAutoplay = autoplayBlocked ?? localBlock;
+  useEffect(() => {
+    holdAutoplay.current = false;
+    if (!currentMediaType) return;
+    const suspend = (event: Event) => {
+      if (interruptsPlayback(event)) holdAutoplay.current = true;
+    };
+    window.addEventListener("kuma:audio-session", suspend);
+    return () => window.removeEventListener("kuma:audio-session", suspend);
+  }, [currentMediaType, currentFilePath, workId, holdAutoplay]);
   const [openPopover, setOpenPopover] = useState<"volume" | "queue" | null>(null);
   const hasMedia = Boolean(currentMediaType && currentMediaUrl);
   const sleep = useContext(SleepTimerContext);
@@ -316,7 +351,8 @@ export function PlayerBar({
 
   // Ignore brief decoder stalls and metadata-only network delays while paused.
   // One timer per source, independent of the playback clock and UI layout.
-  const [buffering, setBuffering] = useState(false);
+  const [waiting, setBuffering] = useState(false);
+  const buffering = waiting || reconnecting;
   useEffect(() => {
     setBuffering(false);
     const element = getActiveMediaElement();
@@ -355,8 +391,13 @@ export function PlayerBar({
 
   const publishScrub = useCallback((seconds: number, committed: boolean) => {
     if (committed) {
+      playbackIntent.current?.();
       currentTimeRef.current = seconds;
-      if (activePlaybackRef.current) activePlaybackRef.current.restoring = false;
+      if (activePlaybackRef.current) {
+        activePlaybackRef.current.restoring = false;
+        activePlaybackRef.current.canSave = true;
+      }
+      playbackTimeRef.current?.(seconds);
     }
     setCurrentTime(seconds);
     onTimeUpdateRef.current?.(seconds);
@@ -368,7 +409,10 @@ export function PlayerBar({
   const checkpointName = useRef(trackName);
   useEffect(() => { checkpointName.current = trackName; }, [trackName]);
   const persistPlaybackState = useCallback((element: HTMLMediaElement, filePath: string | null) => {
-    if (activePlaybackRef.current?.pending) return;
+    // Restoring an existing position can itself emit seeked on a paused
+    // element. It must not create a new entry in Recently Played.
+    const active = activePlaybackRef.current;
+    if (!active?.canSave || active.element !== element || active.pending) return;
     if (!filePath || !Number.isFinite(element.currentTime) || element.currentTime < 0) return;
     // Stopping during restore must not replace the saved position with the initial zero.
     if (element.currentTime === 0 && (element.error || activePlaybackRef.current?.restoring)) return;
@@ -406,11 +450,7 @@ export function PlayerBar({
     // Native looping keeps the media, playback rate and subtitle timeline in sync.
     el.loop = repeatCurrent;
     const onPlay = () => {
-      const active = activePlaybackRef.current;
-      if (active?.element === el && active.pending) {
-        active.pending();
-        active.pending = undefined;
-      }
+      holdAutoplay.current = false;
       getInactiveMediaElement()?.pause();
       setPlaying(true);
     };
@@ -428,6 +468,7 @@ export function PlayerBar({
       const sought = event.type === "seeked";
       if (scrub && !scrub.acceptsTime(el, sought)) return;
       currentTimeRef.current = el.currentTime;
+      playbackTimeRef.current?.(el.currentTime);
       // Hidden windows still need transport checkpoints and the floating subtitle
       // track. The invisible scrubber can catch up once when the window returns.
       if (!scrub?.previewing) {
@@ -450,7 +491,7 @@ export function PlayerBar({
       if (window.dlsitePlayer?.planPlayback && (!el.ended || activePlaybackRef.current?.element !== el)) return;
       setPlaying(false);
       persistActivePlaybackState(el);
-      if (finishWebTrack?.()) return;
+      if (finishWebTrack?.() || canAutoAdvance?.() === false) return;
       if (advance.current) {
         advance.current();
       } else if (canNext && onNext) {
@@ -460,10 +501,13 @@ export function PlayerBar({
     };
     const onError = () => {
       setPlaying(false);
-      onPlaybackError?.(describeMediaError(el));
+      const active = activePlaybackRef.current;
+      if (active?.element === el) active.fail(describeMediaError(el));
+      else onPlaybackError?.(describeMediaError(el));
     };
     const onPlaying = () => {
       setPlaying(!el.paused && !el.error);
+      if (!el.error) activePlaybackRef.current?.confirm();
       onPlaybackRecovered?.();
     };
     el.addEventListener("play", onPlay);
@@ -502,7 +546,7 @@ export function PlayerBar({
       el.removeEventListener("ended", onEnded);
       el.removeEventListener("error", onError);
     };
-  }, [canNext, currentMediaUrl, finishWebTrack, getActiveMediaElement, getInactiveMediaElement, onNext, onPlaybackError, onPlaybackRecovered, onTimeUpdate, persistActivePlaybackState, repeatCurrent, repeatNextPath, scrub, subtitleVisible]);
+  }, [canAutoAdvance, canNext, currentMediaUrl, finishWebTrack, getActiveMediaElement, getInactiveMediaElement, onNext, onPlaybackError, onPlaybackRecovered, onTimeUpdate, persistActivePlaybackState, repeatCurrent, repeatNextPath, scrub, subtitleVisible]);
 
   useEffect(() => {
     // One native handoff can outlive several signed URLs, including the
@@ -519,7 +563,10 @@ export function PlayerBar({
     if (!restoresInMemoryPosition) {
       currentTimeRef.current = 0;
       setCurrentTime(0);
-      if (mediaIdentityRef.current || handoff) onTimeUpdateRef.current?.(0);
+      if (mediaIdentityRef.current || handoff) {
+        onTimeUpdateRef.current?.(0);
+        playbackTimeRef.current?.(0);
+      }
       setDuration(0);
     } else {
       setCurrentTime(inMemoryPositionSeconds);
@@ -556,10 +603,51 @@ export function PlayerBar({
     el.src = currentMediaUrl;
     el.load();
     el.playbackRate = 1;
-    const activePlayback = { element: el, filePath: currentFilePath, restoring: true, pending: queuedPlay.current };
+    let disposed = false;
+    let confirmed = false;
+    let pendingError: number | undefined;
+    const clearError = () => {
+      window.clearTimeout(pendingError);
+      pendingError = undefined;
+    };
+    const onStarted = started.current;
+    const activePlayback = { element: el, filePath: currentFilePath, restoring: true, pending: queuedPlay.current, canSave: false,
+      fail(message: string) {
+        if (disposed || isReconnecting(el)) return;
+        // An HTTP failure can surface as "unsupported" just before the
+        // host identifies that exact range as retryable.
+        if (isGatewayUrl(currentMediaUrl) && el.error?.code === 4) {
+          pendingError ??= window.setTimeout(() => {
+            pendingError = undefined;
+            if (!disposed && el.error && !isReconnecting(el)) onPlaybackError?.(message);
+          }, 400);
+        } else onPlaybackError?.(message);
+      },
+      confirm() {
+        clearError();
+        if (disposed || confirmed || el.error) return;
+        confirmed = true;
+        activePlayback.canSave = true;
+        activePlayback.pending?.();
+        activePlayback.pending = undefined;
+        onStarted?.();
+      },
+    };
     activePlaybackRef.current = activePlayback;
 
-    let disposed = false;
+    // This file can still be current after the listener has taken control.
+    // A late history read must neither seek nor start it a second time.
+    let manual = false;
+    const takeControl = (event: Event) => {
+      manual = true;
+      if (event.type === "play") activePlayback.restoring = false;
+    };
+    el.addEventListener("kuma:user-pause", takeControl);
+    el.addEventListener("play", takeControl);
+    const stopTracking = () => {
+      el.removeEventListener("kuma:user-pause", takeControl);
+      el.removeEventListener("play", takeControl);
+    };
     let removeLoadedListener: (() => void) | null = null;
     let stopWatching: (() => void) | undefined;
     let attempt = 0;
@@ -575,22 +663,7 @@ export function PlayerBar({
 
     void (async () => {
       let restoredPositionMs = resume?.positionMs ?? Math.floor(inMemoryPositionSeconds * 1000);
-      if (!handoff && !restoresInMemoryPosition && !fromStart) {
-        try {
-          if (currentFilePath) {
-            const state = await api.invoke<{ positionMs: number; durationMs: number | null } | null>(
-              channels.playbackGetState,
-              currentFilePath,
-            );
-            const completed = state?.durationMs != null && state.durationMs > 0 && state.positionMs >= state.durationMs;
-            restoredPositionMs = completed ? 0 : state?.positionMs ?? 0;
-          }
-        } catch {
-          // ignore restore errors
-        }
-      }
-
-      if (disposed || requestId !== loadRequestRef.current) return;
+      let readingHistory = true;
       const applyRestoredPosition = () => {
         if (disposed || requestId !== loadRequestRef.current || !activePlayback.restoring) return;
         // WebKit can publish metadata before the duration of a remote stream.
@@ -601,6 +674,7 @@ export function PlayerBar({
           const restoredSeconds = Math.min(restoredPositionMs / 1000, Math.max(0, el.duration - 0.25));
           el.currentTime = restoredSeconds;
           currentTimeRef.current = restoredSeconds;
+          playbackTimeRef.current?.(restoredSeconds);
           if (!scrub?.previewing) {
             setCurrentTime(restoredSeconds);
             onTimeUpdateRef.current?.(restoredSeconds);
@@ -610,11 +684,14 @@ export function PlayerBar({
       const play = () => {
         const current = ++attempt;
         void Promise.resolve(el.play()).then(() => {
-          if (!disposed && current === attempt) setPlaying(!el.paused && !el.error);
+          if (!disposed && current === attempt) {
+            activePlayback.confirm();
+            setPlaying(!el.paused && !el.error);
+          }
         }).catch((error) => {
           if (disposed || current !== attempt || requestId !== loadRequestRef.current) return;
           const message = describePlayRejection(error);
-          if (message) onPlaybackError?.(recentFailure(el) ? describeMediaError(el) : message);
+          if (message) activePlayback.fail(recentFailure(el) ? describeMediaError(el) : message);
         });
       };
       const restore = () => {
@@ -631,10 +708,10 @@ export function PlayerBar({
       // handoff already includes any play or pause requested in the meantime.
       const retry = !!handoff && retryHandoff?.current === handoff;
       if (retry) retryHandoff.current = null;
-      const autoplay = retry || (resume?.autoplay ?? !activePlayback.pending);
+      const autoplay = !holdAutoplay.current && (retry || (resume?.autoplay ?? !activePlayback.pending));
       if (isGatewayUrl(currentMediaUrl)) {
         stopWatching = watchStream(el, () => {
-          if (disposed || requestId !== loadRequestRef.current || scrub?.previewing) return false;
+          if (disposed || readingHistory || requestId !== loadRequestRef.current || scrub?.previewing) return false;
           if (!activePlayback.restoring) restoredPositionMs = checkpointForReload(true);
           activePlayback.restoring = true;
           removeLoadedListener?.();
@@ -645,13 +722,36 @@ export function PlayerBar({
         }, () => {
           setPlaying(false);
           onPlaybackError?.("媒体连接未恢复，请检查网络后重新播放。");
-        }, autoplay);
+        }, autoplay, busy => {
+          clearError();
+          setReconnecting(busy);
+          if (busy) onPlaybackRecovered?.();
+        });
       }
-      restore();
-      if (autoplay) play();
+      if (!handoff && !restoresInMemoryPosition && !fromStart) {
+        try {
+          if (currentFilePath) {
+            const state = await api.invoke<{ positionMs: number; durationMs: number | null } | null>(
+              channels.playbackGetState,
+              currentFilePath,
+            );
+            const completed = state?.durationMs != null && state.durationMs > 0 && state.positionMs >= state.durationMs;
+            restoredPositionMs = completed ? 0 : state?.positionMs ?? 0;
+          }
+        } catch {
+          // ignore restore errors
+        }
+      }
+
+      stopTracking();
+      if (disposed || requestId !== loadRequestRef.current) return;
+      readingHistory = false;
+      if (activePlayback.restoring) restore();
+      if (autoplay && !manual && !holdAutoplay.current && !isReconnecting(el)) play();
     })();
 
     return () => {
+      clearError();
       if (handoff && !activePlayback.restoring) checkpointForReload(!el.paused);
       persistPlaybackState(el, currentFilePath);
       if (window.dlsitePlayer?.isMobile && window.dlsitePlayer.nativeAudio && !el.isConnected && el.hasAttribute("src")) {
@@ -663,10 +763,11 @@ export function PlayerBar({
         activePlaybackRef.current = null;
       }
       disposed = true;
+      stopTracking();
       stopWatching?.();
       removeLoadedListener?.();
     };
-  }, [audioRef, currentFilePath, currentMediaType, currentMediaUrl, getActiveMediaElement, handoff, onPlaybackError, persistPlaybackState, retryHandoff, scrub, videoRef]);
+  }, [audioRef, currentFilePath, currentMediaType, currentMediaUrl, getActiveMediaElement, handoff, onPlaybackError, onPlaybackRecovered, persistPlaybackState, retryHandoff, scrub, videoRef]);
 
   // Docking keeps the video playing, so there may be no pause or checkpoint yet.
   useEffect(() => {
@@ -679,11 +780,12 @@ export function PlayerBar({
   useEffect(() => {
     onTransportStateChange?.({
       ...(buffering && { buffering }),
+      ...(reconnecting && { reconnecting }),
       playing,
       durationSeconds: duration,
       volume,
     });
-  }, [buffering, duration, onTransportStateChange, playing, volume]);
+  }, [buffering, reconnecting, duration, onTransportStateChange, playing, volume]);
 
   useEffect(() => {
     if (saveTimerRef.current) clearInterval(saveTimerRef.current);
@@ -703,12 +805,15 @@ export function PlayerBar({
     if (retryMedia) return retryMedia();
     const el = getActiveMediaElement();
     if (!el) return;
+    if (isReconnecting(el)) return pauseStream(el);
     if (retryFailedStream(el)) return;
     if (el.paused) {
       getInactiveMediaElement()?.pause();
-      void Promise.resolve(el.play()).catch((error) => {
+      const active = activePlaybackRef.current;
+      void Promise.resolve(el.play()).then(() => active?.confirm()).catch((error) => {
+        if (activePlaybackRef.current !== active || isReconnecting(el)) return;
         const message = describePlayRejection(error);
-        if (message) onPlaybackError?.(message);
+        if (message) active?.fail(message);
       });
     } else {
       pauseStream(el);
@@ -757,10 +862,12 @@ export function PlayerBar({
         : Math.max(0, el.currentTime + offset);
       const nextTime = Math.max(0, Math.min(durationLimit, el.currentTime + offset));
       if (scrub) return scrub.seek(nextTime);
+      if (activePlaybackRef.current) activePlaybackRef.current.canSave = true;
       el.currentTime = nextTime;
       currentTimeRef.current = nextTime;
       setCurrentTime(nextTime);
       onTimeUpdateRef.current?.(nextTime);
+      playbackTimeRef.current?.(nextTime);
     },
     [getActiveMediaElement, scrub],
   );
@@ -793,10 +900,12 @@ export function PlayerBar({
   const handleSeek = useCallback(
     (t: number) => {
       const el = getActiveMediaElement();
+      if (activePlaybackRef.current) activePlaybackRef.current.canSave = true;
       if (el) el.currentTime = t;
       currentTimeRef.current = t;
       setCurrentTime(t);
       onTimeUpdateRef.current?.(t);
+      playbackTimeRef.current?.(t);
     },
     [getActiveMediaElement],
   );
@@ -804,7 +913,7 @@ export function PlayerBar({
   if (window.dlsitePlayer?.isMobile) {
     return <MobileMini {...{ audioRef, currentMediaType, currentMediaUrl, hideWorkInfo, workId,
       workTitle, creator, trackName, coverPath, onOpenNowPlaying, canNext, onNext, onStop, playing,
-      buffering, currentTime, togglePlay, retryMedia }} durationSeconds={duration} />;
+      buffering, reconnecting, currentTime, togglePlay, retryMedia }} durationSeconds={duration} />;
   }
 
   const repeatedTitle = currentMediaType === "audio" && trackName && workTitle
@@ -866,7 +975,9 @@ export function PlayerBar({
           ) : (
             <span className="player-track-placeholder">未选择媒体</span>
           )}
-          {subtitle && <span className="player-track-sub" title={subtitle}>{subtitle}</span>}
+          {reconnecting || (currentFilePath && !currentMediaUrl && !retryMedia)
+            ? <span className="player-track-sub" role="status">{reconnecting ? "正在重新连接…" : "正在准备播放…"}</span>
+            : subtitle && <span className="player-track-sub" title={subtitle}>{subtitle}</span>}
         </div>
       </button>
 

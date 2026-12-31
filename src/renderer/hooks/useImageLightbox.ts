@@ -26,6 +26,8 @@ export function useImageLightbox(): ImageLightboxState {
 
   const closeLightbox = useCallback(() => {
     setOpen(false);
+    setImages([]);
+    setIndex(0);
   }, []);
 
   return { closeLightbox, images, index, open, openLightbox };

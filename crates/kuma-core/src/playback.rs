@@ -22,6 +22,9 @@ pub struct Transition {
     /// Private host-only messages, in delivery order. Never emit to the UI.
     pub commands: Vec<Value>,
     pub state: Option<Value>,
+    /// Loading the same item again after a network failure, including a
+    /// listener-initiated retry. Never infer this from a different track's ID.
+    pub network_retry: bool,
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Serialize)]
@@ -261,6 +264,7 @@ impl Engine {
     ) -> Result<DecoderUpdate, String> {
         self.progress = None;
         let mut out = Transition::default();
+        let control = payload.is_control(self.autoplay);
         if self.event(core, &mut out, payload, may_prefetch).await? {
             if payload.is_time() && out.commands.is_empty() && self.code.is_none() {
                 if hidden {
@@ -270,7 +274,13 @@ impl Engine {
                     return Ok(DecoderUpdate::Sample(self.sample()));
                 }
             }
-            out.state = Some(self.state(false));
+            let mut state = self.state(false);
+            // Distinguish a lock-screen command from autonomous advancement.
+            // Ordinary clock samples and snapshots keep their original shape.
+            if control {
+                state["remoteControl"] = Value::Bool(true);
+            }
+            out.state = Some(state);
         }
         Ok(DecoderUpdate::Transition(out))
     }
@@ -397,8 +407,11 @@ impl Engine {
                     if update { self.queue.current() } else { None },
                 )?;
                 queue.bind(core, update.then_some(&self.queue)).await;
-                if update && history.is_none() {
-                    queue.retain_history(&self.queue);
+                if update {
+                    queue.started = self.queue.started;
+                    if history.is_none() {
+                        queue.retain_history(&mut self.queue);
+                    }
                 }
                 self.cancel_warm(core);
                 let plan = self.queue.plan();
@@ -566,6 +579,7 @@ impl Engine {
         self.autoplay = autoplay;
         self.code = None;
         if !matches!(start, Start::Resume) {
+            self.queue.started = false;
             self.retried = false;
             self.clock = Clock {
                 pending_saved_position: matches!(start, Start::Saved),
@@ -635,6 +649,7 @@ impl Engine {
     }
 
     async fn recover(&mut self, core: &Arc<Core>, out: &mut Transition) {
+        out.network_retry = self.code == Some("network") || self.retried;
         // Verify the listener on the original port. Restarting the entire
         // gateway would invalidate every issued queue and cover capability.
         if core.start_media().await.is_err() {

@@ -1,0 +1,42 @@
+.subtitle-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--m-text, var(--fs-text));
+  font-size: 13px;
+  line-height: 1.5;
+}
+.subtitle-status span { min-width: 0; overflow-wrap: anywhere; }
+.subtitle-status[data-floating] {
+  position: absolute;
+  z-index: 7;
+  top: 60px;
+  right: 18px;
+  width: max-content;
+  max-width: min(400px, calc(100% - 36px));
+  max-height: 40%;
+  overflow: auto;
+  border-radius: 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--m-line, var(--fs-border-strong));
+  background: var(--fs-surface-raised);
+  box-shadow: var(--fs-panel-shadow);
+}
+.subtitle-status[data-floating][role="status"] { pointer-events: none; }
+.subtitle-status button[type="button"] {
+  flex: none;
+  display: grid;
+  place-items: center;
+  border: 0;
+  min-height: 32px;
+  min-width: 32px;
+  color: var(--m-accent, var(--fs-accent-hover));
+  border-radius: 8px;
+  background: transparent;
+}
+.mobile-app .subtitle-status { font-size: 14px; }
+.mobile-app .subtitle-status[data-floating] { background: #302437; padding-block: 4px; }
+.mobile-app .subtitle-status button { min-width: 44px; min-height: 44px; }
+@media (hover: hover) {
+  .subtitle-status button[type="button"]:hover { background: var(--fs-control-hover); }
+}

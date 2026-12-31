@@ -51,6 +51,7 @@ function handoffKey(session: PlaybackSession, index = session.queueIndex) {
 // (including one from the lock screen) must never trigger a second load.
 export function useNativeAudio(playback: Playback, options: {
   onStopped: () => void;
+  onPlaybackIntent?: () => void;
   onAudioFallback?: () => void;
   onError: (error: string | null) => void;
   onProgress: (workId: string, progress: number) => void;
@@ -61,9 +62,11 @@ export function useNativeAudio(playback: Playback, options: {
   const binding = useRef<Binding | null>(null);
   const [fallback, setFallback] = useState<{ key: string; positionMs: number; autoplay: boolean } | null>(null);
   const [status, setStatus] = useState<Status | null>(null);
+  const [startedKey, setStartedKey] = useState("");
   const previous = useRef<Status | null>(null);
   const clearStatus = useCallback(() => {
     previous.current = null;
+    setStartedKey("");
     setStatus(null);
   }, []);
   const [delayed, setDelayed] = useState(false);
@@ -83,6 +86,9 @@ export function useNativeAudio(playback: Playback, options: {
   const receive = useCallback((state: NativeAudioState | null) => {
     const link = binding.current;
     if (!state || !link || !mounted.current || state.revision !== link.revision || state.sequence <= link.sequence) return;
+    if (state.remoteControl) {
+      latest.current.options.onPlaybackIntent?.();
+    }
     // A same-revision clock event for the old track can beat a selection
     // reply. Retain the newest event, including a later headset action.
     if (link.selection && state.phase !== "stopped") {
@@ -125,7 +131,9 @@ export function useNativeAudio(playback: Playback, options: {
     // The host advances the cursor before checking the next video's grant.
     // Keep its controls on failure until a retry explicitly yields "web".
     const pendingVideo = link.session.queue[state.index].type === "video" ? handoffKey(link.session, state.index) : undefined;
-    if (matches(previous.current, state) && previous.current?.pendingVideo === pendingVideo) return;
+    if (state.phase === "playing") setStartedKey(audioIdentity(link.session, state.index));
+    else if (changedTrack) setStartedKey("");
+    if (!changedTrack && matches(previous.current, state) && previous.current?.pendingVideo === pendingVideo) return;
     if (state.phase === "playing") {
       if (link.session.waitingForPlay) playback.markPlaying();
       options.onError(null);
@@ -385,7 +393,8 @@ export function useNativeAudio(playback: Playback, options: {
     clock.transport.seek(Math.max(0, Math.min(seconds, end)));
   }, [clock, status?.durationMs]);
   return {
-    active, key, clock, issue, toggle, seek, playing, busy: busy && delayed, failed: active && status?.phase === "error",
+    active, key, clock, issue, toggle, seek, playing, ended: active && status?.phase === "ended", started: active && startedKey === key, busy: busy && delayed, failed: active && status?.phase === "error",
+    networkError: active && status?.phase === "error" && status.code === "network",
     duration: (status?.durationMs ?? 0) / 1000, volume: status?.volume ?? options.volume?.current ?? 1,
     canPrevious: status?.canPrevious ?? playback.canPrevious, canNext: status?.canNext ?? playback.canNext,
     fallback: useWeb ? fallback : null,

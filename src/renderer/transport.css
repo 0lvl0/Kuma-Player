@@ -396,6 +396,10 @@
   box-shadow: none;
   overflow: visible;
 }
+.app-shell .audio-now-playing .now-playing-gallery-art.gallery-reel {
+  /* Translated neighbours must stay inside the wheel listener's bounds. */
+  overflow: clip;
+}
 .app-shell .audio-now-playing .now-playing-gallery-image {
   width: auto;
   height: auto;

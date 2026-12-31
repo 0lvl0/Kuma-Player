@@ -1,0 +1,159 @@
+import type { QueryClient } from "@tanstack/react-query";
+import type { OfflineAlbum, OfflineStore, OfflineSummary } from "../../shared/offline";
+
+export const offlineIndex = ["offline", "summary"] as const;
+export const offlineDetails = ["offline", "files"] as const;
+export const offlineFiles = (id: string) => [...offlineDetails, id] as const;
+const localAlbum = (id: string) => id.startsWith("local:offline:");
+export const localRead = { networkMode: "always", retry: false } as const;
+
+type Detail = { album?: OfflineAlbum; availableBytes: number | null };
+
+export function summarize({ work, files }: OfflineAlbum): OfflineSummary {
+  return {
+    work, fileCount: files.length,
+    sizeBytes: files.reduce((sum, file) => sum + (file.missing ? 0 : file.sizeBytes), 0),
+    missing: files.some(file => file.missing),
+  };
+}
+
+export function fileQuery(store: OfflineStore, id: string) {
+  return {
+    ...localRead, queryKey: offlineFiles(id),
+    queryFn: async (): Promise<Detail> => {
+      const { albums, availableBytes } = await store.list(id);
+      const album = localAlbum(id) ? albums.find(a => a.work.id === id) : albums[0];
+      return { album, availableBytes };
+    },
+    // A remote ID may map to another account on the next visit. Only a local
+    // ID identifies a durable album. Always re-check space when opening the picker.
+    staleTime: localAlbum(id) ? 30_000 : 0,
+    gcTime: localAlbum(id) ? Infinity : 0,
+  };
+}
+
+export async function readIndex(client: QueryClient, store: OfflineStore, verify: boolean, signal: AbortSignal) {
+  if (!store.summary) {
+    // Older bridges return complete albums. Keep the grid lightweight here too.
+    const { albums, availableBytes } = await store.list();
+    if (signal.aborted) return [];
+    for (const album of albums) {
+      client.setQueryData<Detail>(offlineFiles(album.work.id), { album, availableBytes });
+    }
+    return albums.map(summarize);
+  }
+  const cards = await store.summary(verify);
+  if (verify) return cards;
+  // An unchecked index cannot undo an earlier finding of missing files.
+  const previous = client.getQueryData<OfflineSummary[]>(offlineIndex);
+  const damaged = new Map(previous?.filter(card => card.missing).map(card => [card.work.id, card]));
+  if (!damaged.size) return cards;
+  return cards.map(card => {
+    const old = damaged.get(card.work.id);
+    if (!old || old.fileCount !== card.fileCount || card.missing !== undefined) return card;
+    const { audioCount, videoCount, imageCount, hasSubtitles } = old.work;
+    return { ...old, work: { ...card.work, audioCount, videoCount, imageCount, hasSubtitles } };
+  });
+}
+
+export function updateCard(client: QueryClient, id: string, album?: OfflineAlbum) {
+  // A single file lookup cannot stand in for a first load of the whole grid.
+  client.setQueryData<OfflineSummary[]>(offlineIndex, previous => {
+    if (!previous) return undefined;
+    if (!album) return previous.filter(card => card.work.id !== id);
+    const next = summarize(album);
+    return previous.some(card => card.work.id === id)
+      ? previous.map(card => card.work.id === id ? next : card)
+      : [next, ...previous];
+  });
+}
+
+// Keep frequently revisited local file managers within a shared budget. The
+// visible manager and picker retain their observer, including during pressure.
+export function watchOfflineFiles(client: QueryClient) {
+  const cache = client.getQueryCache();
+  const releaseWhenIdle = new WeakSet<object>();
+  let timer: number | undefined;
+  const trim = (pressure: boolean) => {
+    const unused = cache.findAll({ queryKey: offlineDetails, predicate: q => !q.getObserversCount() });
+    let slots = 12;
+    let budget = 4 * 1024 ** 2;
+    for (const query of unused.sort((a, b) => b.state.dataUpdatedAt - a.state.dataUpdatedAt)) {
+      // A picker can close while the result of an explicit save is being
+      // reconciled. Finish that read before discarding its unused details.
+      if (query.state.fetchStatus !== "idle") {
+        if (pressure) releaseWhenIdle.add(query);
+        continue;
+      }
+      if (pressure || releaseWhenIdle.has(query)) { cache.remove(query); continue; }
+      const album = (query.state.data as Detail | undefined)?.album;
+      const cost = album?.files.reduce((n, f) => n + 128 + f.relativePath.length * 2, 0) ?? 0;
+      if (!album || !slots || cost > budget) cache.remove(query);
+      else { slots--; budget -= cost; }
+    }
+  };
+  const unsubscribe = cache.subscribe(event => {
+    if (event.type === "observerAdded") releaseWhenIdle.delete(event.query);
+    if (timer !== undefined || (event.type !== "observerRemoved" && event.type !== "updated")) return;
+    const { query } = event;
+    if (query.queryKey[0] !== "offline" || query.queryKey[1] !== "files" || query.getObserversCount()) return;
+    timer = window.setTimeout(() => { timer = undefined; trim(false); }, 0);
+  });
+  const warning = (event: Event) => {
+    if ((event as CustomEvent).detail === "memory-warning") trim(true);
+  };
+  window.addEventListener("kuma:audio-session", warning);
+  return () => {
+    unsubscribe();
+    window.clearTimeout(timer);
+    window.removeEventListener("kuma:audio-session", warning);
+  };
+}
+
+export type OfflineOperation = { download: Parameters<OfflineStore["download"]>[0] } | { id: string; paths: string[] };
+
+// An interrupted download may have committed some of its files. Reconcile just
+// this album even if the picker was closed, without refreshing unrelated works.
+export async function reconcileAlbum(client: QueryClient, store: OfflineStore, op: OfflineOperation, knownId?: string) {
+  if (knownId && !localAlbum(knownId)) knownId = undefined;
+  const source = "download" in op ? op.download.workId : op.id;
+  const pickerOpen = client.getQueryCache().find({ queryKey: offlineFiles(source) })?.isActive();
+  const target = knownId && !pickerOpen ? knownId : source;
+  const read = async (key: string) => {
+    const options = fileQuery(store, key);
+    await client.cancelQueries({ queryKey: options.queryKey });
+    return client.fetchQuery({ ...options, staleTime: 0 });
+  };
+  let current: Detail;
+  try {
+    current = await read(target);
+    // The account may have changed while a completed transfer was settling.
+    if (knownId && target !== knownId && current.album?.work.id !== knownId) current = await read(knownId);
+  } catch {
+    void client.invalidateQueries({ queryKey: offlineIndex });
+    return { id: knownId };
+  }
+  const { album } = current;
+  const id = knownId ?? ("download" in op ? album?.work.id : op.id);
+  if (!id || !localAlbum(id)) return {};
+  if (!album && "download" in op) {
+    // An absent result after a successful save is inconclusive, not a removal.
+    void client.invalidateQueries({ queryKey: offlineIndex });
+    return { id };
+  }
+  if (!knownId) {
+    const files = new Map(album?.files.map(file => [file.relativePath, file]));
+    const changed = "download" in op
+      ? op.download.selected.some(file => files.has(file.relativePath) && !files.get(file.relativePath)?.missing)
+      : op.paths.some(path => !files.has(path));
+    if (!changed) return {};
+  }
+  if (target !== id) client.setQueryData<Detail>(offlineFiles(id), current);
+  if (client.isFetching({ queryKey: offlineIndex })) {
+    // A snapshot started before this write must not put old cards back.
+    await client.cancelQueries({ queryKey: offlineIndex });
+    if (!client.getQueryData(offlineIndex)) void client.invalidateQueries({ queryKey: offlineIndex });
+  }
+  updateCard(client, id, album);
+  return { id, work: album?.work ?? null };
+}

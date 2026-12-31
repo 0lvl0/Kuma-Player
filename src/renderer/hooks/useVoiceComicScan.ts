@@ -6,12 +6,12 @@ import { api } from "../api/client";
 
 const scanKey = ["voice-comic", "scan-status"] as const;
 
-export function useVoiceComicScan(available: boolean, visible: boolean, onComplete: () => void) {
+export function useVoiceComicScan(available: boolean, visible: boolean, onComplete: () => void, updating = false) {
   const queryClient = useQueryClient();
   const [submitting, setSubmitting] = useState(false);
   const [submitIssue, setSubmitIssue] = useState<string | null>(null);
   const [completed, setCompleted] = useState(false);
-  const submittingRef = useRef(false);
+  const submission = useRef<symbol | null>(null);
   const previousStatus = useRef<VoiceComicScanStatus | undefined>(undefined);
   const enabled = available && visible;
   const status = useQuery({
@@ -34,6 +34,16 @@ export function useVoiceComicScan(available: boolean, visible: boolean, onComple
   const disabled = submitting || status.isPending || running || scanUnavailable;
 
   useEffect(() => {
+    // Switching credentials clears the catalog. A late response from that
+    // connection must not trigger a scan refresh on the replacement source.
+    if (!available) {
+      previousStatus.current = undefined;
+      submission.current = null;
+      setSubmitting(false);
+      setSubmitIssue(null);
+      setCompleted(false);
+      return;
+    }
     if (scanUnavailable) {
       setCompleted(false);
       setSubmitIssue(null);
@@ -51,26 +61,30 @@ export function useVoiceComicScan(available: boolean, visible: boolean, onComple
     } else if (previous?.running && !running && !current.lastError && !current.lastCompletedAt) {
       setSubmitIssue("NAS 扫描状态已重置，请重新扫描。");
     }
-  }, [current, onComplete, scanUnavailable, running]);
+  }, [available, current, onComplete, scanUnavailable, running]);
 
   async function start() {
-    if (!enabled || submittingRef.current || disabled) return;
-    submittingRef.current = true;
+    if (!enabled || submission.current || disabled) return;
+    const request = submission.current = Symbol();
     setSubmitting(true);
     setSubmitIssue(null);
     setCompleted(false);
     try {
       await queryClient.cancelQueries({ queryKey: scanKey, exact: true });
+      if (submission.current !== request) return;
       const result = await api.invoke<VoiceComicScanResult>(channels.voiceComicStartScan);
-      queryClient.setQueryData(scanKey, result.status);
+      if (submission.current === request) queryClient.setQueryData(scanKey, result.status);
     } catch {
+      if (submission.current !== request) return;
       setSubmitIssue("无法提交 NAS 扫描，请确认连接后重试。");
       // A lost reply can still mean the NAS accepted the request. Read its state
       // without submitting another scan.
       void queryClient.invalidateQueries({ queryKey: scanKey, exact: true });
     } finally {
-      submittingRef.current = false;
-      setSubmitting(false);
+      if (submission.current === request) {
+        submission.current = null;
+        setSubmitting(false);
+      }
     }
   }
 
@@ -78,7 +92,8 @@ export function useVoiceComicScan(available: boolean, visible: boolean, onComple
     start,
     disabled,
     scanUnavailable,
-    message: submitting ? "正在提交扫描…" : running ? "正在扫描 NAS 目录…" : completed && !scanUnavailable ? "NAS 目录扫描已完成。" : null,
+    message: submitting ? "正在提交扫描…" : running ? "正在扫描 NAS 目录…" : completed && !scanUnavailable
+      ? updating ? "NAS 目录扫描已完成，正在更新作品列表…" : "NAS 目录扫描已完成。" : null,
     error: scanUnavailable ? null : submitIssue ?? (status.isError ? "暂时无法读取扫描状态，请检查连接后重试。"
       : current?.lastError ? "NAS 目录扫描未完成，原列表已保留。请检查作品目录后重试。" : null),
   } : undefined;

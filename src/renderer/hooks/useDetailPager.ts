@@ -1,4 +1,5 @@
-import { startTransition, useEffect, useEffectEvent, useLayoutEffect, useState, type RefObject } from "react";
+import { startTransition, useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { thumbnailBusy } from "./thumbnailIdle";
 
 export interface TabTurn {
   strip: HTMLElement;
@@ -24,12 +25,14 @@ export function detailTurn(library: HTMLElement, startY: number, direction: 1 | 
 
 export function useDetailPager<T extends string>(
   library: RefObject<HTMLElement | null>, tabs: readonly { id: T }[], active: T | undefined, select: (tab: T) => void,
-  retain: boolean,
+  retain: readonly T[],
 ) {
   const [preview, setPreview] = useState<{ id: T; step: number; top: number; height: number }>();
-  const [prepared, setPrepared] = useState<T[]>(() => retain && active ? [active] : []);
-  if (retain && active && !prepared.includes(active)) setPrepared([...prepared, active]);
-  const pending = retain && !preview ? tabs.find(tab => !prepared.includes(tab.id))?.id : undefined;
+  const [prepared, setPrepared] = useState<T[]>(() => active && retain.includes(active) ? [active] : []);
+  const offsets = useRef(new Map<T, number>());
+  const restore = useRef<{ id: T; scrollTop: number } | undefined>(undefined);
+  if (active && retain.includes(active) && !prepared.includes(active)) setPrepared([...prepared, active]);
+  const pending = !preview ? retain.find(id => !prepared.includes(id)) : undefined;
 
   // Give the cover and selected list the first paint. Prepare one small pane
   // per idle period, yielding to an active gesture even on older WebKit.
@@ -37,7 +40,7 @@ export function useDetailPager<T extends string>(
     if (!pending || !window.requestAnimationFrame) return;
     let idle: number | undefined, timer: number | undefined;
     const prepare = () => {
-      if (library.current?.querySelector(".work-detail-strip[data-turning]")) {
+      if (thumbnailBusy()) {
         timer = window.setTimeout(prepare, 80);
         return;
       }
@@ -54,6 +57,42 @@ export function useDetailPager<T extends string>(
     };
   }, [library, pending]);
 
+  // Tabs share the hero's scroll surface. Only rows behind a pinned tab bar
+  // belong to one pane. Keep a partially visible hero still across a swipe.
+  const placement = (id: T, bar: HTMLElement, strip: HTMLElement) => {
+    const stack = strip.closest<HTMLElement>(".detail-stack");
+    const bounds = bar.getBoundingClientRect();
+    const start = strip.getBoundingClientRect().top;
+    const hidden = Math.max(0, bounds.bottom - start);
+    const area = stack?.getBoundingClientRect();
+    const pinned = hidden > 0 || (area && bounds.top <= area.top + parseFloat(getComputedStyle(bar).top) + 1);
+    const saved = pinned ? offsets.current.get(id) ?? 0 : 0;
+    return { stack, hidden, saved, top: hidden - saved, height: Math.max(0, (area?.bottom ?? 0) - start) };
+  };
+  const switchTab = (id: T) => {
+    select(id);
+    if (!active || id === active) return;
+    const bar = library.current?.querySelector<HTMLElement>('[role="tablist"]');
+    const strip = library.current?.querySelector<HTMLElement>(".work-detail-strip");
+    const detail = library.current?.closest<HTMLElement>(".work-detail");
+    if (!bar || !strip || !detail) return;
+    const { stack, hidden, saved } = placement(id, bar, strip);
+    if (!stack) return;
+    offsets.current.set(active, hidden);
+    const base = Math.max(0, stack.scrollTop - hidden);
+    // Reserve only the visible part of a short pane. Apply a deep position
+    // after mounting its rows so a shorter outgoing pane cannot clamp it.
+    detail.style.minHeight = base ? `calc(100% + ${base}px)` : "";
+    restore.current = hidden || saved ? { id, scrollTop: base + saved } : undefined;
+  };
+
+  useLayoutEffect(() => {
+    const next = restore.current;
+    restore.current = undefined;
+    const stack = library.current?.closest<HTMLElement>(".detail-stack");
+    if (stack && next && next.id === active) stack.scrollTop = next.scrollTop;
+  }, [active, library]);
+
   const turn = useEffectEvent((step: number): TabTurn | undefined => {
     const index = tabs.findIndex(tab => tab.id === active);
     const next = tabs[index + step];
@@ -68,10 +107,9 @@ export function useDetailPager<T extends string>(
     const destination = to.getBoundingClientRect();
     const distance = destination.left - origin.left;
     const scale = (destination.width - origin.width) / (marker.offsetWidth || 1);
-    const start = strip.getBoundingClientRect().top;
-    const top = Math.max(0, bar.getBoundingClientRect().bottom - start);
-    const height = Math.max(0, (strip.closest(".detail-stack")?.getBoundingClientRect().bottom ?? 0) - start);
-    const pane = retain && strip.querySelector<HTMLElement>(`[data-detail-pane="${next.id}"]`);
+    const { top, height } = placement(next.id, bar, strip);
+    const keep = retain.includes(next.id);
+    const pane = keep && strip.querySelector<HTMLElement>(`[data-detail-pane="${next.id}"]`);
     return {
       strip, marker, prepared: !!pane,
       markerStyle: progress => ({ transform: `translateX(${progress * distance}px) scaleX(${1 + progress * scale})` }),
@@ -79,7 +117,7 @@ export function useDetailPager<T extends string>(
         (step > 0 ? from.nextElementSibling : from.previousElementSibling) === to,
       preview: show => {
         if (!pane) {
-          if (show && retain) setPrepared(ids => ids.includes(next.id) ? ids : [...ids, next.id]);
+          if (show && keep) setPrepared(ids => ids.includes(next.id) ? ids : [...ids, next.id]);
           setPreview(show ? { id: next.id, step, top, height } : undefined);
           return;
         }
@@ -91,7 +129,7 @@ export function useDetailPager<T extends string>(
         pane.style.top = show ? top + "px" : "";
         pane.style.translate = show ? `${step * 100}% 0` : "";
       },
-      select: () => select(next.id),
+      select: () => switchTab(next.id),
     };
   });
   useLayoutEffect(() => {
@@ -111,5 +149,5 @@ export function useDetailPager<T extends string>(
     bar.scrollLeft += Math.min(0, bounds.left - area.left) + Math.max(0, bounds.right - area.right);
   }, [active, library]);
 
-  return { preview, prepared: retain ? prepared : [] };
+  return { preview, prepared: prepared.filter(id => retain.includes(id)), switchTab };
 }

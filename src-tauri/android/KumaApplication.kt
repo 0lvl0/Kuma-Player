@@ -46,7 +46,7 @@ class KumaApplication : Application() {
         main.post { audio.command(payload) }
     }
 
-    @Volatile private var monitoring = false
+    @Volatile private var nativeReady = false
     private external fun memoryPressure()
     private external fun networkChanged()
     private external fun prefetchChanged(allowed: Boolean)
@@ -59,6 +59,8 @@ class KumaApplication : Application() {
     // Keep the hot playback path free of JNI/Binder calls. The callbacks and
     // data-saver broadcasts below serialize updates on the same main looper.
     fun monitorPlaybackResources() {
+        // Memory callbacks also work when network observation is unavailable.
+        nativeReady = true
         val manager = getSystemService(ConnectivityManager::class.java) ?: return
         var current: Network? = null
         var unmetered = false
@@ -112,7 +114,6 @@ class KumaApplication : Application() {
                 }
             }
         })
-        monitoring = true
     }
 
     @Suppress("DEPRECATION")
@@ -120,7 +121,7 @@ class KumaApplication : Application() {
         super.onTrimMemory(level)
         if (level >= TRIM_MEMORY_RUNNING_LOW && level != TRIM_MEMORY_UI_HIDDEN) {
             audio.trimMemory()
-            if (monitoring) memoryPressure()
+            if (nativeReady) memoryPressure()
         }
     }
 

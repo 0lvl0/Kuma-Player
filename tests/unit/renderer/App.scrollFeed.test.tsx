@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import App from "../../../src/renderer/App";
 import { channels } from "../../../src/main/ipc/channels";
+import type { LibraryWorkSummary } from "../../../src/shared/types";
 import { readPageSize, savePageSize } from "../../../src/renderer/hooks/useLibraryPageSize";
 
 const works = Array.from({ length: 65 }, (_, i) => {
@@ -19,9 +20,15 @@ const roots = ["http://library.test", "https://api.asmr-200.com"].map((path, ind
 }));
 type Request = { mode?: string; cursor?: string; limit?: number; ids?: string[]; pageSize?: number; rootId?: number };
 
-function install({enabled = true, failOnce = false, collected = false, asmrFailure = false, indexFailure = false} = {}) {
+function install({enabled = true, failOnce = false, collected = false, asmrFailure = false, indexFailure = false, expireOnOpen = 0} = {}) {
   const calls: Request[] = [];
   const remote: Request[] = [];
+  const locked: LibraryWorkSummary = {
+    id: `kikoeru:root-${expireOnOpen}:100001`, sourceType: "kikoeru", externalId: "RJ01000001", title: "上次可读的作品",
+    language: "ja", creator: null, coverPath: null, workKind: "folder", rjCode: "RJ01000001", progress: 0,
+    audioCount: 1, videoCount: 0, imageCount: 0, mediaFiles: [], subtitleFiles: [], hasSubtitles: false,
+    rootPaths: expireOnOpen ? [roots[expireOnOpen - 1].path] : [], metadataJson: { kikoeruWorkId: "100001" },
+  };
   window.dlsitePlayer = {
     isTauri: true, supportsVoiceComics: true,
     invoke: vi.fn(async (channel: string, raw: unknown) => {
@@ -34,7 +41,14 @@ function install({enabled = true, failOnce = false, collected = false, asmrFailu
         case channels.kikoeruListWorks:
           remote.push(args);
           if (asmrFailure && args.rootId === 2) throw new Error("KIKOERU_ERROR:offline:HTTP 522");
+          if (args.rootId === expireOnOpen) {
+            return { currentPage: 1, totalPages: 1, totalCount: 1, pageSize: args.pageSize, items: [locked] };
+          }
           return { currentPage: 1, totalPages: 1, totalCount: 0, pageSize: args.pageSize, items: [] };
+        case channels.kikoeruGetWork: return args.rootId === expireOnOpen ? locked : null;
+        case channels.kikoeruGetTracks:
+          if (args.rootId === expireOnOpen) throw new Error("KIKOERU_ERROR:auth_required:需要登录");
+          return null;
         case channels.voiceComicGetConfig: return {configured: true, sourceId: "test"};
         case channels.voiceComicRecentWorks: return [];
         case channels.voiceComicListWorks: {
@@ -87,7 +101,10 @@ it("starts all configured catalogs independently, using 40 as the default and on
   await waitFor(() => expect(remote).toHaveLength(2));
   expect(remote.map(s => s.rootId).sort()).toEqual([1, 2]);
   expect(remote.map(s => s.pageSize)).toEqual([40, 40]);
-  expect(calls).toEqual([{mode:"page", sourceId:"test", limit:40, cursor:null}]);
+  // Comic settings and the two audio catalogs resolve independently.
+  // The first comic batch must start without a click on its navigation item.
+  await waitFor(() => expect(calls).toEqual([{mode:"page", sourceId:"test", limit:40, cursor:null}]));
+  expect(document.querySelector(".voice-comic-library")).toBeNull();
   await showComics();
   expect(document.querySelectorAll(".voice-comic-work")).toHaveLength(40);
   expect(document.querySelector(".voice-comic-card[title], .voice-comic-cover [title]")).toBeNull();
@@ -196,4 +213,19 @@ it("keeps a failed catalog request distinct from the ASMR latency measurement", 
   fireEvent.click(await screen.findByRole("button", {name:"账号与节点"}));
   await screen.findByText(/测速可能命中缓存/);
   await screen.findByText(/当前节点最近一次作品列表超时（HTTP 522）/);
+});
+
+it.each([[1, "Kikoeru"], [2, "ASMR.ONE"]] as const)("来源 %i 打开详情时失去授权，收起旧详情并停止后台重读", async (expireOnOpen, name) => {
+  const { remote } = install({ expireOnOpen });
+  fireEvent.click(await screen.findByRole("button", { name }));
+  fireEvent.click(await screen.findByRole("button", { name: "选择作品 上次可读的作品" }));
+  const login = await screen.findByRole("button", { name: "重新登录" });
+  expect(screen.queryByText("上次可读的作品")).toBeNull();
+  expect(screen.queryByRole("region", { name: "作品详情" })).toBeNull();
+  fireEvent.click(login);
+  if (name === "ASMR.ONE") await screen.findByLabelText("ASMR.ONE 服务器地址");
+  else await screen.findByRole("button", { name: "编辑Kikoeru 服务器" });
+  fireEvent.click(screen.getByRole("button", { name }));
+  expect(await screen.findByRole("button", { name: "重新登录" })).toBeVisible();
+  expect(remote.filter(args => args.rootId === expireOnOpen)).toHaveLength(1);
 });

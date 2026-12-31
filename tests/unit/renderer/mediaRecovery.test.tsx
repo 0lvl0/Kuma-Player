@@ -215,6 +215,43 @@ it.each([false, true])("重建回环后恢复原进度，时长迟到不保存�
   expect(el.currentTime).toBe(37);
 });
 
+it.each(["暂停", "恢复", "超时"])("网络错误自动重试时保留暂停与重连状态，等重试结束再报错 · %s", async action => {
+  const audioRef = createRef<HTMLAudioElement>();
+  const report = vi.fn();
+  vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(function(this: HTMLMediaElement) {
+    state(this,{paused:true});
+    this.dispatchEvent(new Event("pause"));
+  });
+  const load = vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
+  vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(function(this:HTMLMediaElement) {
+    state(this,{paused:false});
+    this.dispatchEvent(new Event("play"));
+    return Promise.resolve();
+  });
+  const view = render(<PlayerBar audioRef={audioRef} videoRef={createRef()} onPlaybackError={report}
+    currentMediaUrl={base+"a3/file.wav"} currentMediaType="audio" currentFilePath={null} trackName="one"
+    workTitle="测试" creator={null} coverPath={null} subtitleVisible={false} onToggleSubtitle={vi.fn()} />);
+  await advance(0);
+  const el = audioRef.current!;
+  state(el, { error:{code:2}, paused:true, readyState:0 });
+  fireEvent.error(el);
+  expect(view.getByText("正在重新连接…")).toBeVisible();
+  expect(report).not.toHaveBeenCalled();
+  const pause = view.getByRole("button",{name:"暂停"});
+  if (action === "暂停") fireEvent.click(pause);
+  await advance(1650);
+  expect(load).toHaveBeenCalledTimes(action === "暂停" ? 1 : 2);
+  if (action === "恢复") {
+    state(el, {error:null,paused:false,readyState:4});
+    fireEvent.playing(el);
+    el.currentTime = 1;
+    fireEvent.timeUpdate(el);
+  }
+  await advance(13000);
+  expect(view.queryByText("正在重新连接…")).toBeNull();
+  expect(report).toHaveBeenCalledTimes(action === "超时" ? 1 : 0);
+});
+
 it("只对同一网关资源的临时上游错误重试，不把其他 HTTP 错误当作可恢复的格式问题", async () => {
   const { el, reload, fail } = setup();
   vi.spyOn(el, "pause").mockImplementation(() => {});

@@ -192,7 +192,7 @@ pub(super) fn store(db: &Connection, entry: Entry<'_>, mark_played: bool) -> Fal
     Ok(id)
 }
 
-fn card(core: &Core, r: &Row<'_>) -> rusqlite::Result<Value> {
+pub(super) fn card(core: &Core, r: &Row<'_>) -> rusqlite::Result<Value> {
     let source = r.get::<_, String>("source_type")?;
     let work = r.get::<_, u64>("id")?;
     let remote = source == "kikoeru";

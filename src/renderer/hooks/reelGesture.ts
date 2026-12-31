@@ -18,6 +18,13 @@ export function macTrackpad() {
   return window.dlsitePlayer?.isTauri && window.dlsitePlayer.platform === "darwin";
 }
 
+// Only for a stroke AppKit has claimed. A simultaneous horizontal WebKit
+// scroll stalls the first few frames after release.
+export function consumePanWheel(event: WheelEvent) {
+  if (event.cancelable && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey &&
+      Math.abs(event.deltaX) > Math.abs(event.deltaY)) event.preventDefault();
+}
+
 export function trackpadBlocked(origin?: Element) {
   return Array.from(document.querySelectorAll('[role="dialog"], [role="menu"], .player-queue-list .dragging'))
     .some(node => !node.closest("[inert], [hidden]") &&

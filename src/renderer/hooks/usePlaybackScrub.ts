@@ -2,6 +2,7 @@ import { createContext, useContext, useLayoutEffect, useMemo, useRef, useState, 
 
 export interface ScrubTransport {
   readonly previewing: boolean;
+  readonly settlingScrub?: boolean;
   preview: (seconds: number | null) => void;
   seek: (seconds: number) => void;
   acceptsTime: (element: HTMLMediaElement, sought: boolean) => boolean;
@@ -25,9 +26,10 @@ export function usePlaybackScrub(
   const transport = useMemo<ScrubTransport | null>(() => {
     if (!enabled) return null;
     let previewing = false;
-    let pending: { target: number; started: number } | null = null;
+    let pending: { target: number; started: number; fromScrub: boolean } | null = null;
     return {
       get previewing() { return previewing; },
+      get settlingScrub() { return pending?.fromScrub === true; },
       preview(seconds) {
         previewing = seconds !== null;
         publish(seconds ?? pending?.target ?? getElement()?.currentTime ?? 0, false);
@@ -37,8 +39,8 @@ export function usePlaybackScrub(
         if (!element || !Number.isFinite(seconds)) return;
         const end = Number.isFinite(element.duration) && element.duration > 0 ? element.duration : seconds;
         const target = Math.max(0, Math.min(end, seconds));
+        pending = { target, started: performance.now(), fromScrub: previewing };
         previewing = false;
-        pending = { target, started: performance.now() };
         // Leave play/pause untouched and use an exact seek, including on key presses.
         element.currentTime = target;
         publish(target, true);

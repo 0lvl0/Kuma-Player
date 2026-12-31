@@ -87,6 +87,18 @@ function renderView(overrides: Partial<KikoeruLibraryViewProps> = {}) {
 }
 
 describe("KikoeruLibraryView", () => {
+  it.each(["kikoeru", "asmr"] as const)("%s 失去授权时隐藏旧作品，直接引导登录", sourceScope => {
+    const onConfigureServer = vi.fn();
+    const onOpenAsmrAccount = vi.fn();
+    const onRetry = vi.fn();
+    renderView({ sourceScope, authRequired: true, onConfigureServer, onOpenAsmrAccount, onRetry });
+    expect(screen.queryByText("月下旅人")).toBeNull();
+    expect(screen.queryByRole("searchbox")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "重新登录" }));
+    expect(sourceScope === "asmr" ? onOpenAsmrAccount : onConfigureServer).toHaveBeenCalledOnce();
+    expect(onRetry).not.toHaveBeenCalled();
+  });
+
   it.each(["asmr", "kikoeru"] as const)("%s 作品手动刷新有反馈，失败不误报成功", async sourceScope => {
     const onRetry = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(false);
     renderView({ sourceScope, onRetry, scrollFeed: {resetKey: "a", loading: false, hasMore: false, error: null, loadMore: vi.fn()} });
@@ -99,6 +111,49 @@ describe("KikoeruLibraryView", () => {
     expect(await screen.findByText("刷新失败")).toBeVisible();
     expect(screen.queryByText("已刷新")).toBeNull();
     expect(refresh).toBeEnabled();
+  });
+
+  it("搜索尚未生效时不归顶，搜索请求期间保留画面并禁止误点旧结果", () => {
+    const position = { current: null };
+    const scrollFeed = { resetKey: "active", position, loading: false, hasMore: false, error: null, loadMore: vi.fn() };
+    const { props, rerender, container } = renderView({ scrollFeed, onRetry: vi.fn() });
+    const list = container.querySelector<HTMLElement>(".fs-library-results")!;
+    const first = screen.getByRole("button", { name: "选择作品 月下旅人" });
+    list.scrollTop = 3900;
+    fireEvent.scroll(list);
+    rerender(<KikoeruLibraryView {...props} searchQuery="海" scrollFeed={{ ...scrollFeed, pending: "typing" }} />);
+    expect(list.scrollTop).toBe(3900);
+    rerender(<KikoeruLibraryView {...props} />);
+    expect(list.scrollTop).toBe(3900);
+    expect(screen.getByRole("button", { name: "选择作品 月下旅人" })).toBe(first);
+    rerender(<KikoeruLibraryView {...props} searchQuery="海" scrollFeed={{ ...scrollFeed, pending: "search" }} />);
+    expect(list.scrollTop).toBe(3900);
+    expect(first).toBeInTheDocument();
+    expect(list).toHaveAttribute("inert");
+    expect(screen.getByText("正在搜索…")).toBeVisible();
+    expect(screen.getByRole("button", { name: "刷新作品" })).toBeDisabled();
+    rerender(<KikoeruLibraryView {...props} scrollFeed={{ ...scrollFeed, resetKey: "filtered", position: { current: null } }} />);
+    expect(list).not.toHaveAttribute("inert");
+    expect(list.scrollTop).toBe(0);
+    rerender(<KikoeruLibraryView {...props} />);
+    expect(list.scrollTop).toBe(3900);
+  });
+
+  it("滚动追加时可手动刷新，后台发现顺序变化时由用户决定是否查看", () => {
+    const onRetry = vi.fn();
+    const acceptUpdate = vi.fn();
+    const scrollFeed = { resetKey: "active", loading: true, hasMore: true, error: null, loadMore: vi.fn() };
+    const { props, rerender, container } = renderView({ scrollFeed, onRetry });
+    fireEvent.click(screen.getByRole("button", { name: "刷新作品" }));
+    expect(onRetry).toHaveBeenCalledOnce();
+    const list = container.querySelector<HTMLElement>(".fs-library-results")!;
+    list.scrollTop = 570;
+    rerender(<KikoeruLibraryView {...props} scrollFeed={{ ...scrollFeed, loading: false, acceptUpdate }} />);
+    expect(list.scrollTop).toBe(570);
+    expect(acceptUpdate).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "查看更新" }));
+    expect(acceptUpdate).toHaveBeenCalledOnce();
+    expect(onRetry).toHaveBeenCalledOnce();
   });
 
   it("点击重试只重试，点击连接提醒的图标或文字才确认", () => {

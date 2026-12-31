@@ -1,16 +1,21 @@
-import { act, renderHook, waitFor } from "@testing-library/react";
+import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import type { LibraryMediaItem } from "../../../src/shared/types";
 import { usePlaybackSubtitles } from "../../../src/renderer/hooks/usePlaybackSubtitles";
-import { clearRemoteSubtitles, readSubtitle } from "../../../src/renderer/hooks/remoteSubtitles";
+import {
+  clearLocalSubtitles, clearRemoteSubtitles, clearSourceSubtitles, readSubtitle, trimSubtitleCache,
+} from "../../../src/renderer/hooks/remoteSubtitles";
 import type { LibraryWorkSummary } from "../../../src/shared/types";
 
 const invoke = vi.hoisted(() => vi.fn());
 vi.mock("../../../src/renderer/api/client", () => ({ api: { invoke } }));
 
 afterEach(() => {
+  cleanup();
   clearRemoteSubtitles();
+  clearLocalSubtitles();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   localStorage.clear();
 });
 
@@ -67,7 +72,7 @@ it("清除前预选的字幕不在新账号播放，旧请求返回也不能覆�
   const { result, rerender } = renderHook((id: string) => usePlaybackSubtitles(id,
     id === remoteId ? remoteTrack("A") : null, remoteId), { initialProps: "local:12" });
   act(() => { void result.current.selectForDetail(remoteFile("A")); });
-  clearRemoteSubtitles();
+  act(() => clearRemoteSubtitles());
   await act(async () => rerender(remoteId));
   await act(async () => finish([cue("旧")]));
   await act(async () => result.current.select(remoteFile("A")));
@@ -88,7 +93,7 @@ it("播放时重新核对预选字幕地址，换签后只用新清单的地址"
   expect(invoke).toHaveBeenLastCalledWith("subtitle:parse", { path: remoteFile("B", 2).url });
 });
 
-it("失败、非字幕结果、本地文件都不缓存", async () => {
+it("失败、非字幕结果和无法核验版本的本地文件都不缓存", async () => {
   invoke.mockReset().mockRejectedValueOnce(new Error("离线")).mockResolvedValueOnce(null).mockResolvedValue([cue("成功")]);
   const read = () => readSubtitle(remoteId, remoteFile("A")).request;
   await expect(read()).rejects.toThrow("离线");
@@ -98,6 +103,19 @@ it("失败、非字幕结果、本地文件都不缓存", async () => {
   await readSubtitle("local:12", local).request;
   await readSubtitle("local:12", local).request;
   expect(invoke).toHaveBeenCalledTimes(5);
+});
+
+it("旧桥接的本地预选完成后文件改动，开始播放时仍重新核实", async () => {
+  const subtitle = { path: "/sub/A.lrc", relativePath: "A.lrc", url: "file" };
+  const track = { ...remoteTrack("A"), matchedSubtitle: subtitle };
+  invoke.mockReset().mockResolvedValueOnce([cue("旧")]).mockResolvedValue([cue("已更新")]);
+  const { result, rerender } = renderHook((started: boolean) => usePlaybackSubtitles(
+    started ? "local:1" : undefined, started ? track : null, "local:1",
+  ), { initialProps: false });
+  await act(async () => result.current.selectForDetail(subtitle));
+  await act(async () => rerender(true));
+  expect(result.current.cues[0].sourceText).toBe("已更新");
+  expect(invoke).toHaveBeenCalledTimes(2);
 });
 
 it("字幕按访问顺序、有效期和字节预算回收", async () => {
@@ -214,4 +232,241 @@ it("预选 B 的字幕不干扰 A，B 切换音轨后也不沿用预选或迟到
   rerender({ id: "B", media: { ...track("B2"), matchedSubtitle: sub("B2.srt") } });
   await act(async () => finish(cue("slow.srt")));
   expect(result.current.cues).toEqual(cue("B2.srt"));
+});
+
+function onlineAlbum(version = 1, manual = true) {
+  const mediaFiles = ["A", "B"].map(remoteTrack);
+  const subtitleFiles = mediaFiles.map(item => item.matchedSubtitle!);
+  if (manual) subtitleFiles.push(remoteFile("手选", version));
+  return { id: remoteId, sourceType: "kikoeru", mediaFiles, subtitleFiles } as LibraryWorkSummary;
+}
+
+function play(album = onlineAlbum()) {
+  return renderHook(({ work, index }) => usePlaybackSubtitles(work.id, work.mediaFiles[index], work.id, work),
+    { initialProps: { work: album, index: 0 } });
+}
+
+it("撤销来源 1 只清它的正文、手选、预选和未完成请求，不波及来源 10", async () => {
+  const first = onlineAlbum();
+  const other = { ...onlineAlbum(), id: "kikoeru:root-10:17" };
+  invoke.mockReset().mockImplementation(async (_channel, { path }) => [cue(path)]);
+  const player = play(first);
+  const sibling = play(other);
+  const beforePlay = renderHook(() => usePlaybackSubtitles(undefined, null, first.id));
+  const otherBeforePlay = renderHook(() => usePlaybackSubtitles(undefined, null, other.id));
+  await act(async () => {
+    await player.result.current.select(remoteFile("手选"));
+    await sibling.result.current.select(remoteFile("手选"));
+    await beforePlay.result.current.selectForDetail(remoteFile("手选"));
+    await otherBeforePlay.result.current.selectForDetail(remoteFile("手选"));
+  });
+  const retained = sibling.result.current.cues;
+  expect(invoke).toHaveBeenCalledTimes(4);
+  let done!: (data: unknown) => void;
+  const pending = new Promise(resolve => { done = resolve; });
+  invoke.mockReturnValueOnce(pending).mockReturnValueOnce(pending);
+  act(() => { void player.result.current.select(remoteFile("B")); });
+  const revoked = readSubtitle(first.id, remoteFile("B"));
+  const permitted = readSubtitle(other.id, remoteFile("B"));
+  act(() => clearSourceSubtitles(1));
+  expect(revoked.invalidated).toBe(true);
+  expect(permitted.invalidated).toBeFalsy();
+  expect(beforePlay.result.current.feedback).toBeNull();
+  expect(otherBeforePlay.result.current.feedback).toContain("手选.lrc");
+  expect(player.result.current.cues).toHaveLength(0);
+  expect(player.result.current.selection).toBeUndefined();
+  expect(sibling.result.current.cues).toBe(retained);
+  await act(async () => done([cue("较晚完成")]));
+  expect(player.result.current.cues).toHaveLength(0);
+  await act(async () => player.rerender({ work: { ...first }, index: 0 }));
+  expect(player.result.current.path).toBe(remoteFile("A").path);
+  await act(async () => sibling.rerender({ work: other, index: 1 }));
+  expect(sibling.result.current.cues[0].sourceText).toBe("较晚完成");
+  await act(async () => sibling.rerender({ work: other, index: 0 }));
+  expect(sibling.result.current.cues).toBe(retained);
+  expect(invoke).toHaveBeenCalledTimes(7);
+});
+
+it("A 手选后切 B 再回 A 复用原时间轴，内存回收只丢正文，重新核对换签后的地址", async () => {
+  const work = onlineAlbum();
+  invoke.mockReset().mockImplementation(async (_channel, { path }) => [cue(path)]);
+  const { result, rerender } = play(work);
+  await waitFor(() => expect(result.current.path).toBe(remoteFile("A").path));
+  await act(async () => result.current.selectForDetail(remoteFile("手选")));
+  const chosen = result.current.cues;
+  act(() => result.current.timing.setDelayMs(500));
+  await act(async () => rerender({ work, index: 1 }));
+  expect(result.current.path).toBe(remoteFile("B").path);
+  await act(async () => rerender({ work, index: 0 }));
+  expect(result.current.cues).toBe(chosen);
+  expect(result.current.timing.delayMs).toBe(500);
+  expect(invoke).toHaveBeenCalledTimes(3);
+  act(() => trimSubtitleCache());
+  expect(result.current.cues).toBe(chosen);
+  await act(async () => rerender({ work, index: 1 }));
+  await act(async () => rerender({ work: onlineAlbum(2), index: 0 }));
+  expect(result.current.path).toBe(remoteFile("手选", 2).path);
+  expect(result.current.cues[0].sourceText).toBe(remoteFile("手选", 2).url);
+  expect(result.current.timing.delayMs).toBe(500);
+  expect(invoke).toHaveBeenCalledTimes(5);
+  expect(JSON.stringify(localStorage)).not.toContain("https://");
+});
+
+it("手选慢读取时来回切轨合并同一请求，低内存不会把成功读取变成错误", async () => {
+  const work = onlineAlbum();
+  invoke.mockReset().mockResolvedValue([cue("自动")]);
+  const { result, rerender } = play(work);
+  await waitFor(() => expect(result.current.path).toBe(remoteFile("A").path));
+  let finish!: (data: unknown) => void;
+  invoke.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  act(() => { void result.current.select(remoteFile("手选")); });
+  expect(result.current.selection?.pendingPath).toBe(remoteFile("手选").path);
+  expect(result.current.cues[0].sourceText).toBe("自动");
+  await act(async () => rerender({ work, index: 1 }));
+  act(() => trimSubtitleCache());
+  await act(async () => rerender({ work, index: 0 }));
+  expect(result.current.selection?.pendingPath).toBe(remoteFile("手选").path);
+  expect(invoke).toHaveBeenCalledTimes(3);
+  await act(async () => finish([cue("手选")]));
+  expect(result.current.cues[0].sourceText).toBe("手选");
+  expect(result.current.selection).toBeUndefined();
+});
+
+it("切换失败保留旧字幕和原选择，重试或改选会压过迟到的结果", async () => {
+  const work = onlineAlbum();
+  invoke.mockReset().mockResolvedValue([cue("自动")]);
+  const { result, rerender } = play(work);
+  await waitFor(() => expect(result.current.path).toBe(remoteFile("A").path));
+  invoke.mockRejectedValueOnce(new Error("网络连接失败。"));
+  await act(async () => result.current.select(remoteFile("手选")));
+  expect(result.current.selection?.error).toBe("网络连接失败。");
+  expect(result.current.cues[0].sourceText).toBe("自动");
+  let reject!: (reason: unknown) => void;
+  invoke.mockReturnValueOnce(new Promise((_resolve, fail) => { reject = fail; }));
+  act(() => result.current.selection?.retry?.());
+  expect(result.current.selection?.pendingPath).toBe(remoteFile("手选").path);
+  await act(async () => result.current.select(remoteFile("B")));
+  await act(async () => reject(new Error("旧失败")));
+  expect(result.current.path).toBe(remoteFile("B").path);
+  expect(result.current.selection).toBeUndefined();
+  invoke.mockRejectedValueOnce(new Error("网络连接失败。"));
+  await act(async () => result.current.select(remoteFile("手选")));
+  await act(async () => rerender({ work, index: 1 }));
+  await act(async () => rerender({ work, index: 0 }));
+  expect(result.current.path).toBe(remoteFile("B").path);
+  expect(result.current.error).toBeNull();
+});
+
+it("手选文件从刷新清单消失，明确提示并回退自动字幕，清账号后不带回旧习惯", async () => {
+  const work = onlineAlbum();
+  invoke.mockReset().mockImplementation(async (_channel, { path }) => [cue(path)]);
+  const { result, rerender } = play(work);
+  await act(async () => result.current.select(remoteFile("手选")));
+  const first = result.current.cues;
+  act(() => clearRemoteSubtitles(work.id));
+  await act(async () => rerender({ work: { ...work }, index: 0 }));
+  expect(result.current.path).toBe(remoteFile("手选").path);
+  expect(result.current.cues).not.toBe(first);
+  act(() => clearRemoteSubtitles(work.id));
+  await act(async () => rerender({ work: onlineAlbum(2), index: 0 }));
+  expect(result.current.path).toBe(remoteFile("手选", 2).path);
+  act(() => clearRemoteSubtitles(work.id));
+  await act(async () => rerender({ work: onlineAlbum(3, false), index: 0 }));
+  expect(result.current.path).toBe(remoteFile("A").path);
+  expect(result.current.selection?.error).toMatch(/不在当前文件列表.*自动匹配/);
+  expect(result.current.selection?.retry).toBeUndefined();
+  act(() => result.current.selection?.dismiss?.());
+  expect(result.current.selection).toBeUndefined();
+  await act(async () => rerender({ work, index: 0 }));
+  await act(async () => result.current.select(remoteFile("手选")));
+  act(() => clearRemoteSubtitles());
+  expect(result.current.cues).toHaveLength(0);
+  expect(result.current.selection).toBeUndefined();
+  await act(async () => rerender({ work: onlineAlbum(4), index: 0 }));
+  expect(result.current.path).toBe(remoteFile("A").path);
+});
+
+it("签名在手选过程中更新，旧返回晚到也不能覆盖最新字幕", async () => {
+  const work = onlineAlbum();
+  invoke.mockReset().mockResolvedValue([cue("自动")]);
+  const { result, rerender } = play(work);
+  await waitFor(() => expect(result.current.path).toBe(remoteFile("A").path));
+  let finish!: (data: unknown) => void;
+  let renewed!: (data: unknown) => void;
+  invoke.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }))
+    .mockReturnValueOnce(new Promise(resolve => { renewed = resolve; }));
+  act(() => { void result.current.select(remoteFile("手选")); });
+  await act(async () => rerender({ work: onlineAlbum(2), index: 0 }));
+  expect(result.current.cues[0].sourceText).toBe("自动");
+  expect(result.current.selection?.pendingPath).toBe(remoteFile("手选", 2).path);
+  await act(async () => renewed([cue("新签名")]));
+  await act(async () => finish([cue("过期签名")]));
+  expect(result.current.path).toBe(remoteFile("手选", 2).path);
+  expect(result.current.cues[0].sourceText).toBe("新签名");
+  expect(invoke).toHaveBeenLastCalledWith("subtitle:parse", { path: remoteFile("手选", 2).url });
+});
+
+it("目录删除自动匹配的字幕时停用失效条目，不再访问旧地址", async () => {
+  invoke.mockReset().mockResolvedValue([cue("自动")]);
+  const { result, rerender } = play();
+  await waitFor(() => expect(result.current.path).toBe(remoteFile("A").path));
+  const removed = { ...onlineAlbum(), subtitleFiles: [] };
+  await act(async () => rerender({ work: removed, index: 0 }));
+  expect(result.current.cues).toHaveLength(0);
+  expect(result.current.path).toBeNull();
+  expect(result.current.selection?.error).toContain("不在当前文件列表");
+  expect(result.current.selection?.retry).toBeUndefined();
+  expect(invoke).toHaveBeenCalledTimes(1);
+});
+
+it("本地 A → B → A 每次回到宿主核验权限与版本，仅内容有变化时重新解析", async () => {
+  vi.stubGlobal("dlsitePlayer", { isTauri: true });
+  const local = (name: string) => ({ path: "/sub/" + name, url: "http://127.0.0.1:2020/" + name, relativePath: name });
+  const work = {
+    id: "local:12", sourceType: "generic_folder",
+    mediaFiles: ["A", "B"].map(name => ({ type: "audio", ...local(name + ".mp3"), matchedSubtitle: local(name + ".lrc") })),
+    subtitleFiles: ["A.lrc", "B.lrc", "manual.srt"].map(local),
+  } as LibraryWorkSummary;
+  let revision = "1";
+  let parsed = 0;
+  invoke.mockReset().mockImplementation(async (_channel, { path, localRevision }) => {
+    if (localRevision === revision) return { revision, unchanged: true };
+    parsed++;
+    return { revision, cues: [cue(path + revision)] };
+  });
+  const { result, rerender } = play(work);
+  await waitFor(() => expect(result.current.path).toBe(local("A.lrc").path));
+  await act(async () => result.current.select(local("manual.srt")));
+  const first = result.current.cues;
+  await act(async () => rerender({ work, index: 1 }));
+  await act(async () => rerender({ work, index: 0 }));
+  expect(result.current.path).toBe(local("manual.srt").path);
+  expect(result.current.cues).toBe(first);
+  expect(invoke).toHaveBeenLastCalledWith("subtitle:parse", { path: local("manual.srt").url, localRevision: "1" });
+  expect(parsed).toBe(3);
+  revision = "2";
+  await act(async () => result.current.select(local("manual.srt")));
+  expect(result.current.cues[0].sourceText).toBe(local("manual.srt").url + "2");
+  expect(parsed).toBe(4);
+  act(() => clearLocalSubtitles("local:other"));
+  await act(async () => result.current.select(local("manual.srt")));
+  expect(parsed).toBe(4);
+  // The directory query can keep its original object when only file contents change.
+  await act(async () => clearLocalSubtitles(work.id));
+  expect(result.current.path).toBe(local("manual.srt").path);
+  expect(parsed).toBe(5);
+  expect(invoke).toHaveBeenLastCalledWith("subtitle:parse", { path: local("manual.srt").url, localRevision: "" });
+  const remounted = {
+    ...work,
+    mediaFiles: work.mediaFiles.map(row => ({ ...row, path: "/new" + row.path })),
+    subtitleFiles: work.subtitleFiles.map(row => ({ ...row, path: "/new" + row.path, url: row.url + "?mount=2" })),
+  };
+  await act(async () => rerender({ work: remounted, index: 0 }));
+  expect(result.current.path).toBe("/new/sub/manual.srt");
+  expect(invoke).toHaveBeenLastCalledWith("subtitle:parse", { path: local("manual.srt").url + "?mount=2", localRevision: "" });
+  await act(async () => rerender({ work, index: 1 }));
+  invoke.mockRejectedValueOnce(new Error("此字幕不在当前资料库中。"));
+  await act(async () => rerender({ work, index: 0 }));
+  expect(result.current.cues).toHaveLength(0);
+  expect(result.current.error).toBe("此字幕不在当前资料库中。");
 });

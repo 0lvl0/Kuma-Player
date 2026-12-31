@@ -455,6 +455,64 @@ describe("WorkDetail", () => {
     expect(select).not.toHaveBeenCalled();
   });
 
+  it.each([false, true])("队列历史未就绪时主按钮不猜曲目，等待可取消且点播仍立即生效 (mobile=%s)", async isMobile => {
+    const first = work.mediaFiles[0];
+    const next = { ...first, relativePath: "01_WAV/next.wav", path: "/next.wav" };
+    let finish!: () => void;
+    const read = vi.fn(() => new Promise(resolve => {
+      finish = () => resolve({ scope: "local", saved: { track: "0:audio:01_WAV/next.wav" } });
+    }));
+    vi.stubGlobal("dlsitePlayer", { isTauri: true, isMobile, queueHistory: { read } });
+    const props = {
+      work: { ...work, mediaFiles: [first, next], lastPlayedRelativePath: first.relativePath },
+      onBack: vi.fn(), onSelectMedia: vi.fn(), onSelectSubtitle: vi.fn(), onResolvePlayback: vi.fn(),
+    };
+    const { rerender } = render(<WorkDetail {...props} />);
+    expect(read).toHaveBeenCalledWith(work.id, true);
+    expect(screen.queryByRole("button", { name: /从第 1 轨继续/ })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "播放" }));
+    expect(props.onResolvePlayback).toHaveBeenCalledOnce();
+    expect(props.onSelectMedia).not.toHaveBeenCalled();
+    rerender(<WorkDetail {...props} preparingPlayback />);
+    fireEvent.click(screen.getByRole("button", { name: "播放音轨 track.wav" }));
+    expect(props.onSelectMedia).toHaveBeenCalledWith(first);
+    await act(async () => finish());
+    fireEvent.click(screen.getByRole("button", { name: "取消准备" }));
+    expect(props.onResolvePlayback).toHaveBeenCalledTimes(2);
+    expect(props.onSelectMedia).toHaveBeenCalledOnce();
+    rerender(<WorkDetail {...props} />);
+    fireEvent.click(screen.getByRole("button", { name: "从第 2 轨继续 next.wav" }));
+    expect(props.onSelectMedia).toHaveBeenLastCalledWith(next, { resume: true });
+    expect(read).toHaveBeenCalledOnce();
+  });
+
+  it("历史为空才使用列表记录，正在播放的曲目优先于迟到的历史", async () => {
+    const first = work.mediaFiles[0];
+    const next = { ...first, relativePath: "01_WAV/next.wav", path: "/next.wav" };
+    let finish!: () => void;
+    const read = vi.fn()
+      .mockResolvedValueOnce({ scope: "local", saved: null })
+      .mockImplementationOnce(() => new Promise(resolve => {
+        finish = () => resolve({ scope: "local", saved: { track: "0:audio:01_WAV/track.wav" } });
+      }))
+      .mockResolvedValueOnce({ scope: "local", saved: null });
+    vi.stubGlobal("dlsitePlayer", { isTauri: true, queueHistory: { read } });
+    const props = {
+      work: { ...work, mediaFiles: [first, next] },
+      onBack: vi.fn(), onSelectMedia: vi.fn(), onSelectSubtitle: vi.fn(), onResolvePlayback: vi.fn(),
+    };
+    const { rerender } = render(<WorkDetail {...props} lastPlayedRelativePath={first.relativePath} />);
+    expect(await screen.findByRole("button", { name: "从第 1 轨继续 track.wav" })).toBeVisible();
+    rerender(<WorkDetail {...props} lastPlayedRelativePath={next.relativePath} />);
+    expect(screen.getByRole("button", { name: "播放" })).toBeEnabled();
+    rerender(<WorkDetail {...props} activeAudio={next} lastPlayedRelativePath={next.relativePath} />);
+    await act(async () => finish());
+    expect(screen.getByRole("button", { name: "从第 2 轨继续 next.wav" })).toBeVisible();
+    rerender(<WorkDetail {...props} lastPlayedRelativePath={next.relativePath} />);
+    expect(await screen.findByRole("button", { name: "从第 2 轨继续 next.wav" })).toBeVisible();
+    expect(read).toHaveBeenCalledTimes(3);
+  });
+
   it("用旧记录续播视频，保留音频入口，记录对应的文件消失后恢复默认按钮", () => {
     const video = work.mediaFiles[1];
     const next = { ...video, path: "/next.mp4", relativePath: "bonus/next.mp4" };
@@ -540,6 +598,38 @@ describe("WorkDetail", () => {
     expect(screen.getByRole("tabpanel")).toHaveAccessibleName(/字幕/);
     expect(back).not.toHaveBeenCalled();
     drag(190, container.querySelector<HTMLElement>(".gallery-reel")!, 160);
+    expect(back).toHaveBeenCalledOnce();
+  });
+
+  it("iOS 详情收到不可取消的横移也能切页和返回，纵向起手仍交给滚动", () => {
+    vi.stubGlobal("dlsitePlayer", { isTauri: true, isMobile: true, platform: "ios" });
+    const back = vi.fn(() => true);
+    function Page() {
+      useMobileBack(true, back);
+      return <div className="mobile-page detail-stack" data-page="detail" data-detail-viewport>
+        <WorkDetail work={work} onBack={back} onSelectMedia={vi.fn()} onSelectSubtitle={vi.fn()} />
+      </div>;
+    }
+    render(<Page />);
+    vi.spyOn(screen.getByRole("tablist"), "getBoundingClientRect").mockReturnValue(new DOMRect(0, 320, 402, 50));
+    const swipe = (dx: number, verticalStart = false) => {
+      const panel = screen.getByRole("tabpanel");
+      const point = (offset: number, dy = 0) => ({ identifier: 1, clientX: 201 + offset, clientY: 430 + dy });
+      fireEvent.touchStart(panel, { cancelable: false, touches: [point(0)] });
+      if (verticalStart) fireEvent.touchMove(panel, { cancelable: false, touches: [point(1, 24)] });
+      for (const offset of [dx / 4, dx / 2, dx]) {
+        fireEvent.touchMove(panel, { cancelable: false, touches: [point(offset)] });
+      }
+      fireEvent.touchEnd(panel, { touches: [], changedTouches: [point(dx)] });
+    };
+    swipe(-180, true);
+    expect(screen.getByRole("tabpanel")).toHaveAccessibleName(/音轨/);
+    swipe(-180);
+    expect(screen.getByRole("tabpanel")).toHaveAccessibleName(/视频/);
+    swipe(180);
+    expect(screen.getByRole("tabpanel")).toHaveAccessibleName(/音轨/);
+    expect(back).not.toHaveBeenCalled();
+    swipe(180);
     expect(back).toHaveBeenCalledOnce();
   });
 
@@ -630,6 +720,38 @@ describe("WorkDetail", () => {
     clearWorkImages();
   });
 
+  it.each([false, true])("大目录独立预热图片页，限制后台并发，切换标签保留缩略图 (mobile=%s)", async isMobile => {
+    vi.useFakeTimers();
+    vi.stubGlobal("dlsitePlayer", { isTauri: true, isMobile, platform: isMobile ? "ios" : "darwin", recoverGateway: vi.fn() });
+    const images = Array.from({ length: 17 }, (_, i) => ({
+      ...work.mediaFiles[2], path: `/${i}.jpg`, relativePath: `${i}.jpg`,
+      url: `http://127.0.0.1:3000/kuma/${"b".repeat(32)}/image${String(i).padStart(96, "0")}/file.jpg`,
+    }));
+    const subtitleFiles = Array.from({ length: 200 }, (_, i) => ({
+      ...work.subtitleFiles[0], path: `/${i}.srt`, relativePath: `${i}.srt`,
+    }));
+    const album = { ...work, mediaFiles: [work.mediaFiles[0], ...images], subtitleFiles };
+    const { container } = render(<div className="detail-stack">
+      <WorkDetail work={album} onBack={vi.fn()} onSelectMedia={vi.fn()} onSelectSubtitle={vi.fn()} />
+    </div>);
+    const pending = () => Array.from(container.querySelectorAll('.work-detail-image-grid img[data-artwork="loading"]'));
+    await act(() => vi.advanceTimersByTimeAsync(300));
+    expect(pending()).toHaveLength(2);
+    for (let i = 0; i < 9; ++i) {
+      expect(pending().length).toBeLessThanOrEqual(2);
+      await act(async () => { pending().forEach(node => fireEvent.load(node)); });
+    }
+    const tiles = () => Array.from(container.querySelectorAll('.work-detail-image-grid img[data-artwork="ready"]'));
+    const before = tiles();
+    expect(before).toHaveLength(17);
+    expect(before.every(node => node.getAttribute("src")?.endsWith("/preview.jpg"))).toBe(true);
+    expect(container.querySelector(".work-detail-file-tree, .work-detail-subtitle-list")).toBeNull();
+    expect(screen.getByRole("tabpanel")).toHaveAccessibleName("音轨 1");
+    for (const name of [/图片/, /音轨/, /图片/]) fireEvent.click(screen.getByRole("tab", { name }));
+    expect(tiles().every((node, i) => node === before[i])).toBe(true);
+    expect(tiles()).toHaveLength(17);
+  });
+
   it.each(["desktop", "mobile", "large"])("首帧抢先预览后仅桌面小作品保留相邻页 (%s)", mode => {
     const mobile = mode === "mobile";
     vi.stubGlobal("dlsitePlayer", { isTauri: true, isMobile: mobile, platform: mobile ? "ios" : "darwin" });
@@ -649,6 +771,39 @@ describe("WorkDetail", () => {
     act(() => { vi.advanceTimersByTime(1000); });
     expect(library.querySelector(".work-detail-subtitle-row")).toBe(mode === "desktop" ? row : null);
     expect(screen.getByRole("tabpanel")).toHaveAccessibleName("音轨 1");
+  });
+
+  it.each([true, false])("文件树卸载或收起父目录后仍记得嵌套路径，仅当前作品有效 (mobile=%s)", isMobile => {
+    vi.stubGlobal("dlsitePlayer", { isTauri: true, isMobile });
+    const mediaFiles = Array.from({ length: isMobile ? 2 : 97 }, (_, i) => ({
+      ...work.mediaFiles[0], path: `/${i}.wav`, relativePath: `专辑/正篇/原声/${i}.wav`,
+    }));
+    const album = { ...work, mediaFiles, subtitleFiles: [] };
+    const props = { onBack: vi.fn(), onSelectMedia: vi.fn(), onSelectSubtitle: vi.fn() };
+    const { container, rerender } = render(<WorkDetail {...props} work={album} />);
+    const openFiles = () => fireEvent.click(screen.getByRole("tab", { name: /文件/ }));
+    const toggle = (name: string) => fireEvent.click(screen.getByLabelText(name));
+    openFiles();
+    toggle("展开文件夹 正篇");
+    toggle("展开文件夹 原声");
+    expect(screen.getByText("1.wav")).toBeVisible();
+    fireEvent.click(screen.getByRole("tab", { name: /音轨/ }));
+    expect(container.querySelector(".work-detail-file-tree")).toBeNull();
+    const refreshed = mediaFiles.slice();
+    refreshed[1] = { ...refreshed[1], relativePath: "专辑/正篇/原声/更新.wav", path: "/更新.wav" };
+    rerender(<WorkDetail {...props} work={{ ...album, mediaFiles: refreshed }} />);
+    openFiles();
+    expect(screen.getByText("更新.wav")).toBeVisible();
+    expect(screen.queryByText("1.wav")).toBeNull();
+    toggle("收起文件夹 专辑");
+    fireEvent.click(screen.getByRole("tab", { name: /音轨/ }));
+    openFiles();
+    toggle("展开文件夹 专辑");
+    expect(screen.getByText("更新.wav")).toBeVisible();
+    rerender(<WorkDetail {...props} work={{ ...album, id: "other" }} />);
+    openFiles();
+    expect(screen.getByRole("button", { name: "展开文件夹 正篇" })).toBeVisible();
+    expect(screen.queryByText("1.wav")).toBeNull();
   });
 
   it("skips empty categories in keyboard navigation and falls back when a refresh removes a tab", () => {

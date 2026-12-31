@@ -68,37 +68,89 @@ fn entries(db: &Connection, stable: &str) -> Fallible<Vec<IndexedFile>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-pub(super) fn list(core: &Core, db: &Connection, filter: Option<String>) -> Fallible<Value> {
+// Normal navigation only needs the indexed counts. No filesystem probes,
+// paths, or per-album queries are needed for the grid.
+pub(super) fn summary(core: &Core, db: &Connection) -> Fallible<Value> {
     let mut query = db.prepare(
-        "SELECT w.id FROM works w JOIN offline_roots o ON o.root_id=w.root_id
-        WHERE ?1 IS NULL OR w.stable_id=?1 ORDER BY w.id DESC",
+        "SELECT w.*, COUNT(f.work_id) AS file_count, COALESCE(SUM(f.size_bytes),0) AS bytes
+         FROM works w JOIN library_roots r ON r.id=w.root_id
+         LEFT JOIN media_files f ON f.work_id=w.id
+         WHERE w.root_id IN (SELECT root_id FROM offline_roots) AND r.status!='removed'
+         GROUP BY w.id ORDER BY w.id DESC",
     )?;
+    let rows = query.query_map([], |row| {
+        Ok(json!({
+            "work": files::card(core, row)?,
+            "fileCount": row.get::<_, u64>("file_count")?,
+            "sizeBytes": row.get::<_, u64>("bytes")?,
+        }))
+    })?;
+    Ok(Value::Array(rows.collect::<rusqlite::Result<_>>()?))
+}
+
+// A manual refresh checks every album. Management and download selection
+// check just one. Never hold the shared catalog lock during filesystem I/O.
+pub(super) fn list(core: &Core, filter: Option<String>, summary: bool) -> Fallible<Value> {
+    let works = {
+        let db = lock(&core.db)?;
+        let mut sql = "SELECT w.* FROM works w JOIN library_roots r ON r.id=w.root_id
+            WHERE w.root_id IN (SELECT root_id FROM offline_roots) AND r.status!='removed'"
+            .to_owned();
+        if filter.is_some() {
+            sql.push_str(" AND w.stable_id=?1");
+        }
+        sql.push_str(" ORDER BY w.id DESC");
+        let mut query = db.prepare(&sql)?;
+        let rows = query.query_map(rusqlite::params_from_iter(filter.iter()), |row| {
+            files::card(core, row)
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
     let mut albums = vec![];
-    for row in query.query_map([filter], |r| r.get::<_, u64>(0))? {
-        let mut work = files::single(core, db, row?)?;
-        let entries = entries(db, required(&work["id"], 512)?)?;
-        let mut files = Vec::with_capacity(entries.len());
+    for mut work in works {
+        let entries = {
+            let db = lock(&core.db)?;
+            entries(&db, required(&work["id"], 512)?)?
+        };
+        if entries.is_empty() {
+            continue; // Removed since the initial snapshot.
+        }
+        let mut files = vec![];
         let mut counts = HashMap::new();
+        let mut bytes = 0u64;
+        let mut incomplete = false;
         for f in &entries {
             let missing = !present(&f.path, f.size);
-            if !missing {
+            if missing {
+                incomplete = true;
+            } else {
+                bytes = bytes.saturating_add(f.size);
                 *counts.entry(f.kind.as_str()).or_insert(0) += 1;
             }
-            files.push(json!({"relativePath":f.relative,"type":f.kind,"sizeBytes":f.size,"missing":missing}));
+            if !summary {
+                files.push(json!({"relativePath":f.relative,"type":f.kind,"sizeBytes":f.size,"missing":missing}));
+            }
         }
         work["audioCount"] = json!(counts.get("audio").copied().unwrap_or_default());
         work["videoCount"] = json!(counts.get("video").copied().unwrap_or_default());
         work["imageCount"] = json!(counts.get("image").copied().unwrap_or_default());
         work["hasSubtitles"] = json!(counts.contains_key("subtitle"));
-        albums.push(json!({"work":work,"files":files}));
+        if summary {
+            albums.push(json!({"work":work,"fileCount":entries.len(),"sizeBytes":bytes,"missing":incomplete}));
+        } else {
+            albums.push(json!({"work":work,"files":files}));
+        }
+    }
+    if summary {
+        return Ok(Value::Array(albums));
     }
     Ok(json!({"albums":albums,"availableBytes":transfer::available(&core.data_dir)}))
 }
 
 pub(super) fn prepare(
     core: &Core,
-    db: &Connection,
     id: &str,
+    cancel: &CancellationToken,
 ) -> Fallible<(PathBuf, Vec<IndexedFile>)> {
     let dir = directory(core)?;
     for component in [dir.parent().ok_or("离线目录无效。")?, &dir] {
@@ -110,6 +162,7 @@ pub(super) fn prepare(
         }
     }
     let base = dir.to_str().ok_or("离线目录无效。")?;
+    let db = lock(&core.db)?;
     let tx = db.unchecked_transaction()?;
     tx.execute(
         "INSERT OR IGNORE INTO library_roots(type,path,name,depth,updated_at)
@@ -124,8 +177,9 @@ pub(super) fn prepare(
     }
     managed_root(&tx, base)?;
     tx.commit()?;
-    let mut saved = entries(db, id)?;
-    saved.retain(|f| present(&f.path, f.size));
+    let mut saved = entries(&db, id)?;
+    drop(db);
+    saved.retain(|f| !cancel.is_cancelled() && present(&f.path, f.size));
     Ok((dir, saved))
 }
 

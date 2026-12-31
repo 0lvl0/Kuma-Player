@@ -1,6 +1,6 @@
 import { ListPlus, SpinnerGap } from "@phosphor-icons/react";
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { createContext, useContext, useMemo, useState, type ReactNode } from "react";
+import { createContext, useContext, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { channels } from "../../main/ipc/channels";
 import type { AsmrPlaylistMembership } from "../../shared/asmrPlaylists";
 import type { LibraryRootSummary, LibraryWorkSummary } from "../../shared/types";
@@ -17,18 +17,30 @@ const Editor = createContext<{ rootId: number; open: (target: Target) => void } 
 
 // Keep the dialog outside the card tree. Removing the last work can unmount
 // its card while the listener is still choosing other destinations.
-export function AsmrPlaylistEditor({ root, username, onLogin, children }: {
+export function AsmrPlaylistEditor({ root, username, onLogin, onBackgroundError, children }: {
   root: LibraryRootSummary | null; username: string | null; onLogin: () => void; children: ReactNode;
+  onBackgroundError?: (message: string) => void;
 }) {
-  const [target, setTarget] = useState<(Target & { scope: string }) | null>(null);
-  const scope = JSON.stringify([root?.id, root?.path, username]);
+  // A return to the same account is a new session. Late saves from the old
+  // dialog must not publish private titles or refresh the new session.
+  const scope = useMemo(() => Symbol(), [root?.id, root?.path, username]);
+  const [target, setTarget] = useState<(Target & { scope: symbol }) | null>(null);
+  const owner = useRef<{ scope: symbol; target: Target | null; onBackgroundError?: (message: string) => void } | null>(null);
+  useLayoutEffect(() => {
+    owner.current = { scope, target, onBackgroundError };
+    return () => { owner.current = null; };
+  }, [scope, target, onBackgroundError]);
   if (target && target.scope !== scope) setTarget(null);
   const editor = useMemo(() => root && ({
     rootId: root.id, open: (item: Target) => setTarget({ ...item, scope }),
   }), [root, scope]);
   return <Editor.Provider value={editor}>
     {children}
-    {root && target?.scope === scope && <MembershipDialog root={root} username={username} target={target}
+    {root && target?.scope === scope && <MembershipDialog key={target.workId} root={root} username={username} target={target}
+      isCurrent={() => owner.current?.scope === scope}
+      onBackgroundError={message => {
+        if (owner.current?.scope === scope && owner.current.target !== target) owner.current.onBackgroundError?.(message);
+      }}
       onClose={() => setTarget(null)} onLogin={() => { setTarget(null); onLogin(); }} />}
   </Editor.Provider>;
 }
@@ -51,31 +63,57 @@ export function AsmrPlaylistButton({ work, placement }: {
   </button>;
 }
 
-function MembershipDialog({ root, username, target, onClose, onLogin }: {
+const timedOut = (error: unknown) => /超时|timed?\s*out|HTTP\s*(?:408|504|522|524)\b/iu.test(String(error));
+const errorMessage = (error: unknown) =>
+  (error instanceof Error ? error.message : String(error)).replace(/^.*?KIKOERU_ERROR:\w+:\s*/, "");
+
+function MembershipDialog({ root, username, target, isCurrent, onBackgroundError, onClose, onLogin }: {
   root: LibraryRootSummary; username: string | null; target: Target; onClose: () => void; onLogin: () => void;
+  isCurrent: () => boolean; onBackgroundError: (message: string) => void;
 }) {
   const client = useQueryClient();
   const key = asmrPlaylistKey(root, username ?? "");
   const membershipKey = [...key, "memberships", target.workId];
   const payload = { rootId: root.id, username, workId: target.workId };
   const saving = useIsMutating({ mutationKey: membershipKey }) > 0;
-  const choices = useQuery({
-    queryKey: membershipKey, enabled: Boolean(username), retry: false, gcTime: 0, networkMode: "always",
+  const memberships = {
+    queryKey: membershipKey, retry: false, staleTime: 0, gcTime: 0, networkMode: "always",
     queryFn: () => api.invoke<AsmrPlaylistMembership[]>(channels.asmrPlaylistsMemberships, payload),
-  });
+  } as const;
+  const choices = useQuery({ ...memberships, enabled: Boolean(username) });
   const change = useMutation({
     mutationKey: membershipKey, retry: false, networkMode: "always",
-    mutationFn: (item: AsmrPlaylistMembership) =>
-      api.invoke<AsmrPlaylistMembership[]>(channels.asmrPlaylistsSetMembership, {
-        ...payload, playlistId: String(item.id), included: !item.included,
-      }),
+    mutationFn: async (item: AsmrPlaylistMembership) => {
+      const playlistId = String(item.id);
+      const included = !item.included;
+      try {
+        return await api.invoke<AsmrPlaylistMembership[]>(channels.asmrPlaylistsSetMembership, {
+          ...payload, playlistId, included,
+        });
+      } catch (error) {
+        // A timeout can happen after the site accepted the POST. Read once
+        // even after the dialog closed, and never replay the write.
+        if (!isCurrent() || !timedOut(error)) throw error;
+        const rows = await client.fetchQuery(memberships).catch(() => null);
+        if (!rows?.some(row => String(row.id) === playlistId && row.included === included)) throw error;
+        return rows;
+      }
+    },
     onSuccess: async (rows) => {
+      if (!isCurrent()) return;
       await client.cancelQueries({ queryKey: membershipKey });
-      client.setQueryData(membershipKey, rows);
+      if (isCurrent()) client.setQueryData(membershipKey, rows);
     },
     onSettled: (_data, error, item) => {
-      // A timeout can happen after the site accepted the POST. Recheck reads only.
-      if (error) void client.invalidateQueries({ queryKey: membershipKey });
+      if (!isCurrent()) return;
+      if (error) {
+        const uncertain = timedOut(error);
+        if (!uncertain) void client.invalidateQueries({ queryKey: membershipKey });
+        const action = `将「${target.title}」${item.included ? "移出" : "加入"}「${item.name}」`;
+        onBackgroundError(uncertain
+          ? `ASMR.ONE 未能确认是否已${action}，请重新打开播放列表核对。`
+          : `ASMR.ONE 同步失败，未能${action}。${errorMessage(error)}`);
+      }
       void client.invalidateQueries({ queryKey: [...key, "snapshot"] });
       void client.invalidateQueries({ queryKey: [...key, "works", String(item.id)] });
     },
@@ -107,14 +145,15 @@ function MembershipDialog({ root, username, target, onClose, onLogin }: {
         </label>)}
       </div>
       {!error && <div className="asmr-editor-status" role="status">
-        {choices.isPending ? "正在读取播放列表…" : saving ? "正在同步到 ASMR.ONE…"
+        {choices.isPending ? "正在读取播放列表…" : saving && choices.isFetching ? "正在核对同步结果…" : saving ? "正在同步到 ASMR.ONE…"
           : !rows.length ? "暂无可编辑的播放列表，请先在 ASMR.ONE 创建。"
           : !visible.length ? "没有匹配的播放列表" : change.isSuccess
             ? `已${change.variables.included ? "移出" : "加入"}「${change.variables.name}」`
             : "可多选，勾选即同步，取消勾选即移出。"}
       </div>}
     </>}
-    {error && <p role="alert">{error.message.replace(/^.*?KIKOERU_ERROR:\w+:\s*/, "")}</p>}
+    {error && <p role="alert">{timedOut(change.error) && !needsLogin
+      ? "同步超时，尚未确认修改。请重新读取播放列表核对。" : errorMessage(error)}</p>}
     <div className="dialog-actions">
       {error && !needsLogin && <button type="button" disabled={choices.isFetching} onClick={() => {
         change.reset();

@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 
 import type { LibraryMediaItem, LibraryWorkSummary } from "../../shared/types";
-import { occurrence, playbackScope, rememberPlayback, restorePlayback } from "../playbackHistory";
+import { occurrence, playbackScope, restorePlayback } from "../playbackHistory";
 import { noteQueueEdit } from "../queueEdit";
 import { shuffleAudioQueue } from "../shuffleAudioQueue";
 
@@ -198,10 +198,6 @@ function enqueueFile(current: PlaybackSession | null, work: LibraryWorkSummary, 
 export function usePlaybackSession() {
   const [session, setSession] = useState<PlaybackSession | null>(null);
 
-  useEffect(() => {
-    if (session && !window.dlsitePlayer?.queueHistory) rememberPlayback(session);
-  }, [session]);
-
   const start = useCallback(({ work, track, queue, saved, fromFileTree, webSource }: StartPlaybackOptions) => {
     if (!isPlayableMediaItem(track)) return;
 
@@ -350,13 +346,22 @@ export function usePlaybackSession() {
 
   const detachSource = useCallback((matches: (work: LibraryWorkSummary, track: PlayableMediaItem) => boolean) => {
     setSession(current => {
-      if (!current || matches(current.work, current.track)) return null;
+      if (!current) return null;
       const keep = (row: PlayableMediaItem) => !matches(current.owners?.get(row) ?? current.work, row);
       const queue = current.queue.filter(keep);
+      if (!queue.length) return null;
       const beforeShuffle = current.beforeShuffle?.filter(keep);
       if (queue.length === current.queue.length && beforeShuffle?.length === current.beforeShuffle?.length) return current;
       const owners = current.owners && new Map([...current.owners].filter(([item]) => keep(item)));
-      return { ...current, owners, queue, queueIndex: queue.indexOf(current.track), beforeShuffle };
+      const queueIndex = queue.indexOf(current.track);
+      if (queueIndex >= 0) return { ...current, owners, queue, queueIndex, beforeShuffle };
+      // Losing a grant stops that source, not the rest of a mixed queue.
+      // Select a surviving neighbour without triggering unexpected audio.
+      const track = current.queue.find((row, index) => index > current.queueIndex && keep(row)) ?? queue[queue.length - 1];
+      const work = owners?.get(track) ?? current.work;
+      return { ...current, work, track, owners, queue, queueIndex: queue.indexOf(track), beforeShuffle,
+        historyScope: playbackScope(work), webSource: undefined, retireOnSkip: undefined,
+        queueMode: "selection", waitingForPlay: true };
     });
   }, []);
 

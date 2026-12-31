@@ -14,9 +14,9 @@
   overflow-wrap: anywhere;
 }
 .notice-message > svg { flex: none; }
-[data-dismissible], .notice-detail { cursor: pointer; }
+[data-dismissible], .notice-detail:not([data-touch]) { cursor: pointer; }
 .app-shell .app-notice[data-dismissible]:hover,
-.notice-detail:hover { border-color: currentColor; }
+.notice-detail:not([data-touch]):hover { border-color: currentColor; }
 .notice-retry {
   flex: none;
   padding: 5px 9px;
@@ -75,6 +75,35 @@
 /* Keep the pointer inside when crossing the gap to a retry action. */
 .notice-detail::after { content: ""; position: absolute; inset: 0 -9px 0 100%; }
 .notice-detail .notice-message span { max-height: 38vh; overflow-y: auto; }
+.notice-detail[data-touch]:not([hidden]) {
+  max-width: min(440px, 100vw - 84px);
+  padding: 6px 6px 6px 14px;
+  gap: 6px;
+}
+.notice-close {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 44px;
+  height: 44px;
+  border: 0;
+  border-radius: var(--fs-radius-sm);
+  background: transparent;
+  color: var(--fs-text);
+}
+.notice-close:is(:hover, :focus-visible) { background: var(--fs-control-hover); }
+@media (max-width: 420px) {
+  .notice-detail[data-touch]:not([hidden]) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .notice-detail .notice-close { grid-area: 1 / 2; align-self: start; }
+  .notice-detail .notice-retry { justify-self: start; }
+}
+@media (any-pointer: coarse) {
+  .notice-reminder .notice-confirm { width: 44px; height: 44px; }
+  .notice-detail .notice-retry { min-height: 44px; }
+}
 .workspace > :is(.app-notice, .notice-reminder) ~ :is(.mobile-page, .fs-library-view) :is(.fs-catalog-popup, .notice-reminder) {
   display: none;
 }

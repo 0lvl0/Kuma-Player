@@ -16,7 +16,7 @@ const work: WorkSummary = {
   mediaFiles: [image(first), image(second)], subtitleFiles: [], metadataJson: null,
 };
 const gallery = () => screen.getByRole("region", { name: "作品图片浏览器" });
-const mainImage = () => gallery().querySelector<HTMLImageElement>(".now-playing-gallery-image");
+const mainImage = () => gallery().querySelector<HTMLImageElement>(".now-playing-gallery-image:not([aria-hidden])");
 const next = () => fireEvent.click(screen.getByRole("button", { name: "下一张图片" }));
 const previous = () => fireEvent.click(screen.getByRole("button", { name: "上一张图片" }));
 const thumbnail = (index: number) => screen.getByRole("button", { name: `查看第 ${index} 张图片` });
@@ -174,6 +174,28 @@ describe("播放页左右切图与音轨名", () => {
     return { art, pointer, shift: () => parseFloat(art.style.getPropertyValue("--reel-shift")) };
   }
 
+  it("慢拖松手延续末速且不重排正在移动的两张图片", () => {
+    vi.useFakeTimers();
+    setup();
+    const { pointer, shift, art } = reelDrag();
+    const old = mainImage()!;
+    pointer("pointerdown", 280, 10);
+    pointer("pointermove", 130, 250);
+    pointer("pointermove", 120, 266);
+    const incoming = art.querySelector<HTMLImageElement>("img[aria-hidden]:not([hidden])")!;
+    const order = old.compareDocumentPosition(incoming);
+    pointer("pointerup", 120, 270);
+    expect(mainImage()).toBe(incoming);
+    expect(old.compareDocumentPosition(incoming)).toBe(order);
+    expect(shift()).toBeCloseTo(60);
+    act(() => vi.advanceTimersByTime(16));
+    const step = (60 - shift()) * 4;
+    expect(step).toBeGreaterThan(8);
+    expect(step).toBeLessThan(18);
+    act(() => vi.advanceTimersByTime(300));
+    expect(shift()).toBe(0);
+  });
+
   it("Mac 触控板从第一段开始跟手，反向、取消、惯性和连续翻慢图都保持同一目标", () => {
     vi.useFakeTimers();
     setup();
@@ -240,12 +262,12 @@ describe("播放页左右切图与音轨名", () => {
     expect(pointer("pointerdown", 200, 10)).toBe(false);
     pointer("pointermove", 0, 100);
     expect(shift()).toBe(-50);
-    expect(art.querySelector('img[aria-hidden]')).toHaveAttribute("src", first);
+    expect(art.querySelector('img[aria-hidden]:not([hidden])')).toHaveAttribute("src", first);
     pointer("pointermove", 200, 190);
     expect(shift()).toBe(0);
     pointer("pointermove", 360, 240);
     expect(shift()).toBe(40);
-    const preview = art.querySelector('img[aria-hidden]')!;
+    const preview = art.querySelector('img[aria-hidden]:not([hidden])')!;
     expect(preview).toHaveAttribute("src", second);
     fireEvent.load(preview);
     expect(drawImage).toHaveBeenCalledTimes(1);
@@ -275,7 +297,7 @@ describe("播放页左右切图与音轨名", () => {
     }
     pointer("pointerdown", 200, 400);
     pointer("pointermove", 140, 445);
-    fireEvent.load(art.querySelector('img[aria-hidden]')!);
+    fireEvent.load(art.querySelector('img[aria-hidden]:not([hidden])')!);
     pointer("pointerup", 140, 450);
     expect(mainImage()).toHaveAttribute("src", first);
     act(() => vi.advanceTimersByTime(75));
@@ -447,7 +469,9 @@ describe("播放页左右切图与音轨名", () => {
     const stale = mainImage()!;
     next();
     const target = mainImage()!;
-    expect(outgoing()).toBe(stale);
+    expect(stale).toHaveAttribute("data-outgoing");
+    expect(stale.style.transform).toContain("-100%");
+    expect(initial.style.transform).toContain("-200%");
     expect(initial).toHaveAttribute("data-outgoing");
     fireEvent.load(stale);
     expect(drawImage).toHaveBeenCalledTimes(1);
@@ -457,7 +481,8 @@ describe("播放页左右切图与音轨名", () => {
     next();
     expect(mainImage()).toBe(initial);
     expect(mainImage()).toHaveAttribute("data-slide", "next");
-    expect(outgoing()).toBe(target);
+    expect(target).toHaveAttribute("data-outgoing");
+    expect(target.style.transform).toContain("-100%");
     previous();
     expect(mainImage()).toBe(target);
     expect(mainImage()).toHaveAttribute("data-slide", "previous");

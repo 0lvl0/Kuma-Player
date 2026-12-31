@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen } from "@testing-library/react";
 import { StrictMode } from "react";
 import { savePageSize } from "../../../src/renderer/hooks/useLibraryPageSize";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { LibraryGrid } from "../../../src/renderer/components/LibraryGrid";
+import { createLibraryPositions, LibraryGrid } from "../../../src/renderer/components/LibraryGrid";
 import type { WorkSummary } from "../../../src/renderer/components/types";
 import type { LibraryRootSummary } from "../../../src/shared/types";
 
@@ -138,6 +138,126 @@ describe("LibraryGrid", () => {
       expect(restored.list.scrollTop).toBe(0);
     });
 
+    it("切换本机、最近、喜欢、离线和不同自建列表，分别恢复批次及位置", () => {
+      setup();
+      const positions = createLibraryPositions();
+      const collections = [1, 2].map(id => ({ id, name: "收藏夹" + id, workIds: items.map(item => item.id) }));
+      const view = (mode: "library" | "recent" | "favorites" | "offline", activeCollectionId: number | null = null,
+        libraryRoots = localRoots) => <LibraryGrid {...props} positions={positions} mode={mode} libraryRoots={libraryRoots}
+        activeCollectionId={activeCollectionId} collections={collections} />;
+      const first = render(view("library"));
+      const { list, cards, approach } = measure(first.container);
+      approach();
+      expect(cards()).toHaveLength(24);
+      for (const [index, page] of [view("recent"), view("favorites"), view("offline"), view("library", 1),
+        view("library", 2), view("library", null, [{ ...localRoots[0], path: "/other" }])].entries()) {
+        first.rerender(page);
+        expect(list.scrollTop).toBe(0);
+        expect(cards()).toHaveLength(12);
+        fireEvent.scroll(list, { target: { scrollTop: 30 + index } });
+      }
+      first.rerender(view("recent"));
+      expect(list.scrollTop).toBe(30);
+      first.rerender(view("library", 1));
+      expect(list.scrollTop).toBe(33);
+      first.rerender(view("library"));
+      expect(list.scrollTop).toBe(1200);
+      expect(cards()).toHaveLength(24);
+      first.unmount();
+      const reopened = render(view("favorites"));
+      expect(measure(reopened.container).list.scrollTop).toBe(31);
+      reopened.rerender(view("offline"));
+      expect(reopened.container.querySelector(".local-library-body")!.scrollTop).toBe(32);
+    });
+
+    it("清空临时搜索恢复原列表，搜索框继续持有焦点，失效的作品位置不再沿用", () => {
+      setup();
+      const view = (searchQuery: string, results: WorkSummary[]) => <LibraryGrid {...props}
+        searchQuery={searchQuery} works={results} searchingFiles={!!searchQuery} />;
+      const { container, rerender } = render(view("", items));
+      const { list, cards, approach } = measure(container);
+      approach();
+      const search = screen.getByRole("searchbox");
+      search.focus();
+      rerender(view("海风", []));
+      expect(list.scrollTop).toBe(0);
+      expect(cards()).toHaveLength(0);
+      rerender(view("", items));
+      expect(list.scrollTop).toBe(1200);
+      expect(cards()).toHaveLength(24);
+      expect(search).toHaveFocus();
+      rerender(view("另一个关键词", [items[1]]));
+      rerender(view("", items.map(item => ({ ...item, id: "new-" + item.id }))));
+      expect(list.scrollTop).toBe(0);
+      expect(cards()).toHaveLength(12);
+    });
+
+    it("存储不可用也记住本机排序，后台扫描不拖住已更新的收藏列表", () => {
+      setup();
+      const view = (mode: "library" | "favorites", works = items) => <LibraryGrid {...props} mode={mode}
+        works={works} isScanning />;
+      const { container, rerender } = render(view("library"));
+      const { list, cards, approach } = measure(container);
+      const storage = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new Error("denied"); });
+      try {
+        fireEvent.change(screen.getByLabelText("排序"), { target: { value: "media-desc" } });
+      } finally {
+        storage.mockRestore();
+      }
+      approach();
+      rerender(view("favorites"));
+      approach();
+      rerender(view("library"));
+      expect(screen.getByLabelText("排序")).toHaveValue("media-desc");
+      expect(list.scrollTop).toBe(1200);
+      expect(cards()).toHaveLength(24);
+      rerender(view("favorites", items.slice(0, 20)));
+      expect(list.scrollTop).toBe(1200);
+      expect(cards()).toHaveLength(20);
+    });
+
+    it("文件名匹配尚未返回时等原作品出现，用户已滑动就尊重新位置", () => {
+      setup();
+      const view = (query: string, pending = false) => <LibraryGrid {...props}
+        searchQuery={query} works={pending ? items.slice(1, 8) : items} searchingFiles={pending} />;
+      const { container, rerender } = render(view("海风"));
+      const { list, cards, approach } = measure(container);
+      approach();
+      rerender(view(""));
+      rerender(view("海风", true));
+      expect(list.scrollTop).toBe(0);
+      rerender(view("海风"));
+      expect(list.scrollTop).toBe(1200);
+      expect(cards()).toHaveLength(24);
+      rerender(view(""));
+      rerender(view("海风", true));
+      fireEvent.scroll(list, { target: { scrollTop: 115 } });
+      rerender(view("海风"));
+      expect(list.scrollTop).toBe(115);
+      expect(cards()).toHaveLength(12);
+    });
+
+    it("相同关键词的大小写与空白变化不重置位置，历史只保留有限的轻量记录", () => {
+      setup();
+      const positions = createLibraryPositions();
+      const view = (query: string) => <LibraryGrid {...props} works={items.slice(0, 1)}
+        positions={positions} searchQuery={query} />;
+      const { container, rerender } = render(view("Track"));
+      const list = container.querySelector<HTMLElement>(".local-library-body")!;
+      fireEvent.scroll(list, { target: { scrollTop: 20 } });
+      rerender(view("  track   "));
+      expect(list.scrollTop).toBe(20);
+      for (let i = 0; i < 30; i++) {
+        rerender(view(String(i)));
+        fireEvent.scroll(list, { target: { scrollTop: 30 + i } });
+      }
+      expect(positions.pages.size).toBeLessThanOrEqual(24);
+      rerender(view("track"));
+      expect(list.scrollTop).toBe(0);
+      rerender(view("29"));
+      expect(list.scrollTop).toBe(59);
+    });
+
     it("切换自建列表或排序后重新从第一批开始，批量收藏仍覆盖全部匹配项", () => {
       setup();
       const collections = [1, 2].map(id => ({ id, name: "收藏夹" + id, workIds: items.map(item => item.id) }));
@@ -159,6 +279,51 @@ describe("LibraryGrid", () => {
       fireEvent.click(screen.getByText("收藏夹1"));
       expect(onAddAllToCollection).toHaveBeenCalledWith(1, items);
     });
+
+    it("文件名匹配迟到时保留打开菜单时的作品和数量，提交中防止重复操作", async () => {
+      setup();
+      let finish!: () => void;
+      const onAddAllToCollection = vi.fn(() => new Promise<void>(resolve => { finish = resolve; }));
+      const matches = new Map(items.map(item => [item.id, { exactCode: false, score: 1 }]));
+      const view = (results: WorkSummary[], pending = false) => <LibraryGrid {...props}
+        works={results} searchQuery="作品" searchMatches={matches} searchingFiles={pending}
+        collections={[{ id: 1, name: "睡前", workIds: [] }]} onAddAllToCollection={onAddAllToCollection} />;
+      const { rerender } = render(view([items[9]], true));
+      fireEvent.click(screen.getByText("批量收藏 (1)"));
+      rerender(view(items));
+      expect(screen.getByText("29 部匹配作品")).toBeVisible();
+      expect(screen.getByText("批量收藏 (1)")).toHaveAttribute("aria-expanded", "true");
+      expect(screen.getByText("将 1 部作品加入")).toBeVisible();
+      fireEvent.click(screen.getByText("睡前"));
+      const busy = screen.getByText("正在收藏 (1)");
+      expect(busy).toBeDisabled();
+      fireEvent.click(busy);
+      expect(screen.queryByText("睡前")).toBeNull();
+      expect(onAddAllToCollection).toHaveBeenCalledExactlyOnceWith(1, [items[9]]);
+      await act(async () => finish());
+      fireEvent.click(screen.getByText("批量收藏 (29)"));
+      expect(screen.getByText("将 29 部作品加入")).toBeVisible();
+      fireEvent.keyDown(document, { key: "Escape" });
+      expect(screen.queryByText("睡前")).toBeNull();
+    });
+  });
+
+  it("本机选定目录随同一资料库恢复，其他视图和新来源不继承目录筛选", () => {
+    vi.stubGlobal("dlsitePlayer", { isTauri: true });
+    const positions = createLibraryPositions();
+    const local = ["甲", "乙"].map(id => ({ ...works[0], id, title: id, rootPaths: [`/Volumes/Local/${id}/原声`] }));
+    const view = (mode: "library" | "favorites", roots = localRoots) => <LibraryGrid mode={mode}
+      positions={positions} libraryRoots={roots} works={local} onSelectWork={vi.fn()} searchQuery="" onSearchQueryChange={vi.fn()} />;
+    const first = render(view("library"));
+    fireEvent.click(screen.getByRole("button", { name: "筛选目录 甲" }));
+    expect(screen.getAllByRole("button", { name: /^打开作品/ })).toHaveLength(1);
+    first.rerender(view("favorites"));
+    expect(screen.getAllByRole("button", { name: /^打开作品/ })).toHaveLength(2);
+    first.unmount();
+    const back = render(view("library"));
+    expect(screen.getByRole("button", { name: "筛选目录 甲" })).toHaveAttribute("aria-pressed", "true");
+    back.rerender(view("library", [{ ...localRoots[0], id: 2 }]));
+    expect(screen.getAllByRole("button", { name: /^打开作品/ })).toHaveLength(2);
   });
 
   it("最近播放保持挂载时，设置变更立即重新分页", () => {

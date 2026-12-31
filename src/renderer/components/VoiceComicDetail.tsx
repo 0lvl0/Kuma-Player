@@ -67,7 +67,8 @@ export function VoiceComicDetail({ work, paging, collectionAction, onBack, onTag
       </div>
       <section className="comic-work-editions" aria-label="播放版本">
         <h2>播放版本 <small>{versions.length}</small></h2>
-        {versions.length ? versions.map(version => {
+        {paging.detailRemoved ? <p role="status">这部作品已不在当前资料库中。你仍可查看详情，返回后可浏览其他作品。</p>
+          : versions.length ? versions.map(version => {
           const file = version.title.slice(folder.length);
           const extension = "." + version.format.toUpperCase();
           const name = file.toUpperCase().endsWith(extension) ? file.slice(0, -extension.length) : file;

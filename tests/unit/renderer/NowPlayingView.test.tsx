@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { NowPlayingView as PlaybackDetail } from "../../../src/renderer/components/NowPlayingView";
 import { useNowPlayingQueue } from "../../../src/renderer/hooks/useNowPlayingQueue";
+import { usePlaybackSubtitles } from "../../../src/renderer/hooks/usePlaybackSubtitles";
 import { PlaybackScrubContext } from "../../../src/renderer/hooks/usePlaybackScrub";
 import { audioClock } from "../../../src/renderer/mobile/audioClock";
 import type { WorkSummary } from "../../../src/renderer/components/types";
@@ -180,6 +181,37 @@ describe("video resources", () => {
 });
 
 describe("NowPlayingView", () => {
+  it("拖动进度接管手动浏览，松手跨句立即对齐，恢复播放后继续平滑跟随", () => {
+    const clock = { previewing: false, settlingScrub: false, preview: vi.fn(), seek: vi.fn(), acceptsTime: vi.fn() };
+    const scope = { mediaUrl: "track.wav", transport: { current: clock } };
+    const view = (time: number) => <PlaybackScrubContext.Provider value={scope}>
+      <NowPlayingView {...subtitleProps} mediaType="audio" mediaUrl={scope.mediaUrl} cues={cues} work={work}
+        currentTimeSeconds={time} durationSeconds={125} trackName="track.wav" playing volume={1}
+        canNext={false} canPrevious={false} queueIndex={0} queueLength={1} videoRef={createRef<HTMLVideoElement>()}
+        onBack={vi.fn()} onNext={vi.fn()} onPrevious={vi.fn()} onSeekBy={vi.fn()} onSeekTo={vi.fn()}
+        onTogglePlay={vi.fn()} onVolumeChange={vi.fn()} />
+    </PlaybackScrubContext.Provider>;
+    const { rerender } = render(view(0));
+    const lyrics = screen.getByRole("region", { name: "同步字幕" });
+    const scrollTo = vi.fn();
+    Object.defineProperties(lyrics, { scrollTo: { value: scrollTo }, clientHeight: { value: 200 } });
+    clock.previewing = true;
+    rerender(view(1.5));
+    clock.previewing = false;
+    clock.settlingScrub = true;
+    rerender(view(0.5));
+    clock.settlingScrub = false;
+    rerender(view(1));
+    expect(scrollTo.mock.calls.map(([options]) => options.behavior)).toEqual(["instant", "instant", "smooth"]);
+    fireEvent.wheel(lyrics);
+    scrollTo.mockClear();
+    rerender(view(0.5));
+    expect(scrollTo).not.toHaveBeenCalled();
+    clock.previewing = true;
+    rerender(view(1.5));
+    expect(scrollTo).toHaveBeenCalledWith(expect.objectContaining({ behavior: "instant" }));
+  });
+
   it("waits three seconds after manual scrolling and follows the latest cue, including after a drag", () => {
     vi.useFakeTimers();
     const onSeekTo = vi.fn();
@@ -792,6 +824,58 @@ describe("Tauri 移动播放页", () => {
       onTogglePlay: vi.fn(), onVolumeChange: vi.fn(), onPlayQueueItem: vi.fn(), onSubtitleFontScaleChange: vi.fn(),
     };
   }
+
+  it.each([
+    ["audio", false], ["audio", true], ["video", false], ["video", true],
+  ] as const)("%s 播放页慢切换持续显示旧字幕，失败后原地重试，移动端 %s", async (mediaType, isMobile) => {
+    const props = mobile(false);
+    let reject!: (reason: unknown) => void;
+    const invoke = vi.fn().mockResolvedValueOnce(cues)
+      .mockReturnValueOnce(new Promise((_resolve, fail) => { reject = fail; }))
+      .mockResolvedValueOnce([{ ...cues[1], sourceText: "备用字幕", translatedText: null }]);
+    vi.stubGlobal("dlsitePlayer", { isTauri: true, isMobile, invoke });
+    const files = ["原字幕.srt", "备用.srt"].map(name => ({ path: "/" + name, url: "file", relativePath: name }));
+    const track = { ...tracks[0], type: mediaType, matchedSubtitle: files[0] };
+    const album = { ...work, subtitleFiles: files, mediaFiles: [track] };
+    function Player() {
+      const { cues, selection, path, select } = usePlaybackSubtitles(album.id, track, album.id, album);
+      return <NowPlayingView {...props} work={album} mediaType={mediaType} cues={cues} currentSubtitlePath={path}
+        subtitleSelection={selection} availableSubtitles={files} onSelectSubtitle={select} />;
+    }
+    render(<Player />);
+    expect(await screen.findByText("第二句")).toBeInTheDocument();
+    const settings = () => fireEvent.click(screen.getByRole("button", { name: isMobile ? "播放设置" : "字幕设置" }));
+    const selector = () => screen.getByLabelText("沉浸页字幕文件");
+    settings();
+    if (isMobile) {
+      fireEvent.click(screen.getByRole("button", { name: "备用.srt" }));
+      expect(screen.queryByRole("dialog")).toBeNull();
+    } else {
+      fireEvent.change(selector(), { target: { value: files[1].path } });
+      expect(selector()).toHaveValue(files[1].path);
+      expect(selector()).toHaveAttribute("aria-busy", "true");
+    }
+    expect(screen.getByText("正在切换字幕…")).toBeVisible();
+    expect(screen.getByText("第二句")).toBeInTheDocument();
+    await act(async () => reject(new Error("网络暂时不可用。")));
+    expect(screen.getByRole("alert")).toHaveTextContent("网络暂时不可用。");
+    expect(screen.getByText("第二句")).toBeInTheDocument();
+    if (!isMobile) expect(selector()).toHaveValue(files[0].path);
+    fireEvent.click(screen.getByRole("button", { name: "重试加载字幕" }));
+    expect(await screen.findByText("备用字幕")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByText("第二句")).toBeNull();
+    expect(invoke).toHaveBeenCalledTimes(3);
+    expect(props.onTogglePlay).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])("封面模式下未载入第一份字幕时也只显示一条等待提示，窄屏 %s", phone => {
+    const props = mobile(phone);
+    const { rerender } = render(<NowPlayingView {...props} />);
+    if (!phone) fireEvent.click(screen.getByRole("button", { name: "字幕" }));
+    rerender(<NowPlayingView {...props} cues={[]} subtitlePending subtitleSelection={{ pendingPath: "/first.srt" }} />);
+    expect(screen.getByText("正在读取字幕…")).toBeVisible();
+  });
 
   it.each([true, false])("原生切歌复用进度条，手指拖动中切歌丢弃旧控件的输入，窄屏 %s", phone => {
     const props = mobile(phone);

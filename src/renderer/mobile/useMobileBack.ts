@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useEffectEvent, useRef } from "react";
 import { flushSync } from "react-dom";
 import { detailTurn, type TabTurn } from "../hooks/useDetailPager";
-import { macTrackpad, trackpadBlocked, workspacePan, type WorkspacePan } from "../hooks/reelGesture";
+import { consumePanWheel, macTrackpad, trackpadBlocked, workspacePan, type WorkspacePan } from "../hooks/reelGesture";
+import { releaseEasing, releaseProgress, releaseSlope } from "../hooks/gestureMotion";
 
 type Phase = "start" | "cancel" | "commit";
 type Dismiss = (close?: () => void) => void;
 type Direction = 1 | -1;
 type Turn = TabTurn | (Omit<TabTurn, "marker" | "markerStyle"> & { marker?: never });
+
 interface Layer {
   owner: HTMLElement;
   tab?: Turn;
@@ -17,6 +19,7 @@ interface Layer {
   width: number;
   offset: number;
   animations: Animation[];
+  frame?: number;
   finish?: () => void;
 }
 interface Swipe {
@@ -132,7 +135,11 @@ export function useMobileBack(mobile: boolean, onBack: () => boolean, preview?: 
     let swipe: Swipe | undefined;
     let settling: Layer | undefined;
     let committing = false;
-    let stopTracking: (() => void) | undefined;
+    let detachMove: (() => void) | undefined;
+    const stopTracking = () => {
+      detachMove?.();
+      detachMove = undefined;
+    };
 
     const prepare = (panel = topPanel(), direction: Direction = 1, tab?: Turn): Layer | undefined => {
       if (!panel || reduced?.matches || !panel.animate || !panel.offsetWidth) return;
@@ -167,8 +174,9 @@ export function useMobileBack(mobile: boolean, onBack: () => boolean, preview?: 
       if (layer.under) Object.assign(layer.under.style, style(layer, x));
     };
     const reset = (layer: Layer) => {
+      if (layer.frame !== undefined) cancelAnimationFrame(layer.frame);
       for (const animation of layer.animations) {
-        animation.onfinish = null;
+        animation.onfinish = animation.oncancel = null;
         animation.cancel();
       }
       layer.panel.style.removeProperty("translate");
@@ -186,7 +194,7 @@ export function useMobileBack(mobile: boolean, onBack: () => boolean, preview?: 
         layer.under.style.removeProperty("opacity");
       }
     };
-    const settle = (layer: Layer, speed: number, close?: () => void) => {
+    const settle = (layer: Layer, speed: number | undefined, close?: () => void) => {
       settling = layer;
       const finish = () => {
         if (settling !== layer) return;
@@ -210,18 +218,40 @@ export function useMobileBack(mobile: boolean, onBack: () => boolean, preview?: 
       const to = close ? layer.width : 0;
       const distance = Math.abs(to - layer.offset);
       if (distance < 1 || reduced?.matches) return finish();
-      const timing = { duration: Math.min(290, 115 + distance / (2.3 + Math.max(0, speed))),
-        easing: "cubic-bezier(.19,.76,.25,1)", fill: "both" as const };
+      layer.finish = finish;
+      const duration = Math.min(290, 115 + distance / (2.3 + Math.max(0, speed ?? 0)));
+      if (macTrackpad() && speed !== undefined) {
+        // WebKit can hold the first composited keyframe when switching from
+        // direct manipulation to Web Animations. Paint all layers together.
+        const from = layer.offset;
+        const start = performance.now();
+        const slope = releaseSlope(distance, duration, speed);
+        const tick = () => {
+          const t = (performance.now() - start) / duration;
+          if (t >= 1) return finish();
+          const progress = releaseProgress(t, slope);
+          paint(layer, from + (to - from) * progress);
+          layer.frame = requestAnimationFrame(tick);
+        };
+        layer.frame = requestAnimationFrame(tick);
+        return;
+      }
+      const easing = speed === undefined ? "cubic-bezier(.19,.76,.25,1)" : releaseEasing(distance, duration, speed);
+      const timing = { duration, easing, fill: "both" as const };
       const motion = layer.panel.animate([layer.offset, to].map(x => ({translate: `${layer.direction * x}px 0px`})), timing);
       layer.animations.push(motion);
       const tab = layer.tab;
       if (tab?.marker) layer.animations.push(tab.marker.animate([layer.offset, to].map(x => tab.markerStyle(x / layer.width)), timing));
       if (layer.under) layer.animations.push(layer.under.animate([style(layer, layer.offset), style(layer, to)], timing));
-      layer.finish = finish;
-      motion.onfinish = finish;
+      // Count from release so the next frame advances all layers together.
+      if (speed !== undefined) {
+        const start = performance.now();
+        for (const animation of layer.animations) animation.startTime = start;
+      }
+      motion.onfinish = motion.oncancel = finish;
     };
     const cancel = () => {
-      stopTracking?.();
+      stopTracking();
       const layer = settling ?? swipe?.layer;
       settling = swipe = undefined;
       if (layer?.player) reveal("cancel");
@@ -238,7 +268,7 @@ export function useMobileBack(mobile: boolean, onBack: () => boolean, preview?: 
         return true;
       }
       paint(layer, 0);
-      settle(layer, 0, close ?? back);
+      settle(layer, undefined, close ?? back);
       return true;
     };
     if (mobile) {
@@ -271,7 +301,7 @@ export function useMobileBack(mobile: boolean, onBack: () => boolean, preview?: 
       swipe = { id: touch.identifier, x: touch.clientX, y: touch.clientY, maxY: 0, panel, library,
         direction: rightEdge ? -1 : 1, lastX: touch.clientX, lastTime: e.timeStamp, velocity: 0 };
       document.addEventListener("touchmove", track, { ...options, passive: false });
-      stopTracking = () => document.removeEventListener("touchmove", track);
+      detachMove = () => document.removeEventListener("touchmove", track);
     }, { ...options, passive: true });
 
     function track(e: TouchEvent) {
@@ -283,15 +313,17 @@ export function useMobileBack(mobile: boolean, onBack: () => boolean, preview?: 
       swipe.maxY = Math.max(swipe.maxY, Math.abs(touch.clientY - swipe.y));
       if (!swipe.horizontal) {
         if (Math.max(distance, swipe.maxY) < 10) return;
-        // Never reconsider a vertical or diagonal start, even if the finger
-        // curves sideways later or the scroller has reached its end.
+        // WKWebView can deliver the entire drag as non-cancelable when
+        // touchmove was attached after touchstart. The detail's pan-y
+        // already reserves horizontal movement for us. Keep native scroll
+        // ownership elsewhere, and never reconsider a vertical start.
         if (distance <= swipe.maxY * 1.55 || swipe.panel !== topPanel() ||
-          swipe.panel.matches("[data-pulling]") || !e.cancelable) return cancel();
+          swipe.panel.matches("[data-pulling]") || (!e.cancelable && !(ios && swipe.library))) return cancel();
         if (swipe.library) {
           swipe.direction = delta > 0 ? 1 : -1;
           const turn = detailTurn(swipe.library, swipe.y, swipe.direction);
           if (turn === "stop") {
-            e.preventDefault();
+            if (e.cancelable) e.preventDefault();
             return cancel();
           }
           if (turn !== "back") swipe.tab = turn;
@@ -312,7 +344,7 @@ export function useMobileBack(mobile: boolean, onBack: () => boolean, preview?: 
       if (contact.layer) paint(contact.layer, contact.id === "trackpad" ? dx : dragOffset(contact.layer, dx));
     }
     function finish(x: number, y: number, time: number, cancelled: boolean) {
-      stopTracking?.();
+      stopTracking();
       const contact = swipe;
       swipe = undefined;
       if (!contact?.horizontal) return;
@@ -359,6 +391,12 @@ export function useMobileBack(mobile: boolean, onBack: () => boolean, preview?: 
         } else if (direction < 0) return;
         swipe = { id: "trackpad", x: 0, y, maxY: 0, panel, library, tab, direction, horizontal: true,
           lastX: 0, lastTime: event.timeStamp, velocity: 0, layer: prepare(panel, direction, tab) };
+        if (swipe.layer) {
+          // A departing page stops receiving pointer events. The workspace stays put.
+          const area = panel.closest<HTMLElement>(".workspace") ?? panel;
+          area.addEventListener("wheel", consumePanWheel, { passive: false });
+          detachMove = () => area.removeEventListener("wheel", consumePanWheel);
+        }
       }
       if (swipe?.id !== "trackpad") return;
       if (phase === "cancel") return finish(x, y, event.timeStamp, true);
@@ -367,10 +405,17 @@ export function useMobileBack(mobile: boolean, onBack: () => boolean, preview?: 
     }, options);
     document.addEventListener("touchcancel", release, options);
     document.addEventListener("touchend", release, options);
-    window.addEventListener("resize", cancel, options);
-    window.addEventListener("blur", cancel, options);
-    document.addEventListener("visibilitychange", cancel, options);
-    reduced?.addEventListener?.("change", cancel, options);
+    // The button or release has already chosen its destination. A resize
+    // can end the animation early, but must not undo that choice. An active
+    // drag with no release still cancels. finish() rechecks the top layer.
+    const interrupt = () => {
+      if (settling?.finish) settling.finish();
+      else cancel();
+    };
+    window.addEventListener("resize", interrupt, options);
+    window.addEventListener("blur", interrupt, options);
+    document.addEventListener("visibilitychange", interrupt, options);
+    reduced?.addEventListener?.("change", interrupt, options);
     return () => {
       cancel();
       controller.abort();
