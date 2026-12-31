@@ -67,11 +67,8 @@ jobs:
         run: cargo run --release -p kuma-tauri --features smoke --locked
       - name: Build native desktop application
         run: npm run package:tauri:${{ matrix.bundle }}
-      - name: Preserve macOS bundle layout
-        if: runner.os == 'macOS'
-        run: ditto -c -k --keepParent "target/release/bundle/macos/Kuma Player.app" "KumaPlayer-mac.zip"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: KumaPlayer-${{ matrix.bundle }}-run-${{ github.run_number }}
-          path: ${{ runner.os == 'macOS' && 'KumaPlayer-mac.zip' || matrix.output }}
-          if-no-files-found: error
+      # Keep test builds on the runner, including for manual runs.
+      - name: Check that the desktop package exists
+        env:
+          PACKAGE_GLOB: ${{ matrix.output }}
+        run: compgen -G "$PACKAGE_GLOB"
