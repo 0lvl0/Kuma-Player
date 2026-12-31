@@ -447,6 +447,15 @@ async fn authenticated_ranges_cross_blocks_and_survive_restart() {
     let tail = fetch(&source, "bytes=-20".to_owned()).await.unwrap();
     assert_eq!(tail.bytes().await.unwrap().len(), 20);
     assert_eq!(count.load(Ordering::SeqCst), 3);
+    // Only the first five bytes of the middle block were requested. Its
+    // independent transfer can still be committing when the tiny tail arrives.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while app.media_stats()["activeDownloads"] != 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("all three block downloads should finish before simulating restart");
     assert_eq!(
         app.dispatch("mediaCache:stats", Value::Null).await.unwrap()["usedBytes"],
         TOTAL

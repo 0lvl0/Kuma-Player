@@ -37,6 +37,8 @@ impl Local {
             )
             .await
             .unwrap();
+        // A Windows canonical path has a verbatim prefix absent from playback keys.
+        let file = std::path::Path::new(scan["rootPath"].as_str().unwrap()).join("track.OGG");
         let web = core.media.local(&file);
         let track = json!({"workId":scan["works"][0]["id"],"relativePath":"track.OGG","url":web,"type":"audio"});
         let (url, lease) = core.native_route(file.to_str().unwrap(), None, true, &track);

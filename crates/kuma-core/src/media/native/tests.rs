@@ -45,12 +45,15 @@ async fn native_local_and_prefetched_remote_serve_exact_long_ranges_and_cold_see
         .set_len(TOTAL)
         .unwrap();
     library::allow_scan(&core, &dir).unwrap();
-    core.dispatch(
-        "library:scan",
-        json!({"rootPath":dir,"workDirectoryDepth":0}),
-    )
-    .await
-    .unwrap();
+    let scan = core
+        .dispatch(
+            "library:scan",
+            json!({"rootPath":dir,"workDirectoryDepth":0}),
+        )
+        .await
+        .unwrap();
+    // Use the catalog's path spelling, including ordinary Windows drive names.
+    let file = std::path::Path::new(scan["rootPath"].as_str().unwrap()).join("track.wav");
     let (local, _local) = core.native_route(file.to_str().unwrap(), None, true, &Value::Null);
 
     let hits = Arc::new(AtomicUsize::new(0));

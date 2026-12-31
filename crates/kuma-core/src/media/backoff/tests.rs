@@ -24,7 +24,10 @@ async fn transport_resets_share_a_retry_and_a_complete_block_clears_the_failure(
             let _ = socket.read(&mut [0; 1024]).await;
             count.fetch_add(1, Ordering::SeqCst);
             if available.load(Ordering::SeqCst) {
-                socket.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-1/2\r\nContent-Length: 2\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\nok").await.unwrap();
+                socket.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-1/2\r\nContent-Length: 2\r\nContent-Type: audio/mpeg\r\n\r\nok").await.unwrap();
+                // Only the failing requests should reset the connection. Let
+                // the successful client consume the entire length on Windows.
+                let _ = socket.read(&mut [0; 1]).await;
             }
         }
     });

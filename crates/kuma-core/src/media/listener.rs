@@ -31,15 +31,29 @@ impl Server {
         // Always use a new loopback connection, without proxies, redirects or a
         // media capability (another process may have taken the port).
         let mut socket = TcpStream::connect(self.addr).await?;
-        let request = format!(
-            "GET /health HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
-            self.addr
-        );
+        // Let the client close the connection after reading the marker. On
+        // Windows a server-initiated close can reset a valid loopback response
+        // before the client reads it, causing a needless listener restart.
+        let request = format!("GET /health HTTP/1.1\r\nHost: {}\r\n\r\n", self.addr);
         socket.write_all(request.as_bytes()).await?;
-        let mut response = Vec::with_capacity(256);
-        socket.take(1024).read_to_end(&mut response).await?;
-        Ok(response.starts_with(b"HTTP/1.1 200 ")
-            && response.ends_with(format!("\r\n\r\n{}", self.marker).as_bytes()))
+        let marker = self.marker.to_string();
+        let mut response = [0; 1024];
+        let mut len = 0;
+        while len < response.len() {
+            let count = socket.read(&mut response[len..]).await?;
+            if count == 0 {
+                break;
+            }
+            len += count;
+            let bytes = &response[..len];
+            if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                let body = &bytes[end + 4..];
+                if body.len() >= marker.len() {
+                    return Ok(bytes.starts_with(b"HTTP/1.1 200 ") && body == marker.as_bytes());
+                }
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -103,6 +117,28 @@ mod tests {
     use tempfile::tempdir;
 
     const RECOVER: &str = "mediaCache:recoverGateway";
+
+    #[tokio::test]
+    async fn probe_reads_a_split_marker_without_waiting_for_server_close() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let marker = Uuid::new_v4();
+        let task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let expected = format!("GET /health HTTP/1.1\r\nHost: {addr}\r\n\r\n");
+            let mut request = vec![0; expected.len()];
+            socket.read_exact(&mut request).await.unwrap();
+            assert_eq!(request, expected.as_bytes());
+            let response = format!("HTTP/1.1 200 OK\r\nContent-Length: 36\r\n\r\n{marker}");
+            let (first, last) = response.as_bytes().split_at(response.len() - 5);
+            socket.write_all(first).await.unwrap();
+            tokio::task::yield_now().await;
+            socket.write_all(last).await.unwrap();
+            let _ = socket.read(&mut request).await;
+        });
+        let server = Server { addr, marker, task };
+        assert!(server.healthy().await);
+    }
 
     async fn stop(core: &Core) -> SocketAddr {
         let mut lock = core.media.server.lock().await;
