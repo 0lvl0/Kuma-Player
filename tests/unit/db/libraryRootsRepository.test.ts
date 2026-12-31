@@ -567,6 +567,22 @@ describe("LibraryRootsRepository", () => {
     db.close();
   });
 
+  it("clears only a matching saved folder even if the user supplied non-native path separators or a trailing slash", () => {
+    const db = createInMemoryDatabase();
+    migrate(db);
+    const roots = new LibraryRootsRepository(db);
+    const parent = roots.upsertRoot("/library");
+    const child = roots.upsertRoot("/library/audio");
+    const saved = JSON.stringify("/library/audio/");
+    db.prepare("INSERT INTO settings (key, value_json, updated_at) VALUES ('library.rootPath', ?, 'now')").run(saved);
+    const current = db.prepare("SELECT value_json FROM settings WHERE key = 'library.rootPath'").pluck();
+    roots.clearRootIndex(parent);
+    expect(current.get()).toBe(saved);
+    roots.clearRootIndex(child);
+    expect(current.get()).toBeUndefined();
+    db.close();
+  });
+
   it("只清除可见索引中的待同步作品并保留原文件相关进度", () => {
     const db = createInMemoryDatabase();
     migrate(db);

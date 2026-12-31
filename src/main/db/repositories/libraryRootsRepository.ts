@@ -692,10 +692,17 @@ export class LibraryRootsRepository {
         `,
         )
         .run({ rootId, now });
-      this.db.prepare(`
-        DELETE FROM settings WHERE key = 'library.rootPath'
-          AND value_json = (SELECT json_quote(path) FROM library_roots WHERE id = ?)
-      `).run(rootId);
+      // The local setting retains the user's spelling while upsertRoot resolves
+      // the path (including the drive and native separators on Windows).
+      const root = this.db.prepare(`
+        SELECT r.type, r.path, s.value_json FROM library_roots r
+        JOIN settings s ON s.key = 'library.rootPath' WHERE r.id = ?
+      `).get(rootId) as (ActiveRootRow & { value_json: string }) | undefined;
+      const saved = parseJsonString(root?.value_json);
+      if (root && saved && (saved === root.path ||
+        ((root.type === "local" || root.type === "dlsite") && path.resolve(saved) === root.path))) {
+        this.db.prepare("DELETE FROM settings WHERE key = 'library.rootPath'").run();
+      }
     });
 
     clear();
