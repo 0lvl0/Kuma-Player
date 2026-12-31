@@ -140,7 +140,7 @@ fn millis(s: &str) -> Option<u64> {
     Some((hour * 3600 + min * 60) * 1000 + (sec * 1000.0).round() as u64)
 }
 fn cue(start: u64, end: u64, text: &str) -> Value {
-    json!({"startMs":start,"endMs":end.max(start),"sourceText":text,"translatedText":null,"editedText":null})
+    json!({"startMs":start,"endMs":end,"sourceText":text,"translatedText":null,"editedText":null})
 }
 
 // Some packs put the translation in a second record, sometimes after all
@@ -153,6 +153,13 @@ struct CueGroups {
 
 impl CueGroups {
     fn push(&mut self, start: u64, end: u64, text: String) {
+        // A zero-length cue can never become active. Ignore control and
+        // formatting marks when checking for text, but keep them in real lines.
+        static VISIBLE: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"[^\s\p{Cc}\p{Cf}]").unwrap());
+        if end <= start || !VISIBLE.is_match(&text) {
+            return;
+        }
         let index = *self.slots.entry((start, end)).or_insert_with(|| {
             self.rows.push((start, end, Vec::new()));
             self.rows.len() - 1
@@ -255,6 +262,9 @@ fn parse(path: &str, text: &str) -> Result<Value, String> {
             }
         }
     }
+    if cues.rows.is_empty() {
+        return Err("字幕中没有可显示的台词，请检查时间轴和内容。".into());
+    }
     Ok(cues.finish())
 }
 #[cfg(test)]
@@ -269,13 +279,17 @@ mod tests {
         let work = root.join("album");
         std::fs::create_dir_all(&work).unwrap();
         std::fs::write(work.join("track.wav"), b"song").unwrap();
-        let path = work.join("track.lrc");
-        std::fs::write(&path, "[00:01]old").unwrap();
+        std::fs::write(work.join("track.lrc"), "[00:01]old").unwrap();
         library::allow_scan(&core, &root).unwrap();
-        core.dispatch("library:scan", json!({"rootPath": root}))
+        let scan = core
+            .dispatch("library:scan", json!({"rootPath": root}))
             .await
             .unwrap();
 
+        // Use the indexed path, just like the renderer. On macOS the temp
+        // directory can start with /var, a symlink to /private/var.
+        let indexed_root = Path::new(scan["rootPath"].as_str().unwrap());
+        let path = indexed_root.join("album").join("track.lrc");
         let mut input = json!({ "path": path, "localRevision": "" });
         let initial = load(&core, &input).await.unwrap();
         assert_eq!(initial["cues"][0]["sourceText"], "old");
@@ -292,7 +306,7 @@ mod tests {
             updated["cues"]
         );
 
-        let outside = dir.path().join("outside.lrc");
+        let outside = indexed_root.parent().unwrap().join("outside.lrc");
         std::fs::rename(&path, &outside).unwrap();
         input["localRevision"] = updated["revision"].clone();
         assert!(load(&core, &input).await.is_err());
@@ -405,14 +419,30 @@ mod tests {
     }
 
     #[test]
+    fn rejects_subtitles_without_displayable_dialogue() {
+        for (path, text) in [
+            ("a.srt", "\u{feff} \r\n"),
+            ("a.srt", "没有时间轴"),
+            ("a.srt", "00:00:04,000 --> 00:00:02,000\n字幕"),
+            ("a.vtt", "WEBVTT\n\n00:00.000 --> 00:00.000\n字幕"),
+            ("a.lrc", "[ti:标题]\n[ar:作者]\n[00:01.00]  "),
+            ("a.lrc", "[00:00]\u{200b}\u{feff}"),
+            (
+                "a.ass",
+                "Dialogue: 0,0:00:01.20,0:00:02.90,,0,0,0,0,,{\\an8}",
+            ),
+        ] {
+            assert!(parse(path, text).unwrap_err().contains("没有可显示的台词"));
+        }
+        let mixed = "00:00.000 --> 00:00.000\n跳过\n\n00:00.000 --> 00:00.001\n♪";
+        assert_eq!(parse("a.srt", mixed).unwrap(), json!([cue(0, 1, "♪")]));
+    }
+
+    #[test]
     fn formats() {
         assert_eq!(
             parse("a.lrc", "[01:02:03.25]长音轨").unwrap()[0]["startMs"],
             3_723_250
-        );
-        assert_eq!(
-            parse("a.srt", "00:00:04,000 --> 00:00:02,000\n字幕").unwrap()[0]["endMs"],
-            4000
         );
         assert_eq!(extension("/音声/第 #01 话/问题?.srt"), "srt");
         assert_eq!(extension("https://example.test/file.vtt?a=1#cue"), "vtt");

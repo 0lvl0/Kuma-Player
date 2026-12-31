@@ -9,13 +9,20 @@ import { audioIdentity, liveSession, queueDifference, queueTracks, type LiveSess
 type Playback = ReturnType<typeof usePlaybackSession>;
 type Status = Pick<NativeAudioState, "phase" | "autoplay" | "canPrevious" | "canNext" | "durationMs" | "volume" | "code">
   & { pendingVideo?: string };
+interface PendingSelection {
+  index?: number;
+  latest?: NativeAudioState;
+  positionMs?: number;
+  offsetsMs: number[];
+}
 interface Binding {
   session: PlaybackSession;
   revision: number;
   index: number;
   sequence: number;
+  intentSequence?: number;
   seeking: number;
-  selection?: { latest: NativeAudioState | null };
+  selection?: PendingSelection;
   // Outstanding edit revisions for this decoder chain only. Never hold
   // previous sessions or media rows here.
   revisions: Set<number>;
@@ -25,6 +32,16 @@ let revision = 0;
 function advanceRevision() {
   revision = Math.max(revision + 1, Date.now() * 1000);
   return revision;
+}
+
+// Clamp each press in order. Back followed by Forward at the start of a
+// track is different from a single zero offset. Only send the final seek.
+function seekAfterSelection(pending: PendingSelection, state: NativeAudioState) {
+  if (!pending.offsetsMs.length && pending.positionMs === undefined) return;
+  const limit = state.durationMs ?? Infinity;
+  let position = Math.min(limit, pending.positionMs ?? state.positionMs);
+  for (const offset of pending.offsetsMs) position = Math.max(0, Math.min(limit, position + offset));
+  return position;
 }
 
 function matches(current: Status | null, state: NativeAudioState) {
@@ -70,12 +87,16 @@ export function useNativeAudio(playback: Playback, options: {
     setStatus(null);
   }, []);
   const [delayed, setDelayed] = useState(false);
-  const clock = useMemo(() => audioClock(seconds => {
-    issueRef.current({ op: "seek", positionMs: Math.round(seconds * 1000) });
-  }), []);
   const issueRef = useRef<(action: AudioControl) => void>(() => {});
   const latest = useRef({ playback, options });
   latest.current = { playback, options };
+  const clock = useMemo(() => audioClock(seconds => {
+    issueRef.current({ op: "seek", positionMs: Math.round(seconds * 1000) });
+  }, () => {
+    const pending = binding.current?.selection;
+    if (pending) pending.offsetsMs.length = 0;
+    latest.current.options.onPlaybackIntent?.();
+  }), []);
   const key = bridge && session ? audioIdentity(session) : "";
   const entry = session && (fallback || status?.pendingVideo) ? handoffKey(session) : null;
   const useWeb = !!fallback && fallback.key === entry;
@@ -86,7 +107,10 @@ export function useNativeAudio(playback: Playback, options: {
   const receive = useCallback((state: NativeAudioState | null) => {
     const link = binding.current;
     if (!state || !link || !mounted.current || state.revision !== link.revision || state.sequence <= link.sequence) return;
-    if (state.remoteControl) {
+    // A selection can defer applying this state and replay it on acknowledgement.
+    // Report the system action immediately, only once per revision and sequence.
+    if (state.remoteControl && state.sequence > (link.intentSequence ?? 0)) {
+      link.intentSequence = state.sequence;
       latest.current.options.onPlaybackIntent?.();
     }
     // A same-revision clock event for the old track can beat a selection
@@ -240,11 +264,16 @@ export function useNativeAudio(playback: Playback, options: {
 
   const send = useCallback((link: Binding, action: NativeRequest, prior?: Binding) => {
     if (!bridge) return;
-    // Only a selection already reflected in React is optimistic. Queue
-    // buttons and remote controls wait for the host to choose the index.
+    // Until the host confirms the cursor, the visible row can still be
+    // the previous one. Only an explicit selection has a known destination.
     let pending: Binding["selection"];
+    if (action.op === "select" || action.op === "next" || action.op === "previous") {
+      pending = link.selection = {
+        index: action.op === "select" ? action.index : undefined,
+        latest: link.selection?.latest, offsetsMs: [],
+      };
+    }
     if (action.op === "select" && prior) {
-      pending = link.selection = { latest: null };
       link.index = action.index;
       link.seeking = 0;
       clock.transport.preview(null);
@@ -257,14 +286,34 @@ export function useNativeAudio(playback: Playback, options: {
     }).then(result => {
       if (seek && link.seeking) link.seeking--;
       if (pending) {
-        if (pending !== link.selection || link !== binding.current) return;
+        if (!mounted.current || pending !== link.selection || link !== binding.current) return;
         link.selection = undefined;
-        if (result && pending.latest && pending.latest.sequence > result.sequence) result = pending.latest;
       }
       if (!result && prior) return reconnect(() => mounted.current && link === binding.current && !link.selection, link, prior);
-      receive(result);
+      const before = link.sequence;
+      const state = pending?.latest && (!result || pending.latest.sequence > result.sequence) ? pending.latest : result;
+      receive(state);
+      // A later headset action, decoder change or handoff wins over queued seeks.
+      if (!pending || !result || !state || link !== binding.current || result.revision !== link.revision ||
+          result.sequence <= before || (link.intentSequence ?? 0) > result.sequence ||
+          (pending.index !== undefined && result.index !== pending.index) ||
+          result.index !== state.index || result.id !== state.id || state.phase === "error") return;
+      const positionMs = seekAfterSelection(pending, state);
+      if (positionMs !== undefined) {
+        clock.update(positionMs / 1000);
+        issueRef.current({ op: "seek", positionMs });
+      }
     }).catch(() => {
       if (!mounted.current || link !== binding.current) return;
+      if (pending && !prior) {
+        if (link.selection !== pending) return;
+        link.selection = undefined;
+        if (pending.latest) {
+          const remote = (link.intentSequence ?? 0) > link.sequence;
+          receive(pending.latest);
+          if (remote || link !== binding.current || pending.latest.phase === "error") return;
+        }
+      }
       if (seek && link.seeking) link.seeking--;
       latest.current.options.onError(errorText("other"));
       previous.current = null;
@@ -283,9 +332,21 @@ export function useNativeAudio(playback: Playback, options: {
       previous.current = null;
     }
     if (link && volume && action.op === "volume" && Number.isFinite(action.volume)) volume.current = action.volume;
+    if (link?.selection && action.op === "seek") {
+      link.selection.positionMs = action.positionMs;
+      link.selection.offsetsMs.length = 0;
+      return;
+    }
     if (link) send(link, { ...action, revision: link.revision });
   }, [send]);
   issueRef.current = issue;
+
+  const playAt = useCallback((index = latest.current.playback.session?.queueIndex) => {
+    const link = binding.current;
+    if (!link || index === undefined) return;
+    const destination = link.selection ? link.selection.index : link.index;
+    issue(destination === index ? { op: "play" } : { op: "select", index });
+  }, [issue]);
 
   useLayoutEffect(() => {
     mounted.current = true;
@@ -389,11 +450,17 @@ export function useNativeAudio(playback: Playback, options: {
   const toggle = useCallback(() => issue({ op: "toggle" }), [issue]);
   const seek = useCallback((seconds: number) => {
     if (!Number.isFinite(seconds)) return;
-    const end = status?.durationMs ? status.durationMs / 1000 : seconds;
+    const end = !binding.current?.selection && status?.durationMs ? status.durationMs / 1000 : seconds;
     clock.transport.seek(Math.max(0, Math.min(seconds, end)));
   }, [clock, status?.durationMs]);
+  const seekBy = useCallback((offsetSeconds: number) => {
+    if (!Number.isFinite(offsetSeconds)) return;
+    const pending = binding.current?.selection;
+    if (pending) pending.offsetsMs.push(Math.round(offsetSeconds * 1000));
+    else seek(clock.position() + offsetSeconds);
+  }, [clock, seek]);
   return {
-    active, key, clock, issue, toggle, seek, playing, ended: active && status?.phase === "ended", started: active && startedKey === key, busy: busy && delayed, failed: active && status?.phase === "error",
+    active, key, clock, issue, playAt, toggle, seek, seekBy, playing, ended: active && status?.phase === "ended", started: active && startedKey === key, busy: busy && delayed, failed: active && status?.phase === "error",
     networkError: active && status?.phase === "error" && status.code === "network",
     duration: (status?.durationMs ?? 0) / 1000, volume: status?.volume ?? options.volume?.current ?? 1,
     canPrevious: status?.canPrevious ?? playback.canPrevious, canNext: status?.canNext ?? playback.canNext,

@@ -1,5 +1,6 @@
 import { ListPlus, SkipForward } from "@phosphor-icons/react";
 import { createContext, useCallback, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { watchDetailPress } from "./detailPress";
 import { ModalDialog } from "../components/ModalDialog";
 import type { EnqueueFile, QueuePlacement } from "../hooks/usePlaybackSession";
 
@@ -12,47 +13,6 @@ interface Selection {
 function available({ source, path }: Selection) {
   return source.isConnected && !source.closest("[inert]") &&
     (!source.dataset.queueItem || source.dataset.queueItem === path);
-}
-
-// Keep touchstart/move passive so the native scroller can take over immediately.
-// Consume touchend after a hold so the release doesn't tap the new sheet.
-function watchHold(touch: React.Touch, show: () => void) {
-  const { clientX, clientY, identifier } = touch;
-  const controller = new AbortController();
-  const options = { capture: true, passive: true, signal: controller.signal };
-  let opened = false;
-  let moved = false;
-  const timer = window.setTimeout(() => {
-    opened = true;
-    show();
-  }, 450);
-  const cancel = () => {
-    window.clearTimeout(timer);
-    controller.abort();
-  };
-  // Chromium can send pointermove before touchmove, then still produce a
-  // click on release. Cancel that tap too, unless a native gesture takes over.
-  window.addEventListener("pointermove", event => {
-    if (event.pointerType === "touch" && Math.hypot(event.clientX - clientX, event.clientY - clientY) > 8) {
-      window.clearTimeout(timer);
-      moved = true;
-    }
-  }, options);
-  window.addEventListener("touchmove", event => {
-    const next = event.touches[0];
-    if (!opened && (event.touches.length !== 1 || next.identifier !== identifier ||
-        Math.hypot(next.clientX - clientX, next.clientY - clientY) > 8)) cancel();
-  }, options);
-  window.addEventListener("touchend", event => {
-    if ((opened || moved) && event.cancelable) event.preventDefault();
-    cancel();
-  }, { ...options, passive: false });
-  window.addEventListener("touchstart", cancel, options);
-  window.addEventListener("touchcancel", cancel, options);
-  window.addEventListener("scroll", () => { if (!opened) cancel(); }, options);
-  window.addEventListener("blur", cancel, { signal: controller.signal });
-  document.addEventListener("visibilitychange", cancel, options);
-  return cancel;
 }
 
 // The opener stays stable across playback ticks. Only the open sheet needs
@@ -72,7 +32,7 @@ export function MobileTrackActions({ onEnqueue, children }: { onEnqueue: Enqueue
       track.source.focus({ preventScroll: true });
       select(track);
     };
-    if (touch) cancelHold.current = watchHold(touch, show);
+    if (touch) cancelHold.current = watchDetailPress(touch, show);
     else show();
   }, []);
   useLayoutEffect(() => {

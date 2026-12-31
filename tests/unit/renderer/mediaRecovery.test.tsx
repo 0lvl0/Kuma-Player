@@ -3,12 +3,17 @@ import { createRef } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { CardArtwork } from "../../../src/renderer/components/CardArtwork";
 import { PlayerBar } from "../../../src/renderer/components/PlayerBar";
-import { checkGateway, markTransientFailure, pauseStream, recentFailure, retryFailedStream, watchGateway, watchStream } from "../../../src/renderer/tauri/mediaRecovery";
+import { checkGateway, gatewayReady, isReconnecting, markTransientFailure, pauseStream, recentFailure, retryFailedStream, watchGateway, watchStream } from "../../../src/renderer/tauri/mediaRecovery";
 
 const base = "http://127.0.0.1:45100/kuma/" + "a".repeat(32) + "/";
 const probe = vi.fn(async () => ({ restarted: false }));
 const cleanups: (() => void)[] = [];
 const advance = async (ms: number) => { await act(() => vi.advanceTimersByTimeAsync(ms)); };
+function deferredProbe() {
+  let resolve!: (result: { restarted: boolean }) => void;
+  const promise = new Promise<{ restarted: boolean }>(done => { resolve = done; });
+  return { promise, resolve };
+}
 const state = (el: HTMLMediaElement, props: Record<string, unknown>) => {
   for (const [key, value] of Object.entries(props)) Object.defineProperty(el, key, {configurable:true,value});
 };
@@ -63,6 +68,63 @@ it("多个失败请求复用同一个探测，离线失败不会启动无限探�
   expect(probe).toHaveBeenCalledTimes(1);
 });
 
+it.each(["manual", "online", "resume"] as const)("封面检查期间收到 %s，实际重置线路后才通知一次", async reason => {
+  await checkGateway("resume");
+  await advance(2501);
+  probe.mockClear();
+  const ready = vi.fn();
+  window.addEventListener(gatewayReady, ready);
+  cleanups.push(() => window.removeEventListener(gatewayReady, ready));
+  const first = deferredProbe();
+  const second = deferredProbe();
+  probe.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+  const background = checkGateway("failure");
+  expect(checkGateway(reason)).toBe(background);
+  expect(checkGateway("resume")).toBe(background);
+  expect(probe.mock.calls).toEqual([[false], [true]]);
+  first.resolve({ restarted: true });
+  await advance(10);
+  expect(ready).not.toHaveBeenCalled();
+  second.resolve({ restarted: false });
+  await expect(background).resolves.toEqual({ restarted: true });
+  expect(ready).toHaveBeenCalledOnce();
+  expect(ready.mock.calls[0][0].detail).toMatchObject({ restarted: true, reason });
+});
+
+it("旧封面探测迟迟无回应时，手动重连不必等待旧回执", async () => {
+  await checkGateway("resume");
+  await advance(2501);
+  const first = deferredProbe();
+  probe.mockReturnValueOnce(first.promise);
+  const background = checkGateway("failure");
+  const complete = vi.fn();
+  void checkGateway("manual").then(complete);
+  await advance(1);
+  expect(complete).toHaveBeenCalledWith({ restarted: false });
+  first.resolve({ restarted: true });
+  await expect(background).resolves.toEqual({ restarted: false });
+});
+
+it("封面回执未到时新播放故障立即检查，同一个故障合并，旧回执不影响恢复", async () => {
+  await checkGateway("resume");
+  await advance(2501);
+  probe.mockClear();
+  const first = deferredProbe();
+  probe.mockReturnValueOnce(first.promise).mockResolvedValueOnce({ restarted: true });
+  const background = checkGateway("failure");
+  const watcher = watchGateway();
+  cleanups.push(watcher.dispose);
+  const { load, report } = await renderNetworkError(false, 4);
+  await advance(50);
+  expect(probe.mock.calls).toEqual([[false], [false]]);
+  expect(load).toHaveBeenCalledTimes(2);
+  first.resolve({ restarted: false });
+  await expect(background).resolves.toEqual({ restarted: true });
+  await advance(500);
+  expect(report).not.toHaveBeenCalled();
+  expect(load).toHaveBeenCalledTimes(2);
+});
+
 function setup() {
   const el = document.createElement("audio");
   state(el, {paused:false, readyState:1});
@@ -72,6 +134,57 @@ function setup() {
   cleanups.push(dispose);
   return {el, reload, fail, dispose};
 }
+
+it("联网探测尚未完成就已断网，迟到的本地成功结果不重载媒体", async () => {
+  const watcher = watchGateway();
+  cleanups.push(watcher.dispose);
+  const {reload} = setup();
+  const late = deferredProbe();
+  probe.mockReturnValueOnce(late.promise);
+  fireEvent(window, new Event("online"));
+  await advance(130);
+  watcher.deviceEvent("offline");
+  late.resolve({ restarted: true });
+  await advance(500);
+  expect(reload).not.toHaveBeenCalled();
+  fireEvent(window, new Event("online"));
+  await advance(130);
+  expect(reload).toHaveBeenCalledOnce();
+});
+
+it("旧探测晚于新曲加载完成，不会重载仍在起播的新曲", async () => {
+  const late = deferredProbe();
+  probe.mockReturnValueOnce(late.promise);
+  const pending = checkGateway("online");
+  const { reload } = setup();
+  late.resolve({ restarted: true });
+  await pending;
+  expect(reload).not.toHaveBeenCalled();
+});
+
+it("旧联网探测期间切换歌曲后，用户主动要求重连仍优先", async () => {
+  const late = deferredProbe();
+  probe.mockReturnValueOnce(late.promise);
+  const pending = checkGateway("online");
+  const { reload } = setup();
+  expect(checkGateway("manual")).toBe(pending);
+  late.resolve({ restarted: false });
+  await pending;
+  expect(reload).toHaveBeenCalledOnce();
+  expect(probe).toHaveBeenCalledOnce();
+});
+
+it.each(["合并", "重试"])("联网探测在%s等待期间已切到新曲，不会重载新曲", async stage => {
+  const watcher = watchGateway();
+  cleanups.push(watcher.dispose);
+  if (stage === "重试") probe.mockRejectedValueOnce(new Error("offline"));
+  fireEvent(window, new Event("online"));
+  await advance(stage === "合并" ? 30 : 200);
+  const { reload } = setup();
+  await advance(1800);
+  expect(probe).toHaveBeenCalledTimes(stage === "合并" ? 1 : 2);
+  expect(reload).not.toHaveBeenCalled();
+});
 
 it("离线或后续唤醒使前一次探测的延迟重试失效", async () => {
   const watcher = watchGateway();
@@ -174,6 +287,21 @@ it("恢复时正在拖动进度条则延后一次，手动重连能重新触发"
   expect(reload).toHaveBeenCalledTimes(3);
 });
 
+it("延后恢复时不重复探测，长时间无法接管后结束等待并保留用户重试", async () => {
+  const { el, reload, fail } = setup();
+  reload.mockReturnValue(false);
+  await checkGateway("online");
+  await advance(15000);
+  expect(probe).toHaveBeenCalledOnce();
+  expect(fail).toHaveBeenCalledOnce();
+  const count = reload.mock.calls.length;
+  await advance(60000);
+  expect(reload).toHaveBeenCalledTimes(count);
+  reload.mockReturnValue(true);
+  expect(retryFailedStream(el)).toBe(true);
+  expect(reload).toHaveBeenCalledTimes(count + 1);
+});
+
 it.each([false, true])("重建回环后恢复原进度，时长迟到不保存为零，交接后换签=%s", async renew => {
   const audioRef = createRef<HTMLAudioElement>();
   const invoke = vi.fn(async () => null);
@@ -215,7 +343,7 @@ it.each([false, true])("重建回环后恢复原进度，时长迟到不保存�
   expect(el.currentTime).toBe(37);
 });
 
-it.each(["暂停", "恢复", "超时"])("网络错误自动重试时保留暂停与重连状态，等重试结束再报错 · %s", async action => {
+async function renderNetworkError(started = false, code = 2, workId?: string) {
   const audioRef = createRef<HTMLAudioElement>();
   const report = vi.fn();
   vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(function(this: HTMLMediaElement) {
@@ -228,15 +356,87 @@ it.each(["暂停", "恢复", "超时"])("网络错误自动重试时保留暂停
     this.dispatchEvent(new Event("play"));
     return Promise.resolve();
   });
-  const view = render(<PlayerBar audioRef={audioRef} videoRef={createRef()} onPlaybackError={report}
+  const view = render(<PlayerBar workId={workId} audioRef={audioRef} videoRef={createRef()} onPlaybackError={report}
     currentMediaUrl={base+"a3/file.wav"} currentMediaType="audio" currentFilePath={null} trackName="one"
     workTitle="测试" creator={null} coverPath={null} subtitleVisible={false} onToggleSubtitle={vi.fn()} />);
   await advance(0);
   const el = audioRef.current!;
-  state(el, { error:{code:2}, paused:true, readyState:0 });
+  if (started) {
+    state(el, {readyState:4, duration:180});
+    fireEvent.playing(el);
+  }
+  state(el, { error:{code}, paused:true, readyState:0 });
   fireEvent.error(el);
+  fireEvent.pause(el);
   expect(view.getByText("正在重新连接…")).toBeVisible();
   expect(report).not.toHaveBeenCalled();
+  return { view, el, load, report };
+}
+
+it("正在读取离线副本时更换网络不重载，回环确实重建后可恢复", async () => {
+  const { load, report } = await renderNetworkError(true, 2, "local:offline:album");
+  await act(async () => { await checkGateway("online"); });
+  expect(load).toHaveBeenCalledOnce();
+  probe.mockResolvedValueOnce({ restarted: true });
+  await act(async () => { await checkGateway("online"); });
+  expect(load).toHaveBeenCalledTimes(2);
+  expect(report).not.toHaveBeenCalled();
+});
+
+it.each(["win32", "darwin", "ios", "android"])("%s 播放失败不受刚才的封面探测限速，慢修复期间不误报格式错误", async platform => {
+  vi.stubGlobal("dlsitePlayer", { isTauri: true, platform, isMobile: platform === "ios" || platform === "android", recoverGateway: probe });
+  await checkGateway("resume");
+  await advance(2501);
+  probe.mockClear();
+  const watcher = watchGateway();
+  cleanups.push(watcher.dispose);
+  const cover = document.createElement("img");
+  document.body.append(cover);
+  cover.src = base + "b2/file.jpg";
+  fireEvent.error(cover);
+  fireEvent.error(cover);
+  cover.remove();
+  await advance(500);
+  expect(probe).toHaveBeenCalledOnce();
+  const pending = deferredProbe();
+  probe.mockReturnValueOnce(pending.promise);
+  const { el, load, report } = await renderNetworkError(false, 4);
+  await advance(840);
+  expect(probe).toHaveBeenCalledTimes(2);
+  expect(report).not.toHaveBeenCalled();
+  expect(isReconnecting(el)).toBe(true);
+  pending.resolve({ restarted: true });
+  await advance(1);
+  expect(load).toHaveBeenCalledTimes(2);
+  expect(report).not.toHaveBeenCalled();
+  // Even if a failing host restarts again, don't spin on the same track.
+  probe.mockResolvedValueOnce({ restarted: true });
+  fireEvent.error(el);
+  await advance(18000);
+  expect(load).toHaveBeenCalledTimes(2);
+  expect(report).toHaveBeenCalledOnce();
+});
+
+it.each(["暂停", "无响应", "不支持"])("确认来源失败期间可暂停，探测有界并区分故障 · %s", async action => {
+  const pending = deferredProbe();
+  probe.mockReturnValueOnce(pending.promise);
+  const { el, view, load, report } = await renderNetworkError(false, 4);
+  if (action === "暂停") fireEvent.click(view.getByRole("button", { name: "暂停" }));
+  await advance(550);
+  expect(report).not.toHaveBeenCalled();
+  if (action !== "无响应") pending.resolve({ restarted: action === "暂停" });
+  await advance(6000);
+  expect(isReconnecting(el)).toBe(false);
+  expect(load).toHaveBeenCalledOnce();
+  if (action === "暂停") expect(report).not.toHaveBeenCalled();
+  else {
+    expect(report).toHaveBeenCalledOnce();
+    expect(report).toHaveBeenCalledWith(expect.stringContaining(action === "无响应" ? "连接未恢复" : "格式不受支持"));
+  }
+});
+
+it.each(["暂停", "恢复", "超时"])("网络错误自动重试时保留暂停与重连状态，等重试结束再报错 · %s", async action => {
+  const { view, el, load, report } = await renderNetworkError();
   const pause = view.getByRole("button",{name:"暂停"});
   if (action === "暂停") fireEvent.click(pause);
   await advance(1650);
@@ -250,6 +450,42 @@ it.each(["暂停", "恢复", "超时"])("网络错误自动重试时保留暂停
   await advance(13000);
   expect(view.queryByText("正在重新连接…")).toBeNull();
   expect(report).toHaveBeenCalledTimes(action === "超时" ? 1 : 0);
+});
+
+it.each(["禁止恢复", "允许恢复", "用户暂停", "尚未起播"])("系统中断立即退出重连，未自动恢复时点一次播放即可重试 · %s", async action => {
+  const watcher = watchGateway();
+  cleanups.push(watcher.dispose);
+  const { view, el, load, report } = await renderNetworkError(action !== "尚未起播");
+  load.mockImplementation(() => state(el, {error:null, readyState:0, paused:true}));
+  await advance(300);
+  act(() => watcher.deviceEvent("interrupted"));
+  expect(isReconnecting(el)).toBe(false);
+  expect(view.queryByText("正在重新连接…")).toBeNull();
+  // WebKit may deliver queued events after the interruption has paused the element.
+  fireEvent.play(el);
+  expect(view.getByRole("button", {name:"播放"})).toBeVisible();
+  fireEvent.playing(el);
+  await advance(3000);
+  expect(load).toHaveBeenCalledOnce();
+  if (action === "用户暂停") act(() => pauseStream(el));
+  act(() => watcher.deviceEvent(action === "禁止恢复" ? "resume-denied" : "resume-allowed"));
+  if (action !== "允许恢复") {
+    watcher.resume();
+    await advance(60000);
+    expect(load).toHaveBeenCalledOnce();
+    expect(el.paused).toBe(true);
+    fireEvent.click(view.getByRole("button", {name:"播放"}));
+  }
+  await advance(0);
+  expect(load).toHaveBeenCalledTimes(2);
+  expect(el.paused).toBe(false);
+  state(el, {readyState:4});
+  fireEvent.playing(el);
+  el.currentTime = 1;
+  fireEvent.timeUpdate(el);
+  await advance(13000);
+  expect(isReconnecting(el)).toBe(false);
+  expect(report).not.toHaveBeenCalled();
 });
 
 it("只对同一网关资源的临时上游错误重试，不把其他 HTTP 错误当作可恢复的格式问题", async () => {

@@ -7,6 +7,8 @@ export type SetupService = "kikoeru" | "voice-comic" | "nas";
 
 interface RecentStartProps {
   pending: boolean;
+  error?: string | null;
+  onRetry?: () => void;
   hasLocal: boolean;
   mobile?: boolean;
   showKikoeru?: boolean;
@@ -18,10 +20,17 @@ interface RecentStartProps {
   onService: (service: SetupService) => void;
 }
 
-export function RecentStart({ pending, hasLocal, mobile, showKikoeru = true, hasKikoeru, hasComics,
+export function RecentStart({ pending, error, onRetry, hasLocal, mobile, showKikoeru = true, hasKikoeru, hasComics,
   connecting, onLocal, onOnline, onService }: RecentStartProps) {
   if (pending && mobile) return <LibraryPlaceholder label="正在读取播放记录…" />;
   if (pending) return <div className="recent-start" role="status">正在读取播放记录…</div>;
+  if (error) return <section className="recent-start" aria-label="最近播放读取失败">
+    <h2>读取最近播放失败</h2>
+    <p role="alert">{error}</p>
+    <div className="recent-start-actions">
+      <button type="button" onClick={onRetry}>重新读取</button>
+    </div>
+  </section>;
   const services = [
     { id: "kikoeru", icon: Headphones, label: "Kikoeru", visible: showKikoeru,
       action: hasKikoeru ? "打开 Kikoeru" : "连接 Kikoeru", hint: hasKikoeru ? "浏览自建音声库" : "连接自己的音声资料库" },

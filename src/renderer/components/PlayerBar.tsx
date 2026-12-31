@@ -15,6 +15,7 @@ import type { PlaybackPlan } from "../../shared/playbackRuntime";
 import { api } from "../api/client";
 import type { QueueActions } from "../hooks/usePlaybackSession";
 import { usePlaybackScrub } from "../hooks/usePlaybackScrub";
+import { registerUpdatePlayback } from "../hooks/updatePlayback";
 import { SleepTimerContext } from "../hooks/useSleepTimer";
 import type { NowPlayingQueue } from "../hooks/useNowPlayingQueue";
 import { defaultPlaybackSeekSeconds } from "../playbackPreferences";
@@ -407,6 +408,8 @@ export function PlayerBar({
   // A manifest can rename the playing file without changing its decoder.
   // Passive cleanup saves the outgoing track before the next name is installed.
   const checkpointName = useRef(trackName);
+  const pendingWrites = useRef(new Set<Promise<boolean>>());
+  const pausingForUpdate = useRef<HTMLMediaElement | null>(null);
   useEffect(() => { checkpointName.current = trackName; }, [trackName]);
   const persistPlaybackState = useCallback((element: HTMLMediaElement, filePath: string | null) => {
     // Restoring an existing position can itself emit seeked on a paused
@@ -422,7 +425,7 @@ export function PlayerBar({
     const positionMs = Math.floor(element.currentTime * 1000);
     if (workId?.startsWith("voice-comic:")) onComicProgress?.(workId, filePath, positionMs, durationMs);
     try {
-      void Promise.resolve(api.invoke<{ ok: boolean; progress?: number }>(channels.playbackSaveState, {
+      const writing = Promise.resolve(api.invoke<{ ok: boolean; progress?: number }>(channels.playbackSaveState, {
         filePath,
         positionMs,
         durationMs,
@@ -432,11 +435,50 @@ export function PlayerBar({
         } : {}),
       })).then((result) => {
         if (workId && result?.ok && typeof result.progress === "number") onProgressSaved?.(workId, result.progress);
-      }).catch(() => {});
+        return result?.ok === true;
+      }).catch(() => false);
+      const pending = pendingWrites.current;
+      pending.add(writing);
+      void writing.then(() => pending.delete(writing));
+      return writing;
     } catch {
       // App shutdown can tear down IPC before the media element unmounts.
+      return false;
     }
   }, [onProgressSaved, onComicProgress, workId, mediaId, currentMediaType]);
+
+  useEffect(() => registerUpdatePlayback(async () => {
+    const active = activePlaybackRef.current;
+    const el = active?.element;
+    const wasPlaying = el && !el.ended && (!el.paused || isReconnecting(el));
+    const resume = () => {
+      if (!el || pausingForUpdate.current !== el) return;
+      pausingForUpdate.current = null;
+      if (active !== activePlaybackRef.current || !wasPlaying || !el.paused || el.ended || holdAutoplay.current) return;
+      if (!retryFailedStream(el)) void Promise.resolve(el.play()).catch(() => {});
+    };
+    try {
+      pausingForUpdate.current = el ?? null;
+      if (el) pauseStream(el);
+      // Finish older checkpoints first so a slow write cannot replace the
+      // final position. Held queue items have no playback history to create.
+      const previous = pendingWrites.current.size ? await Promise.all(pendingWrites.current) : [];
+      let saved = !previous.includes(false);
+      if (active && active === activePlaybackRef.current && active.canSave && !active.pending) {
+        const position = active.element.currentTime;
+        saved = await persistPlaybackState(active.element, active.filePath) === true;
+        if (position !== active.element.currentTime) throw new Error("播放位置已改变，请重试。");
+      }
+      if (!saved) throw new Error("未能保存播放进度，已取消安装。请稍后重试。");
+      if (active !== activePlaybackRef.current || (el && !el.paused && !el.ended)) {
+        throw new Error("播放状态已改变，请重试。");
+      }
+      return resume;
+    } catch (error) {
+      resume();
+      throw error;
+    }
+  }), [holdAutoplay, persistPlaybackState]);
 
   const persistActivePlaybackState = useCallback((element: HTMLMediaElement) => {
     const activePlayback = activePlaybackRef.current;
@@ -450,13 +492,15 @@ export function PlayerBar({
     // Native looping keeps the media, playback rate and subtitle timeline in sync.
     el.loop = repeatCurrent;
     const onPlay = () => {
+      // An interrupted stream can deliver its queued play event after it paused.
+      if (el.paused) return;
       holdAutoplay.current = false;
       getInactiveMediaElement()?.pause();
       setPlaying(true);
     };
     const onPause = () => {
       setPlaying(false);
-      persistActivePlaybackState(el);
+      if (pausingForUpdate.current !== el) persistActivePlaybackState(el);
     };
     const handleTimeUpdate = (event: Event) => {
       if (document.hidden && event.type === "visibilitychange") {
@@ -605,26 +649,13 @@ export function PlayerBar({
     el.playbackRate = 1;
     let disposed = false;
     let confirmed = false;
-    let pendingError: number | undefined;
-    const clearError = () => {
-      window.clearTimeout(pendingError);
-      pendingError = undefined;
-    };
     const onStarted = started.current;
     const activePlayback = { element: el, filePath: currentFilePath, restoring: true, pending: queuedPlay.current, canSave: false,
       fail(message: string) {
         if (disposed || isReconnecting(el)) return;
-        // An HTTP failure can surface as "unsupported" just before the
-        // host identifies that exact range as retryable.
-        if (isGatewayUrl(currentMediaUrl) && el.error?.code === 4) {
-          pendingError ??= window.setTimeout(() => {
-            pendingError = undefined;
-            if (!disposed && el.error && !isReconnecting(el)) onPlaybackError?.(message);
-          }, 400);
-        } else onPlaybackError?.(message);
+        onPlaybackError?.(message);
       },
       confirm() {
-        clearError();
         if (disposed || confirmed || el.error) return;
         confirmed = true;
         activePlayback.canSave = true;
@@ -723,10 +754,9 @@ export function PlayerBar({
           setPlaying(false);
           onPlaybackError?.("媒体连接未恢复，请检查网络后重新播放。");
         }, autoplay, busy => {
-          clearError();
           setReconnecting(busy);
           if (busy) onPlaybackRecovered?.();
-        });
+        }, { local: workId?.startsWith("local:"), onUnsupported: () => onPlaybackError?.(describeMediaError(el)) });
       }
       if (!handoff && !restoresInMemoryPosition && !fromStart) {
         try {
@@ -751,7 +781,6 @@ export function PlayerBar({
     })();
 
     return () => {
-      clearError();
       if (handoff && !activePlayback.restoring) checkpointForReload(!el.paused);
       persistPlaybackState(el, currentFilePath);
       if (window.dlsitePlayer?.isMobile && window.dlsitePlayer.nativeAudio && !el.isConnected && el.hasAttribute("src")) {
@@ -767,7 +796,7 @@ export function PlayerBar({
       stopWatching?.();
       removeLoadedListener?.();
     };
-  }, [audioRef, currentFilePath, currentMediaType, currentMediaUrl, getActiveMediaElement, handoff, onPlaybackError, onPlaybackRecovered, persistPlaybackState, retryHandoff, scrub, videoRef]);
+  }, [audioRef, currentFilePath, currentMediaType, currentMediaUrl, getActiveMediaElement, handoff, onPlaybackError, onPlaybackRecovered, persistPlaybackState, retryHandoff, scrub, videoRef, workId]);
 
   // Docking keeps the video playing, so there may be no pause or checkpoint yet.
   useEffect(() => {

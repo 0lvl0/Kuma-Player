@@ -216,6 +216,37 @@ describe("VoiceComicClient", () => {
     fetcher.mockResolvedValueOnce(Response.json({ accepted: true, status }));
     expect(await client.startScan()).toEqual({ accepted: true, status });
     expect(fetcher.mock.calls.at(-1)?.[1]?.method).toBe("POST");
+    const emptyScan = { id: "b".repeat(32), workCount: 12 };
+    fetcher.mockResolvedValueOnce(Response.json({ ...status, running: false, lastError: "/private", emptyScan }));
+    const blocked = await client.getScanStatus();
+    expect(blocked?.emptyScan).toEqual(emptyScan);
+    expect(blocked?.lastError).not.toContain("/private");
+    fetcher.mockResolvedValueOnce(Response.json({ accepted: true, status }));
+    await client.startScan(emptyScan.id);
+    expect(new Headers(fetcher.mock.calls.at(-1)?.[1]?.headers).get("x-kuma-confirm-empty")).toBe(emptyScan.id);
+  });
+
+  it("uses file revisions in resource URLs while preserving identities and rejecting arbitrary queries", async () => {
+    await configured();
+    const raw = rawWork();
+    const read = async (version: string) => {
+      const mediaFiles = raw.mediaFiles.map((file, index) => index ? file : { ...file, sizeBytes: 10, mediaVersion: version });
+      fetcher.mockResolvedValueOnce(Response.json({ libraryKind: "voice-comic" }))
+        .mockResolvedValueOnce(Response.json({ items: [{ ...raw, mediaFiles, coverPath: `/api/assets/${originalId}`, coverVersion: "c".repeat(24) }] }));
+      return (await client.listWorks())[0]!;
+    };
+    const before = await read("d".repeat(24));
+    const after = await read("f".repeat(24));
+    expect(after.id).toBe(before.id);
+    expect(after.mediaFiles[0]).toMatchObject({ path: before.mediaFiles[0].path, sizeBytes: 10 });
+    expect(after.mediaFiles[0].url).not.toBe(before.mediaFiles[0].url);
+    expect(after.mediaFiles[1]).toEqual(before.mediaFiles[1]);
+    expect(after.coverPath).toMatch(/\?v=c{24}$/);
+    const url = after.mediaFiles[0].url!;
+    fetcher.mockResolvedValueOnce(new Response("0123456789"));
+    expect(await (await client.respond(new Request(url))).text()).toBe("0123456789");
+    expect(fetcher.mock.calls.at(-1)?.[0]).toBe(`${serviceUrl}/api/media/${originalId}?v=${"f".repeat(24)}`);
+    expect((await client.respond(new Request(url + "&secret=x"))).status).toBe(400);
   });
 
   it("reads complete covers from disk after reopening without a network request, even when ciphertext changes", async () => {

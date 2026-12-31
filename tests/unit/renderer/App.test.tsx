@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "../../../src/renderer/App";
 import { channels } from "../../../src/main/ipc/channels";
 import type { KikoeruTrackResult } from "../../../src/shared/kikoeru";
+import type { NativeAudio } from "../../../src/shared/nativeAudio";
 import type { LibraryRootSummary, LibraryWorkSummary } from "../../../src/shared/types";
 import { asmrAutoSelectSettingKey } from "../../../src/shared/asmrServers";
 
@@ -1028,6 +1029,58 @@ describe("App library scanning", () => {
     expect(screen.queryByText(/Error invoking remote method/)).toBeNull();
   });
 
+  it("后台重连不锁定来源，停止等到扫描退出，随即允许重扫并忽略旧批次", async () => {
+    const root = { id: 42, type: "local", name: "NAS", path: "/Volumes/NAS", workDirectoryDepth: 1,
+      status: "unreachable", workCount: 0 };
+    let progress!: (payload: unknown) => void;
+    let finish!: (value: unknown) => void;
+    let reconnect!: (value: unknown) => void;
+    const invoke = vi.fn(async (channel: string, _payload?: unknown) => {
+      if (channel === channels.libraryListRoots) return [root];
+      if (channel === channels.libraryReconnectRoot) return new Promise(resolve => { reconnect = resolve; });
+      if (channel === channels.libraryScan) return new Promise(resolve => { finish = resolve; });
+      return [];
+    });
+    window.dlsitePlayer = {
+      invoke: invoke as Window["dlsitePlayer"]["invoke"],
+      on: (channel, listener) => {
+        if (channel === channels.libraryScanProgress) progress = listener;
+        return () => {};
+      },
+    };
+    const report = (phase: string, batch: number) => act(() => {
+      progress({ batch, phase, rootPath: root.path, visitedDirectories: 0, visitedFiles: 0, worksFound: 0, unclassifiedPaths: 0 });
+    });
+    renderLibrary("本地文件夹");
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith(channels.libraryReconnectRoot, { rootId: 42 }));
+    fireEvent.click(screen.getByRole("button", { name: /^来源/ }));
+    const refresh = () => screen.getByRole("button", { name: "刷新 NAS" });
+    fireEvent.click(refresh());
+    expect(screen.queryByRole("button", { name: "停止" })).toBeNull();
+    report("started", 18);
+    fireEvent.click(screen.getByRole("button", { name: "停止" }));
+    expect(invoke).toHaveBeenCalledWith(channels.libraryScanStop, { batch: 18 });
+    report("completed", 18);
+    expect(screen.getByText("正在停止扫描…")).toBeVisible();
+    expect(screen.getByRole("button", { name: "刷新" })).toBeDisabled();
+    const before = invoke.mock.calls.filter(([channel]) => channel === channels.libraryListWorks).length;
+    await act(async () => finish({ cancelled: false, stopped: true, rootPath: null, works: [] }));
+    expect(screen.getByText("扫描已停止，已保留原有资料库索引。")).toBeVisible();
+    expect(invoke.mock.calls.filter(([channel]) => channel === channels.libraryListWorks)).toHaveLength(before);
+    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+    expect(invoke.mock.calls.filter(([channel]) => channel === channels.libraryScan)).toHaveLength(2);
+    report("started", 18);
+    expect(screen.queryByRole("button", { name: "停止" })).toBeNull();
+    report("started", 19);
+    await act(async () => reconnect({ connected: false, message: "后台重连超时", root }));
+    expect(screen.queryByText("后台重连超时")).toBeNull();
+    expect(screen.getByRole("button", { name: "停止" })).toBeEnabled();
+    report("completed", 19);
+    expect(screen.getByText("正在更新资料库…")).toBeVisible();
+    await act(async () => finish({ cancelled: false, rootPath: root.path, works: [] }));
+    expect(screen.getByRole("button", { name: "刷新" })).toBeEnabled();
+  });
+
   it.each(["全部完成", "首个失败", "停止"])("本地刷新逐项扫描所有来源，保留各自深度并响应%s", async (mode) => {
     const roots: LibraryRootSummary[] = [0, 1, 2].map((id) => ({
       id, name: `来源 ${id}`, path: `/library/${id}`, type: "local", workDirectoryDepth: id === 0 ? 0 : 1,
@@ -1036,6 +1089,7 @@ describe("App library scanning", () => {
     let finish!: () => void;
     const pending = new Promise<void>((resolve) => { finish = resolve; });
     const scans: unknown[] = [];
+    let progress!: (payload: unknown) => void;
     const invoke = vi.fn(async (channel: string, payload?: unknown) => {
       if (channel === channels.libraryListRoots) return roots;
       if (channel === channels.libraryScan) {
@@ -1048,14 +1102,22 @@ describe("App library scanning", () => {
       }
       return [];
     });
-    window.dlsitePlayer = { invoke: invoke as Window["dlsitePlayer"]["invoke"], on: vi.fn() };
+    window.dlsitePlayer = {
+      invoke: invoke as Window["dlsitePlayer"]["invoke"],
+      on: (channel, listener) => {
+        if (channel === channels.libraryScanProgress) progress = listener;
+        return () => {};
+      },
+    };
     renderLibrary("本地文件夹");
     fireEvent.click(await screen.findByRole("button", { name: "刷新" }));
     expect(scans).toEqual([{ rootPath: roots[0].path, rootType: "local", workDirectoryDepth: 0 }]);
     if (mode === "停止") {
+      act(() => progress({ phase: "started", batch: 1, rootPath: roots[0].path, visitedDirectories: 0,
+        visitedFiles: 0, worksFound: 0, unclassifiedPaths: 0 }));
       fireEvent.click(screen.getByRole("button", { name: "停止" }));
       expect(screen.getByRole("button", { name: "刷新" })).toBeDisabled();
-      expect(invoke).toHaveBeenCalledWith(channels.libraryScanStop);
+      expect(invoke).toHaveBeenCalledWith(channels.libraryScanStop, { batch: 1 });
     }
     await act(async () => { finish(); await pending; });
     await waitFor(() => expect(screen.getByRole("button", { name: "刷新" })).toBeEnabled());
@@ -1965,6 +2027,48 @@ describe("App library scanning", () => {
     }
   });
 
+  it.each(["拖动中", "松手后"])("原生播放器拖动甲的进度条，乙的目录在%s返回也不能切歌", async mode => {
+    const first = createKikoeruWork("甲", { id: "kikoeru:root-test:100002", metadataJson: { kikoeruWorkId: "100002" } });
+    const second = createKikoeruWork("乙");
+    let finish!: (tracks: KikoeruTrackResult) => void;
+    const pending = new Promise<KikoeruTrackResult>(resolve => { finish = resolve; });
+    const { invoke, root } = installKikoeruBridge({ work: second, extra(channel, payload) {
+      if (channel === channels.kikoeruListWorks) return { items: [first, second], currentPage: 1, pageSize: 50, totalCount: 2, totalPages: 1 };
+      if (channel === channels.kikoeruGetTracks && (payload as { workId: string }).workId === "100001") return pending;
+    } });
+    const command = vi.fn<NativeAudio["command"]>(async request => request.op !== "set" && request.op !== "seek" ? null : {
+      revision: request.revision, phase: "playing", autoplay: true, durationMs: 600000,
+      positionMs: request.op === "seek" ? request.positionMs : 120000, sequence: request.op === "seek" ? 2 : 1,
+      serial: 1, id: 1, index: 0, queueLength: 1, canNext: false, canPrevious: false, volume: 1,
+    });
+    Object.assign(window.dlsitePlayer, { isTauri: true, isMobile: true, platform: "ios", nativeAudio: { command, onState: () => () => {} } });
+    renderLibrary("Kikoeru");
+    fireEvent.click(await screen.findByRole("button", { name: "播放作品 甲" }));
+    await screen.findByRole("button", { name: "暂停作品 甲" });
+    fireEvent.click(screen.getByRole("button", { name: "播放作品 乙" }));
+    expect(invoke).toHaveBeenCalledWith(channels.kikoeruGetTracks, { rootId: root.id, workId: "100001" });
+    expect(screen.getByRole("button", { name: "取消准备播放 乙" })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "打开正在播放详情" }));
+    const slider = await screen.findByLabelText("播放进度");
+    expect(slider).toHaveValue("120");
+    const bar = slider.closest(".mobile-scrub")!;
+    vi.spyOn(bar, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 300, 600, 50));
+    const pointer = (type: string, clientX: number) => fireEvent(bar, Object.assign(
+      new MouseEvent(type, { bubbles: true, clientX, clientY: 320 }), { pointerId: 1, pointerType: "touch", isPrimary: true }));
+    pointer("pointerdown", 120);
+    pointer("pointermove", 375);
+    expect(slider).toHaveValue("375");
+    expect(command).not.toHaveBeenCalledWith(expect.objectContaining({ op: "seek" }));
+    const release = () => act(async () => { pointer("pointerup", 375); });
+    if (mode === "松手后") await release();
+    await act(async () => finish(createKikoeruTracks()));
+    if (mode === "拖动中") await release();
+    expect(command.mock.calls.map(([request]) => request).filter(request => request.op !== "snapshot")).toMatchObject([
+      { op: "set", tracks: [{ workId: first.id }] }, { op: "seek", positionMs: 375000 },
+    ]);
+    expect(screen.getByLabelText("播放进度")).toHaveValue("375");
+  });
+
   it.each(["等到目录", "取消", "离开", "手动下一首"])("自然结束不能吞掉正在准备的点播，用户仍能改主意 · %s", async mode => {
     const second = createKikoeruWork("乙");
     const first = createKikoeruWork("甲", { id: "kikoeru:root-test:100002", metadataJson: { kikoeruWorkId: "100002" } });
@@ -2201,7 +2305,12 @@ describe("App library scanning", () => {
     expect(screen.getByText(/已连接到 api.asmr-300.com/)).toBeTruthy();
   });
 
-  it("persists auto selection and disables it before a manual ASMR node connection", async () => {
+  it.each(["直接切换", "先失败再登录", "登录后保存偏好失败"])("手选 ASMR.ONE 节点只在连接成功后关闭自动选择：%s", async mode => {
+    const target = "https://api.asmr-300.com";
+    const draft = mode !== "直接切换";
+    const settingsWrites: boolean[] = [];
+    const manualRequests: unknown[] = [];
+    let connected = false;
     let autoSelect = false;
     let root: LibraryRootSummary = {
       id: nextRootId++, type: "kikoeru", path: "https://api.asmr-200.com", name: "ASMR.ONE",
@@ -2210,10 +2319,22 @@ describe("App library scanning", () => {
     const invoke = vi.fn(async (channel: string, payload?: unknown) => {
       if (channel === channels.libraryListRoots) return [root];
       if (channel === channels.settingsGet) return payload === asmrAutoSelectSettingKey ? autoSelect : null;
-      if (channel === channels.settingsUpdate) { autoSelect = (payload as { value: boolean }).value; return { ok: true }; }
+      if (channel === channels.settingsUpdate) {
+        const { key, value } = payload as { key: string; value: boolean };
+        if (key === asmrAutoSelectSettingKey) {
+          settingsWrites.push(value);
+          if (!value && (!connected || mode === "登录后保存偏好失败")) throw new Error("storage error");
+          autoSelect = value;
+        }
+        return { ok: true };
+      }
       if (channel === channels.kikoeruAsmrProbe) return [{ serverUrl: "https://api.asmr-300.com", status: "online", latencyMs: 35, checkedAt: new Date().toISOString() }];
       if (channel === channels.kikoeruConnect) {
-        expect(autoSelect).toBe(false);
+        if ((payload as {serverUrl:string}).serverUrl === target) {
+          manualRequests.push(payload);
+          if (mode === "先失败再登录" && manualRequests.length === 1) throw new Error("offline");
+          connected = true;
+        }
         root = { ...root, path: (payload as { serverUrl: string }).serverUrl };
         return { root, probe: { online: true, version: null } };
       }
@@ -2229,10 +2350,34 @@ describe("App library scanning", () => {
     await waitFor(() => expect(checkbox).not.toBeDisabled());
     fireEvent.click(checkbox);
     await waitFor(() => expect(checkbox).toBeChecked());
-    fireEvent.change(screen.getByLabelText("ASMR.ONE 节点"), { target: { value: "https://api.asmr-300.com" } });
-    await screen.findByRole("button", { name: "服务器设置" });
-    expect(autoSelect).toBe(false);
-    expect(invoke).toHaveBeenCalledWith(channels.kikoeruConnect, { rootId: root.id, serverUrl: "https://api.asmr-300.com" });
+    if (draft) {
+      fireEvent.change(screen.getByLabelText("ASMR.ONE 用户名"), {target:{value:"listener"}});
+      fireEvent.change(screen.getByLabelText("ASMR.ONE 密码"), {target:{value:"test-password"}});
+    }
+    fireEvent.change(screen.getByLabelText("ASMR.ONE 节点"), { target: { value: target } });
+    if (draft) {
+      expect(settingsWrites).toEqual([true]);
+      expect(manualRequests).toHaveLength(0);
+      const submit = () => fireEvent.click(screen.getByRole("button",{name:"登录并连接 ASMR.ONE"}));
+      submit();
+      if (mode === "先失败再登录") {
+        await waitFor(() => expect(manualRequests).toHaveLength(1));
+        await waitFor(() => expect(screen.getByRole("button",{name:"登录并连接 ASMR.ONE"})).toBeEnabled());
+        expect(checkbox).toBeChecked();
+        expect(settingsWrites).toEqual([true]);
+        submit();
+      }
+    }
+    await waitFor(() => expect(settingsWrites).toEqual([true,false]));
+    expect(connected).toBe(true);
+    expect(autoSelect).toBe(mode === "登录后保存偏好失败");
+    for (const request of manualRequests) expect(request).toEqual({
+      rootId:root.id, serverUrl:target, manualAsmrNode:true,
+      ...(draft ? {username:"listener", password:"test-password"} : {}),
+    });
+    if (mode === "登录后保存偏好失败") {
+      expect(await screen.findByText(/已切换节点，但未能关闭自动选择/)).toBeVisible();
+    }
   });
 
   it("lets an offline user change the server in settings and preserves the old address on failure", async () => {
@@ -2875,24 +3020,33 @@ describe("App library scanning", () => {
     await waitFor(() => expect(screen.getByRole("button", { name: "睡前收藏" })).toHaveClass("active"));
   });
 
-  it("filters Kikoeru works by subtitle availability within the catalog", async () => {
-    const work = createKikoeruWork("Kikoeru有字幕作品");
-    const { invoke, root } = installKikoeruBridge({ work });
-
-    renderLibrary("Kikoeru");
-
-    await screen.findByRole("button", { name: "选择作品 Kikoeru有字幕作品" });
-    fireEvent.change(screen.getByRole("combobox", { name: "字幕筛选" }), { target: { value: "with" } });
-    expect(screen.getByRole("heading", { name: "Kikoeru" })).toBeInTheDocument();
-    expect(screen.getByRole("combobox", { name: "字幕筛选" })).toHaveValue("with");
-
-    expect(await screen.findByRole("button", { name: "选择作品 Kikoeru有字幕作品" })).toBeTruthy();
-    await waitFor(() =>
-      expect(invoke).toHaveBeenCalledWith(
-        channels.kikoeruListWorks,
-        expect.objectContaining({ rootId: root.id, subtitle: "with" }),
-      ),
-    );
+  it.each([
+    ["Kikoeru", "http://kikoeru.local:8888"],
+    ["ASMR.ONE", "https://api.asmr-200.com"],
+  ] as const)("%s 一键筛选带字幕作品，再点恢复全部，保留排序", async (source, serverUrl) => {
+    const work = createKikoeruWork("雨夜");
+    const other = createKikoeruWork("雨声", { hasSubtitles: false, externalId: "RJ01000002", metadataJson: { kikoeruWorkId: "100002" } });
+    const { invoke, root } = installKikoeruBridge({
+      work, serverUrl,
+      extra(channel, payload) {
+        if (channel !== channels.kikoeruListWorks) return;
+        const items = (payload as { subtitle: string }).subtitle === "with" ? [work] : [work, other];
+        return { items, currentPage: 1, pageSize: 50, totalCount: items.length, totalPages: 1 };
+      },
+    });
+    renderLibrary(source);
+    await screen.findByText("雨声");
+    fireEvent.change(screen.getByRole("combobox", { name: "排序" }), { target: { value: "rating" } });
+    fireEvent.click(screen.getByRole("button", { name: "仅看字幕", pressed: false }));
+    expect(screen.getByRole("button", { name: "仅看字幕", pressed: true })).toBeVisible();
+    await waitFor(() => expect(screen.queryByText("雨声")).toBeNull());
+    expect(await screen.findByText("雨夜")).toBeVisible();
+    expect(invoke).toHaveBeenCalledWith(channels.kikoeruListWorks,
+      expect.objectContaining({ rootId: root.id, page: 1, sort: "rating", subtitle: "with" }));
+    fireEvent.click(screen.getByRole("button", { name: "仅看字幕", pressed: true }));
+    expect(screen.getByRole("button", { name: "仅看字幕", pressed: false })).toBeVisible();
+    expect(await screen.findByText("雨声")).toBeVisible();
+    expect(screen.getByRole("combobox", { name: "排序" })).toHaveValue("rating");
   });
 
   it("combines tags outside the visible page with a search and keeps likes independent of selection", async () => {
@@ -2932,6 +3086,9 @@ describe("App library scanning", () => {
     fireEvent.change(screen.getByRole("searchbox"), { target: { value: "雨" } });
     await waitFor(() => expect(invoke).toHaveBeenCalledWith(channels.kikoeruListWorks,
       expect.objectContaining({ query: "雨", tagIds: [7, 8] })));
+    fireEvent.click(button("仅看字幕"));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith(channels.kikoeruListWorks,
+      expect.objectContaining({ query: "雨", tagIds: [7, 8], subtitle: "with" })));
     fireEvent.click(button("清除标签筛选 旅行"));
     await waitFor(() => expect(invoke).toHaveBeenCalledWith(channels.kikoeruListWorks,
       expect.objectContaining({ query: "雨", tagIds: [8] })));
@@ -3154,6 +3311,137 @@ describe("App library scanning", () => {
     expect(screen.queryByRole("button", { name: "播放音轨 track.mp3" })).toBeNull();
   });
 
+  async function localEditor(save: (value: unknown) => Promise<void>, title = "旧标题", metadata = {}) {
+    const work = createKikoeruWork(title, {
+      id: "local:root-1:folder:album", sourceType: "local", rootPaths: ["/library/album"],
+      metadataJson: { circle: "旧社团", ...metadata },
+    });
+    const read = vi.fn(async () => [{ ...work }]);
+    const invoke = vi.fn(async (channel: string, payload?: unknown) => {
+      if (channel === channels.libraryListWorks) return read();
+      if (channel === channels.libraryRefreshMetadata) return { updated: true };
+      if (channel === channels.libraryListRoots || channel === channels.collectionList) return [];
+      if (channel === channels.libraryUpdateWork) return save(payload);
+      return null;
+    });
+    let metadataUpdated!: (payload: unknown) => void;
+    window.dlsitePlayer = {
+      invoke: invoke as Window["dlsitePlayer"]["invoke"],
+      on(channel, listener) {
+        if (channel === channels.libraryMetadataUpdated) metadataUpdated = listener;
+        return () => {};
+      },
+    };
+    render(<App />);
+    const nav = within(screen.getByLabelText("资料库导航"));
+    fireEvent.click(await nav.findByRole("button", { name: "本地文件夹" }));
+    const open = async () => fireEvent.click(await screen.findByRole("button", { name: "打开作品 " + (title.trim() || work.rjCode) }));
+    await open();
+    function edit(field = "标题") {
+      fireEvent.click(screen.getByRole("button", { name: "编辑" + field }));
+      return screen.getByRole("textbox", { name: "作品" + field });
+    }
+    function enter(value: string, field?: string) {
+      const input = edit(field);
+      fireEvent.change(input, { target: { value } });
+      fireEvent.keyDown(input, { key: "Enter" });
+    }
+    return { open, edit, enter, read, id: work.id, work, metadataUpdated };
+  }
+
+  it.each([
+    [{ localMetadataOverride: true }, "手改标题"],
+    [{ localMetadataOverride: true, localCreatorOverride: false }, "同步标题"],
+    [{}, "同步标题"],
+  ] as const)("编辑作品作者后同步时仅保留旧版手改标题 %o", async (metadata, expected) => {
+    const { enter, id, metadataUpdated } = await localEditor(vi.fn(), "手改标题", metadata);
+    enter("新作者", "作者");
+    await screen.findByRole("button", { name: "按详情社团筛选 新作者" });
+    act(() => metadataUpdated({ id, title: "同步标题", metadataJson: { circle: "同步社团" } }));
+    expect(screen.getByRole("heading", { name: expected })).toBeVisible();
+    expect(screen.getByRole("button", { name: "按详情社团筛选 新作者" })).toBeVisible();
+  });
+
+  it("编辑作品时重开输入框不会撤销迟到的保存，成功后不重读全库", async () => {
+    let finish!: () => void;
+    const save = vi.fn(() => new Promise<void>(resolve => { finish = resolve; }));
+    const { edit, enter, read } = await localEditor(save);
+    read.mockClear();
+    enter("新标题");
+    const second = edit();
+    expect(second).toHaveValue("新标题");
+    await act(async () => finish());
+    fireEvent.blur(second);
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(read).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "返回作品库" }));
+    expect(await screen.findByRole("button", { name: "打开作品 新标题" })).toBeVisible();
+  });
+
+  it("编辑作品失败的草稿跨返回保留，原位重试后同步更新社团筛选", async () => {
+    const save = vi.fn().mockRejectedValueOnce(new Error("写入失败")).mockResolvedValue(undefined);
+    const { edit, enter, open } = await localEditor(save);
+    enter("新作者", "作者");
+    await screen.findByRole("button", { name: "重试保存作者" });
+    fireEvent.click(screen.getByRole("button", { name: "返回作品库" }));
+    await open();
+    const draft = edit("作者");
+    expect(draft).toHaveValue("新作者");
+    fireEvent.blur(draft);
+    expect(save).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "重试保存作者" }));
+    expect(await screen.findByRole("button", { name: "按详情社团筛选 新作者" })).toBeVisible();
+    expect(screen.queryByText(/作者未保存/)).toBeNull();
+    expect(save).toHaveBeenCalledTimes(2);
+  });
+
+  it("编辑作品时较早的资料库读取保留刚写入的两个字段，失败后可放弃新草稿", async () => {
+    const save = vi.fn().mockResolvedValue(undefined);
+    const { enter, read, work, edit } = await localEditor(save);
+    let finish!: () => void;
+    read.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve([{ ...work }]); }));
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "同步元数据" })); });
+    enter("我的标题");
+    enter("我的作者", "作者");
+    await screen.findByRole("button", { name: "按详情社团筛选 我的作者" });
+    await act(async () => finish());
+    expect(screen.getByRole("heading", { name: "我的标题" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "按详情社团筛选 我的作者" })).toBeVisible();
+    save.mockRejectedValueOnce(new Error("写入失败"));
+    enter("上次的草稿");
+    fireEvent.click(await screen.findByRole("button", { name: "放弃标题草稿" }));
+    expect(edit()).toHaveValue("我的标题");
+  });
+
+  it("编辑作品时同一字段只排队最后一次意图，旧失败不会覆盖新选择", async () => {
+    let reject!: () => void;
+    const first = new Promise<void>((_, fail) => { reject = () => fail(new Error("旧写入失败")); });
+    const save = vi.fn().mockReturnValueOnce(first).mockResolvedValue(undefined);
+    const { enter, id } = await localEditor(save);
+    enter("甲");
+    enter("乙");
+    enter("旧标题");
+    enter("新作者", "作者");
+    expect(save.mock.calls).toEqual([[{ stableId: id, title: "甲" }], [{ stableId: id, creator: "新作者" }]]);
+    await act(async () => reject());
+    expect(save).toHaveBeenCalledTimes(3);
+    expect(save).toHaveBeenLastCalledWith({ stableId: id, title: "旧标题" });
+    expect(screen.queryByText(/标题未保存/)).toBeNull();
+    expect(screen.getByRole("button", { name: "按详情社团筛选 新作者" })).toBeVisible();
+  });
+
+  it("编辑作品时旧空白标题显示编号，清空标题不提交", async () => {
+    const save = vi.fn();
+    const { enter } = await localEditor(save, "　 ");
+    expect(screen.getByRole("heading", { name: "RJ01000001" })).toBeVisible();
+    enter("命名");
+    await screen.findByRole("heading", { name: "命名" });
+    enter("  ");
+    expect(screen.getByRole("alert")).toHaveTextContent("标题不能为空");
+    expect(screen.getByRole("heading", { name: "命名" })).toBeVisible();
+    expect(save).toHaveBeenCalledTimes(1);
+  });
+
   it.each(["本地文件夹", "最近播放", "在听"])("本地作品详情筛选保留%s范围，不发起在线查询", async (view) => {
     const work = createKikoeruWork("本地筛选作品", {
       id: "local:root-1:folder:album", sourceType: "local", rootPaths: ["/library/album"],
@@ -3281,8 +3569,8 @@ describe("App library scanning", () => {
 
     render(<App />);
 
-    expect(await screen.findByRole("region", { name: "快速开始" })).toBeVisible();
-    await waitFor(() => expect(screen.getByText(/读取本地目录缓存失败|读取最近播放失败|桌面 API 未连接/)).toBeTruthy());
+    expect(await screen.findByRole("button", { name: "重新读取" })).toBeVisible();
+    expect(screen.getByText("读取最近播放失败")).toBeVisible();
   });
 
   it("loads a selected subtitle file without showing loading status", async () => {
@@ -3359,6 +3647,50 @@ describe("App library scanning", () => {
     expect(invoke.mock.calls.filter(([channel]) => channel === channels.subtitleParse))
       .toEqual([[channels.subtitleParse, { path: chosen.path }]]);
     expect(invoke).toHaveBeenCalledWith(channels.subtitleWindowUpdate, { text: "手选台词" });
+  });
+
+  it.each([false, true])("在播作品字幕和文件页同步显示读取、已选及重试，空文件保留原字幕，移动端 %s", async mobile => {
+    const work = createKikoeruWork("字幕切换");
+    const tracks = createKikoeruTracks();
+    const first = tracks.subtitleFiles[0];
+    tracks.mediaFiles[0].matchedSubtitle = first;
+    tracks.subtitleFiles.push({ id: "new", path: "/new.srt", relativePath: "备用/new.srt", url: "/new.srt" });
+    let finish!: (value: unknown) => void;
+    const pending = new Promise(resolve => { finish = resolve; });
+    let reads = 0;
+    installKikoeruBridge({ work, tracks, extra: (channel, payload) => {
+      if (channel !== channels.subtitleParse) return;
+      if ((payload as { path: string }).path === "/new.srt" && ++reads === 1) return pending;
+      return [{ startMs: 0, endMs: 1000, sourceText: "有效字幕" }];
+    } });
+    Object.assign(window.dlsitePlayer, { isTauri: true, isMobile: mobile, platform: mobile ? "ios" : "darwin" });
+    installStatefulMediaMocks();
+    renderLibrary("Kikoeru");
+    await openKikoeruWorkDetails(work.title!);
+    fireEvent.click(await screen.findByRole("button", { name: "播放音轨 track.mp3" }));
+    fireEvent.click(screen.getByRole("tab", { name: "字幕 2" }));
+    const original = await screen.findByRole("button", { name: "当前字幕 track.srt", pressed: true });
+    const next = screen.getByRole("button", { name: "加载字幕 new.srt" });
+    fireEvent.click(next);
+    expect(next).toHaveAccessibleName("字幕 new.srt，读取中");
+    expect(next).toHaveAttribute("aria-busy", "true");
+    expect(original).toHaveTextContent("已选用");
+    await act(async () => finish([]));
+    expect(next).toHaveTextContent("无有效台词");
+    expect(next).toHaveTextContent("重试");
+    expect(next).toHaveAttribute("aria-pressed", "false");
+    expect(original).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByText(/没有可显示的台词/)).toBeVisible();
+    fireEvent.click(screen.getByRole("tab", { name: "文件 3" }));
+    const retry = screen.getByRole("button", { name: "字幕 new.srt 无有效台词，重试" });
+    expect(retry).toHaveTextContent("无有效台词");
+    fireEvent.click(retry);
+    expect(await screen.findByRole("button", { name: "当前字幕 new.srt", pressed: true })).toBeVisible();
+    fireEvent.click(screen.getByRole("tab", { name: "字幕 2" }));
+    expect(screen.getByRole("button", { name: "当前字幕 new.srt", pressed: true })).toHaveTextContent("已选用");
+    expect(screen.getByRole("button", { name: "加载字幕 track.srt", pressed: false })).toBeVisible();
+    expect(screen.queryByText(/没有可显示的台词/)).toBeNull();
+    expect(reads).toBe(2);
   });
 
   it("在播放页切换字幕文件不会打开浮窗，已开启的浮窗跟随切换", async () => {
@@ -3494,6 +3826,62 @@ describe("App library scanning", () => {
     expect(audio.paused).toBe(false);
     expect(current()).toHaveTextContent("松手目标");
     expect(updates()).toEqual([{ text: "原声第二句" }, { text: "松手目标" }]);
+  });
+
+  it("同一句字幕快速关再开，上一轮的失败不会关闭新浮窗", async () => {
+    const work = createKikoeruWork("字幕重开");
+    const tracks = createKikoeruTracks();
+    tracks.mediaFiles[0].matchedSubtitle = tracks.subtitleFiles[0];
+    let failShow!: () => void;
+    let failHide!: () => void;
+    const { invoke } = installKikoeruBridge({ work, tracks, extra: (channel) => {
+      if (channel === channels.subtitleParse) return [{ startMs: 0, endMs: 5000, sourceText: "同一句" }];
+      if (channel === channels.subtitleWindowShow && !failShow) {
+        return new Promise((_, reject) => { failShow = () => reject(new Error("old show")); });
+      }
+      if (channel === channels.subtitleWindowHide) {
+        return new Promise((_, reject) => { failHide = () => reject(new Error("old hide")); });
+      }
+    } });
+    installStatefulMediaMocks();
+    renderLibrary("Kikoeru");
+    await openKikoeruWorkDetails(work.title!);
+    fireEvent.click(await screen.findByRole("button", { name: "播放音轨 track.mp3" }));
+    fireEvent.click(await screen.findByRole("button", { name: "暂停" }));
+    openSubtitleOverlayWindow();
+    fireEvent.click(screen.getByRole("button", { name: "桌面字幕浮窗", pressed: true }));
+    expect(invoke).toHaveBeenCalledWith(channels.subtitleWindowHide);
+    openSubtitleOverlayWindow();
+    await act(async () => { failHide(); failShow(); });
+    expect(screen.getByRole("button", { name: "桌面字幕浮窗", pressed: true })).toBeVisible();
+    expect(screen.queryByText(/字幕浮窗.*失败/)).toBeNull();
+    expect(invoke.mock.calls.filter(([channel]) => channel === channels.subtitleWindowHide)).toHaveLength(1);
+  });
+
+  it("字幕浮窗暂停时改字号再还原，首帧延迟失败不覆盖相同内容的新帧", async () => {
+    const work = createKikoeruWork("暂停字幕改字号");
+    const tracks = createKikoeruTracks();
+    tracks.mediaFiles[0].matchedSubtitle = tracks.subtitleFiles[0];
+    let failFirst!: () => void;
+    const { invoke } = installKikoeruBridge({ work, tracks, extra: channel => {
+      if (channel === channels.subtitleParse) return [{ startMs: 0, endMs: 5000, sourceText: "暂停时" }];
+      if (channel === channels.subtitleWindowUpdate && !failFirst) {
+        return new Promise((_, reject) => { failFirst = () => reject(new Error("old frame")); });
+      }
+    } });
+    installStatefulMediaMocks();
+    renderLibrary("Kikoeru");
+    await openKikoeruWorkDetails(work.title!);
+    fireEvent.click(await screen.findByRole("button", { name: "播放音轨 track.mp3" }));
+    fireEvent.click(await screen.findByRole("button", { name: "暂停" }));
+    openSubtitleOverlayWindow();
+    const settings = openSubtitleSettings();
+    fireEvent.click(settings.getByRole("radio", { name: "大" }));
+    fireEvent.click(settings.getByRole("radio", { name: "中" }));
+    fireEvent.keyDown(document, { key: "Escape" });
+    await act(async () => failFirst());
+    expect(screen.getByRole("button", { name: "桌面字幕浮窗", pressed: true })).toBeVisible();
+    expect(invoke).not.toHaveBeenCalledWith(channels.subtitleWindowHide);
   });
 
   it("暂停时打开字幕浮窗、改字号、手动定位都立即同步并去重", async () => {

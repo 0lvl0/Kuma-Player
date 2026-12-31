@@ -19,7 +19,7 @@
   cursor: pointer;
 }
 .app-shell .playing-title-link > button::after { content: ""; position: absolute; inset: 0; }
-.app-shell .playing-title-link:hover > button { color: var(--fs-accent); }
+:where(html[data-mouse-hover]) .app-shell .playing-title-link:hover > button { color: var(--fs-accent); }
 .mobile-app .mobile-player-head .playing-title-link { flex: 1; }
 .mobile-app .app-shell .playing-title-link > button { width: 44px; height: 44px; }
 /* The touch press must not move the stretched hit area back onto the icon. */

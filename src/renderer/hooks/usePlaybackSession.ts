@@ -3,6 +3,7 @@ import { useCallback, useMemo, useState } from "react";
 import type { LibraryMediaItem, LibraryWorkSummary } from "../../shared/types";
 import { occurrence, playbackScope, restorePlayback } from "../playbackHistory";
 import { noteQueueEdit } from "../queueEdit";
+import { queueWorkLookup } from "../queueWork";
 import { shuffleAudioQueue } from "../shuffleAudioQueue";
 
 export type PlayableMediaItem = LibraryMediaItem & { type: "audio" | "video" };
@@ -29,6 +30,7 @@ export interface PlaybackSession {
 }
 
 export interface QueueActions {
+  workFor?: ReturnType<typeof queueWorkLookup>;
   repeatMode?: RepeatMode;
   cycleRepeat?: () => void;
   shuffle?: () => void;
@@ -275,21 +277,26 @@ export function usePlaybackSession() {
         return { ...current, beforeShuffle: current.beforeShuffle ?? current.queue, queue, queueIndex: 0 };
       });
     };
-    const fallback = () => apply(shuffleAudioQueue(session.queue, session.track));
-    const host = window.dlsitePlayer?.shuffleQueue;
-    if (!host) return fallback();
     const owners = new Map<string, number>();
-    const tracks = session.queue.map((item): [number, string] | null => {
-      if (item.type !== "audio") return null;
+    const ownerNumber = (item: PlayableMediaItem) => {
       const id = (session.owners?.get(item) ?? session.work).id;
       if (!owners.has(id)) owners.set(id, owners.size);
-      return [owners.get(id)!, item.relativePath];
-    });
-    void host({ current: session.queueIndex, tracks }).then(order => {
-      if (order[0] !== session.queueIndex || new Set(order).size !== order.length ||
-          order.some(index => !Number.isInteger(index) || !tracks[index])) return fallback();
-      apply(order.map(index => session.queue[index]));
-    }).catch(fallback);
+      return owners.get(id)!;
+    };
+    const fallback = () => apply(shuffleAudioQueue(session.queue, session.track, session.owners ? ownerNumber : undefined));
+    const host = window.dlsitePlayer?.shuffleQueue;
+    if (!host) return fallback();
+    const tracks = session.queue.map((item): [number, string] | null =>
+      item.type === "audio" ? [ownerNumber(item), item.relativePath] : null);
+    try {
+      void host({ current: session.queueIndex, tracks }).then(order => {
+        if (order[0] !== session.queueIndex || new Set(order).size !== order.length ||
+            order.some(index => !Number.isInteger(index) || !tracks[index])) return fallback();
+        apply(order.map(index => session.queue[index]));
+      }).catch(fallback);
+    } catch {
+      fallback();
+    }
   }, [session]);
 
   const restore = useCallback(() => {
@@ -376,6 +383,7 @@ export function usePlaybackSession() {
   const previous = useCallback(() => stepBy(-1), [stepBy]);
   const next = useCallback(() => stepBy(1), [stepBy]);
 
+  const workFor = useMemo(() => queueWorkLookup(session?.queue, session?.owners), [session?.queue, session?.owners]);
   const value = useMemo(
     () => ({
       session,
@@ -388,6 +396,7 @@ export function usePlaybackSession() {
       detachSource,
       playAt,
       queueActions: {
+        workFor,
         repeatMode: session?.repeatMode ?? "off",
         cycleRepeat: session ? cycleRepeat : undefined,
         shuffle: session?.track.type === "audio" && session.queue.some((item) => item !== session.track && item.type === "audio")
@@ -401,7 +410,7 @@ export function usePlaybackSession() {
       canPrevious: adjacentIndex(session, -1) !== null,
       canNext: adjacentIndex(session, 1) !== null,
     }),
-    [cycleRepeat, detachSource, enqueue, markPlaying, move, remove, next, playAt, previous, reconnect, reconcileWorks, restore, session, shuffle, start, stop],
+    [cycleRepeat, detachSource, enqueue, markPlaying, move, remove, next, playAt, previous, reconnect, reconcileWorks, restore, session, shuffle, start, stop, workFor],
   );
 
   return value;

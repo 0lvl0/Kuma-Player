@@ -41,8 +41,8 @@
   cursor: pointer;
   transition: border-color .15s ease, box-shadow .15s ease, transform .15s ease;
 }
-.voice-comic-card:hover { transform: translateY(-2px); color: var(--fs-accent-hover); }
-.voice-comic-card:hover .voice-comic-card-title { color: var(--fs-accent-hover); }
+:where(html[data-mouse-hover]) .voice-comic-card:hover { transform: translateY(-2px); color: var(--fs-accent-hover); }
+:where(html[data-mouse-hover]) .voice-comic-card:hover .voice-comic-card-title { color: var(--fs-accent-hover); }
 .voice-comic-card:focus-visible { border-color: var(--voice-comic-blue); outline: 3px solid var(--voice-comic-blue); outline-offset: 3px; box-shadow: 0 0 0 6px var(--fs-bg, #0c0f12); }
 .voice-comic-cover { position: relative; display: flex; align-items: center; justify-content: center; width: 100%; min-width: 0; aspect-ratio: 4 / 3; overflow: hidden; border: 1px solid var(--voice-comic-line); border-radius: 8px; background: var(--fs-bg, #0c0f12); }
 .voice-comic-cover img { position: absolute; inset: 0; display: block; width: 100%; height: 100%; object-fit: contain; visibility: hidden; }
@@ -72,16 +72,16 @@
 .voice-comic-tags, .voice-comic-active-tag { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .voice-comic-active-tag { color: var(--voice-comic-muted); font-size: 12px; }
 .voice-comic-tag-chip { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; padding: 4px 8px; border: 1px solid var(--voice-comic-line); border-radius: 5px; background: var(--fs-surface-soft, #20262c); color: var(--voice-comic-ink); font-size: 12px; line-height: 1.45; text-align: left; overflow-wrap: anywhere; cursor: pointer; }
-.voice-comic-tag-chip:hover { border-color: var(--voice-comic-blue); background: var(--fs-blue-soft, #4385eb2e); }
+:where(html[data-mouse-hover]) .voice-comic-tag-chip:hover { border-color: var(--voice-comic-blue); background: var(--fs-blue-soft, #4385eb2e); }
 
 .voice-comic-empty { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; min-height: 100%; padding: 36px 24px; text-align: center; }
 .voice-comic-empty > svg { color: var(--fs-text-faint, #71777e); }
 .voice-comic-empty h2 { margin: 0; color: var(--voice-comic-ink); font-size: 18px; line-height: 1.5; }
 .voice-comic-empty p { max-width: 460px; margin: 0; color: var(--voice-comic-muted); font-size: 13px; line-height: 1.7; }
 .voice-comic-empty > button:not(.voice-comic-primary-button) { min-height: 38px; padding: 8px 14px; border: 1px solid var(--voice-comic-line); border-radius: 7px; background: var(--fs-control, #181d22); color: var(--voice-comic-ink); font-size: 12px; cursor: pointer; }
-.voice-comic-empty > button:not(.voice-comic-primary-button):hover { background: var(--fs-control-hover, #22282e); }
+:where(html[data-mouse-hover]) .voice-comic-empty > button:not(.voice-comic-primary-button):hover { background: var(--fs-control-hover, #22282e); }
 .voice-comic-primary-button { display: inline-flex; align-items: center; justify-content: center; gap: 8px; flex-shrink: 0; min-height: 42px; padding: 10px 17px; border: 1px solid var(--voice-comic-blue); border-radius: 8px; background: var(--voice-comic-blue); color: var(--fs-on-accent); font-size: 13px; font-weight: 600; cursor: pointer; }
-.voice-comic-primary-button:hover:not(:disabled) { border-color: var(--fs-accent-hover); background: var(--fs-accent-hover); }
+:where(html[data-mouse-hover]) .voice-comic-primary-button:hover:not(:disabled) { border-color: var(--fs-accent-hover); background: var(--fs-accent-hover); }
 .voice-comic-primary-button:disabled { opacity: .5; cursor: not-allowed; }
 .voice-comic-library button:focus-visible,
 .voice-comic-library select:focus-visible,
@@ -128,7 +128,7 @@
   color: var(--voice-comic-muted);
   cursor: pointer;
 }
-.voice-comic-close-button:hover { background: var(--fs-border-strong); color: var(--voice-comic-ink); }
+:where(html[data-mouse-hover]) .voice-comic-close-button:hover { background: var(--fs-border-strong); color: var(--voice-comic-ink); }
 .voice-comic-detail { display: flex; align-items: center; gap: 24px; }
 .voice-comic-detail .comic-cover-frame {
   flex: none;
@@ -163,7 +163,7 @@
   background: var(--fs-border);
   color: var(--voice-comic-muted);
 }
-.voice-comic-tags .voice-comic-tag-chip:hover { background: var(--fs-blue-soft); color: var(--fs-accent-hover, var(--voice-comic-blue)); }
+:where(html[data-mouse-hover]) .voice-comic-tags .voice-comic-tag-chip:hover { background: var(--fs-blue-soft); color: var(--fs-accent-hover, var(--voice-comic-blue)); }
 
 .voice-comic-version-list { display: grid; gap: 5px; min-width: 0; margin: 26px 0 0; padding: 0; border: 0; }
 .voice-comic-version-list legend { margin-bottom: 12px; padding: 0; font-size: 15px; font-weight: 650; }
@@ -182,7 +182,7 @@
   font-size: 13px;
   cursor: pointer;
 }
-.voice-comic-version:hover { background: var(--fs-control-hover); }
+:where(html[data-mouse-hover]) .voice-comic-version:hover { background: var(--fs-control-hover); }
 .voice-comic-version:has(:checked) { border-color: var(--voice-comic-blue); background: var(--fs-blue-soft); }
 .voice-comic-version input[type="radio"] {
   grid-area: 1 / 1;
@@ -224,7 +224,7 @@
   font-weight: 500;
   letter-spacing: normal;
 }
-.voice-comic-dlsite-link:hover { color: var(--voice-comic-blue); }
+:where(html[data-mouse-hover]) .voice-comic-dlsite-link:hover { color: var(--voice-comic-blue); }
 .voice-comic-dialog-footer .voice-comic-primary-button {
   margin-left: auto;
   padding-inline: 22px;
@@ -234,7 +234,7 @@
   background: var(--fs-play, var(--voice-comic-blue));
   font-size: 14px;
 }
-.voice-comic-dialog-footer .voice-comic-primary-button:hover:not(:disabled) {
+:where(html[data-mouse-hover]) .voice-comic-dialog-footer .voice-comic-primary-button:hover:not(:disabled) {
   border-color: transparent;
   background: var(--fs-play-hover, var(--voice-comic-blue));
 }
@@ -277,5 +277,5 @@
 }
 @media (prefers-reduced-motion: reduce) {
   .voice-comic-card { transition: none; }
-  .voice-comic-card:hover { transform: none; }
+  :where(html[data-mouse-hover]) .voice-comic-card:hover { transform: none; }
 }

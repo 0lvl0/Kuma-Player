@@ -17,7 +17,7 @@
   box-shadow: 0 1px 5px rgb(0 0 0 / 22%);
   cursor: pointer;
 }
-.work-favorite:hover { background: rgb(12 15 18 / 90%); color: #ffb2bf; }
+:where(html[data-mouse-hover]) .work-favorite:hover { background: rgb(12 15 18 / 90%); color: #ffb2bf; }
 .work-favorite[aria-pressed="true"] { color: #ff8199; background: #301823e6; }
 .work-favorite:focus-visible { outline: 2px solid white; outline-offset: 2px; }
 .work-favorite:disabled { cursor: wait; }
@@ -80,7 +80,46 @@
     opacity: 0;
     transition: opacity 140ms;
   }
-  :is(.fs-work-card, .work-card):is(:hover, :focus-within) .work-cover-badge { opacity: 1; }
+  :where(html[data-mouse-hover]) :is(.fs-work-card, .work-card):hover .work-cover-badge,
+  :is(.fs-work-card, .work-card):has(:focus-visible) .work-cover-badge { opacity: 1; }
+}
+
+[data-recent-source] { --recent-color: var(--fs-gold); }
+[data-recent-source="asmr"] { --recent-color: var(--fs-accent); }
+[data-recent-source="kikoeru"] { --recent-color: var(--fs-online); }
+[data-recent-source="comic"] { --recent-color: var(--fs-heart); }
+[data-recent-source="offline"] { --recent-color: #84d7fb; }
+:root[data-theme="light"] [data-recent-source="offline"] { --recent-color: #05618b; }
+
+.recent-source,
+.recent-media-badge {
+  color: var(--recent-color);
+  font-weight: 600;
+}
+
+.recent-media-badge {
+  position: absolute;
+  top: 7px;
+  right: 7px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 6px;
+  font-size: 12px;
+  line-height: 16px;
+  border-radius: 6px;
+  background: var(--fs-bg);
+  box-shadow: 0 1px 5px rgb(0 0 0 / 24%);
+  pointer-events: none;
+}
+.recent-media-badge[data-caption] { right: 36px; }
+@media (max-width: 389px) {
+  [data-recent-source] .work-art-placeholder { gap: 2px; }
+  [data-recent-source] .work-art-placeholder svg { width: 24px; height: 24px; }
+}
+@media (min-width: 520px) {
+  /* Tablet captions sit at the bottom beside the duration. */
+  .mobile-app .recent-media-badge[data-caption] { right: 7px; }
 }
 
 .recent-cover-progress {

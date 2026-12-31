@@ -43,7 +43,7 @@ export function VoiceComicDetail({ work, paging, collectionAction, onBack, onTag
       }
     }}>
     <div className="work-detail-toolbar">
-      <button ref={back} className="work-detail-back" type="button" onClick={onBack}>
+      <button ref={back} className="work-detail-back" data-page-back type="button" onClick={onBack}>
         <ArrowLeft size={18} weight="bold" aria-hidden="true" />返回音声漫画
       </button>
       {collectionAction}
@@ -65,6 +65,16 @@ export function VoiceComicDetail({ work, paging, collectionAction, onBack, onTag
           <p>{[work.circle || "社团未收录", duration].filter(Boolean).join(" · ")}</p>
         </div>
       </div>
+      {tags.length > 0 && <section aria-label="作品标签" className="comic-work-tags">
+        <h2>作品标签</h2>
+        <div className="voice-comic-tags">
+          {tags.map(tag => {
+            const label = labels.get(tagKey(tag)) ?? tag;
+            return <button key={tag} type="button" className="voice-comic-tag-chip" aria-label={`按标签筛选 ${label}`}
+              onClick={() => onTag(tag)}>{label}</button>;
+          })}
+        </div>
+      </section>}
       <section className="comic-work-editions" aria-label="播放版本">
         <h2>播放版本 <small>{versions.length}</small></h2>
         {paging.detailRemoved ? <p role="status">这部作品已不在当前资料库中。你仍可查看详情，返回后可浏览其他作品。</p>
@@ -89,16 +99,6 @@ export function VoiceComicDetail({ work, paging, collectionAction, onBack, onTag
           </button>;
         }) : <p role="status">这部作品尚无可播放版本。</p>}
       </section>
-      {tags.length > 0 && <section aria-label="作品标签" className="comic-work-tags">
-        <h2>作品标签</h2>
-        <div className="voice-comic-tags">
-          {tags.map(tag => {
-            const label = labels.get(tagKey(tag)) ?? tag;
-            return <button key={tag} type="button" className="voice-comic-tag-chip" aria-label={`按标签筛选 ${label}`}
-              onClick={() => onTag(tag)}>{label}</button>;
-          })}
-        </div>
-      </section>}
     </div>
   </section>;
 }

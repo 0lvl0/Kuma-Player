@@ -16,6 +16,7 @@ struct Control {
     stopped: bool,
     batch: u64,
     cancel: CancellationToken,
+    finished: CancellationToken,
     grant: Option<PathBuf>,
 }
 
@@ -34,9 +35,9 @@ impl ScanState {
         Ok(lock(&self.control)?.active)
     }
 
-    pub(super) fn control(&self, action: &str) -> Fallible<Value> {
+    pub(super) fn control(&self, action: &str, batch: Option<u64>) -> Fallible<Value> {
         let mut state = lock(&self.control)?;
-        if state.active {
+        if state.active && batch.is_none_or(|id| state.batch == id) {
             state.paused = action == "library:scanPause";
             if action == "library:scanStop" {
                 state.stopped = true;
@@ -45,6 +46,24 @@ impl ScanState {
             self.wake.notify_all();
         }
         Ok(Value::Null)
+    }
+
+    pub(super) fn stopped(&self, mut report_pause: impl FnMut(bool)) -> Fallible<bool> {
+        let control = lock(&self.control)?;
+        if !control.paused || control.stopped {
+            return Ok(control.stopped);
+        }
+        drop(control);
+        report_pause(true);
+        let stopped = self
+            .wake
+            .wait_while(lock(&self.control)?, |v| v.paused && !v.stopped)
+            .map_err(|_| "扫描线程已中断。")?
+            .stopped;
+        if !stopped {
+            report_pause(false);
+        }
+        Ok(stopped)
     }
 
     pub(super) fn cancellation(&self, batch: u64) -> Option<CancellationToken> {
@@ -156,11 +175,37 @@ pub fn discard_failed_import(
     Ok(())
 }
 
-struct Running(Arc<Core>);
+pub(super) struct Running {
+    pub(super) core: Arc<Core>,
+    pub(super) batch: u64,
+    cancel: CancellationToken,
+}
+impl Running {
+    pub(super) fn begin(core: &Arc<Core>, path: Option<&Path>) -> Fallible<(Arc<Self>, bool)> {
+        let mut state = lock(&core.scan.control)?;
+        if state.active {
+            return Err("上一次扫描尚未结束，请稍后重试。".into());
+        }
+        state.active = true;
+        state.batch += 1;
+        state.cancel = CancellationToken::new();
+        state.finished = CancellationToken::new();
+        state.stopped = false;
+        state.paused = false;
+        let granted = path.is_some_and(|path| state.grant.take().as_deref() == Some(path));
+        let guard = Arc::new(Self {
+            core: core.clone(),
+            batch: state.batch,
+            cancel: state.cancel.clone(),
+        });
+        Ok((guard, granted))
+    }
+}
 impl Drop for Running {
     fn drop(&mut self) {
-        if let Ok(mut control) = self.0.scan.control.lock() {
+        if let Ok(mut control) = self.core.scan.control.lock() {
             control.active = false;
+            control.finished.cancel();
         }
     }
 }
@@ -206,29 +251,50 @@ pub(super) async fn start(core: &Arc<Core>, payload: &Value) -> Fallible<Value> 
     } else {
         1
     };
-    let (granted, batch) = {
-        let mut state = lock(&core.scan.control)?;
-        if state.active {
-            return Err("上一次扫描尚未结束，请稍后重试。".into());
-        }
-        state.active = true;
-        state.batch += 1;
-        state.cancel = CancellationToken::new();
-        state.stopped = false;
-        state.paused = false;
-        (
-            state.grant.take().as_deref() == Some(Path::new(raw)),
-            state.batch,
-        )
+    // A stop command can finish before its worker has unwound. Accept an
+    // immediate rescan without admitting two writers or reusing a batch.
+    let stopping = {
+        let state = lock(&core.scan.control)?;
+        (state.active && state.stopped).then(|| state.finished.clone())
     };
-    let guard = Running(core.clone());
+    if let Some(finished) = stopping {
+        finished.cancelled().await;
+    }
+    let (guard, granted) = Running::begin(core, Some(Path::new(raw)))?;
+    run(guard, raw, kind, depth, granted).await
+}
+
+pub(super) async fn run(
+    guard: Arc<Running>,
+    raw: &str,
+    kind: &str,
+    depth: u8,
+    granted: bool,
+) -> Fallible<Value> {
+    let core = &guard.core;
+    let batch = guard.batch;
+    let stopped = || json!({"rootPath":null,"cancelled":false,"stopped":true,"works":[],"unclassifiedPaths":[]});
+    // Publish the batch before any filesystem wait, so even a stop during
+    // reconnect can target this request without touching a newer scan.
+    core.emit(
+        "library:scanProgress",
+        json!({
+            "phase":"started","batch":batch,"rootPath":raw,"visitedDirectories":0,
+            "visitedFiles":0,"worksFound":0,"unclassifiedPaths":0,"currentPath":raw
+        }),
+    );
     let path = if granted {
         let p = PathBuf::from(raw);
-        tokio::task::spawn_blocking(move || canonical(&p))
-            .await??
-            .to_str()
-            .ok_or("文件夹名称编码无效。")?
-            .to_owned()
+        let Some(path) = guard
+            .cancel
+            .run_until_cancelled(
+                async move { tokio::task::spawn_blocking(move || canonical(&p)).await },
+            )
+            .await
+        else {
+            return Ok(stopped());
+        };
+        path??.to_str().ok_or("文件夹名称编码无效。")?.to_owned()
     } else {
         raw.to_owned()
     };
@@ -240,18 +306,29 @@ pub(super) async fn start(core: &Arc<Core>, payload: &Value) -> Fallible<Value> 
         if !granted {
             // Exact string comparison is intentional. A renderer may never broaden
             // the grant via a parent path, another mount, or a symlink alias.
-            db.query_row(
-                "SELECT 1 FROM library_roots WHERE path=? AND type=? AND status!='removed'",
+            let (id, saved_depth) = db.query_row(
+                "SELECT id,depth FROM library_roots WHERE path=? AND type=? AND status!='removed'",
                 params![path, root_kind],
-                |_| Ok(()),
+                |row| Ok((row.get::<_, u64>(0)?, row.get::<_, u8>(1)?)),
             )
             .optional()?
             .ok_or("请通过目录选择器授权资料库目录。")?;
+            // Registering again would mark an offline source available even
+            // when the user stops before we have checked the share.
+            if saved_depth == depth {
+                return Ok(id);
+            }
         }
         roots::register_local(db, &path, &root_kind, depth)
     })
     .await?;
-    let result = network::reconnect(core, &json!({"rootId":root,"force":true})).await?;
+    let request = json!({"rootId":root,"force":true});
+    let Some(result) = network::reconnect_cancellable(core, &request, &guard.cancel).await? else {
+        return Ok(stopped());
+    };
+    if guard.cancel.is_cancelled() {
+        return Ok(stopped());
+    }
     if result["connected"] != true {
         return Err(result["message"]
             .as_str()
@@ -262,11 +339,12 @@ pub(super) async fn start(core: &Arc<Core>, payload: &Value) -> Fallible<Value> 
     let path = PathBuf::from(required(&result["root"]["path"], 32768)?);
     let local = kind == "local";
     tokio::task::spawn_blocking(move || {
-        let core = &guard.0;
+        let core = &guard.core;
         if local {
             core.set_setting("library.rootPath", &json!(path))?;
         }
         let mut scan = Scanner {
+            source: identity::Source::load(core, root, &path)?,
             core,
             root,
             batch,
@@ -275,6 +353,7 @@ pub(super) async fn start(core: &Arc<Core>, payload: &Value) -> Fallible<Value> 
             visited: 0,
             ignored: vec![],
             works: vec![],
+            replacements: vec![],
             reported: Instant::now(),
         };
         let result = scan.run(depth);
@@ -285,9 +364,18 @@ pub(super) async fn start(core: &Arc<Core>, payload: &Value) -> Fallible<Value> 
         {
             lock(&core.db)?.execute("DELETE FROM pending_metadata WHERE batch=?", [batch])?;
         }
-        if result.is_err() {
+        if let Err(error) = &result {
             if let Ok(db) = lock(&core.db) {
-                let _ = mark_remote(&db, root, Some("扫描期间资料库路径断开，已保留原有索引。"));
+                let reason = if error.to_string() == identity::CHANGED {
+                    let _ = db.execute(
+                        "INSERT OR IGNORE INTO local_source_conflicts(root_id) VALUES(?)",
+                        [root],
+                    );
+                    identity::CHANGED
+                } else {
+                    "扫描期间资料库路径断开，已保留原有索引。"
+                };
+                let _ = mark_remote(&db, root, Some(reason));
             }
         }
         result
@@ -296,6 +384,7 @@ pub(super) async fn start(core: &Arc<Core>, payload: &Value) -> Fallible<Value> 
 }
 
 struct Scanner<'a> {
+    source: identity::Source,
     core: &'a Arc<Core>,
     root: u64,
     batch: u64,
@@ -304,6 +393,7 @@ struct Scanner<'a> {
     visited: usize,
     ignored: Vec<PathBuf>,
     works: Vec<Value>,
+    replacements: Vec<(PathBuf, bool, Vec<IndexedFile>)>,
     reported: Instant,
 }
 
@@ -317,34 +407,20 @@ impl Scanner<'_> {
         }
         self.reported = Instant::now();
         self.core.emit("library:scanProgress",json!({
-            "phase":phase,"rootPath":self.base,"visitedDirectories":self.dirs,"visitedFiles":self.visited,
+            "phase":phase,"batch":self.batch,"rootPath":self.base,"visitedDirectories":self.dirs,"visitedFiles":self.visited,
             "worksFound":self.works.len(),"unclassifiedPaths":self.ignored.len(),"currentPath":current
         }));
     }
 
     fn stopped(&mut self) -> Fallible<bool> {
-        let state = &self.core.scan;
-        let mut control = lock(&state.control)?;
-        if control.paused && !control.stopped {
-            drop(control);
-            self.report("paused", None);
-            control = state
-                .wake
-                .wait_while(lock(&state.control)?, |v| v.paused && !v.stopped)
-                .map_err(|_| "扫描线程已中断。")?;
-            let stopped = control.stopped;
-            drop(control);
-            if !stopped {
-                self.report("scanning", None);
-            }
-            return Ok(stopped);
-        }
-        Ok(control.stopped)
+        self.core.scan.stopped(|paused| {
+            self.report(if paused { "paused" } else { "scanning" }, None);
+        })
     }
 
     fn run(&mut self, depth: u8) -> Fallible<Value> {
         let base = self.base.clone();
-        self.report("started", Some(&base));
+        self.source.check(self.core, &base)?;
         if canonical(&base)? != base {
             return Err("资料库目录已变更，请重新选择。".into());
         }
@@ -377,8 +453,8 @@ impl Scanner<'_> {
                 } else {
                     self.visited += 1;
                     if let Some(kind @ ("audio" | "video")) = classify(&path) {
-                        let item = indexed_file(&base, &path, kind, file_size(&entry)?)?;
-                        self.index_work(&path, true, &[item])?;
+                        let item = indexed_file(&base, &path, kind, file_info(&entry, kind)?)?;
+                        self.index_work(&path, true, vec![item], false)?;
                     } else {
                         self.ignored.push(path.clone());
                     }
@@ -386,12 +462,21 @@ impl Scanner<'_> {
                 self.report("scanning", Some(&path));
             }
         }
+        // If A moved to Z and another A was added before this scan, Z must
+        // reclaim the old ID before we process the replacement at A.
+        for (work, single, files) in std::mem::take(&mut self.replacements) {
+            if self.stopped()? {
+                break;
+            }
+            self.index_work(&work, single, files, true)?;
+        }
         let stopped = self.stopped()?;
         if !stopped {
             // Only a complete, still readable scan can reconcile stale rows.
             if canonical(&base)? != base || !base.is_dir() {
                 return Err("扫描期间资料库目录已变更。".into());
             }
+            self.source.check(self.core, &base)?;
             let ids: Vec<_> = self.works.iter().map(|w| &w["id"]).collect();
             let db = lock(&self.core.db)?;
             let tx = db.unchecked_transaction()?;
@@ -438,7 +523,7 @@ impl Scanner<'_> {
                 }
                 self.visited += 1;
                 if let Some(kind) = classify(&path) {
-                    let size = file_size(&entry)?;
+                    let size = file_info(&entry, kind)?;
                     self.report("scanning", Some(&path));
                     local.push((path, kind, size));
                 } else {
@@ -461,10 +546,13 @@ impl Scanner<'_> {
             if let Some(mut entries) = cached.filter(|cache| {
                 cache.len() == local.len()
                     && cache.iter().zip(&local).all(|(entry, (path, kind, size))| {
-                        Path::new(&entry.path) == path && entry.kind == *kind && entry.size == *size
+                        Path::new(&entry.path) == path
+                            && entry.kind == *kind
+                            && entry.size == size.0
                     })
             }) {
-                for item in &mut entries {
+                for (item, (_, _, (_, identity))) in entries.iter_mut().zip(local) {
+                    item.identity = identity;
                     item.relative = relative(work, Path::new(&item.path))?;
                 }
                 files.extend(entries);
@@ -490,19 +578,28 @@ impl Scanner<'_> {
         }
         if !files.is_empty() && !self.stopped()? {
             files.sort_by(|a, b| a.relative.cmp(&b.relative));
-            self.index_work(work, false, &files)?;
+            self.index_work(work, false, files, false)?;
         }
         Ok(())
     }
 
-    fn index_work(&mut self, work: &Path, single: bool, files: &[IndexedFile]) -> Fallible<()> {
+    fn index_work(
+        &mut self,
+        work: &Path,
+        single: bool,
+        files: Vec<IndexedFile>,
+        retry: bool,
+    ) -> Fallible<()> {
         static RJ: LazyLock<regex::Regex> =
             LazyLock::new(|| regex::Regex::new("(?i)RJ[0-9]+").unwrap());
         let kind = if single { "single_file" } else { "folder" };
+        let relative = relative(&self.base, work)?;
+        let location = format!("{kind}:{}{relative}", self.source.scope);
         let id = format!(
-            "local:root-{}:{kind}:{}",
+            "local:root-{}:{kind}:{}{}",
             self.root,
-            encode(&relative(&self.base, work)?)
+            self.source.scope,
+            encode(&relative)
         );
         let name = work
             .file_name()
@@ -532,14 +629,19 @@ impl Scanner<'_> {
             kind,
             language,
             rj: rj.as_deref(),
-            cover: cover(files),
-            files,
+            cover: cover(&files),
+            files: &files,
             remote: None,
         };
+        let manifest = identity::Manifest::read(work, single, &files)?;
+        self.source.check(self.core, &self.base)?;
         let (card, queued) = {
             let db = lock(&self.core.db)?;
             let tx = db.unchecked_transaction()?;
-            let row = files::store(&tx, entry, false)?;
+            let Some(row) = manifest.store(&tx, entry, &location, retry)? else {
+                self.replacements.push((work.to_owned(), single, files));
+                return Ok(());
+            };
             let card = files::single(self.core, &tx, row)?;
             let queued =
                 card["metadataJson"].is_null() && rj.as_deref().is_some_and(metadata::valid);
@@ -659,22 +761,78 @@ fn modified(dir: &Path) -> Fallible<String> {
     })
 }
 
-fn file_size(entry: &fs::DirEntry) -> Fallible<u64> {
+fn file_info(entry: &fs::DirEntry, kind: &str) -> Fallible<(u64, Option<String>)> {
     // DirEntry::metadata does not follow symlinks and can reuse the size
     // returned by directory enumeration on Windows, including network shares.
     let info = retry(|| entry.metadata())?;
     if !info.is_file() {
         return Err("媒体路径已变更，请重试。".into());
     }
-    Ok(info.len())
+    Ok((info.len(), identity::track(&entry.path(), &info, kind)))
 }
 
-fn indexed_file(base: &Path, path: &Path, kind: &str, size: u64) -> Fallible<IndexedFile> {
+fn indexed_file(
+    base: &Path,
+    path: &Path,
+    kind: &str,
+    (size, identity): (u64, Option<String>),
+) -> Fallible<IndexedFile> {
     Ok(IndexedFile {
         kind: kind.to_owned(),
         path: path.to_str().ok_or("文件名编码无效。")?.to_owned(),
         relative: relative(base, path)?,
         size,
+        identity,
         ..Default::default()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cover_prefers_named_images_then_root_then_largest() {
+        let file = |kind: &str, relative: &str, size| IndexedFile {
+            kind: kind.into(),
+            path: format!("album/{relative}"),
+            relative: relative.into(),
+            size,
+            ..Default::default()
+        };
+        assert_eq!(cover(&[]), None);
+        let mut files = vec![file("audio", "cover.mp3", 9_000)];
+        assert_eq!(cover(&files), None);
+
+        files.extend([
+            file("image", "covers/small.png", 100),
+            file("image", "images/large.jpg", 900),
+            file("image", r"images\medium.png", 200),
+        ]);
+        assert_eq!(cover(&files), Some("album/images/large.jpg"));
+
+        files.push(file("image", "sample.jpg", 80));
+        assert_eq!(cover(&files), Some("album/sample.jpg"));
+
+        files.push(file("image", "images/Front-CoVeR.jpg", 50));
+        assert_eq!(cover(&files), Some("album/images/Front-CoVeR.jpg"));
+    }
+
+    #[test]
+    fn classify_uses_the_final_extension_case_insensitively() {
+        for (kind, extensions) in [
+            ("audio", &["WAV", "mp3", "flac", "m4a", "ogg"][..]),
+            ("video", &["MP4", "webm", "mkv"]),
+            ("image", &["jpg", "jpeg", "PNG", "webp", "gif"]),
+            ("subtitle", &["srt", "vtt", "LrC", "ass"]),
+        ] {
+            for extension in extensions {
+                let path = format!("album/track.01.{extension}");
+                assert_eq!(classify(Path::new(&path)), Some(kind), "{path}");
+            }
+        }
+        for path in ["readme.txt", "track.mp3.bak", "album.wav/track", ".jpg"] {
+            assert_eq!(classify(Path::new(path)), None, "{path}");
+        }
+    }
 }

@@ -167,6 +167,48 @@ pub(super) fn recent(core: &Core, p: &Profile) -> Result<Vec<Value>, String> {
     Ok(result)
 }
 
+// Keep offline history in sync only after a valid page/index has been accepted.
+// Store raw relative resources, never WebView routes, and preserve play times,
+// edition choices and history for works not included in the refreshed page.
+pub(super) fn refresh_snapshots<'a>(
+    core: &Core,
+    p: &Profile,
+    works: impl Iterator<Item = &'a Value>,
+) -> Result<(), String> {
+    let works: Vec<_> = works.collect();
+    if works.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<_> = works.iter().map(|w| &w["id"]).collect();
+    let batch = serde_json::to_string(&ids).map_err(|_| INVALID)?;
+    let mut db = core.db.lock().map_err(|_| UNAVAILABLE)?;
+    let mut run = || -> rusqlite::Result<()> {
+        let indices = db
+            .prepare_cached(
+                "SELECT batch.key FROM json_each(?2) AS batch CROSS JOIN voice_comic_history h
+             WHERE h.source_id=?1 AND h.work_id=batch.value",
+            )?
+            .query_map(params![p.id, batch], |row| row.get::<_, usize>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if indices.is_empty() {
+            return Ok(());
+        }
+        let tx = db.transaction()?;
+        {
+            let mut update = tx.prepare_cached(
+                "UPDATE voice_comic_history SET snapshot_json=?3
+                 WHERE source_id=?1 AND work_id=?2 AND snapshot_json<>?3",
+            )?;
+            for index in indices {
+                let work = works[index];
+                update.execute(params![p.id, work["id"].as_str(), work.to_string()])?;
+            }
+        }
+        tx.commit()
+    };
+    run().map_err(|_| UNAVAILABLE.into())
+}
+
 pub(super) fn merge(core: &Core, p: &Profile, works: &mut [Value]) -> Result<(), String> {
     if works.is_empty() {
         return Ok(());

@@ -1,6 +1,6 @@
 import { ListPlus, SpinnerGap } from "@phosphor-icons/react";
-import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { createContext, useContext, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { channels } from "../../main/ipc/channels";
 import type { AsmrPlaylistMembership } from "../../shared/asmrPlaylists";
 import type { LibraryRootSummary, LibraryWorkSummary } from "../../shared/types";
@@ -15,6 +15,37 @@ export function asmrPlaylistKey(root: LibraryRootSummary, username: string) {
 type Target = { workId: number; title: string };
 const Editor = createContext<{ rootId: number; open: (target: Target) => void } | null>(null);
 
+type Edit = { playlistId: string; name: string; included: boolean; checking?: boolean };
+type EditState = {
+  pending: Map<string, Edit>;
+  failures: Map<string, { name: string; error: unknown }>;
+  writing?: string;
+  saved?: Edit;
+};
+
+// An open dialog and its in-flight mutation share the same draft, even if the
+// dialog is closed and reopened before the first write has finished.
+function createDraft() {
+  let state: EditState = { pending: new Map(), failures: new Map() };
+  const listeners = new Set<() => void>();
+  return {
+    sending: false,
+    read: () => state,
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+    update(patch: Partial<EditState>) {
+      state = { ...state, ...patch };
+      listeners.forEach(listener => listener());
+    },
+  };
+}
+
+type Scope = { id: number; active: Map<number, ReturnType<typeof createDraft>> };
+let nextSession = 0;
+const maxCachedWorks = 16;
+
 // Keep the dialog outside the card tree. Removing the last work can unmount
 // its card while the listener is still choosing other destinations.
 export function AsmrPlaylistEditor({ root, username, onLogin, onBackgroundError, children }: {
@@ -23,9 +54,9 @@ export function AsmrPlaylistEditor({ root, username, onLogin, onBackgroundError,
 }) {
   // A return to the same account is a new session. Late saves from the old
   // dialog must not publish private titles or refresh the new session.
-  const scope = useMemo(() => Symbol(), [root?.id, root?.path, username]);
-  const [target, setTarget] = useState<(Target & { scope: symbol }) | null>(null);
-  const owner = useRef<{ scope: symbol; target: Target | null; onBackgroundError?: (message: string) => void } | null>(null);
+  const scope = useMemo<Scope>(() => ({ id: ++nextSession, active: new Map() }), [root?.id, root?.path, username]);
+  const [target, setTarget] = useState<(Target & { scope: Scope }) | null>(null);
+  const owner = useRef<{ scope: Scope; target: Target | null; onBackgroundError?: (message: string) => void } | null>(null);
   useLayoutEffect(() => {
     owner.current = { scope, target, onBackgroundError };
     return () => { owner.current = null; };
@@ -39,7 +70,7 @@ export function AsmrPlaylistEditor({ root, username, onLogin, onBackgroundError,
     {root && target?.scope === scope && <MembershipDialog key={target.workId} root={root} username={username} target={target}
       isCurrent={() => owner.current?.scope === scope}
       onBackgroundError={message => {
-        if (owner.current?.scope === scope && owner.current.target !== target) owner.current.onBackgroundError?.(message);
+        if (owner.current?.scope === scope && owner.current.target?.workId !== target.workId) owner.current.onBackgroundError?.(message);
       }}
       onClose={() => setTarget(null)} onLogin={() => { setTarget(null); onLogin(); }} />}
   </Editor.Provider>;
@@ -68,96 +99,177 @@ const errorMessage = (error: unknown) =>
   (error instanceof Error ? error.message : String(error)).replace(/^.*?KIKOERU_ERROR:\w+:\s*/, "");
 
 function MembershipDialog({ root, username, target, isCurrent, onBackgroundError, onClose, onLogin }: {
-  root: LibraryRootSummary; username: string | null; target: Target; onClose: () => void; onLogin: () => void;
+  root: LibraryRootSummary; username: string | null; target: Target & { scope: Scope }; onClose: () => void; onLogin: () => void;
   isCurrent: () => boolean; onBackgroundError: (message: string) => void;
 }) {
   const client = useQueryClient();
   const key = asmrPlaylistKey(root, username ?? "");
-  const membershipKey = [...key, "memberships", target.workId];
-  const payload = { rootId: root.id, username, workId: target.workId };
-  const saving = useIsMutating({ mutationKey: membershipKey }) > 0;
-  const memberships = {
-    queryKey: membershipKey, retry: false, staleTime: 0, gcTime: 0, networkMode: "always",
-    queryFn: () => api.invoke<AsmrPlaylistMembership[]>(channels.asmrPlaylistsMemberships, payload),
-  } as const;
-  const choices = useQuery({ ...memberships, enabled: Boolean(username) });
-  const change = useMutation({
-    mutationKey: membershipKey, retry: false, networkMode: "always",
-    mutationFn: async (item: AsmrPlaylistMembership) => {
-      const playlistId = String(item.id);
-      const included = !item.included;
-      try {
-        return await api.invoke<AsmrPlaylistMembership[]>(channels.asmrPlaylistsSetMembership, {
-          ...payload, playlistId, included,
-        });
-      } catch (error) {
-        // A timeout can happen after the site accepted the POST. Read once
-        // even after the dialog closed, and never replay the write.
-        if (!isCurrent() || !timedOut(error)) throw error;
-        const rows = await client.fetchQuery(memberships).catch(() => null);
-        if (!rows?.some(row => String(row.id) === playlistId && row.included === included)) throw error;
-        return rows;
-      }
-    },
-    onSuccess: async (rows) => {
-      if (!isCurrent()) return;
-      await client.cancelQueries({ queryKey: membershipKey });
-      if (isCurrent()) client.setQueryData(membershipKey, rows);
-    },
-    onSettled: (_data, error, item) => {
-      if (!isCurrent()) return;
+  const { workId, scope } = target;
+  const membershipKey = [...key, "memberships", workId, scope.id];
+  const payload = { rootId: root.id, username, workId };
+  const [draft] = useState(() => scope.active.get(workId) ?? createDraft());
+  const { pending, failures, saved } = useSyncExternalStore(draft.subscribe, draft.read);
+  const saving = pending.size > 0;
+  const checking = saving && Array.from(pending.values()).every(edit => edit.checking);
+  const readRows = () => api.invoke<AsmrPlaylistMembership[]>(channels.asmrPlaylistsMemberships, payload);
+  const choices = useQuery({
+    queryKey: membershipKey, queryFn: readRows, retry: false, networkMode: "always",
+    staleTime: 10_000, gcTime: 5 * 60_000, enabled: Boolean(username), refetchOnMount: !saving,
+    refetchOnWindowFocus: false, refetchOnReconnect: false,
+  });
+  useEffect(() => {
+    // Limit retained work lists, leaving live reads for the current dialog
+    // and in-flight edits alone. The cache also expires after five idle minutes.
+    const cache = client.getQueryCache();
+    const idle = cache.findAll({ queryKey: [...key, "memberships"], type: "inactive" })
+      .filter(query => !client.isMutating({ mutationKey: query.queryKey }))
+      .sort((a, b) => b.state.dataUpdatedAt - a.state.dataUpdatedAt);
+    for (const query of idle.slice(maxCachedWorks - 1)) cache.remove(query);
+  }, [client, scope, workId]);
+
+  function settle(edit: Edit, error?: unknown) {
+    const { playlistId, name, included } = edit;
+    const state = draft.read();
+    const pending = new Map(state.pending);
+    const failures = new Map(state.failures);
+    // A reversal made during this write stays queued behind earlier edits.
+    if (pending.get(playlistId)?.included === included) {
+      pending.delete(playlistId);
       if (error) {
-        const uncertain = timedOut(error);
-        if (!uncertain) void client.invalidateQueries({ queryKey: membershipKey });
-        const action = `将「${target.title}」${item.included ? "移出" : "加入"}「${item.name}」`;
-        onBackgroundError(uncertain
+        failures.set(playlistId, { name, error });
+        const action = `将「${target.title}」${included ? "加入" : "移出"}「${name}」`;
+        onBackgroundError(timedOut(error)
           ? `ASMR.ONE 未能确认是否已${action}，请重新打开播放列表核对。`
           : `ASMR.ONE 同步失败，未能${action}。${errorMessage(error)}`);
       }
-      void client.invalidateQueries({ queryKey: [...key, "snapshot"] });
-      void client.invalidateQueries({ queryKey: [...key, "works", String(item.id)] });
+    }
+    // A later successful row also updates this shared query. Unresolved
+    // changes still require a fresh read the next time the dialog opens.
+    if (failures.size) void client.invalidateQueries({ queryKey: membershipKey, refetchType: "none" });
+    draft.update({ pending, failures, writing: edit.checking ? state.writing : undefined, saved: error ? undefined : edit });
+  }
+
+  async function confirm(edit: Edit, error: unknown) {
+    // The POST may have succeeded. Read once without replaying it or blocking
+    // other edits. Only the affected row can be updated by this older read.
+    const { playlistId } = edit;
+    const check = { ...edit, checking: true };
+    draft.update({ pending: new Map(draft.read().pending).set(playlistId, check), writing: undefined });
+    const before = client.getQueryData<AsmrPlaylistMembership[]>(membershipKey)?.find(row => String(row.id) === playlistId);
+    const rows = await readRows().catch(() => undefined);
+    if (!isCurrent() || draft.read().pending.get(playlistId) !== check) return;
+    const latest = client.getQueryData<AsmrPlaylistMembership[]>(membershipKey)?.find(row => String(row.id) === playlistId);
+    const result = latest !== before ? latest : rows?.find(row => String(row.id) === playlistId);
+    if (result && result !== latest) client.setQueryData<AsmrPlaylistMembership[]>(membershipKey, previous =>
+      previous?.map(row => String(row.id) === playlistId ? result : row));
+    settle(check, result?.included === edit.included ? undefined : error);
+  }
+
+  const save = useMutation({
+    mutationKey: membershipKey, retry: false, networkMode: "always", gcTime: 0,
+    mutationFn: async () => {
+      const changed = new Set<string>();
+      const confirmations: Promise<void>[] = [];
+      try {
+        // Never let a background read started before a click replace its result.
+        await client.cancelQueries({ queryKey: membershipKey });
+        while (isCurrent()) {
+          const edit = Array.from(draft.read().pending.values()).find(item => !item.checking);
+          if (!edit) break;
+          const { playlistId, included } = edit;
+          draft.update({ writing: playlistId });
+          changed.add(playlistId);
+          try {
+            const rows = await api.invoke<AsmrPlaylistMembership[]>(channels.asmrPlaylistsSetMembership, {
+              ...payload, playlistId, included,
+            });
+            if (!isCurrent()) return;
+            client.setQueryData(membershipKey, rows);
+            settle(edit);
+          } catch (error) {
+            if (!isCurrent()) return;
+            if (timedOut(error) && draft.read().pending.get(playlistId)?.included === included) {
+              confirmations.push(confirm(edit, error));
+            } else settle(edit, error);
+          }
+        }
+      } finally {
+        draft.sending = false;
+        if (confirmations.length) await Promise.all(confirmations);
+        if (scope.active.get(workId) === draft && (!isCurrent() || (!draft.sending && !draft.read().pending.size))) {
+          scope.active.delete(workId);
+        }
+        if (isCurrent() && changed.size) {
+          void client.invalidateQueries({ queryKey: [...key, "snapshot"] });
+          for (const id of changed) void client.invalidateQueries({ queryKey: [...key, "works", id] });
+        }
+      }
     },
   });
-  const busy = saving || choices.isFetching;
-  const error = choices.error ?? change.error;
-  const needsLogin = !username || /auth_required/.test(String(error ?? ""));
+  function select(row: AsmrPlaylistMembership, included: boolean) {
+    const playlistId = String(row.id);
+    const current = draft.read();
+    const pending = new Map(current.pending);
+    const failures = new Map(current.failures);
+    pending.delete(playlistId);
+    failures.delete(playlistId);
+    // A queued edit can be cancelled locally. A write already sent to the
+    // server needs a subsequent absolute choice to undo it.
+    if (current.writing === playlistId || current.pending.get(playlistId)?.checking || included !== row.included) {
+      pending.set(playlistId, { playlistId, name: row.name, included });
+    }
+    draft.update({ pending, failures, saved: undefined });
+    if (pending.size && !draft.sending) {
+      draft.sending = true;
+      scope.active.set(workId, draft);
+      save.mutate();
+    }
+  }
+  const needsLogin = !username || [choices.error, ...Array.from(failures.values(), item => item.error)]
+    .some(error => /auth_required/.test(String(error)));
   const [filter, setFilter] = useState("");
   const rows = choices.data ?? [];
   const term = rows.length > 8 ? filter.trim().toLocaleLowerCase() : "";
   const visible = rows.filter((row) => row.name.toLocaleLowerCase().includes(term));
+  const hasError = choices.isError || failures.size > 0;
   return <ModalDialog titleId="asmr-editor-title" descriptionId="asmr-editor-work" className="asmr-editor" onClose={onClose}>
     <h3 id="asmr-editor-title">加入 ASMR.ONE 播放列表</h3>
     <p id="asmr-editor-work" className="dialog-description" title={target.title}>{target.title}</p>
     {needsLogin ? <p>登录 ASMR.ONE 后，即可将这部作品加入你的播放列表。</p> : <>
       {rows.length > 8 && <input type="search" value={filter} onChange={(event) => setFilter(event.target.value)}
         aria-label="搜索我的播放列表" placeholder="搜索我的播放列表" />}
-      <div className="asmr-editor-choices" aria-busy={busy}>
-        {visible.map((row) => <label key={row.id} data-included={row.included}>
-          <input type="checkbox" checked={row.included} aria-label={row.name}
-            aria-disabled={busy || choices.isError}
-            onChange={() => {
-              if (!choices.isFetching && !choices.isError && !client.isMutating({ mutationKey: membershipKey })) change.mutate(row);
-            }} />
-          <span>{row.name}</span>
-          {change.isPending && change.variables.id === row.id
-            ? <SpinnerGap className="fs-spin" size={18} aria-label="正在同步" />
-            : row.workCount !== null && <small>{row.workCount} 部</small>}
-        </label>)}
+      <div className="asmr-editor-choices" aria-busy={choices.isPending}>
+        {visible.map((row) => {
+          const id = String(row.id);
+          const edit = pending.get(id);
+          const included = edit?.included ?? row.included;
+          return <label key={id} data-included={included}>
+            <input type="checkbox" checked={included} aria-label={row.name} aria-busy={Boolean(edit)}
+              aria-invalid={failures.has(id)} onChange={event => select(row, event.currentTarget.checked)} />
+            <span>{row.name}</span>
+            {edit ? <SpinnerGap className="fs-spin" size={18} aria-label={edit.checking ? "正在核对" : "正在同步"} />
+              : row.workCount !== null && <small>{row.workCount} 部</small>}
+          </label>;
+        })}
       </div>
-      {!error && <div className="asmr-editor-status" role="status">
-        {choices.isPending ? "正在读取播放列表…" : saving && choices.isFetching ? "正在核对同步结果…" : saving ? "正在同步到 ASMR.ONE…"
+      {(!hasError || saving) && <div className="asmr-editor-status" role="status">
+        {choices.isPending ? "正在读取播放列表…" : checking ? "正在核对同步结果…" : saving
+          ? pending.size > 1 ? `正在同步 ${pending.size} 个播放列表…` : "正在同步到 ASMR.ONE…"
+          : choices.isFetching ? "正在更新播放列表…"
           : !rows.length ? "暂无可编辑的播放列表，请先在 ASMR.ONE 创建。"
-          : !visible.length ? "没有匹配的播放列表" : change.isSuccess
-            ? `已${change.variables.included ? "移出" : "加入"}「${change.variables.name}」`
+          : !visible.length ? "没有匹配的播放列表" : saved
+            ? `已${saved.included ? "加入" : "移出"}「${saved.name}」`
             : "可多选，勾选即同步，取消勾选即移出。"}
       </div>}
     </>}
-    {error && <p role="alert">{timedOut(change.error) && !needsLogin
-      ? "同步超时，尚未确认修改。请重新读取播放列表核对。" : errorMessage(error)}</p>}
+    {choices.error && <p role="alert">{errorMessage(choices.error)}</p>}
+    {Array.from(failures, ([id, item]) => <p key={id} role="alert">「{item.name}」{timedOut(item.error) && !needsLogin
+      ? "同步超时，尚未确认修改。请重新读取播放列表核对。" : errorMessage(item.error)}</p>)}
     <div className="dialog-actions">
-      {error && !needsLogin && <button type="button" disabled={choices.isFetching} onClick={() => {
-        change.reset();
-        void choices.refetch();
+      {hasError && !needsLogin && <button type="button" disabled={choices.isFetching || saving} onClick={async () => {
+        const before = draft.read();
+        const result = await choices.refetch();
+        if (result.isSuccess && draft.read() === before) draft.update({ failures: new Map(), saved: undefined });
       }}>重新读取</button>}
       <button type="button" onClick={onClose}>{needsLogin || saving ? "关闭" : "完成"}</button>
       {needsLogin && <button type="button" onClick={onLogin}>登录 ASMR.ONE</button>}

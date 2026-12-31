@@ -32,6 +32,7 @@ export function useVoiceComicScan(available: boolean, visible: boolean, onComple
   const running = current?.running === true;
   const scanUnavailable = current === null && !status.isError;
   const disabled = submitting || status.isPending || running || scanUnavailable;
+  const emptyScan = !disabled && !status.isError && current?.lastError ? current.emptyScan : undefined;
 
   useEffect(() => {
     // Switching credentials clears the catalog. A late response from that
@@ -63,7 +64,7 @@ export function useVoiceComicScan(available: boolean, visible: boolean, onComple
     }
   }, [available, current, onComplete, scanUnavailable, running]);
 
-  async function start() {
+  async function start(confirmEmpty?: string) {
     if (!enabled || submission.current || disabled) return;
     const request = submission.current = Symbol();
     setSubmitting(true);
@@ -72,11 +73,13 @@ export function useVoiceComicScan(available: boolean, visible: boolean, onComple
     try {
       await queryClient.cancelQueries({ queryKey: scanKey, exact: true });
       if (submission.current !== request) return;
-      const result = await api.invoke<VoiceComicScanResult>(channels.voiceComicStartScan);
+      const result = confirmEmpty
+        ? await api.invoke<VoiceComicScanResult>(channels.voiceComicStartScan, { confirmEmpty })
+        : await api.invoke<VoiceComicScanResult>(channels.voiceComicStartScan);
       if (submission.current === request) queryClient.setQueryData(scanKey, result.status);
     } catch {
       if (submission.current !== request) return;
-      setSubmitIssue("无法提交 NAS 扫描，请确认连接后重试。");
+      setSubmitIssue(confirmEmpty ? "未能确认清空，请核对最新扫描状态或重新扫描。" : "无法提交 NAS 扫描，请确认连接后重试。");
       // A lost reply can still mean the NAS accepted the request. Read its state
       // without submitting another scan.
       void queryClient.invalidateQueries({ queryKey: scanKey, exact: true });
@@ -89,12 +92,14 @@ export function useVoiceComicScan(available: boolean, visible: boolean, onComple
   }
 
   return available ? {
-    start,
+    start: () => start(),
+    emptyScan: emptyScan ? { ...emptyScan, confirm: () => start(emptyScan.id) } : undefined,
     disabled,
     scanUnavailable,
     message: submitting ? "正在提交扫描…" : running ? "正在扫描 NAS 目录…" : completed && !scanUnavailable
       ? updating ? "NAS 目录扫描已完成，正在更新作品列表…" : "NAS 目录扫描已完成。" : null,
-    error: scanUnavailable ? null : submitIssue ?? (status.isError ? "暂时无法读取扫描状态，请检查连接后重试。"
+    error: scanUnavailable || submitting ? null : submitIssue ?? (status.isError ? "暂时无法读取扫描状态，请检查连接后重试。"
+      : emptyScan ? `未发现作品，已保留原有 ${emptyScan.workCount} 部作品。请检查 NAS 挂载和目录后重新扫描。`
       : current?.lastError ? "NAS 目录扫描未完成，原列表已保留。请检查作品目录后重试。" : null),
   } : undefined;
 }

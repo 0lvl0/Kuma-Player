@@ -37,9 +37,9 @@ const bundle = await build({
       "傍晚的集市", "栈桥上的晚风", "星空下的海湾", "末班渡轮", "潮声渐远", "回家"]
       .map((name, i) => ({ ...file(name + ".wav", "audio"), durationMs: 185000 + i * 13000 }));
     const images = [file("封面.png", "image", cover), file("插图.png", "image", illustration)];
+    for (let i = images.length; i < 5; i++) images.push(file("海岸 " + i + ".png", "image", cover));
     if (location.pathname.endsWith("/phone")) {
       for (let i = tracks.length; i < 40; i++) tracks.push(file("沿途录音 " + i + ".wav", "audio"));
-      for (let i = images.length; i < 5; i++) images.push(file("海岸 " + i + ".png", "image", cover));
     } else if (window.dlsitePlayer.platform === "android") {
       for (let i = 0; i < 120; i++) tracks.push(file("沿途录音 " + i + ".wav", "audio"));
     }
@@ -48,6 +48,8 @@ const bundle = await build({
       metadataJson: { genres: ["自然声", "旅行", "海浪"] },
       mediaFiles: [...tracks, ...images],
       subtitleFiles: [file("清晨的站台.lrc", "subtitle"), file("穿过松林.lrc", "subtitle")] };
+    const album = { ...work, id: "album", imageCount: 130,
+      mediaFiles: [...tracks, ...Array.from({ length: 130 }, (_, i) => file("海岸 " + i + ".png", "image", cover))] };
     const folders = { ...work, id: "folders", audioCount: 97, imageCount: 0, subtitleFiles: [],
       mediaFiles: Array.from({ length: 97 }, (_, i) => file("海岸/沿途/原声/录音 " + i + ".wav", "audio")) };
     window.actions = [];
@@ -57,10 +59,10 @@ const bundle = await build({
       const close = () => { setOpen(false); return true; };
       const dismiss = useMobileBack(mobile, close);
       const catalog = <button onClick={() => setOpen(true)}>查看作品</button>;
-      const detail = open && <WorkDetail work={window.nested ? folders : work}
+      const detail = open && <WorkDetail work={window.longGallery ? album : window.nested ? folders : work}
         activeAudio={window.nested ? null : tracks[window.locateTrack ?? 0]} onBack={() => dismiss(close)}
         locate={window.locateTrack != null ? { fromFiles: false } : undefined}
-        onSelectMedia={action("play")} onSelectSubtitle={action("subtitle")} onRefreshFiles={action("refresh")}
+        onSelectMedia={file => window.actions.push(file.path)} onSelectSubtitle={action("subtitle")} onRefreshFiles={action("refresh")}
         collectionAction={<DetailCollectionButton work={work} collections={[]} onAdd={action("add")} />} />;
       const info = { currentMediaType: "audio", workTitle: work.title, coverPath: cover, trackName: tracks[0].path,
         audioRef: useRef(null), videoRef: useRef(null), onOpenNowPlaying: action("player") };
@@ -230,6 +232,59 @@ async function trackFeedback(page, session, send, check) {
   }
 }
 
+async function resizeImages(page, name, reopen, check, settle) {
+  const sizes = { desktop: [920, 740], ipad: [700, 1000], phone: [844, 390] };
+  if (!sizes[name]) return;
+  const original = page.viewportSize();
+  const [width, height] = sizes[name];
+  await page.evaluate(() => window.longGallery = true);
+  await reopen();
+  await page.getByRole("tab", { name: /图片/ }).tap();
+  await check("图片");
+  const stack = page.locator(".detail-stack");
+  const anchor = title => stack.evaluate((el, title) => {
+    const edge = el.querySelector('[role="tablist"]').getBoundingClientRect().bottom;
+    const cards = [...el.querySelectorAll(".work-detail-image-card")];
+    const card = cards.find(c => title ? c.title === title : c.getBoundingClientRect().bottom > edge);
+    const rect = card.getBoundingClientRect();
+    return { title: card.title, fraction: (edge - rect.top) / rect.height };
+  }, title);
+  await stack.evaluate(el => el.scrollTop = 4300);
+  await settle();
+  const before = await anchor();
+  await page.setViewportSize({ width, height });
+  await settle();
+  assert.ok(Math.abs((await anchor(before.title)).fraction - before.fraction) < 0.01, name + " lost the image");
+  await page.setViewportSize(original);
+  await settle();
+  assert.ok(Math.abs(await stack.evaluate(el => el.scrollTop) - 4300) <= 1, name + " drifted on return");
+  await page.locator(".work-detail-back").tap();
+  await check(null);
+  await page.evaluate(() => window.longGallery = false);
+}
+
+async function resizeWithDraft(page, settle) {
+  const original = page.viewportSize();
+  const trigger = page.locator(".work-detail-collection-button");
+  await trigger.focus();
+  await trigger.press("Enter");
+  const input = page.getByRole("textbox", { name: "新列表名称" });
+  await input.fill("夜间散步");
+  for (const viewport of [{ width: 700, height: 768 }, { width: 844, height: 420 }, original]) {
+    await page.setViewportSize(viewport);
+    await settle();
+    assert.equal(await input.inputValue(), "夜间散步");
+    assert.ok(await input.evaluate(el => el === document.activeElement));
+    const [byline, actions, tags] = await Promise.all([".work-detail-byline", ".work-detail-actions", ".work-detail-metadata"]
+      .map(selector => page.locator(selector).boundingBox()));
+    assert.ok(actions.y >= byline.y + byline.height - 1);
+    assert.ok(viewport === original ? actions.y >= tags.y + tags.height - 1 : tags.y >= actions.y + actions.height - 1);
+    assert.ok(actions.x >= 0 && actions.x + actions.width <= viewport.width);
+  }
+  await input.press("Escape");
+  assert.ok(await trigger.evaluate(el => el === document.activeElement));
+}
+
 async function exercise(browser, name, width, height) {
   const mobile = name !== "desktop" && name !== "mac";
   const page = await browser.newPage({ viewport: { width, height }, isMobile: mobile, hasTouch: name !== "mac", colorScheme: "dark" });
@@ -255,11 +310,11 @@ async function exercise(browser, name, width, height) {
       .map(a => a.finished.catch(() => {})));
     await new Promise(requestAnimationFrame);
   });
-  const check = async label => {
-    if (name === "mac") await page.waitForFunction(() => !document.querySelector("[data-departing],[data-turning]"));
+  const check = async (label, expected = []) => {
+    await page.waitForFunction(() => !document.querySelector("[data-departing],[data-turning]"));
     await settle();
     assert.deepEqual(errors, []);
-    assert.deepEqual(await page.evaluate(() => window.actions), [], name + " accidental tap");
+    assert.deepEqual(await page.evaluate(() => window.actions.splice(0)), expected, name + " unexpected action");
     assert.equal(await page.getByRole("dialog").count(), 0);
     const selected = await page.getByRole("tab", { selected: true }).allTextContents();
     assert.deepEqual(selected.map(text => text.replace(/[\d\s]+$/, "")), label ? [label] : [], name);
@@ -268,6 +323,7 @@ async function exercise(browser, name, width, height) {
   const panel = '[role="tabpanel"]:visible';
   await page.locator(".work-detail-cover[data-ready]").waitFor();
   await check("音轨");
+  if (name === "ipad") await resizeWithDraft(page, settle);
   if (name === "mac") {
     await trackpad(page, check, panel);
     await page.close();
@@ -302,13 +358,71 @@ async function exercise(browser, name, width, height) {
     const { x, y, width } = el.getBoundingClientRect();
     return { x: x + width / 2, y: y + 35 };
   });
+  if (name === "desktop") {
+    // WebView2 delivers one continuous burst including momentum. It should
+    // switch one tab even when the total distance spans multiple thresholds.
+    await page.mouse.move(point.x, point.y);
+    for (const [direction, label] of [[1, "图片"], [-1, "音轨"]]) {
+      for (const delta of [12, 85, 140, 75, 54, 23, 7, 2]) await page.mouse.wheel(direction * delta, 0);
+      await page.getByRole("tab", { name: new RegExp(label), selected: true }).waitFor();
+      await check(label);
+    }
+  }
   const drag = async distance => {
     await send("touchStart", point);
     await send("touchMove", { ...point, x: point.x + distance / 2 });
     await send("touchMove", { ...point, x: point.x + distance });
   };
+  const reopen = async () => {
+    await page.getByText("查看作品").tap();
+    await check("音轨");
+  };
+  // Freeze on release, before the next frame. The next input must finish the transition itself.
+  const release = async dx => {
+    await drag(dx);
+    await page.evaluate(() => window.addEventListener("touchend", () => {
+      const layer = document.querySelector("[data-turning],[data-departing]");
+      const motion = layer.getAnimations().find(a => a.effect.getKeyframes()[0].translate);
+      motion.pause();
+      motion.currentTime = 0;
+    }, { once: true }));
+    await send("touchEnd");
+  };
+  const distance = Math.round(width * .38);
+  await release(-distance);
+  // After the animation this same spot belongs to a different image.
+  const cover = await page.locator(".work-detail-image-card").first().boundingBox();
+  await page.touchscreen.tap(cover.x + cover.width / 2, cover.y + 40);
+  await check("图片", ["封面.png"]);
+  await release(distance);
+  const row = page.locator('.work-detail-track-row[data-queue-item="穿过松林.wav"]');
+  const track = await row.boundingBox();
+  await send("touchStart", { x: track.x + track.width * .84, y: track.y + track.height / 2 });
+  const sheet = mobile ? page.locator(".mobile-track-actions") : page.getByRole("menu", { name: "音轨操作" });
+  await sheet.waitFor();
+  await send("touchEnd");
+  if (mobile) {
+    assert.equal(await sheet.locator("h2").textContent(), "穿过松林.wav");
+    await sheet.getByRole("button", { name: "取消" }).tap();
+  } else {
+    await sheet.getByRole("menuitem", { name: "下一首播放" }).waitFor();
+    await page.keyboard.press("Escape");
+  }
+  await check("音轨");
+  await release(35);
+  const rebound = await row.boundingBox();
+  await page.touchscreen.tap(rebound.x + rebound.width / 2, rebound.y + rebound.height / 2);
+  await check("音轨", ["穿过松林.wav"]);
+  if (name === "android") {
+    for (const dx of [-distance, -35]) {
+      await release(dx);
+      assert.equal(await page.evaluate(() => window.dispatchEvent(new Event("kuma:android-back", { cancelable: true }))), false);
+      await check(null);
+      await reopen();
+    }
+  }
   // Transitions are interactive and reversible. The player stays put.
-  await drag(-Math.round(width * .38));
+  await drag(-distance);
   assert.equal(await page.locator("[data-departing]").count(), 0);
   const neighbour = await page.locator(".work-detail-image-grid").boundingBox();
   assert.ok(neighbour && neighbour.x < width && neighbour.x > point.x);
@@ -333,15 +447,30 @@ async function exercise(browser, name, width, height) {
   for (const label of ["图片", "字幕", "文件", "文件"]) {
     await swipe(panel, -170);
     await check(label);
+    if (label === "图片" && (name === "ipad" || name === "desktop")) {
+      const images = page.locator(".work-detail-image-card");
+      const overlay = images.first().locator(".work-detail-image-overlay");
+      const opacity = () => overlay.evaluate(el => getComputedStyle(el).opacity);
+      await images.first().hover();
+      await settle();
+      assert.equal(await opacity(), "1");
+      // The cursor stays on the first photo while a finger moves the neighbour.
+      const next = await images.nth(1).boundingBox();
+      const at = { x: next.x + next.width / 2, y: next.y + 40 };
+      await send("touchStart", at);
+      await settle();
+      assert.equal(await opacity(), "0");
+      await send("touchMove", { ...at, x: at.x - 46 });
+      await send("touchCancel");
+      await check("图片");
+      assert.equal(await opacity(), "0");
+      await page.mouse.move(0, 0);
+    }
   }
   for (const label of ["字幕", "图片", "音轨", null]) {
     await swipe(panel, 170);
     await check(label);
   }
-  const reopen = async () => {
-    await page.getByText("查看作品").tap();
-    await check("音轨");
-  };
   await reopen();
   await page.getByRole("tab", { name: /字幕/ }).tap();
   await check("字幕");
@@ -391,6 +520,7 @@ async function exercise(browser, name, width, height) {
     await check(null);
     await page.evaluate(() => window.nested = false);
   }
+  await resizeImages(page, name, reopen, check, settle);
   if (name === "phone") await page.evaluate(() => window.locateTrack = 28);
   await reopen();
   if (name === "phone" || name === "desktop") {

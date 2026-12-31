@@ -4,7 +4,7 @@ mod android;
 mod gallery_swipe;
 #[cfg(all(desktop, not(feature = "smoke")))]
 mod import;
-#[cfg(any(mobile, test))]
+#[cfg(any(target_os = "ios", test))]
 mod import_files;
 #[cfg(target_os = "ios")]
 mod ios;
@@ -22,6 +22,7 @@ mod scan_events;
 mod smoke;
 #[cfg(target_os = "windows")]
 mod tray;
+mod updates;
 #[cfg(all(not(feature = "smoke"), not(target_os = "android")))]
 mod vault;
 #[cfg(all(target_os = "android", not(feature = "smoke")))]
@@ -31,9 +32,11 @@ use kuma_core::{library, Core};
 use scan_events::ScanEvents;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
-use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 #[cfg(desktop)]
-use tauri::{Theme, WindowEvent};
+use tauri::WindowEvent;
+use tauri::{
+    AppHandle, Emitter, Manager, State, Theme, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
+};
 use tauri_plugin_dialog::DialogExt;
 #[cfg(desktop)]
 use tauri_plugin_opener::OpenerExt;
@@ -86,7 +89,6 @@ fn external(url: &tauri::Url) -> bool {
             .is_some_and(|id| (6..=9).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit()))
     })
 }
-#[cfg(desktop)]
 fn theme(core: &Core) -> Option<Theme> {
     match core.setting("app.appearance").as_str() {
         Some("light") => Some(Theme::Light),
@@ -174,7 +176,7 @@ async fn player(
     #[cfg(desktop)]
     if window.label() == "subtitle" {
         return if action.starts_with("subtitleOverlay:") {
-            overlay::handle(app, action, p)
+            overlay::handle(app, action, p).await
         } else {
             Err("字幕窗口无此权限。".into())
         };
@@ -187,6 +189,7 @@ async fn player(
         return smoke::handle(app, &core, action, p);
     }
     match action {
+        "app:update" if window.label() == "main" => updates::handle(app, &core, p).await,
         #[cfg(mobile)]
         "diagnostics:resources" => Ok(native_audio::resource_snapshot(&core)),
         #[cfg(desktop)]
@@ -279,7 +282,13 @@ async fn player(
         "settings:update" => {
             let key = p["key"].as_str().unwrap_or("").to_owned();
             #[cfg(target_os = "windows")]
-            let previous = core.setting("app.closeToTray") == true;
+            let _writing = if key == "app.closeToTray" {
+                Some(tray::PREFERENCE_WRITE.lock().await)
+            } else {
+                None
+            };
+            #[cfg(target_os = "windows")]
+            let previous = key == "app.closeToTray" && core.setting(&key) == true;
             let result = core.dispatch(action, p).await?;
             if key == "app.appearance" {
                 #[cfg(not(target_os = "windows"))]
@@ -291,7 +300,7 @@ async fn player(
                     window
                         .emit("kuma:appearance", core.setting(&key))
                         .map_err(message)?;
-                    let _ = tray::sync(app, &core);
+                    tray::refresh_icons(app, &core);
                 }
             }
             #[cfg(target_os = "windows")]
@@ -303,7 +312,7 @@ async fn player(
             Ok(result)
         }
         #[cfg(desktop)]
-        c if c.starts_with("subtitleWindow:") => overlay::handle(app, c, p),
+        c if c.starts_with("subtitleWindow:") => overlay::handle(app, c, p).await,
         _ => core.dispatch(action, p).await,
     }
 }
@@ -316,7 +325,10 @@ pub fn run() {
     let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _, _| reveal(app)));
     #[cfg(desktop)]
     let builder = builder.manage(overlay::Overlay::default());
+    #[cfg(any(target_os = "macos", windows))]
+    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
     let builder = builder
+        .manage(updates::Session::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(Mutex::new(ScanEvents::default()))
@@ -355,6 +367,14 @@ pub fn run() {
                 app.manage(temp);
                 core
             };
+            // Snapshot the opened preferences before background jobs share
+            // the store. Only these fixed literals enter the startup script.
+            let initial_theme = theme(&core);
+            let appearance = match initial_theme {
+                Some(Theme::Light) => "light",
+                Some(Theme::Dark) => "dark",
+                _ => "system",
+            };
             core.enable_image_updates();
             tauri::async_runtime::block_on(core.start_media())?;
             #[cfg(mobile)]
@@ -387,6 +407,11 @@ pub fn run() {
             let links = app.handle().clone();
             let builder =
                 WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()));
+            let builder = builder.initialization_script(format!(
+                "({})('{appearance}', {});",
+                include_str!("startup-appearance.js"),
+                cfg!(any(windows, mobile))
+            ));
             #[cfg(all(desktop, feature = "smoke"))]
             let builder = builder
                 .incognito(true)
@@ -400,7 +425,7 @@ pub fn run() {
                     .inner_size(1180., 760.)
                     .min_inner_size(920., 620.)
                     .center()
-                    .theme(if cfg!(windows) { None } else { theme(&core) })
+                    .theme(if cfg!(windows) { None } else { initial_theme })
                     .decorations(!cfg!(target_os = "windows"))
                     .on_navigation(|url| allowed(url, "main"))
                     .on_new_window(move |url, _| {
@@ -415,6 +440,14 @@ pub fn run() {
                 let main = w.clone();
                 w.on_window_event(move |event| match event {
                     WindowEvent::CloseRequested { api, .. } => {
+                        #[cfg(target_os = "windows")]
+                        if tray::PREFERENCE_WRITE.try_lock().is_err() {
+                            // Alt+F4 and the taskbar bypass our title bar. Let
+                            // it finish or cancel the close with the same rules.
+                            api.prevent_close();
+                            let _ = main.emit("window:closeWhileSaving", ());
+                            return;
+                        }
                         #[cfg(target_os = "windows")]
                         if tray::hide_on_close(&main) {
                             api.prevent_close();
@@ -434,7 +467,7 @@ pub fn run() {
                     }
                     #[cfg(target_os = "windows")]
                     WindowEvent::ThemeChanged(_) => {
-                        let _ = tray::sync(main.app_handle(), &core);
+                        tray::refresh_icons(main.app_handle(), &core);
                     }
                     _ => {}
                 });

@@ -38,6 +38,9 @@ function ManageFiles({ album, busy, remove, playing }: {
   return <>
     <h1>{album.work.title}</h1>
     <p className="offline-caption">{album.files.length} 个文件 · {bytesLabel(totalBytes)}</p>
+    {album.files.some(file => file.missing) && <p className="offline-caption">
+      要补齐缺失文件，请回到在线作品详情，点「下载到本机」重新勾选。
+    </p>}
     <div className="offline-files">
       {album.files.map(file => <label key={file.relativePath}>
         <input type="checkbox" disabled={busy || playing} checked={paths.has(file.relativePath)}
@@ -231,7 +234,7 @@ export function OfflineFileManager({ downloads, album, playing, onBack }: {
   const { detail } = downloads;
   return <section className="work-detail offline-manager" aria-label="管理离线文件">
     <div className="work-detail-toolbar">
-      <button type="button" className="work-detail-back" onClick={onBack}>
+      <button type="button" className="work-detail-back" data-page-back onClick={onBack}>
         <ArrowLeft size={18} aria-hidden="true" />返回离线下载
       </button>
     </div>

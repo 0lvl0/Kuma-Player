@@ -43,6 +43,7 @@ impl Server {
                     let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
                     requests.lock().unwrap().push(json!({
                     "path":uri.to_string(),"method":method.as_str(),"auth":header("authorization"),
+                    "confirmEmpty":header("x-kuma-confirm-empty"),
                     "range":header("range"),"body":serde_json::from_slice::<Value>(&bytes).ok()
                 }));
                     let response = replies.lock().unwrap().pop_front();
@@ -435,6 +436,38 @@ async fn nas_issued_manifest_and_explicit_actions() {
 }
 
 #[tokio::test]
+async fn inventory_preserves_unconfirmed_paths_without_reporting_media() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open(&dir);
+    let download = Server::new().await;
+    download.import(&core);
+    let lookup = || call(&core, "nasDownload:inventory", json!({"workId":ID}));
+    for status in ["placeholder", "link", "unreadable"] {
+        download.json(
+            json!({"workId":ID,"state":"unknown","indexed":false,"inLibrary":null,
+            "mediaStatus":status,"job":null,"destination":ID,"message":"请核对目录后重新检查。"}),
+        );
+        let result = lookup().await;
+        assert_eq!(result["state"], "unknown");
+        assert_eq!(result["mediaStatus"], status);
+        assert_eq!(result["destination"], ID);
+        assert!(result["inLibrary"].is_null());
+    }
+    download.json(
+        json!({"workId":ID,"state":"missing","indexed":false,"inLibrary":false,
+        "mediaStatus":"placeholder","job":null,"destination":null,"message":null}),
+    );
+    assert_eq!(lookup().await["state"], "unknown");
+    download.json(
+        json!({"workId":ID,"state":"exists","indexed":false,"inLibrary":true,
+        "mediaStatus":"present","job":null,"destination":ID,"message":null}),
+    );
+    let result = lookup().await;
+    assert_eq!(result["mediaStatus"], "present");
+    assert_eq!(result["state"], "exists");
+}
+
+#[tokio::test]
 async fn inventory_retries_only_transient_reads_and_merges_evidence() {
     let dir = tempfile::tempdir().unwrap();
     let core = open(&dir);
@@ -738,6 +771,80 @@ async fn comic_rejects_invalid_assets_and_scrubs_scan() {
     );
     assert!(!result.to_string().contains(TOKEN));
     assert_eq!(server.requests().last().unwrap()["method"], "POST");
+    assert!(server.requests().last().unwrap()["confirmEmpty"].is_null());
+    let receipt = json!({"id":"abcd".repeat(8),"workCount":52});
+    server.json(
+        json!({"running":false,"lastStartedAt":null,"lastCompletedAt":null,
+        "lastError":TOKEN,"emptyScan":receipt}),
+    );
+    let blocked = call(&core, "voiceComic:getScanStatus", Value::Null).await;
+    assert_eq!(blocked["emptyScan"], receipt);
+    assert!(!blocked.to_string().contains(TOKEN));
+    server.json(json!({"accepted":true,"status":scan}));
+    call(
+        &core,
+        "voiceComic:startScan",
+        json!({"confirmEmpty":receipt["id"]}),
+    )
+    .await;
+    assert_eq!(
+        server.requests().last().unwrap()["confirmEmpty"],
+        receipt["id"]
+    );
+    assert!(core
+        .dispatch("voiceComic:startScan", json!({"confirmEmpty":true}))
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn comic_same_size_replacement_updates_routes_and_history_without_losing_position() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open(&dir);
+    core.start_media().await.unwrap();
+    let server = Server::new().await;
+    server.comic(&core).await;
+    let mut raw = work();
+    raw["mediaFiles"][0]["sizeBytes"] = json!(10);
+    raw["mediaFiles"][0]["mediaVersion"] = json!("b".repeat(24));
+    raw["coverPath"] = json!(format!("/api/assets/voice-comic-file-{}", "c".repeat(64)));
+    raw["coverVersion"] = json!("c".repeat(24));
+    let list = |raw: &Value| {
+        server.json(json!({"libraryKind":SUMMARY}));
+        server.json(json!({"items":[raw],"nextCursor":null}));
+        call(&core, "voiceComic:listWorks", Value::Null)
+    };
+    let first = list(&raw).await;
+    let original = &first[0]["mediaFiles"][0];
+    call(
+        &core,
+        "voiceComic:rememberWork",
+        json!({"workId":first[0]["id"],"mediaId":original["id"]}),
+    )
+    .await;
+    call(
+        &core,
+        "playback:saveState",
+        json!({"filePath":original["path"],"positionMs":19000,"durationMs":100000}),
+    )
+    .await;
+    raw["mediaFiles"][0]["mediaVersion"] = json!("d".repeat(24));
+    let next = list(&raw).await;
+    let replaced = &next[0]["mediaFiles"][0];
+    assert_eq!(original["id"], replaced["id"]);
+    assert_eq!(original["path"], replaced["path"]);
+    assert_ne!(original["url"], replaced["url"]);
+    assert_eq!(first[0]["mediaFiles"][1], next[0]["mediaFiles"][1]);
+    assert_eq!(first[0]["coverPath"], next[0]["coverPath"]);
+    let recent = call(&core, "voiceComic:recentWorks", Value::Null).await;
+    assert_eq!(recent[0]["mediaFiles"][0], *replaced);
+    assert_eq!(recent[0]["metadataJson"]["voiceComicLastPositionMs"], 19000);
+    assert!(comic::resource(&format!(
+        "/api/media/voice-comic-file-{}?v={}&token=x",
+        "a".repeat(64),
+        "b".repeat(24)
+    ))
+    .is_err());
 }
 
 #[tokio::test]

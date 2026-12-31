@@ -1,5 +1,5 @@
-import { type InfiniteData, useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type InfiniteData, onlineManager, useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { channels } from "../../main/ipc/channels";
 import type { LibraryWorkSummary } from "../../shared/types";
 import type { VoiceComicDlsiteTag, VoiceComicPublicConfig } from "../../shared/voiceComics";
@@ -73,8 +73,9 @@ function usePageWindow(queryKey: readonly unknown[], { batch, initial = 1, detai
 }
 
 export function usePagedVoiceComics(enabled: boolean, batchSize: number | undefined, collection: string[], readCatalog = true,
-  selectedWork?: Work | null) {
+  selectedWork?: Work | null, showCatalog = true) {
   const client = useQueryClient();
+  const online = useSyncExternalStore(onlineManager.subscribe, () => onlineManager.isOnline());
   const size = batchSize ?? tauriDefaultPageSize;
   const [generation, setGeneration] = useState(0);
   const [filters, setFilters] = useState(defaults);
@@ -162,16 +163,21 @@ export function usePagedVoiceComics(enabled: boolean, batchSize: number | undefi
 
   // The existing NAS exposes cursor reads but no global tag, edition or sort
   // endpoint. Request a compact index once, only when these features are used.
+  // Do not enqueue a paused query. It would resume on reconnect even if the
+  // filter was cleared or the picker closed. Cached selections are local.
+  const searchActive = showCatalog && filtering && !typing;
+  const needsIndex = searchActive || (showCatalog && tagsOpen) || missing.length > 0
+    || Boolean(outsideCatalog && !wholeCatalog && catalog.isSuccess && !catalog.isFetching);
   const index = useQuery({
     ...policy, queryKey: [...key, "index"],
-    enabled: ready && (tagsOpen || (filtering && !typing) || missing.length > 0
-      || Boolean(outsideCatalog && !wholeCatalog && catalog.isSuccess && !catalog.isFetching)),
+    enabled: ready && online && needsIndex,
     queryFn: async () => {
       const rows = await api.invoke<Work[]>(channels.voiceComicListWorks, { mode: "index", sourceId });
       if (!Array.isArray(rows)) throw new Error(invalid);
       return mapServerWorks(rows).displayWorks;
     },
   });
+  const indexOffline = ready && !online && !index.data;
   const labels = useMemo(() => {
     const out = new Map<string, string>();
     for (const tags of searchTags.values()) for (const tag of tags) out.set(fold(tag.original), tag.label);
@@ -209,7 +215,7 @@ export function usePagedVoiceComics(enabled: boolean, batchSize: number | undefi
   const matchesWindow = usePageWindow(matchesKey, { initial: retained?.pages.length || 1 });
   const results = useInfiniteQuery({
     ...policy, networkMode: "always", gcTime: filtering && !typing ? Infinity : 0,
-    enabled: ready && filtering && !typing && Boolean(index.data),
+    enabled: ready && searchActive && Boolean(index.data),
     queryKey: matchesKey, select: matchesWindow.select,
     initialPageParam: 0,
     queryFn: async ({pageParam}) => ({
@@ -251,7 +257,15 @@ export function usePagedVoiceComics(enabled: boolean, batchSize: number | undefi
   }, [active, client, matchesKey, pageKey, sourceId, size]);
 
   const selected = useMemo(() => unique(results.data?.pages), [results.data?.pages]);
-  const shown = filtering ? (typing ? empty : selected) : browsing;
+  // Leave the last readable grid mounted, with its own scroll key, until the
+  // requested selection is ready. Never carry rows across sources or resets.
+  const resetKey = JSON.stringify([pageKey, query, tag, sort, edition]);
+  const previous = useRef<{ page: typeof pageKey; works: Work[]; filters: Filters; resetKey: string } | null>(null);
+  const retainedGrid = filtering && !results.data && previous.current?.page === pageKey ? previous.current : null;
+  const shown = retainedGrid?.works ?? (filtering ? selected : browsing);
+  useLayoutEffect(() => {
+    if (!retainedGrid) previous.current = shown.length ? { page: pageKey, works: shown, filters, resetKey } : null;
+  }, [retainedGrid, pageKey, shown, filters, resetKey]);
   const absent = Boolean(current && outsideCatalog && !shown.some(w => w.id === current.id));
   // A partial page is never evidence of removal. When a scan moved the open
   // work past the last loaded page, verify its ID against the independent index.
@@ -276,6 +290,7 @@ export function usePagedVoiceComics(enabled: boolean, batchSize: number | undefi
   });
   async function refreshCollection(memberIds: string[]) {
     if (!ready) throw new Error("音声漫画资料库尚未配置。");
+    if (!onlineManager.isOnline()) throw new Error("网络已断开，恢复后请重新刷新列表。");
     const updated = await index.refetch({cancelRefetch: false, throwOnError: true});
     const localIds = memberIds.filter(id => id.startsWith(`voice-comic:${sourceId}:work:`));
     await client.fetchQuery(collectionQuery(localIds, updated.dataUpdatedAt));
@@ -295,31 +310,32 @@ export function usePagedVoiceComics(enabled: boolean, batchSize: number | undefi
     const work = mapped.libraryWorks.find(work => work.id === current.id) ?? current;
     return mapServerWorks([work]).displayWorks[0];
   }, [current, mapped.libraryWorks]);
-  const failed = config.isError || (filtering && index.isError) || (feed.isError && !feed.isFetchNextPageError);
-  const pending = !failed && (config.isPending || (ready && (typing || feed.isPending)));
+  const waitingForNetwork = filtering ? indexOffline : ready && !online && catalog.isPending;
+  const failed = config.isError || (filtering && !indexOffline && index.isError) || (feed.isError && !feed.isFetchNextPageError);
+  const pending = !failed && !waitingForNetwork && !retainedGrid && (config.isPending || (ready && (typing || feed.isPending)));
   const { visible, target, extend } = filtering ? matchesWindow : browseWindow;
   const fetched = feed.data?.fetched ?? 0;
   const { hasNextPage, isFetching, isError, fetchNextPage } = feed;
-  const canRead = ready && !typing && hasNextPage;
+  const canRead = ready && (!filtering || searchActive) && hasNextPage;
   const waiting = canRead && visible > fetched;
   const updatingMatches = filtering && !!results.data && results.data.pages[0]?.indexedAt !== index.dataUpdatedAt;
   // Refresh in place. TanStack keeps all visible rows during the serial
   // read and publishes the new pages together, including on a deep return.
   // Let a requested next page finish first so neither request steals its cursor.
   useEffect(() => {
-    if (!refreshRequested || !ready || catalog.isFetching || index.isFetching || results.isFetching
+    if (!refreshRequested || !ready || !online || catalog.isFetching || index.isFetching || results.isFetching
       || (waiting && !isError)) return;
     requestRefresh(false);
     void catalog.refetch({ cancelRefetch: false });
-    if (index.data || index.isError) void index.refetch({ cancelRefetch: false });
-    if (filtering && results.isError && index.data) void results.refetch({ cancelRefetch: false });
-  }, [ready, refreshRequested, catalog.isFetching, catalog.refetch, index.isFetching, index.data,
-    index.isError, index.refetch, results.isFetching, results.isError, results.refetch, filtering, waiting, isError]);
+    if (index.data || (needsIndex && index.isError)) void index.refetch({ cancelRefetch: false });
+    if (searchActive && results.isError && index.data) void results.refetch({ cancelRefetch: false });
+  }, [ready, online, needsIndex, refreshRequested, catalog.isFetching, catalog.refetch, index.isFetching, index.data,
+    index.isError, index.refetch, results.isFetching, results.isError, results.refetch, searchActive, waiting, isError]);
   useEffect(() => {
-    if (ready && !typing && updatingMatches && !results.isFetching && !results.isRefetchError) {
+    if (ready && searchActive && updatingMatches && !results.isFetching && !results.isRefetchError) {
       void results.refetch({ cancelRefetch: false });
     }
-  }, [ready, typing, updatingMatches, results.isFetching, results.isRefetchError, results.refetch]);
+  }, [ready, searchActive, updatingMatches, results.isFetching, results.isRefetchError, results.refetch]);
   // A second read must wait for the first one's cursor. If scrolling overtakes
   // this loop, extending the visible range consumes the same in-flight request.
   useEffect(() => {
@@ -329,7 +345,7 @@ export function usePagedVoiceComics(enabled: boolean, batchSize: number | undefi
   }, [canRead, fetched, target, isFetching, isError, fetchNextPage, feed.dataUpdatedAt, updatingMatches, refreshRequested, waiting]);
   const scrollFeed: ScrollFeed = {
     batchSize: size,
-    resetKey: JSON.stringify([pageKey, query, tag, sort, edition]),
+    resetKey: retainedGrid?.resetKey ?? resetKey,
     hasMore: Boolean(canRead || (ready && !typing && fetched > visible)),
     loading: waiting && !feed.isError,
     error: waiting && feed.isError ? "更多作品加载失败。" : null,
@@ -346,7 +362,7 @@ export function usePagedVoiceComics(enabled: boolean, batchSize: number | undefi
     ...mapped, detail, refresh, reconnect, refreshCollection, reset, pending, failed, unconfigured: config.data === null,
     updating: refreshRequested || catalog.isRefetching || index.isRefetching || results.isRefetching,
     available: Boolean(catalog.data), resolving: extras.isFetching || (missing.length > 0 && index.isFetching),
-    collectionError: extras.isError || (missing.length > 0 && index.isError),
+    collectionError: extras.isError || (missing.length > 0 && (index.isError || indexOffline)),
     paging: {
       filters, positions, detailRemoved, change: (patch: Partial<Filters>) => {
         applyTranslations();
@@ -356,8 +372,11 @@ export function usePagedVoiceComics(enabled: boolean, batchSize: number | undefi
         if (open) applyTranslations();
         setTagsOpen(open);
       }, tags, official, setOfficial,
-      tagsLoading: index.isPending, tagsError: index.isError, retryTags: () => void index.refetch(),
-      total: filtering ? (index.data && !typing ? ids.length : null) : total ?? null,
+      tagsOffline: indexOffline, tagsLoading: index.isPending, tagsError: !index.data && index.isError,
+      retryTags: () => { if (onlineManager.isOnline()) void index.refetch(); },
+      waitingForNetwork, retainingGrid: Boolean(retainedGrid),
+      cancelFilter: () => setFilters(retainedGrid?.filters ?? defaults),
+      total: filtering ? (index.data && !typing && !retainedGrid ? ids.length : null) : total ?? null,
       available: Boolean(catalog.data || index.data || filtering), pending, scrollFeed,
     },
   };

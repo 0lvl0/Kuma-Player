@@ -39,6 +39,35 @@ beforeEach(() => {
 });
 afterEach(() => { localStorage.clear(); vi.restoreAllMocks(); });
 
+it.each([false, true])("播放记录读取失败可原地重试，成功后不再显示旧错误，移动端 %s", async mobile => {
+  let complete!: (items: unknown[]) => void;
+  const read = vi.fn().mockRejectedValueOnce(new Error("记录暂不可用"))
+    .mockImplementationOnce(() => new Promise(resolve => { complete = resolve; }));
+  start({ [channels.libraryListWorks]: read }, mobile);
+  expect(await screen.findByText("记录暂不可用")).toBeVisible();
+  expect(screen.queryByText("从哪里开始听？")).toBeNull();
+  fireEvent.click(await button("重新读取"));
+  expect(screen.queryByText("记录暂不可用")).toBeNull();
+  expect(read).toHaveBeenCalledTimes(2);
+  await act(async () => complete([card]));
+  expect(await button("打开作品 夜雨")).toBeVisible();
+  expect(screen.queryByText(/读取最近播放失败|记录暂不可用/)).toBeNull();
+  fireEvent.click(await button("Kikoeru"));
+  expect(screen.queryByText(/读取最近播放失败|记录暂不可用/)).toBeNull();
+});
+
+it("刷新失败保留已有记录，再次读取成功只消除播放记录错误", async () => {
+  const read = vi.fn().mockResolvedValueOnce([card]).mockRejectedValueOnce(new Error("刷新中断")).mockResolvedValue([card]);
+  start({ [channels.libraryListWorks]: read });
+  await button("打开作品 夜雨");
+  fireEvent.click(await button("最近播放"));
+  expect(await screen.findByText(/最近播放刷新失败.*刷新中断/)).toBeVisible();
+  expect(await button("打开作品 夜雨")).toBeVisible();
+  fireEvent.click(await button("最近播放"));
+  await waitFor(() => expect(screen.queryByText(/刷新中断/)).toBeNull());
+  expect(read).toHaveBeenCalledTimes(3);
+});
+
 it("手机首次使用时优先显示在线播放，开启本机后才提供导入", async () => {
   start({}, true);
   expect(await button("浏览 ASMR.ONE")).toBeVisible();

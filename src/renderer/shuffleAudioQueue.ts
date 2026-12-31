@@ -21,10 +21,13 @@ function audioVersion(item: LibraryMediaItem) {
 }
 
 /** Shuffle once so next, previous and manual reordering share the same visible order. */
-export function shuffleAudioQueue<T extends LibraryMediaItem>(items: T[], current: T): T[] {
+export function shuffleAudioQueue<T extends LibraryMediaItem>(items: T[], current: T, ownerNumber?: (item: T) => number): T[] {
   const preferred = audioVersion(current).format;
   const selected = new Map<string, string>();
-  const audio = items.filter((item) => item.type === "audio").map((item) => ({ item, ...audioVersion(item) }));
+  const audio = items.filter((item) => item.type === "audio").map((item) => {
+    const { key, format } = audioVersion(item);
+    return { item, format, key: ownerNumber ? `${ownerNumber(item)}/${key}` : key };
+  });
   for (const { key, format } of audio) {
     if (format && (!selected.has(key) || format === preferred)) selected.set(key, format);
   }

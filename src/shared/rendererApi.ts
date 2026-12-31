@@ -7,6 +7,25 @@ export type SleepTimer = { track?: false; deadline: number; minutes: number }
   | { track: true; id?: number };
 export type SleepChoice = number | "track" | null;
 
+export type UpdateChannel = "stable" | "beta";
+export type UpdateRelease = { version: string; build: number; notes: string; date?: string; cached?: boolean };
+export type UpdateTarget = Pick<UpdateRelease, "version" | "build">;
+export type UpdateProgress = { downloaded: number; total: number | null };
+export interface AppUpdates {
+  allowAutomaticCheck?: boolean;
+  currentVersion(): Promise<{ version: string; build: string }>;
+  cancelCheck(channel: UpdateChannel): Promise<null>;
+  hasBetaCode(): Promise<boolean>;
+  check(channel: UpdateChannel, code?: string): Promise<UpdateRelease | null>;
+  open(channel: UpdateChannel, target: UpdateTarget): Promise<null>;
+  desktop?: {
+    download(channel: UpdateChannel, target: UpdateTarget): Promise<{ retained: boolean } | null>;
+    cancel(channel: UpdateChannel): Promise<null>;
+    install(channel: UpdateChannel, target: UpdateTarget): Promise<null>;
+    onProgress(listener: (value: UpdateProgress) => void): () => void;
+  };
+}
+
 /** Tauri 宿主与渲染层共享的受限接口。 */
 export interface RendererApi {
   invoke: <T>(channel: IpcInvokeChannel, payload?: unknown) => Promise<T>;
@@ -14,6 +33,7 @@ export interface RendererApi {
   /** 宿主平台。无宿主的界面预览可省略。 */
   platform?: string;
   isTauri?: boolean;
+  appUpdates?: AppUpdates;
   setWindowAppearance?: (appearance: import("./appearance.js").Appearance) => Promise<void>;
   onAppearanceChange?: (listener: (value: unknown) => void) => () => void;
   routes?: import("./serviceRoutes.js").ServiceRoutes;

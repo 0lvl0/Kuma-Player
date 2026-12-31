@@ -9,8 +9,10 @@ export function reelAxis(dx: number, dy: number, continuing: boolean): "pending"
 }
 
 export const galleryPan = "kuma:gallery-pan";
+export const galleryMagnify = "kuma:gallery-magnify";
+export type GalleryMagnify = { x: number; y: number; factor: number };
 export type GalleryPan = { phase: "start" | "move" | "end" | "cancel"; distance: number };
-export type GallerySwipe = [number, number, number, 0 | 1 | 2 | GalleryPan["phase"]];
+export type GallerySwipe = [number, number, number, 0 | 1 | 2 | "magnify" | GalleryPan["phase"]];
 export const workspacePan = "kuma:workspace-pan";
 export type WorkspacePan = GalleryPan & { origin: Element; y: number };
 
@@ -36,9 +38,16 @@ export function trackpadBlocked(origin?: Element) {
 export function gallerySwipeRouter() {
   let send: ((phase: GalleryPan["phase"], distance: number) => void) | undefined;
   return ([x, y, distance, mode]: GallerySwipe) => {
-    if (mode === "start" || typeof mode === "number") {
+    if (mode === "start" || mode === "magnify" || typeof mode === "number") {
       const top = window.innerHeight - y;
       const target = document.elementFromPoint(x, top);
+      if (mode === "magnify") {
+        const viewer = target?.closest(".artwork-viewer[aria-modal], .lightbox-content");
+        viewer?.dispatchEvent(new CustomEvent<GalleryMagnify>(galleryMagnify, {
+          detail: { x, y: top, factor: 1 + distance },
+        }));
+        return;
+      }
       const stage = target?.closest(".work-detail-cover-frame, .now-playing-gallery-stage");
       if (typeof mode === "number") {
         if (stage) target?.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaX: distance, deltaMode: mode }));

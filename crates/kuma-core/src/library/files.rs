@@ -13,6 +13,9 @@ pub(super) struct IndexedFile {
     pub duration: Option<u64>,
     pub remote_id: Option<String>,
     pub stream: Option<String>,
+    // Always refreshed from the live directory, never from the manifest cache.
+    #[serde(skip)]
+    pub identity: Option<String>,
 }
 
 pub(super) struct Entry<'a> {
@@ -80,19 +83,20 @@ pub(super) fn store(db: &Connection, entry: Entry<'_>, mark_played: bool) -> Fal
     let mut downloaded_cover = None;
     if let Some(hash) = &digest {
         let mut existing = db.prepare_cached(
-            "SELECT w.id,w.cover_path,w.metadata_json IS NOT NULL,s.digest IS ?3
+            "SELECT w.id,w.cover_path,w.metadata_json IS NOT NULL,s.digest IS ?3,w.work_path
              FROM works w LEFT JOIN file_search s ON w.id=s.work_id
              JOIN library_roots r ON r.id=w.root_id
              WHERE w.stable_id=?1 AND w.root_id=?2 AND r.status!='removed'
                AND w.source_type='local'",
         )?;
-        if let Some((id, cover, has_metadata, unchanged)) = existing
+        if let Some((id, cover, has_metadata, unchanged, previous_base)) = existing
             .query_row(params![entry.id, entry.root, hash.as_slice()], |row| {
                 Ok((
                     row.get::<_, u64>(0)?,
                     row.get::<_, Option<String>>(1)?,
                     row.get::<_, bool>(2)?,
                     row.get::<_, bool>(3)?,
+                    row.get::<_, String>(4)?,
                 ))
             })
             .optional()?
@@ -102,7 +106,7 @@ pub(super) fn store(db: &Connection, entry: Entry<'_>, mark_played: bool) -> Fal
             if has_metadata
                 && cover
                     .as_deref()
-                    .is_some_and(|p| !Path::new(p).starts_with(entry.base))
+                    .is_some_and(|p| !Path::new(p).starts_with(&previous_base))
             {
                 downloaded_cover = cover;
             } else if unchanged && cover.as_deref() != entry.cover {
@@ -260,7 +264,8 @@ pub(super) fn queue_works(core: &Core, db: &Connection, ids: &Value) -> Fallible
     let mut entries = Vec::with_capacity(batch.len());
     let mut lookup = db.prepare_cached(
         "SELECT w.* FROM works w JOIN library_roots r ON r.id=w.root_id
-         WHERE w.stable_id=? AND r.status!='removed'",
+         WHERE w.stable_id=? AND r.status!='removed'
+           AND r.id NOT IN (SELECT root_id FROM local_source_conflicts)",
     )?;
     for id in batch {
         let id = required(id, 8192)?;
@@ -280,9 +285,13 @@ pub(super) fn queue_works(core: &Core, db: &Connection, ids: &Value) -> Fallible
 }
 
 pub(super) fn detail(core: &Core, db: &Connection, stable: &str) -> Fallible<Value> {
-    let (id,remote)=db.query_row("SELECT w.id,w.source_type='kikoeru' FROM works w JOIN library_roots r ON r.id=w.root_id
-         WHERE w.stable_id=? AND r.status!='removed'",[stable],|r|Ok((r.get::<_,u64>(0)?,r.get::<_,bool>(1)?)))
+    let (id,remote,conflict)=db.query_row("SELECT w.id,w.source_type='kikoeru',r.id IN (SELECT root_id FROM local_source_conflicts)
+         FROM works w JOIN library_roots r ON r.id=w.root_id
+         WHERE w.stable_id=? AND r.status!='removed'",[stable],|r|Ok((r.get::<_,u64>(0)?,r.get::<_,bool>(1)?,r.get::<_,bool>(2)?)))
         .optional()?.ok_or("作品已移除，请刷新资料库。")?;
+    if conflict {
+        return Err(identity::CHANGED.into());
+    }
     let mut q = db.prepare("SELECT * FROM media_files WHERE work_id=? ORDER BY sort_order")?;
     let mut rows = q.query([id])?;
     let is_offline = stable.starts_with("local:offline:");

@@ -7,6 +7,7 @@ import { api } from "../api/client";
 const maxEntries = 32;
 const maxBytes = 4 * 1024 * 1024;
 const lifetime = 10 * 60_000;
+export const emptySubtitleMessage = "字幕中没有可显示的台词，请检查时间轴和内容。";
 export interface SubtitleRead {
   request: Promise<SubtitleCue[]>;
   invalidated?: boolean;
@@ -66,6 +67,16 @@ function trim() {
   }
 }
 
+// Older bridges may return empty timelines, or records that never become
+// active. Check the text the player will actually render before caching.
+const visibleText = /[^\s\p{Cc}\p{Cf}]/u;
+function displayable(cue: SubtitleCue) {
+  if (!Number.isFinite(cue?.startMs) || !Number.isFinite(cue.endMs) || cue.endMs <= Math.max(0, cue.startMs)) return false;
+  const translation = cue.editedText ?? cue.translatedText;
+  return typeof cue.sourceText === "string" && (translation == null || typeof translation === "string")
+    && (visibleText.test(cue.sourceText) || visibleText.test(translation ?? ""));
+}
+
 async function parse(path: string, local = false, previous?: LocalTimeline) {
   const result = await api.invoke<SubtitleCue[] | { revision: string; unchanged?: boolean; cues?: SubtitleCue[] }>(
     channels.subtitleParse, local ? { path, localRevision: previous?.revision ?? "" } : { path },
@@ -73,10 +84,12 @@ async function parse(path: string, local = false, previous?: LocalTimeline) {
   if (local && previous && !Array.isArray(result) && result?.unchanged && result.revision === previous.revision) {
     return previous;
   }
-  const cues = Array.isArray(result) ? result : local ? result?.cues : undefined;
-  if (!Array.isArray(cues)) throw new Error("字幕文件无法读取。");
+  const rows = Array.isArray(result) ? result : local ? result?.cues : undefined;
+  if (!Array.isArray(rows)) throw new Error("字幕文件无法读取。");
+  const cues = rows.filter(displayable);
+  if (!cues.length) throw new Error(emptySubtitleMessage);
   const revision = !Array.isArray(result) && typeof result.revision === "string" ? result.revision : "";
-  return { revision, cues: [...cues].sort((a, b) => a.startMs - b.startMs) };
+  return { revision, cues: cues.sort((a, b) => a.startMs - b.startMs) };
 }
 
 export function readSubtitle(workId: string | undefined, file: LibrarySubtitleItem): SubtitleRead {

@@ -1,5 +1,5 @@
 import { CaretRight, ImageBroken, MusicNotes, SlidersHorizontal, X } from "@phosphor-icons/react";
-import { memo, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from "react";
+import { memo, useCallback, useContext, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from "react";
 import { ModalDialog } from "../components/ModalDialog";
 import { SleepTimerButton } from "../components/SleepTimerButton";
 import { PlayerCover } from "../components/CardArtwork";
@@ -7,12 +7,14 @@ import { ArtworkPreview } from "../components/ArtworkPreview";
 import { PlayingTitle } from "../components/OverflowTitle";
 import type { NowPlayingViewProps } from "../components/NowPlayingView";
 import { useCompactMobileLayout } from "../hooks/useCompactMobileLayout";
+import { SleepTimerContext } from "../hooks/useSleepTimer";
 import { transcriptPosition } from "../subtitleTimeline";
 import { useComicCoverImage } from "../hooks/useComicCoverImage";
 import { useWorkGallery } from "../hooks/useWorkGallery";
+import { useImageZoom } from "../hooks/useImageZoom";
 import { dragVelocity, releaseProgress, releaseSlope } from "../hooks/gestureMotion";
 import { MobileVideo } from "./MobileVideo";
-import fallbackArt from "../assets/kuma-dusk.jpg";
+import fallbackArt from "../../../build/icon-source.png";
 import "./player.css";
 import { MobileHalo } from "./MobileHalo";
 import { MobileLyrics } from "./MobileLyrics";
@@ -94,6 +96,9 @@ const CoverReel = memo(function CoverReel({ images, index, select, activate, lab
   select: (index: number) => void;
 }) {
   const reel = useRef<HTMLDivElement>(null);
+  const stopPaging = useRef<(() => void) | null>(null);
+  useImageZoom(reel, fullscreen ? images[index].url : undefined, ".mobile-slide[data-current=true] img",
+    () => stopPaging.current?.());
   const selected = useRef(index);
   const move = useRef<((image: number) => void) | null>(null);
   selected.current = index;
@@ -165,6 +170,10 @@ const CoverReel = memo(function CoverReel({ images, index, select, activate, lab
       strip.scrollTo({ left: pageLeft(first + image), behavior: "instant" });
       select(image);
       reset();
+    };
+    stopPaging.current = () => {
+      window.clearTimeout(idle);
+      finish(first + selected.current);
     };
     const turnTo = (page: number, velocity?: number) => {
       window.clearTimeout(idle);
@@ -246,6 +255,7 @@ const CoverReel = memo(function CoverReel({ images, index, select, activate, lab
       window.clearTimeout(idle);
       listeners.abort();
       pan.current = null;
+      stopPaging.current = null;
       move.current = null;
       reset();
       if (resize) resize.disconnect();
@@ -257,6 +267,7 @@ const CoverReel = memo(function CoverReel({ images, index, select, activate, lab
       <div className="mobile-reel" ref={reel} data-paged={count > 1 || undefined}
         data-windowed={windowed || undefined} style={windowed ? { "--pages": length } as CSSProperties : undefined}
         aria-label={label ?? "作品图片浏览器"}
+        aria-description={fullscreen ? "双击切换原图大小和适应屏幕，双指捏合缩放，放大后拖动查看" : undefined}
         role={activate ? "button" : undefined} tabIndex={activate ? 0 : undefined}
         onClick={activate}
         onKeyDown={event => {
@@ -290,9 +301,11 @@ const CoverReel = memo(function CoverReel({ images, index, select, activate, lab
 
 function QueuePreview({ player, open, expanded }: { player: MobilePlayerProps; open: () => void; expanded: boolean }) {
   const { queue, queueIndex, queueActions } = player;
+  const pauseAtTrackEnd = useContext(SleepTimerContext)?.timer?.track;
   const mode = queueActions?.repeatMode;
   const next = queue[queueIndex + 1] ?? (mode === "all" ? queue[0] : undefined);
-  const hint = mode === "one" ? "正在单曲循环" : next ? "接下来 · " + trackLabel(next.relativePath) : "已到队尾";
+  const hint = pauseAtTrackEnd ? "本轨结束后暂停" : mode === "one" ? "正在单曲循环"
+    : next ? "接下来 · " + trackLabel(next.relativePath) : "已到队尾";
   const line = useRef<HTMLSpanElement>(null);
   useLayoutEffect(() => {
     // Restart the CSS entrance without replacing the node or forcing layout.

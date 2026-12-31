@@ -6,6 +6,7 @@ import type { LibraryMediaItem } from "../../../src/shared/types";
 import { formatTrackTitle, PlaybackTimeline } from "../../../src/renderer/components/PlaybackControls";
 import { PlayerBar as Transport, type PlayerBarProps } from "../../../src/renderer/components/PlayerBar";
 import { PlaybackScrubContext } from "../../../src/renderer/hooks/usePlaybackScrub";
+import { prepareUpdatePlayback } from "../../../src/renderer/hooks/updatePlayback";
 import { SleepTimerContext, useSleepTimer } from "../../../src/renderer/hooks/useSleepTimer";
 import { SleepTimerButton } from "../../../src/renderer/components/SleepTimerButton";
 
@@ -87,6 +88,100 @@ afterEach(() => {
   vi.useRealTimers();
   apiMocks.invoke.mockReset();
   vi.restoreAllMocks();
+});
+
+describe("桌面更新前保存播放位置", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  async function start(props: Partial<PlayerBarProps> = {}) {
+    vi.stubGlobal("dlsitePlayer", { isTauri: true });
+    installStatefulMediaMocks();
+    const audioRef = createRef<HTMLAudioElement>();
+    const videoRef = createRef<HTMLVideoElement>();
+    const view = render(<PlayerBar {...defaultProps} audioRef={audioRef} videoRef={videoRef}
+      currentFilePath={queue[0].path} currentMediaUrl={queue[0].url} {...props} />);
+    await act(async () => {});
+    const el = videoRef.current ?? audioRef.current!;
+    Object.defineProperty(el, "duration", { configurable: true, value: 90 });
+    fireEvent.loadedMetadata(el);
+    el.currentTime = 14.25;
+    vi.clearAllMocks();
+    return { el, ...view };
+  }
+
+  it("先暂停，再等同名 Kikoeru 音轨的最后一次写入成功，安装失败可恢复", async () => {
+    const workId = "kikoeru:root-5:12";
+    const mediaId = "kikoeru:root-5:media:two";
+    const { el } = await start({ workId, mediaId, trackName: "同名.mp3" });
+    let finish!: () => void;
+    apiMocks.invoke.mockReturnValueOnce(new Promise(resolve => { finish = () => resolve({ ok: true }); }));
+    const ready = vi.fn();
+    await act(async () => { void prepareUpdatePlayback().then(ready); });
+    expect(el.paused).toBe(true);
+    expect(ready).not.toHaveBeenCalled();
+    expect(apiMocks.invoke).toHaveBeenCalledExactlyOnceWith(channels.playbackSaveState, {
+      workId, mediaId, relativePath: "同名.mp3", type: "audio", filePath: queue[0].path, positionMs: 14250, durationMs: 90000,
+    });
+    await act(async () => finish());
+    expect(ready).toHaveBeenCalledOnce();
+    expect(el.paused).toBe(true);
+    act(() => ready.mock.calls[0][0]());
+    expect(el.paused).toBe(false);
+  });
+
+  it("已暂停的漫画视频仍保存实际位置，安装失败不会自行播放", async () => {
+    const onComicProgress = vi.fn();
+    const { el } = await start({ currentMediaType: "video", workId: "voice-comic:1", onComicProgress,
+      currentFilePath: queue[1].path, currentMediaUrl: queue[1].url });
+    apiMocks.invoke.mockResolvedValue({ ok: true });
+    await act(async () => el.pause());
+    el.currentTime = 20;
+    await act(async () => (await prepareUpdatePlayback())());
+    expect(onComicProgress).toHaveBeenLastCalledWith("voice-comic:1", queue[1].path, 20000, 90000);
+    expect(apiMocks.invoke).toHaveBeenLastCalledWith(channels.playbackSaveState,
+      { filePath: queue[1].path, positionMs: 20000, durationMs: 90000 });
+    expect(el.paused).toBe(true);
+  });
+
+  it("等旧的定时写入结束后再保存最终位置，过程中有新跳转则取消安装", async () => {
+    vi.useFakeTimers();
+    const { el } = await start();
+    let finish!: () => void;
+    const slow = () => new Promise(resolve => { finish = () => resolve({ ok: true }); });
+    apiMocks.invoke.mockImplementation(slow);
+    act(() => vi.advanceTimersByTime(5000));
+    el.currentTime = 19;
+    let updating!: Promise<() => void>;
+    await act(async () => { updating = prepareUpdatePlayback(); });
+    expect(apiMocks.invoke).toHaveBeenCalledTimes(1);
+    await act(async () => finish());
+    expect(apiMocks.invoke).toHaveBeenCalledTimes(2);
+    expect(apiMocks.invoke).toHaveBeenLastCalledWith(channels.playbackSaveState,
+      expect.objectContaining({ positionMs: 19000 }));
+    el.currentTime = 24;
+    await act(async () => {
+      finish();
+      await expect(updating).rejects.toThrow("播放位置已改变");
+    });
+    expect(el.paused).toBe(false);
+  });
+
+  it.each(["拒绝保存", "通信失败"])("%s时阻止安装并恢复播放", async cause => {
+    const { el } = await start();
+    if (cause === "拒绝保存") apiMocks.invoke.mockResolvedValue({ ok: false });
+    else apiMocks.invoke.mockRejectedValue(new Error("IPC"));
+    await act(async () => { await expect(prepareUpdatePlayback()).rejects.toThrow("未能保存播放进度"); });
+    expect(el.paused).toBe(false);
+  });
+
+  it("待播放队列与已卸载播放器都不会写入虚假的播放记录", async () => {
+    const { el, unmount } = await start({ onQueuedPlay: vi.fn() });
+    await act(async () => (await prepareUpdatePlayback())());
+    expect(el.paused).toBe(true);
+    unmount();
+    await expect(prepareUpdatePlayback()).resolves.toEqual(expect.any(Function));
+    expect(apiMocks.invoke).not.toHaveBeenCalled();
+  });
 });
 
 describe("进度条跳转", () => {
@@ -216,16 +311,24 @@ describe("进度条跳转", () => {
     input(60);
     clock.time = 7;
     if (reason === "pointercancel") pointer(slider, reason);
-    else if (reason === "blur") fireEvent(window, new Event("blur"));
-    else {
+    else if (reason === "blur") {
+      fireEvent(window, new Event("blur"));
+      // The native thumb can keep sending input even if pointerup lands elsewhere.
+      input(88);
+      input(103);
+    } else {
       fireEvent.keyDown(slider, { key: "Escape" });
       input(80);
     }
-    pointer(slider, "pointerup");
+    if (reason !== "blur") pointer(slider, "pointerup");
     act(() => vi.advanceTimersByTime(20));
     expect(onTimeUpdate).toHaveBeenLastCalledWith(7);
-    expect(slider).toHaveValue("7");
+    const current = screen.getByRole("slider", { name: "播放进度" });
+    expect(current).toHaveValue("7");
     expect(seek).not.toHaveBeenCalled();
+    fireEvent.keyDown(current, { key: "ArrowRight" });
+    fireEvent.input(current, { target: { value: "7.1" } });
+    expect(seek.mock.calls).toEqual([[7.1]]);
   });
 
   it("Tauri 换轨取消旧手势，旧音轨只保存实际进度", async () => {
@@ -731,7 +834,11 @@ describe("PlayerBar", () => {
     const slider = screen.getByRole("slider", { name: "播放进度" });
     expect(slider).toHaveAttribute("aria-valuetext", "1:05:03 / 2:00:00");
     vi.spyOn(slider, "getBoundingClientRect").mockReturnValue(new DOMRect(100, 10, 212, 22));
-    fireEvent(slider, new MouseEvent("pointermove", { bubbles: true, clientX: 206 }));
+    const preview = (pointerType: "mouse" | "touch") => fireEvent(slider,
+      Object.assign(new MouseEvent("pointermove", { bubbles: true, clientX: 206 }), { pointerType }));
+    preview("touch");
+    expect(screen.queryByText("1:00:00")).toBeNull();
+    preview("mouse");
     expect(screen.getByText("1:00:00")).toBeVisible();
     expect(audio.currentTime).toBe(3903);
     fireEvent.pointerLeave(slider);

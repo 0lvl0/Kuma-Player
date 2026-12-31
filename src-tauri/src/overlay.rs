@@ -6,25 +6,82 @@ use tauri::{
 };
 
 #[derive(Default)]
-pub struct Overlay(Mutex<Status>);
+pub struct Overlay {
+    state: Mutex<Status>,
+    window_ops: tokio::sync::Mutex<()>,
+}
 impl Overlay {
     fn status(&self) -> std::sync::MutexGuard<'_, Status> {
-        self.0
+        self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn renderer_failed(&self) {
-        *self.status() = Status::default();
+        let mut state = self.status();
+        state.enabled = false;
+        state.measured = false;
+        state.value = Value::Null;
     }
 }
 #[derive(Default)]
 struct Status {
+    intent: u64,
+    revision: u64,
     enabled: bool,
     value: Value,
     measured: bool,
 }
 impl Status {
+    fn order(&self, payload: &Value) -> u64 {
+        payload["intent"]
+            .as_u64()
+            .unwrap_or_else(|| self.intent.max(self.revision).saturating_add(1))
+    }
+
+    fn update(&mut self, next: u64, frame: &Value) -> Result<bool, String> {
+        if next <= self.intent || next <= self.revision {
+            return Ok(false);
+        }
+        let text = frame["text"].as_str().unwrap_or_default();
+        if text.len() > 65536 {
+            return Err("单条字幕过长。".into());
+        }
+        if text.trim().is_empty() {
+            self.measured = false;
+        }
+        self.revision = next;
+        self.value = json!({"text":text,"style":frame["style"]});
+        Ok(true)
+    }
+
+    fn request(&mut self, show: bool, payload: &Value) -> Result<bool, String> {
+        let next = self.order(payload);
+        if next <= self.intent {
+            return Ok(false);
+        }
+        if show {
+            // A seek made while opening may already have supplied a newer line.
+            if let Some(frame) = payload.get("frame") {
+                self.update(next, frame)?;
+            }
+            self.measured = false;
+        }
+        self.intent = next;
+        self.enabled = show;
+        Ok(true)
+    }
+
+    fn render(&self) -> Value {
+        let mut value = self.value.clone();
+        value["session"] = json!(self.intent);
+        value
+    }
+
+    fn accepts_layout(&self, layout: &Value) -> bool {
+        self.enabled && layout["session"].as_u64() == Some(self.intent)
+    }
+
     fn visible(&self) -> bool {
         self.enabled
             && self.measured
@@ -67,12 +124,14 @@ fn open(app: &AppHandle) -> tauri::Result<WebviewWindow> {
         .on_navigation(|url| super::allowed(url, "subtitle"))
         .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
         .build()?;
-    if let Some(m) = win.primary_monitor()? {
+    // A display can disappear between creating the WebView and the first fit.
+    // Keep the hidden window available for layout retries in that case.
+    if let Some(m) = win.primary_monitor().ok().flatten() {
         let a = m.work_area();
-        win.set_position(PhysicalPosition::new(
+        let _ = win.set_position(PhysicalPosition::new(
             a.position.x + (a.size.width as i32) / 2,
             a.position.y + a.size.height as i32 - (60. * m.scale_factor()) as i32 - 1,
-        ))?;
+        ));
     }
     Ok(win)
 }
@@ -110,6 +169,7 @@ fn resize(w: &WebviewWindow, p: &Value) -> Result<(), String> {
     let monitor = w
         .current_monitor()
         .map_err(super::message)?
+        .or_else(|| w.primary_monitor().ok().flatten())
         .ok_or("找不到屏幕")?;
     let area = monitor.work_area();
     let margin = (80. * scale) as i32;
@@ -137,15 +197,43 @@ fn resize(w: &WebviewWindow, p: &Value) -> Result<(), String> {
         .map_err(super::message)
 }
 
-pub fn handle(app: &AppHandle, channel: &str, payload: Value) -> Result<Value, String> {
+pub async fn handle(app: &AppHandle, channel: &str, payload: Value) -> Result<Value, String> {
     let state = app.state::<Overlay>();
+    if channel == "subtitleOverlay:ready" {
+        let status = state.status();
+        return Ok(if status.enabled {
+            status.render()
+        } else {
+            json!({"text":""})
+        });
+    }
+    // Record a close immediately, even while the first window is being built
+    // or positioned. Serialize native operations, never the user's intent.
+    if matches!(channel, "subtitleWindow:show" | "subtitleWindow:hide") {
+        let mut status = state.status();
+        if !status.request(channel == "subtitleWindow:show", &payload)? {
+            return Ok(json!({"visible":status.enabled}));
+        }
+    } else if channel == "subtitleWindow:update" {
+        let mut status = state.status();
+        let next = status.order(&payload);
+        if !status.update(next, payload.get("frame").unwrap_or(&payload))? || !status.enabled {
+            return Ok(json!({"ok":true}));
+        }
+    }
+    let _window = state.window_ops.lock().await;
     match channel {
         "subtitleWindow:show" => {
+            if !state.status().enabled {
+                return Ok(json!({"visible":false}));
+            }
             let window = open(app).map_err(super::message)?;
             let (visible, data) = {
-                let mut status = state.status();
-                status.enabled = true;
-                (status.visible(), status.value.clone())
+                let status = state.status();
+                if !status.enabled {
+                    return Ok(json!({"visible":false}));
+                }
+                (status.visible(), status.render())
             };
             window
                 .emit("subtitleOverlay:update", data)
@@ -154,25 +242,23 @@ pub fn handle(app: &AppHandle, channel: &str, payload: Value) -> Result<Value, S
             Ok(json!({"visible":true}))
         }
         "subtitleWindow:hide" => {
-            state.status().enabled = false;
+            if state.status().enabled {
+                return Ok(json!({"visible":true}));
+            }
             if let Some(w) = app.get_webview_window("subtitle") {
                 w.hide().map_err(super::message)?;
+                // Stop pending layout retries but keep the WebView for reuse.
+                let _ = w.emit("subtitleOverlay:update", json!({"text":""}));
             }
             Ok(json!({"visible":false}))
         }
         "subtitleWindow:update" => {
-            let text = payload["text"].as_str().unwrap_or_default();
-            if text.len() > 65536 {
-                return Err("单条字幕过长。".into());
-            }
-            let data = json!({"text":text,"style":payload["style"]});
-            let visible = {
-                let mut state = state.status();
-                if text.trim().is_empty() {
-                    state.measured = false;
+            let (visible, data) = {
+                let status = state.status();
+                if !status.enabled {
+                    return Ok(json!({"ok":true}));
                 }
-                state.value = data.clone();
-                state.visible()
+                (status.visible(), status.render())
             };
             if let Some(w) = app.get_webview_window("subtitle") {
                 w.emit("subtitleOverlay:update", data)
@@ -181,7 +267,6 @@ pub fn handle(app: &AppHandle, channel: &str, payload: Value) -> Result<Value, S
             }
             Ok(json!({"ok":true}))
         }
-        "subtitleOverlay:ready" => Ok(state.status().value.clone()),
         "subtitleOverlay:failed" => {
             // A failed non-focusable window cannot handle a retry. Drop it so
             // the next explicit CC toggle gets a fresh renderer and layout.
@@ -193,10 +278,16 @@ pub fn handle(app: &AppHandle, channel: &str, payload: Value) -> Result<Value, S
             Ok(Value::Null)
         }
         "subtitleOverlay:layout" => {
+            if !state.status().accepts_layout(&payload) {
+                return Ok(Value::Null);
+            }
             if let Some(w) = app.get_webview_window("subtitle") {
                 resize(&w, &payload)?;
                 let visible = {
                     let mut s = state.status();
+                    if !s.accepts_layout(&payload) {
+                        return Ok(Value::Null);
+                    }
                     s.measured = true;
                     s.visible()
                 };
@@ -212,6 +303,8 @@ pub fn handle(app: &AppHandle, channel: &str, payload: Value) -> Result<Value, S
 fn failed_overlay_stays_hidden_until_reopened_and_measured() {
     let overlay = Overlay::default();
     *overlay.status() = Status {
+        intent: 1,
+        revision: 1,
         enabled: true,
         measured: true,
         value: json!({"text":"old"}),
@@ -226,6 +319,47 @@ fn failed_overlay_stays_hidden_until_reopened_and_measured() {
     assert!(!status.visible());
     status.measured = true;
     assert!(status.visible());
+}
+
+#[test]
+fn close_wins_during_open_and_after_late_layout() {
+    let mut status = Status {
+        value: json!({"text":"paused"}),
+        ..Status::default()
+    };
+    assert!(status.request(true, &json!({"intent":1})).unwrap());
+    assert!(status.request(false, &json!({"intent":2})).unwrap());
+    status.measured = true;
+    assert!(!status.visible());
+    assert!(!status.request(true, &json!({"intent":1})).unwrap());
+    assert!(!status.visible());
+    assert!(status.request(true, &json!({"intent":3})).unwrap());
+    assert!(!status.request(false, &json!({"intent":2})).unwrap());
+    assert!(!status.visible());
+    assert!(!status.accepts_layout(&json!({"session":1})));
+    assert!(status.accepts_layout(&json!({"session":3})));
+    status.measured = true;
+    assert!(status.visible());
+}
+
+#[test]
+fn show_carries_current_line_and_late_seeks_cannot_replace_it() {
+    let mut status = Status::default();
+    assert!(status.update(1, &json!({"text":"previous"})).unwrap());
+    let show = json!({"intent":3, "frame":{"text":"paused"}});
+    assert!(status.request(true, &show).unwrap());
+    assert!(!status.update(2, &json!({"text":"late"})).unwrap());
+    assert_eq!(status.render()["text"], "paused");
+    assert!(status.update(5, &json!({"text":"latest seek"})).unwrap());
+    assert!(!status.update(4, &json!({"text":"late seek"})).unwrap());
+    assert_eq!(status.render()["text"], "latest seek");
+    assert!(status.request(false, &json!({"intent":6})).unwrap());
+    assert!(status.update(9, &json!({"text":"after reopen"})).unwrap());
+    assert!(status
+        .request(true, &json!({"intent":8,"frame":{"text":"opening"}}))
+        .unwrap());
+    assert_eq!(status.render()["text"], "after reopen");
+    assert_eq!(status.render()["session"], 8);
 }
 
 #[test]

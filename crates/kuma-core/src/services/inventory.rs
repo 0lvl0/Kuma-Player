@@ -99,10 +99,13 @@ pub(super) async fn lookup(
         result["kikoeru"] = selected;
     }
     result["job"] = service["job"].clone();
+    if let Some(status) = service.get("mediaStatus") {
+        result["mediaStatus"] = status.clone();
+    }
+    result["destination"] = service["destination"].clone();
     if matches.contains(&Some(true)) || service["state"] == "exists" {
         result["state"] = json!("exists");
         result["inLibrary"] = service["inLibrary"].clone();
-        result["destination"] = service["destination"].clone();
         if matches.contains(&Some(true)) {
             result["indexed"] = json!(true);
             result["message"] = json!("已连接的 NAS 资料库中已有这部作品，无需重复下载。");

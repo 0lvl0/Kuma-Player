@@ -94,6 +94,8 @@ try {
     await gesture(".now-playing-inline-queue",-180);
     await idle();
     assert.equal(await lyrics.getAttribute("inert"),null);
+    assert.equal((await gesture(".now-playing-lyrics",-180,"cancel")).departing,!reduced);
+    await idle();
     await gesture(".now-playing-gallery-thumbnails",-180);
     await gesture(".gallery-reel",220);
     await idle();
@@ -109,8 +111,9 @@ try {
     assert.equal(await page.locator(".gallery-wait:visible").count(),0);
     await page.evaluate(()=>window.noLyrics());
     await page.waitForSelector(".now-playing-inline-queue:not([inert])");
-    assert.deepEqual(await gesture(".now-playing-inline-queue",-220),{offset:0,departing:false});
-    assert.equal((await gesture(".now-playing-work-title",-200)).departing,!reduced);
+    assert.equal((await gesture(".now-playing-work-title",-200,"cancel")).departing,!reduced);
+    await idle();
+    assert.deepEqual(await gesture(".now-playing-inline-queue",-220),{offset:0,departing:!reduced});
     await page.locator("#catalog").waitFor();
     assert.equal(await page.evaluate(()=>window.action),undefined);
     assert.deepEqual(errors,[]);

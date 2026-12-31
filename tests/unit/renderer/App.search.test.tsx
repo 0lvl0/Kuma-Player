@@ -51,6 +51,24 @@ afterEach(() => {
 });
 
 describe.each([false, true])("跨字段搜索，移动端 %s", mobile => {
+  it("输入拼音时保留原列表，选中候选字后才检索", async () => {
+    const invoke = mount(mobile, () => []);
+    await screen.findByText("A 海风");
+    const field = screen.getByRole("searchbox");
+    field.focus();
+    fireEvent.compositionStart(field);
+    fireEvent.change(field, { target: { value: "hai" } });
+    fireEvent.keyDown(field, { key: "Enter", isComposing: true });
+    expect(field).toHaveFocus();
+    expect(field).toHaveValue("hai");
+    expect(titles()).toHaveLength(4);
+    fireEvent.change(field, { target: { value: "海" } });
+    fireEvent.compositionEnd(field, { data: "海" });
+    expect(titles()).toEqual(["A 海风", "D 微雨"]);
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith(channels.librarySearchMedia, { terms: ["海"] }));
+    expect(invoke.mock.calls.filter(([name]) => name === channels.librarySearchMedia)).toHaveLength(1);
+  });
+
   it("在最近、本机、喜欢和自建列表的各自范围内合并关键词，曲名检索不加载目录", async () => {
     const invoke = mount(mobile, terms => {
       const index = terms.indexOf("海风");

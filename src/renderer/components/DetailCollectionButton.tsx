@@ -53,7 +53,7 @@ function CollectionPicker({ work, collections, onAdd, close }: Props & { close: 
   }
 
   return <ModalDialog titleId={id} descriptionId={id + "-work"} className="detail-collection-dialog"
-    initialFocusRef={collections.length === 0 ? field : undefined} onClose={() => { if (!saving) close(); }}>
+    initialFocusRef={collections.length === 0 || trimmed ? field : undefined} busy={saving} onClose={close}>
     <header>
       <h3 id={id}>{addLabel}</h3>
       <button type="button" aria-label="关闭列表选择" onClick={close} disabled={saving}><X size={18} /></button>

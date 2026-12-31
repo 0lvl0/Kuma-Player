@@ -165,6 +165,7 @@ function DesktopNowPlayingView({
   const lastAudibleVolumeRef = useRef(volume > 0 ? volume : 1);
   const videoChromeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const videoChromeVisibleRef = useRef(true);
+  const videoRangePointerRef = useRef<number | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [videoChromeVisible, setVideoChromeVisible] = useState(true);
   const [subtitleOptionsOpen, setSubtitleOptionsOpen] = useState(false);
@@ -220,6 +221,8 @@ function DesktopNowPlayingView({
   const scheduleVideoChromeHide = useCallback(() => {
     clearVideoChromeTimer();
     const hideWhenIdle = () => {
+      videoChromeTimerRef.current = null;
+      if (videoRangePointerRef.current !== null) return;
       const stage = videoStageRef.current;
       const focusedElement = document.activeElement;
       const interactiveControlHasFocus = Boolean(
@@ -233,7 +236,6 @@ function DesktopNowPlayingView({
         videoChromeTimerRef.current = setTimeout(hideWhenIdle, videoChromeIdleDelayMs);
         return;
       }
-      videoChromeTimerRef.current = null;
       setVideoChromeVisibility(false);
     };
     videoChromeTimerRef.current = setTimeout(hideWhenIdle, videoChromeIdleDelayMs);
@@ -305,25 +307,36 @@ function DesktopNowPlayingView({
     alignSubtitle(anchorCueRef.current, clock?.previewing || clock?.settlingScrub);
   }, [alignSubtitle, scrub]);
 
+  // A cue is a seek button. Once following takes over, Enter must not seek
+  // back to a button which may already have scrolled out of sight.
+  const releaseCueFocus = useCallback(() => {
+    const lyrics = lyricsRef.current;
+    if (lyrics?.contains(document.activeElement)) lyrics.focus({ preventScroll: true });
+  }, []);
+
   // Align before paint when reopening the player, returning from the queue or loading subtitles.
   useLayoutEffect(() => {
-    if (!showQueue && !showVideo) alignSubtitle(anchorCueRef.current, true);
-  }, [alignSubtitle, showQueue, showVideo, currentSubtitlePath]);
+    if (showQueue || showVideo) return;
+    releaseCueFocus();
+    alignSubtitle(anchorCueRef.current, true);
+  }, [alignSubtitle, showQueue, showVideo, mediaUrl, currentSubtitlePath, releaseCueFocus]);
 
   const seekToSubtitle = useCallback((cue: SubtitleCue, paragraph: HTMLElement | null) => {
     if (!hasMedia || !Number.isFinite(cue.startMs) || cue.startMs < 0) return;
+    releaseCueFocus();
     if (subtitleFollowTimerRef.current) clearTimeout(subtitleFollowTimerRef.current);
     subtitleFollowTimerRef.current = null;
     manualSubtitleScrollRef.current = false;
     onSeekTo(cueSeekSeconds(cue, delayMs));
     // Use the selected paragraph immediately; the previous active ref can lag a render.
     alignSubtitle(paragraph);
-  }, [alignSubtitle, delayMs, hasMedia, onSeekTo]);
+  }, [alignSubtitle, delayMs, hasMedia, onSeekTo, releaseCueFocus]);
 
   useEffect(() => {
     const lyrics = lyricsRef.current;
     if (showVideo || showQueue || !lyrics) return;
     let pointerHeld = false;
+    let keyboardHeld = false;
     manualSubtitleScrollRef.current = false;
     const clearResumeTimer = () => {
       if (subtitleFollowTimerRef.current) clearTimeout(subtitleFollowTimerRef.current);
@@ -332,7 +345,7 @@ function DesktopNowPlayingView({
     const deferFollowing = () => {
       manualSubtitleScrollRef.current = true;
       clearResumeTimer();
-      if (pointerHeld) return;
+      if (pointerHeld || keyboardHeld) return;
       subtitleFollowTimerRef.current = setTimeout(() => {
         subtitleFollowTimerRef.current = null;
         manualSubtitleScrollRef.current = false;
@@ -341,10 +354,21 @@ function DesktopNowPlayingView({
     };
     const beginManualScroll = (event?: WheelEvent) => {
       if (event && window.dlsitePlayer?.nativeGallerySwipes && Math.abs(event.deltaX) > Math.abs(event.deltaY)) return;
+      if (event || pointerHeld) releaseCueFocus();
       if (!manualSubtitleScrollRef.current) {
         // 先停止尚未结束的自动平滑滚动，再把位置交给用户。
         lyrics.scrollTo?.({ top: lyrics.scrollTop, behavior: "instant" });
       }
+      deferFollowing();
+    };
+    const focusCue = (event: FocusEvent) => {
+      if (!(event.target instanceof HTMLButtonElement) || !event.target.matches(":focus-visible")) return;
+      keyboardHeld = true;
+      beginManualScroll();
+    };
+    const leaveCue = () => {
+      if (!keyboardHeld) return;
+      keyboardHeld = false;
       deferFollowing();
     };
     const handleScroll = () => {
@@ -366,8 +390,11 @@ function DesktopNowPlayingView({
       if (event.key === " " && event.target instanceof Element && event.target.closest("button")) return;
       if (!["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "].includes(event.key)) return;
       event.stopPropagation();
+      releaseCueFocus();
       beginManualScroll();
     };
+    lyrics.addEventListener("focusin", focusCue);
+    lyrics.addEventListener("focusout", leaveCue);
     lyrics.addEventListener("wheel", beginManualScroll, { passive: true });
     lyrics.addEventListener("scroll", handleScroll, { passive: true });
     lyrics.addEventListener("pointerdown", holdPointer);
@@ -378,6 +405,8 @@ function DesktopNowPlayingView({
     return () => {
       clearResumeTimer();
       manualSubtitleScrollRef.current = false;
+      lyrics.removeEventListener("focusin", focusCue);
+      lyrics.removeEventListener("focusout", leaveCue);
       lyrics.removeEventListener("wheel", beginManualScroll);
       lyrics.removeEventListener("scroll", handleScroll);
       lyrics.removeEventListener("pointerdown", holdPointer);
@@ -386,19 +415,20 @@ function DesktopNowPlayingView({
       document.removeEventListener("pointercancel", releasePointer);
       window.removeEventListener("blur", releasePointer);
     };
-  }, [showVideo, mediaUrl, currentSubtitlePath, followSubtitle, showQueue]);
+  }, [showVideo, mediaUrl, currentSubtitlePath, followSubtitle, showQueue, releaseCueFocus]);
 
   useLayoutEffect(() => {
     if (showVideo || showQueue) return;
     // An explicit timeline drag takes over from browsing the transcript.
     const clock = scrub?.transport.current;
     if (manualSubtitleScrollRef.current && (clock?.previewing || clock?.settlingScrub)) {
+      releaseCueFocus();
       if (subtitleFollowTimerRef.current) clearTimeout(subtitleFollowTimerRef.current);
       subtitleFollowTimerRef.current = null;
       manualSubtitleScrollRef.current = false;
     }
     if (!manualSubtitleScrollRef.current) followSubtitle();
-  }, [anchorCueIndex, activeCueIndex, showVideo, mediaUrl, cues, subtitleFontScale, followSubtitle, showQueue, scrub]);
+  }, [anchorCueIndex, activeCueIndex, showVideo, mediaUrl, cues, subtitleFontScale, followSubtitle, showQueue, scrub, releaseCueFocus]);
 
   useEffect(() => {
     const lyrics = lyricsRef.current;
@@ -426,8 +456,24 @@ function DesktopNowPlayingView({
       return;
     }
     showVideoChrome();
-    return clearVideoChromeTimer;
-  }, [clearVideoChromeTimer, setVideoChromeVisibility, showVideoChrome, videoDocked, videoSource]);
+    // Native touch sliders can lose :active while the user still holds the thumb.
+    const releaseRange = (event: PointerEvent | FocusEvent) => {
+      const id = videoRangePointerRef.current;
+      if (id === null || ("pointerId" in event && event.pointerId !== id)) return;
+      videoRangePointerRef.current = null;
+      scheduleVideoChromeHide();
+    };
+    window.addEventListener("pointerup", releaseRange, true);
+    window.addEventListener("pointercancel", releaseRange, true);
+    window.addEventListener("blur", releaseRange);
+    return () => {
+      window.removeEventListener("pointerup", releaseRange, true);
+      window.removeEventListener("pointercancel", releaseRange, true);
+      window.removeEventListener("blur", releaseRange);
+      videoRangePointerRef.current = null;
+      clearVideoChromeTimer();
+    };
+  }, [clearVideoChromeTimer, scheduleVideoChromeHide, setVideoChromeVisibility, showVideoChrome, videoDocked, videoSource]);
 
   useEffect(() => {
     if (volume > 0) lastAudibleVolumeRef.current = volume;
@@ -707,7 +753,14 @@ function DesktopNowPlayingView({
           onClick={handleVideoStageClick}
           onFocusCapture={showVideoChrome}
           onKeyDownCapture={showVideoChrome}
-          onPointerMove={showVideoChrome}
+          onPointerDownCapture={event => {
+            if (event.button === 0 && event.isPrimary && event.target instanceof HTMLInputElement && event.target.type === "range") {
+              videoRangePointerRef.current = event.pointerId;
+            }
+          }}
+          onPointerMove={event => {
+            if (event.pointerType === "mouse") showVideoChrome();
+          }}
           ref={videoStageRef}
         >
           {/* PlayerBar owns src. Resizing this surface must never select a new resource. */}

@@ -29,7 +29,7 @@ export function ManageCollectionDialog({ name, initialDelete = false, onCancel, 
   };
 
   return confirmDelete ? (
-    <ModalDialog key="delete" role="alertdialog" onClose={() => { if (!busy) onCancel(); }}
+    <ModalDialog key="delete" role="alertdialog" busy={busy} onClose={onCancel}
       titleId="delete-collection-title" descriptionId="delete-collection-description">
       <h3 id="delete-collection-title">删除列表「{name}」？</h3>
       <p className="dialog-description" id="delete-collection-description">
@@ -44,11 +44,11 @@ export function ManageCollectionDialog({ name, initialDelete = false, onCancel, 
       </div>
     </ModalDialog>
   ) : (
-    <ModalDialog key="manage" onClose={() => { if (!busy) onCancel(); }} titleId="manage-collection-title">
+    <ModalDialog key="manage" busy={busy} onClose={onCancel} titleId="manage-collection-title">
       <h3 id="manage-collection-title">管理列表</h3>
       <input aria-label="列表名称" value={value} disabled={busy} onChange={(event) => setValue(event.target.value)}
         onKeyDown={(event) => {
-          if (event.key === "Enter" && !event.nativeEvent.isComposing && canRename) {
+          if (event.key === "Enter" && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229 && canRename) {
             void submit({ action: "rename", name: value.trim() });
           }
         }}
@@ -142,10 +142,9 @@ export function UrlInputDialog({
         <p className="dialog-description" id="url-input-dialog-description">{description}</p>
       ) : null}
       <input
-        autoFocus
         onChange={(e) => setValue(e.target.value)}
         onKeyDown={(e) => {
-          if (e.key === "Enter" && !e.nativeEvent.isComposing && value.trim()) onSubmit(value.trim());
+          if (e.key === "Enter" && !e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229 && value.trim()) onSubmit(value.trim());
         }}
         placeholder={placeholder}
         type="url"
@@ -181,7 +180,7 @@ export function ManageImportDialog({ root, onCancel, onSubmit }: {
   };
   const title = deleting ? "永久删除应用内副本" : hidden ? "管理已隐藏的作品" : "隐藏本机作品";
   return <ModalDialog key={String(deleting)} className="import-dialog" role="alertdialog" titleId="import-title" descriptionId="import-description"
-    onClose={() => { if (!busy) onCancel(); }}>
+    busy={busy} onClose={onCancel}>
     <h3 id="import-title">{title}</h3>
     <p className="dialog-description" id="import-description">
       「{root.name}」{deleting

@@ -40,7 +40,7 @@ export function useNumberPreference(
       if (valid && idleMs) timer.current = window.setTimeout(flush, idleMs);
     },
     onKeyDown(event: KeyboardEvent<HTMLInputElement>) {
-      if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
+      if (event.key !== "Enter" || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
       event.preventDefault();
       flush();
     },

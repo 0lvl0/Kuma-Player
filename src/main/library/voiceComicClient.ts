@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { LibraryMediaItem, LibraryWorkSummary } from "../../shared/types.js";
 import type { VoiceComicConnectionSettings, VoiceComicPublicConfig, VoiceComicScanResult, VoiceComicScanStatus } from "../../shared/voiceComics.js";
+import { voiceComicEmptyScan, voiceComicRevisionQuery, voiceComicScanHeaders } from "../../shared/voiceComics.js";
 import type { KikoeruSecretEncryption } from "./kikoeruAuth.js";
 import { normalizeVoiceComicServiceUrl } from "../security/voiceComicConfig.js";
 import { VoiceComicCoverPassthroughError, type VoiceComicCoverCache, type VoiceComicCoverImage } from "./voiceComicCoverCache.js";
@@ -59,6 +60,7 @@ function parseScanStatus(value: unknown): VoiceComicScanStatus {
     lastStartedAt: scanTimestamp(status.lastStartedAt),
     lastCompletedAt: scanTimestamp(status.lastCompletedAt),
     lastError: status.lastError ? "扫描未完成，现有目录已保留。请检查 NAS 来源目录和服务日志。" : null,
+    ...(!status.running && status.lastError ? voiceComicEmptyScan(status.emptyScan) : {}),
   };
 }
 
@@ -175,8 +177,8 @@ export class VoiceComicClient {
     }
   }
 
-  async startScan(): Promise<VoiceComicScanResult> {
-    const response = object(await this.requestJson(this.session(), "/api/admin/scan", true, undefined, "POST"));
+  async startScan(confirmEmpty?: string): Promise<VoiceComicScanResult> {
+    const response = object(await this.requestJson(this.session(), "/api/admin/scan", true, undefined, "POST", confirmEmpty));
     if (!response || typeof response.accepted !== "boolean") return invalidResponse();
     return { accepted: response.accepted, status: parseScanStatus(response.status) };
   }
@@ -214,7 +216,8 @@ export class VoiceComicClient {
       const parts = url.pathname.slice(1).split("/");
       const kind = url.hostname as ResourceKind;
       if (url.protocol !== "voice-comic:" || !["media", "asset", "cover"].includes(kind)
-        || url.username || url.password || url.port || url.search || url.hash || parts.length !== 2) {
+        || url.username || url.password || url.port || url.hash || parts.length !== 2
+        || (url.search && (kind === "cover" || !/^\?v=[0-9a-f]{24}$/.test(url.search)))) {
         return new Response(null, { status: 400 });
       }
       const sourceId = parts[0]!;
@@ -225,7 +228,7 @@ export class VoiceComicClient {
       }
       const session = this.session();
       if (session.config.sourceId !== sourceId) return new Response(null, { status: 404 });
-      const apiPath = kind === "cover" ? `/api/voice-comic/covers/${id}` : `/api/${kind === "asset" ? "assets" : "media"}/${encodeURIComponent(id)}`;
+      const apiPath = kind === "cover" ? `/api/voice-comic/covers/${id}` : `/api/${kind === "asset" ? "assets" : "media"}/${encodeURIComponent(id)}${url.search}`;
       if (this.coverCache && this.isCoverResource(request.url, kind)) {
         if (request.method === "GET") {
           const subscription = new AbortController();
@@ -385,14 +388,14 @@ export class VoiceComicClient {
   }
 
   private async requestJson(
-    session: Session, apiPath: string, current = true, signal = AbortSignal.timeout(20_000), method?: "POST",
+    session: Session, apiPath: string, current = true, signal = AbortSignal.timeout(20_000), method?: "POST", confirmEmpty?: string,
   ): Promise<unknown> {
     let response: Response | undefined;
     try {
       this.assertEnabled();
       if (current) this.assertCurrent(session);
       response = await this.fetchImpl(session.config.serviceUrl + apiPath, {
-        method, headers: { Authorization: `Bearer ${session.token}`, Accept: "application/json" }, redirect: "error", signal,
+        method, headers: { Authorization: `Bearer ${session.token}`, Accept: "application/json", ...voiceComicScanHeaders(confirmEmpty) }, redirect: "error", signal,
       });
       if (current) this.assertCurrent(session);
       if (apiPath.startsWith("/api/admin/scan") && [403, 404, 405].includes(response.status)) {
@@ -427,7 +430,8 @@ export class VoiceComicClient {
       if (resource.kind !== "media" || resource.id !== file.id) invalidResponse();
       const id = scoped(sourceId, "media", file.id);
       const milliseconds = duration(own(metadata?.voiceComicDurationsMs, file.id)) ?? duration(file.durationMs);
-      files.push({ id, type: file.type as LibraryMediaItem["type"], path: id, relativePath: file.relativePath, url: resource.url,
+      files.push({ id, type: file.type as LibraryMediaItem["type"], path: id, relativePath: file.relativePath,
+        url: resource.url + voiceComicRevisionQuery(file.mediaVersion),
         streamUrl: null, durationMs: milliseconds,
         ...(Number.isSafeInteger(file.sizeBytes) && Number(file.sizeBytes) >= 0 ? { sizeBytes: Number(file.sizeBytes) } : {}) });
       if (file.type === "video") editions[id] = own(metadata?.voiceComicEditions, file.id) === "translated" ? "translated" : "original";
@@ -447,7 +451,8 @@ export class VoiceComicClient {
     return {
       id: scoped(sourceId, "work", raw.id), sourceType: "manual", externalId: text(raw.externalId), rjCode: text(raw.rjCode),
       workKind: raw.workKind === "single_file" ? "single_file" : "folder", language: "unknown", creator: text(raw.creator) ?? text(raw.circle),
-      title: text(raw.title, 32_768), coverPath: raw.coverPath == null ? null : remoteResource(raw.coverPath, sourceId).url,
+      title: text(raw.title, 32_768), coverPath: raw.coverPath == null ? null
+        : remoteResource(raw.coverPath, sourceId).url + voiceComicRevisionQuery(raw.coverVersion),
       rootPaths: [], audioCount: count("audio"), imageCount: count("image"), videoCount: count("video"),
       hasSubtitles: false, progress: 0, lastPlayedAt: null, mediaFiles: files, subtitleFiles: [], metadataJson: safeMetadata,
     };

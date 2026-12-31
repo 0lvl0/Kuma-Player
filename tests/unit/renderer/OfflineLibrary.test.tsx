@@ -1,6 +1,7 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { isCancelledError, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
+import { channels } from "../../../src/main/ipc/channels";
 import {
   OfflineDownloadPicker, OfflineFileManager, useOfflineDownloads,
 } from "../../../src/renderer/components/OfflineLibrary";
@@ -100,6 +101,20 @@ it("回访目录复用摘要，管理只读一个作品，内存警告保留当�
   expect(store.list.mock.calls).toEqual([[first.work.id], [second.work.id], [first.work.id]]);
 });
 
+it("只有缺失文件时才提示从在线作品详情补齐，管理页仍可移除记录", async () => {
+  const { store } = mount();
+  await screen.findByText("雨夜");
+  store.list.mockResolvedValueOnce(detail([{ ...first, files: [{ ...first.files[0], missing: true }] }]));
+  click("管理离线文件 雨夜");
+  expect(await screen.findByText(/在线作品详情.*下载到本机/)).toBeVisible();
+  fireEvent.click(screen.getByRole("checkbox"));
+  expect(screen.getByRole("button", { name: /移除所选/ })).toBeEnabled();
+  click("返回离线下载");
+  click("管理离线文件 夜风");
+  await screen.findByRole("checkbox");
+  expect(screen.queryByText(/在线作品详情/)).toBeNull();
+});
+
 it("刷新失败明确标出上次记录，原地重试后显示实际缺失文件", async () => {
   const { store } = mount();
   await screen.findByText("雨夜");
@@ -113,6 +128,54 @@ it("刷新失败明确标出上次记录，原地重试后显示实际缺失文�
   expect(screen.queryByRole("alert")).toBeNull();
   expect(store.summary.mock.calls).toEqual([[false], [true], [true]]);
   expect(store.list).not.toHaveBeenCalled();
+});
+
+it("核对离线文件后，重开详情立即排除缺失音轨，恢复后重新显示，正常作品继续复用目录", async () => {
+  const { store, client } = mount();
+  await screen.findByText("雨夜");
+  const track = source.mediaFiles[0];
+  const manifest = (id: string) => [channels.libraryWorkFiles, id];
+  const files = (available: boolean) => ({ mediaFiles: available ? [track] : [], subtitleFiles: [] });
+  const read = vi.fn(async () => files(true));
+  const options = { queryKey: manifest(first.work.id), queryFn: read, staleTime: 30_000 };
+  await client.fetchQuery(options);
+  client.setQueryData(manifest(second.work.id), files(true));
+  client.setQueryData(manifest("local:root-1:other"), files(true));
+
+  store.summary.mockResolvedValueOnce([{ ...summarize(first), missing: true, sizeBytes: 0 }, summarize(second)]);
+  read.mockResolvedValueOnce(files(false));
+  click("刷新");
+  await screen.findByText(/部分文件缺失/);
+  expect(client.getQueryData(options.queryKey)).toBeUndefined();
+  expect(await client.fetchQuery(options)).toEqual(files(false));
+  expect(await client.fetchQuery(options)).toEqual(files(false));
+
+  click("刷新");
+  await waitFor(() => expect(screen.queryByText(/部分文件缺失/)).toBeNull());
+  expect(await client.fetchQuery(options)).toEqual(files(true));
+  expect(read).toHaveBeenCalledTimes(3);
+  expect(await client.fetchQuery({ ...options, queryKey: manifest(second.work.id) })).toEqual(files(true));
+  expect(await client.fetchQuery({ ...options, queryKey: manifest("local:root-1:other") })).toEqual(files(true));
+  expect(read).toHaveBeenCalledTimes(3);
+  expect(store.list).not.toHaveBeenCalled();
+});
+
+it("刷新期间未完成的旧目录读取不能写回已核实缺失的音轨", async () => {
+  const { store, client } = mount();
+  await screen.findByText("雨夜");
+  const queryKey = [channels.libraryWorkFiles, first.work.id];
+  let finish!: () => void;
+  const oldRead = client.fetchQuery({ queryKey, queryFn: () => new Promise(resolve => {
+    finish = () => resolve({ mediaFiles: source.mediaFiles, subtitleFiles: [] });
+  }) }).catch(isCancelledError);
+  store.summary.mockResolvedValueOnce([{ ...summarize(first), missing: true, sizeBytes: 0 }, summarize(second)]);
+  click("刷新");
+  await screen.findByText(/部分文件缺失/);
+  const after = { mediaFiles: [], subtitleFiles: [] };
+  client.setQueryData(queryKey, after);
+  finish();
+  expect(await oldRead).toBe(true);
+  expect(client.getQueryData(queryKey)).toEqual(after);
 });
 
 it("单部文件核对失败时保留记录并禁止移除，重试不影响另一部作品", async () => {
@@ -199,7 +262,11 @@ it("较早的慢刷新不能把刚补好的文件覆盖回旧记录", async () =
   click("下载所选文件");
   await screen.findByText("已离线保存 1 个文件");
   click("关闭离线下载");
+  const directory = [channels.libraryWorkFiles, first.work.id];
+  const latest = { mediaFiles: source.mediaFiles, subtitleFiles: [] };
+  client.setQueryData(directory, latest);
   await act(async () => finish([first, second].map(summarize)));
+  expect(client.getQueryData(directory)).toEqual(latest);
   expect(client.getQueryData(offlineIndex)).toEqual([complete, second].map(summarize));
   expect(await screen.findByText(/2 项 ·/)).toBeVisible();
 });

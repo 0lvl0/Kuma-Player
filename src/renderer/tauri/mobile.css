@@ -3,7 +3,6 @@
   min-width: 0;
   min-height: 0;
   -webkit-text-size-adjust: 100%;
-  -webkit-tap-highlight-color: transparent;
 }
 .mobile-app #root {
   padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
@@ -74,7 +73,7 @@
   background: none;
   border: none;
 }
-.mobile-lists-button:active { color: var(--fs-accent-hover); }
+:where(html[data-mouse-hover]) .mobile-lists-button:active { color: var(--fs-accent-hover); }
 .mobile-app .dialog-overlay {
   padding: max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right))
     max(12px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
@@ -259,7 +258,7 @@
 }
 .mobile-app .pagination { gap: 16px; font-variant-numeric: tabular-nums; }
 .mobile-app .pagination button { min-width: 46px; min-height: 44px; }
-.mobile-app .recent-start button:active, .mobile-menu div button:active, .mobile-settings-services button:active {
+:where(html[data-mouse-hover]) :is(.mobile-menu div, .mobile-settings-services) button:active {
   background-color: var(--fs-control-hover);
 }
 .mobile-app .settings-page-shell { width: min(100%, 790px); }
@@ -292,8 +291,14 @@
 .mobile-app .app-shell .work-detail-toolbar-actions { flex-wrap: nowrap; gap: 6px; }
 .mobile-app .app-shell .work-detail-toolbar button { flex: none; min-height: 44px; }
 .mobile-app .app-shell .work-detail-creator-filter { margin: 0; padding-inline: 0; min-height: 30px; }
-.mobile-app .app-shell .work-detail-hero-copy .work-detail-actions { gap: 9px; }
-.mobile-app .app-shell .work-detail-hero-copy .work-detail-actions:empty { display: none; }
+.mobile-app .app-shell .work-detail-column[data-compact] {
+  display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; min-width: 0; gap: 9px;
+}
+.mobile-app .app-shell .work-detail-column[data-compact] .work-detail-hero-copy { display: contents; }
+.mobile-app .app-shell .work-detail-column[data-compact] .work-detail-actions {
+  grid-area: auto; margin-top: 2px; gap: 9px; flex-wrap: wrap;
+}
+.mobile-app .app-shell .work-detail-column[data-compact] .work-detail-metadata { order: 1; }
 .mobile-app .app-shell .work-detail .work-detail-hero[data-tauri-stage] { --detail-button-height: 44px; }
 .mobile-app .app-shell .work-detail-tabs button { flex: none; }
 .mobile-app .mobile-track-pending { display: grid; gap: 12px; font-size: 14px; color: var(--fs-text-muted); }
@@ -339,7 +344,6 @@
     display: flex; flex-direction: column; align-items: stretch; gap: 12px; padding: 12px 0 18px;
   }
   .mobile-app .app-shell [data-tauri-stage] > .work-detail-cover-frame { max-width: 100%; max-height: 29dvh; }
-  .mobile-app .app-shell [data-tauri-stage] > .work-detail-hero-copy { width: 100%; gap: 9px; }
   .mobile-app .app-shell [data-tauri-stage] .work-detail-stage-title h1 { font-size: 20px; }
   .mobile-app .app-shell [data-tauri-stage] > .work-detail-code-actions { order: 1; align-self: start; }
   .mobile-app .app-shell [data-tauri-stage] .work-detail-primary-action { flex: 1 1 auto; }
@@ -359,7 +363,7 @@
   .mobile-app .app-shell .work-detail .work-detail-hero[data-tauri-stage] {
     display: grid; grid-template-columns: 32% minmax(0, 1fr);
   }
-  .mobile-app .app-shell [data-tauri-stage] > .work-detail-hero-copy { grid-area: 1 / 2 / span 2; }
+  .mobile-app .app-shell [data-tauri-stage] > .work-detail-column[data-compact] { grid-area: 1 / 2 / span 2; }
   .mobile-app .app-shell [data-tauri-stage] > .work-detail-cover-frame { max-height: none; }
   .mobile-tabs { padding-block: 1px; }
   .mobile-app .library-page-header { max-height: 40dvh; overflow-y: auto; }
@@ -367,7 +371,9 @@
 @media (prefers-reduced-motion: no-preference) {
   .mobile-tabs svg { transition: background-color .16s var(--fs-ease); }
   .mobile-app :is(.fs-work-card-button, .work-card-main, .voice-comic-card, .mobile-tabs button) { transition: transform .18s var(--fs-ease); }
-  .mobile-app :is(.fs-work-card-button, .work-card-main, .voice-comic-card, .mobile-tabs button):active { transform: scale(.973); }
+  .mobile-app:where([data-mouse-hover]) :is(.fs-work-card-button, .work-card-main, .voice-comic-card, .mobile-tabs button):active {
+    transform: scale(.973);
+  }
   .mobile-app :is(.detail-stack, .dialog-box.mobile-menu, .dialog-box.voice-comic-dialog, .mobile-filter ~ .library-header-controls) {
     animation: mobile-enter .21s var(--fs-ease);
   }

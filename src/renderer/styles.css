@@ -212,7 +212,7 @@ h1 {
   white-space: nowrap;
 }
 
-.metadata-facet-chip:hover {
+:where(html[data-mouse-hover]) .metadata-facet-chip:hover {
   border-color: #9bb3a4;
   background: #edf4ee;
 }
@@ -256,7 +256,7 @@ h1 {
   font-weight: 620;
   margin-top: 6px;
 }
-.empty-state button:hover:enabled { background: var(--fs-accent-hover); }
+:where(html[data-mouse-hover]) .empty-state button:hover:enabled { background: var(--fs-accent-hover); }
 .empty-state button:disabled { opacity: .48; }
 
 .work-grid {
@@ -306,7 +306,7 @@ h1 {
   font-size: 12px;
 }
 .work-art-placeholder svg { color: var(--fs-accent); }
-.work-card-main:hover .cover img { transform: scale(1.04); }
+:where(html[data-mouse-hover]) .work-card-main:hover .cover img { transform: scale(1.04); }
 
 .work-card-body {
   display: grid;
@@ -328,7 +328,7 @@ h1 {
 }
 .work-card-body small { font-size: 13px; }
 .work-card-body strong { flex: 1; font-size: 14px; font-weight: 620; }
-.work-card:hover .work-card-title-row strong { color: var(--fs-accent-hover); }
+:where(html[data-mouse-hover]) .work-card:hover .work-card-title-row strong { color: var(--fs-accent-hover); }
 .work-metadata-status { justify-self: start; border-radius: 6px; padding: 2px 6px; font-size: 11px; }
 .work-tag-list { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 3px; }
 .work-tag-chip {
@@ -354,7 +354,8 @@ h1 {
   background: transparent;
   color: var(--fs-text-muted);
 }
-.work-collection-trigger:hover, .work-collection-trigger[aria-expanded="true"] {
+:where(html[data-mouse-hover]) .work-collection-trigger:hover,
+.work-collection-trigger[aria-expanded="true"] {
   background: var(--fs-accent-soft);
   color: var(--fs-accent-hover);
 }
@@ -394,9 +395,9 @@ h1 {
   background: var(--fs-accent);
 }
 .work-collection-controls button:disabled { opacity: .45; }
-.work-collection-controls button:hover:enabled { background: var(--fs-accent-hover); }
+:where(html[data-mouse-hover]) .work-collection-controls button:hover:enabled { background: var(--fs-accent-hover); }
 .work-collection-controls .remove-collection-item { color: var(--fs-danger); background: transparent; }
-.work-collection-controls .remove-collection-item:hover:enabled { background: rgb(255 132 128 / 12%); }
+:where(html[data-mouse-hover]) .work-collection-controls .remove-collection-item:hover:enabled { background: rgb(255 132 128 / 12%); }
 
 .detail-panel header {
   display: flex;
@@ -460,7 +461,7 @@ h1 {
   cursor: pointer;
 }
 
-.tree-node.clickable:hover {
+:where(html[data-mouse-hover]) .tree-node.clickable:hover {
   background: #e6ece6;
 }
 
@@ -537,7 +538,7 @@ h1 {
   cursor: default;
 }
 
-.player-info:not(:disabled):hover .player-cover {
+:where(html[data-mouse-hover]) .player-info:not(:disabled):hover .player-cover {
   box-shadow: 0 0 0 2px #9bb3a4;
 }
 
@@ -610,7 +611,7 @@ h1 {
   cursor: pointer;
 }
 
-.player-controls button:hover {
+:where(html[data-mouse-hover]) .player-controls button:hover {
   background: #e6ece6;
 }
 
@@ -858,7 +859,7 @@ h1 {
   cursor: pointer;
 }
 
-.now-playing-controls button:hover:not(:disabled) {
+:where(html[data-mouse-hover]) .now-playing-controls button:hover:not(:disabled) {
   color: #1f2523;
   background: #edf1ed;
 }
@@ -911,7 +912,7 @@ h1 {
   cursor: pointer;
 }
 
-.now-playing-volume-button:hover {
+:where(html[data-mouse-hover]) .now-playing-volume-button:hover {
   color: #1f2523;
   background: #edf1ed;
 }
@@ -1047,7 +1048,7 @@ h1 {
   transition: background 0.15s, border-color 0.15s;
 }
 
-.pagination button:hover:not(:disabled):not(.active) {
+:where(html[data-mouse-hover]) .pagination button:hover:not(:disabled):not(.active) {
   background: #e6ece6;
 }
 
@@ -1099,11 +1100,15 @@ h1 {
 .lightbox-slide {
   flex: 0 0 100%;
   min-width: 0;
+  overflow: hidden;
   display: grid;
   place-items: center;
   scroll-snap-align: start;
   scroll-snap-stop: always;
 }
+
+.lightbox-content[data-magnified], .artwork-viewer[aria-modal][data-magnified] > .gallery-reel { cursor: grab; }
+.lightbox-content[data-magnified]:active, .artwork-viewer[aria-modal][data-magnified] > .gallery-reel:active { cursor: grabbing; }
 
 .lightbox-image {
   width: 100%;
@@ -1138,7 +1143,7 @@ h1 {
   white-space: nowrap;
 }
 
-.metadata-refresh-btn:hover {
+:where(html[data-mouse-hover]) .metadata-refresh-btn:hover {
   background: #e6ece6;
 }
 
@@ -1181,7 +1186,7 @@ h1 {
   cursor: pointer;
 }
 
-.metadata-chip.clickable:hover {
+:where(html[data-mouse-hover]) .metadata-chip.clickable:hover {
   background: #dce8df;
 }
 
@@ -1235,7 +1240,7 @@ h1 {
   cursor: pointer;
 }
 
-.library-depth-options label:hover,
+:where(html[data-mouse-hover]) .library-depth-options label:hover,
 .library-depth-options label.selected {
   border-color: #4a9;
   background: #f1f8f5;
@@ -1339,7 +1344,7 @@ h1 {
   font-size: 13px;
 }
 
-.dropdown-menu li button:hover {
+:where(html[data-mouse-hover]) .dropdown-menu li button:hover {
   background: #f0f0f0;
 }
 
@@ -1355,7 +1360,7 @@ h1 {
   vertical-align: middle;
 }
 
-.edit-btn:hover {
+:where(html[data-mouse-hover]) .edit-btn:hover {
   opacity: 1;
 }
 
@@ -1434,7 +1439,7 @@ h1 {
   font-size: 13px;
 }
 
-.source-panel-item:hover {
+:where(html[data-mouse-hover]) .source-panel-item:hover {
   background: #f8f8f8;
 }
 
@@ -1471,7 +1476,7 @@ h1 {
   flex-shrink: 0;
 }
 
-.source-panel-item button:hover {
+:where(html[data-mouse-hover]) .source-panel-item button:hover {
   opacity: 1;
 }
 

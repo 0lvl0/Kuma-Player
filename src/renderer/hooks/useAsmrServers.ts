@@ -20,6 +20,8 @@ export function useAsmrServers(enabled = true) {
     mutationFn: async (nextEnabled: boolean) => {
       if (!enabled) return;
       await api.invoke(channels.settingsUpdate, { key: asmrAutoSelectSettingKey, value: nextEnabled });
+      // A focus refetch started before the write can still contain the old preference.
+      await queryClient.cancelQueries({ queryKey: preferenceKey, exact: true });
       queryClient.setQueryData(preferenceKey, nextEnabled);
     },
   });

@@ -59,7 +59,7 @@
 }
 
 /* Keep the frame aligned with its neighbours and its separate favourite button. */
-:root:not(.mobile-app) .app-shell .voice-comic-card:hover { transform: none; }
+:where(html[data-mouse-hover]):not(.mobile-app) .app-shell .voice-comic-card:hover { transform: none; }
 
 /* Only the desktop scroll surface gets this marker. Keyboard controls remain
    available, and image loads can finish without replaying the entrance. */
@@ -67,22 +67,24 @@
   transform: none;
   transition: none;
 }
-[data-catalog-scrolling] .fs-work-card:not(:focus-within) .fs-quick-play {
-  opacity: 0;
-  pointer-events: none;
-  transform: translateY(5px);
-  transition: none;
-}
-.app-shell .workspace [data-catalog-scrolling] .fs-work-card:not(:focus-within) .fs-caption-badge {
-  opacity: 1;
-  transition: none;
+@media not (any-pointer: coarse) {
+  [data-catalog-scrolling] .fs-work-card:not(:has(:focus-visible, .fs-quick-play[aria-busy="true"])) .fs-quick-play {
+    opacity: 0;
+    pointer-events: none;
+    transform: translateY(5px);
+    transition: none;
+  }
+  [data-catalog-scrolling] .fs-work-card:not(:has(:focus-visible, .fs-quick-play[aria-busy="true"])) .fs-caption-badge {
+    opacity: 1;
+    transition: none;
+  }
 }
 [data-catalog-scrolling] .work-detail-image-card:not(:focus-visible) .work-detail-image-overlay {
   opacity: 0;
   transition: none;
 }
 @media (hover: hover) and (pointer: fine) {
-  [data-catalog-scrolling] :is(.fs-work-card, .work-card):not(:focus-within) .work-cover-badge {
+  [data-catalog-scrolling] :is(.fs-work-card, .work-card):not(:has(:focus-visible)) .work-cover-badge {
     opacity: 0;
     transition: none;
   }

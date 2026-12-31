@@ -63,7 +63,6 @@ function tracks(filename: string): KikoeruTrackResult {
 function setup(
   onTracks: () => Promise<KikoeruTrackResult>,
   cached?: KikoeruTrackResult,
-  subtitleFilter: "all" | "with" | "without" = "all",
 ) {
   const invoke = vi.spyOn(api, "invoke").mockImplementation(async (channel) => {
     if (channel === channels.kikoeruAccounts) return [] as never;
@@ -83,8 +82,8 @@ function setup(
   const wrapper = ({ children }: PropsWithChildren) => (
     <QueryClientProvider client={client}>{children}</QueryClientProvider>
   );
-  const initialProps: { root: LibraryRootSummary; subtitleFilter: "all" | "with" | "without"; page?: number } = {
-    root, subtitleFilter,
+  const initialProps: { root: LibraryRootSummary; subtitleFilter: "all" | "with"; page?: number } = {
+    root, subtitleFilter: "all",
   };
   const hook = renderHook((props) => useKikoeruLibrary({
     root: props.root,
@@ -921,18 +920,14 @@ describe("useKikoeruLibrary forced directory refresh", () => {
     expect(result.current.listQuery.isPlaceholderData).toBe(false);
   });
 
-  it("requests all subtitles after switching a without filter to ASMR.ONE", async () => {
-    const { invoke, rerender } = setup(async () => tracks("track.mp3"), undefined, "without");
-    await waitFor(() => expect(invoke).toHaveBeenCalledWith(channels.kikoeruListWorks,
-      expect.objectContaining({ subtitle: "without" })));
-    invoke.mockClear();
-
-    rerender({ root: { ...root, path: "https://api.asmr-200.com" }, subtitleFilter: "without" });
-
-    await waitFor(() => expect(invoke).toHaveBeenCalledWith(channels.kikoeruListWorks,
-      expect.objectContaining({ subtitle: "all" })));
-    expect(invoke).not.toHaveBeenCalledWith(channels.kikoeruListWorks,
-      expect.objectContaining({ subtitle: "without" }));
+  it("keeps the selected subtitle filter when the ASMR.ONE node changes", async () => {
+    const { invoke, rerender } = setup(async () => tracks("track.mp3"));
+    for (const path of ["https://api.asmr-200.com", "https://api.asmr-300.com"]) {
+      invoke.mockClear();
+      rerender({ root: { ...root, path }, subtitleFilter: "with" });
+      await waitFor(() => expect(invoke).toHaveBeenCalledWith(channels.kikoeruListWorks,
+        expect.objectContaining({ subtitle: "with" })));
+    }
   });
 
   it("requests fresh tracks even when the existing cache is still fresh", async () => {

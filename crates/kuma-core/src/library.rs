@@ -12,11 +12,14 @@ use std::{
 
 mod collections;
 mod files;
+mod identity;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod imports;
 #[cfg(any(target_os = "ios", test))]
 pub(crate) mod ios_imports;
 mod metadata;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod mobile_import;
 mod network;
 pub(crate) mod offline;
 pub(crate) mod playback;
@@ -28,6 +31,8 @@ mod tests;
 pub use files::match_subtitle;
 pub(crate) use files::SubtitleIndex;
 pub(crate) use metadata::repair_downloaded_covers;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+pub use mobile_import::import_files;
 pub(crate) use playback::refresh_track_links;
 pub use roots::{mark_remote, remote_roots, update_remote, upsert_remote};
 #[cfg(any(target_os = "ios", target_os = "android", test))]
@@ -87,11 +92,11 @@ pub fn owns_file(db: &Connection, path: &str) -> bool {
     }
     db.query_row(
         "SELECT EXISTS (
-          SELECT 1 FROM media_files m JOIN works w ON m.work_id=w.id JOIN library_roots r ON w.root_id=r.id
-          WHERE m.path=?1 AND r.type IN ('local','dlsite') AND r.status!='removed'
+          SELECT 1 FROM media_files m JOIN works w ON m.work_id=w.id JOIN readable_local_roots r ON w.root_id=r.id
+          WHERE m.path=?1
           UNION ALL
-          SELECT 1 FROM works w JOIN library_roots r ON w.root_id=r.id
-          WHERE w.cover_path=?1 AND r.type IN ('local','dlsite') AND r.status!='removed'
+          SELECT 1 FROM works w JOIN readable_local_roots r ON w.root_id=r.id
+          WHERE w.cover_path=?1
         )", [path], |r| r.get(0),
     ).unwrap_or(false)
 }
@@ -109,7 +114,7 @@ async fn handle(core: &Arc<Core>, channel: &str, payload: Value) -> Fallible<Val
         "library:offline" => return offline::dispatch(core, payload).await,
         "library:scan" => return scan::start(core, &payload).await,
         "library:scanPause" | "library:scanResume" | "library:scanStop" => {
-            return core.scan.control(channel)
+            return core.scan.control(channel, payload["batch"].as_u64())
         }
         "library:refreshMetadata" => return metadata::refresh(core, &payload).await,
         "library:reconnectRoot" => return network::reconnect(core, &payload).await,

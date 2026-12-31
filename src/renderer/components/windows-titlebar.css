@@ -52,12 +52,12 @@
   background: transparent;
 }
 
-.window-titlebar-controls button:hover {
+:where(html[data-mouse-hover]) .window-titlebar-controls button:hover {
   color: var(--fs-text);
   background: var(--fs-control-hover);
 }
 
-.window-titlebar-controls .window-titlebar-close:hover {
+:where(html[data-mouse-hover]) .window-titlebar-controls .window-titlebar-close:hover {
   color: white;
   background: #b73336;
 }

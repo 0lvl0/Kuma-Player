@@ -1,4 +1,5 @@
 import type { QueryClient } from "@tanstack/react-query";
+import { channels } from "../../main/ipc/channels";
 import type { OfflineAlbum, OfflineStore, OfflineSummary } from "../../shared/offline";
 
 export const offlineIndex = ["offline", "summary"] as const;
@@ -32,6 +33,26 @@ export function fileQuery(store: OfflineStore, id: string) {
   };
 }
 
+// Playback directories exclude missing files. Reset before publishing the
+// verified cards so reopening a detail cannot briefly expose a broken track.
+// Reset cancels older reads and only reloads directories still in use.
+function verifyDirectories(client: QueryClient, cards: OfflineSummary[]) {
+  const verified = new Map(cards.map(card => [card.work.id, card]));
+  void client.resetQueries({
+    queryKey: [channels.libraryWorkFiles],
+    predicate: ({ queryKey, state }) => {
+      const id = String(queryKey[1]);
+      if (!localAlbum(id)) return false;
+      const card = verified.get(id);
+      // Different files can go missing without changing the counts.
+      if (!card || card.missing) return true;
+      const files = state.data as Pick<OfflineAlbum["work"], "mediaFiles" | "subtitleFiles"> | undefined;
+      // A previously missing file may have returned before the first check.
+      return !files || files.mediaFiles.length + files.subtitleFiles.length !== card.fileCount;
+    },
+  });
+}
+
 export async function readIndex(client: QueryClient, store: OfflineStore, verify: boolean, signal: AbortSignal) {
   if (!store.summary) {
     // Older bridges return complete albums. Keep the grid lightweight here too.
@@ -40,10 +61,16 @@ export async function readIndex(client: QueryClient, store: OfflineStore, verify
     for (const album of albums) {
       client.setQueryData<Detail>(offlineFiles(album.work.id), { album, availableBytes });
     }
-    return albums.map(summarize);
+    const cards = albums.map(summarize);
+    if (verify) verifyDirectories(client, cards);
+    return cards;
   }
   const cards = await store.summary(verify);
-  if (verify) return cards;
+  if (signal.aborted) return [];
+  if (verify) {
+    verifyDirectories(client, cards);
+    return cards;
+  }
   // An unchecked index cannot undo an earlier finding of missing files.
   const previous = client.getQueryData<OfflineSummary[]>(offlineIndex);
   const damaged = new Map(previous?.filter(card => card.missing).map(card => [card.work.id, card]));

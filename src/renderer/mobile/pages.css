@@ -3,7 +3,12 @@
 .mobile-app, .mobile-app body, .mobile-app #root, .mobile-app .detail-stack {
   overscroll-behavior: none;
 }
-/* The cover and tab strip handle horizontal gestures separately. */
+/* Reserve the horizontal axis at the page and its vertical scroll ports.
+   A page doesn't need tabs to support Back. Nested horizontal controls
+   still have their own scroll port. */
+.mobile-page, .detail-stack, .workspace > .now-playing-view,
+.mobile-page :is(.voice-comic-library, .fs-library-results, .local-library-body, .asmr-playlists-directory),
+.audio-now-playing :is(.player-queue-list, .now-playing-lyrics),
 .mobile-app :is(.work-detail-hero-copy, .work-detail-actions, .work-detail-code-actions) {
   touch-action: pan-y pinch-zoom;
 }
@@ -16,7 +21,8 @@
 .mobile-page[data-revealed] { visibility: visible; }
 .mobile-pages-stack[data-preview] > .mobile-page:last-child,
 .mobile-pages-stack[data-preview] > .mobile-page:has(+ [data-detail-viewport]:empty) { visibility: visible; }
-.mobile-page[data-departing] { box-shadow: -8px 0 26px #15112422; pointer-events: none; }
+.mobile-page[data-departing] { box-shadow: -8px 0 26px #15112422; }
+.mobile-page[data-departing]:not([data-departing="returning"]) { pointer-events: none; }
 .mobile-app .app-shell .workspace > :is(.mobile-player, .mobile-video.video-immersive) {
   position: fixed;
   inset: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
@@ -77,6 +83,6 @@
 .workspace > .detail-stack[inert][data-revealed] { visibility: visible; }
 .workspace > .detail-stack[data-departing] {
   position: relative;
-  pointer-events: none;
   box-shadow: -8px 0 26px #15112422;
 }
+.workspace > .detail-stack[data-departing]:not([data-departing="returning"]) { pointer-events: none; }

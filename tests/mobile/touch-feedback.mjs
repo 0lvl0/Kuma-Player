@@ -1,0 +1,103 @@
+// Real touch scrolling and mouse/keyboard feedback in the same Chromium session.
+import assert from "node:assert/strict";
+import { fileURLToPath } from "node:url";
+import { build } from "esbuild";
+import { chromium } from "playwright";
+
+const bundle = await build({
+  bundle: true, write: false, minify: true, jsx: "automatic", outdir: "memory",
+  define: { "process.env.NODE_ENV": '"production"' },
+  loader: { ".jpg": "dataurl", ".png": "dataurl", ".webp": "dataurl", ".svg": "dataurl" },
+  stdin: { resolveDir: fileURLToPath(new URL("../../", import.meta.url)), loader: "tsx", contents: `
+    import { createRoot } from "react-dom/client";
+    import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+    import { usePointerInput } from "./src/renderer/hooks/usePointerInput";
+    import { KikoeruTagPicker } from "./src/renderer/components/KikoeruTagPicker";
+    import { AsmrPlaylistEditor, AsmrPlaylistButton } from "./src/renderer/components/AsmrPlaylistEditor";
+    import { NasDownloadSelectionDialog } from "./src/renderer/components/NasDownloadSelectionDialog";
+    import "./src/renderer/styles.css";
+    import "./src/renderer/focused-shell.css";
+    import "./src/renderer/components/nas-download.css";
+    import "./src/renderer/tauri/mobile.css";
+    const rows = Array.from({ length: 80 }, (_, i) => ({ id: i + 1, name: "列表 " + i, included: false }));
+    const root = { id: 1, path: "https://player.invalid/" };
+    const preview = { title: "下载", workId: 1, totalFiles: rows.length,
+      entries: rows.map(row => ({ path: row.name + ".wav", type: "file", size: 100 })) };
+    window.dlsitePlayer = { isTauri: true, isMobile: document.documentElement.classList.contains("mobile-app"),
+      invoke: async (_, payload) => rows.map(row => String(row.id) === payload.playlistId
+        ? { ...row, included: payload.included } : row) };
+    function Fixture({ mode }) {
+      usePointerInput();
+      if (mode === "tags") return <KikoeruTagPicker root={root} activeTags={[]} />;
+      if (mode === "nas") return <NasDownloadSelectionDialog preview={preview} onClose={() => {}} />;
+      return <AsmrPlaylistEditor root={root} username="tester">
+        <AsmrPlaylistButton work={{ sourceType: "kikoeru", id: "kikoeru:root-1:1" }} placement="detail" />
+      </AsmrPlaylistEditor>;
+    }
+    const app = createRoot(document.getElementById("root"));
+    const client = new QueryClient();
+    window.show = mode => app.render(<QueryClientProvider client={client}><Fixture mode={mode} /></QueryClientProvider>);
+  ` },
+});
+
+const paint = row => row.evaluate(el => {
+  for (const animation of el.getAnimations()) animation.finish();
+  const { color, backgroundColor, boxShadow } = getComputedStyle(el);
+  return { color, backgroundColor, boxShadow };
+});
+
+const browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH });
+try {
+  for (const mobile of [true, false]) {
+    const page = await browser.newPage({ isMobile: mobile, hasTouch: true, viewport: { width: mobile ? 393 : 1280, height: 852 } });
+    page.setDefaultTimeout(4000);
+    await page.route("**/*", route => route.fulfill({ contentType: "text/html", body:
+      `<!doctype html><html class="${mobile ? "mobile-app" : ""}"><meta name="viewport" content="width=device-width,initial-scale=1"><body><div id="root"></div></body></html>` }));
+    await page.goto("https://player.invalid/");
+    await page.addStyleTag({ content: bundle.outputFiles.find(f => f.path.endsWith(".css")).text });
+    await page.addScriptTag({ content: bundle.outputFiles.find(f => f.path.endsWith(".js")).text });
+    const session = await page.context().newCDPSession(page);
+    const touch = (type, ...touchPoints) => session.send("Input.dispatchTouchEvent", { type, touchPoints });
+
+    for (const [mode, list, item] of [
+      ["tags", ".fs-tag-grid", ".fs-tag-heart"],
+      ["asmr", ".asmr-editor-choices", "label"],
+      ["nas", ".nas-selection-tree", ".nas-selection-row"],
+    ]) {
+      await page.evaluate(mode => window.show(mode), mode);
+      if (mode === "nas") await page.getByText("全不选", { exact: true }).tap();
+      else await page.locator(mode === "tags" ? ".fs-tag-trigger" : '[data-context-action="asmr"]').tap();
+      const row = page.locator(list).locator(item).nth(5);
+      const neutral = await paint(row);
+      for (const checked of [true, false]) {
+        await row.tap();
+        const state = mode === "tags" ? `[aria-pressed="${checked}"]`
+          : `:has(input${checked ? ":checked" : ":not(:checked)"}:not([aria-disabled="true"]))`;
+        await row.and(page.locator(state)).waitFor();
+        if (checked && mode !== "nas") assert.notDeepEqual(await paint(row), neutral, mode + " selected");
+      }
+      assert.deepEqual(await paint(row), neutral, mode + " after deselect");
+      await row.hover();
+      assert.notDeepEqual(await paint(row), neutral, mode + " mouse hover");
+      const box = await row.boundingBox();
+      const x = box.x + box.width / 2, y = box.y + box.height / 2;
+      await touch("touchStart", { x, y });
+      assert.deepEqual(await paint(row), neutral, mode + " touch down");
+      await touch("touchMove", { x, y: y - 70 });
+      await touch("touchEnd");
+      await page.waitForFunction(list => document.querySelector(list).scrollTop > 20, list);
+      assert.deepEqual(await paint(row), neutral, mode + " scroll");
+      assert.equal(await page.locator(list).locator('input:checked, [aria-pressed="true"]').count(), 0, mode + " accidental tap");
+      if (mode === "asmr") {
+        await page.keyboard.press("Shift+Tab");
+        await page.keyboard.press("Tab");
+        assert.notEqual((await paint(row)).boxShadow, "none", "keyboard focus ring");
+        await page.keyboard.press("Tab");
+      }
+    }
+    await page.close();
+  }
+  console.log("Touch feedback passed on mobile and touchscreen desktop.");
+} finally {
+  await browser.close();
+}

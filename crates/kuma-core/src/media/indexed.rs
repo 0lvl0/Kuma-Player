@@ -89,8 +89,8 @@ impl Indexed {
         if self.cover {
             return db
                 .prepare_cached(
-                    "SELECT cover_path FROM works w JOIN library_roots r ON w.root_id=r.id
-                 WHERE w.id=? AND r.type IN ('local','dlsite') AND r.status!='removed'",
+                    "SELECT cover_path FROM works w JOIN readable_local_roots r ON w.root_id=r.id
+                 WHERE w.id=?",
                 )
                 .ok()?
                 .query_row([self.work], |r| r.get(0))
@@ -98,11 +98,17 @@ impl Indexed {
                 .filter(matches);
         }
         let hint = gateway.hint(&self.hash);
-        let path: Option<String> = db.prepare_cached(
-            "SELECT f.path FROM media_files f JOIN works w ON f.work_id=w.id
-             JOIN library_roots r ON w.root_id=r.id
-             WHERE w.id=? AND f.sort_order=? AND r.type IN ('local','dlsite') AND r.status!='removed'"
-        ).ok()?.query_row(params![self.work, hint.load(Ordering::Relaxed)], |r| r.get(0)).ok();
+        let path: Option<String> = db
+            .prepare_cached(
+                "SELECT f.path FROM media_files f JOIN works w ON f.work_id=w.id
+             JOIN readable_local_roots r ON w.root_id=r.id
+             WHERE w.id=? AND f.sort_order=?",
+            )
+            .ok()?
+            .query_row(params![self.work, hint.load(Ordering::Relaxed)], |r| {
+                r.get(0)
+            })
+            .ok();
         if let Some(path) = path.filter(matches) {
             return Some(path);
         }
@@ -111,8 +117,8 @@ impl Indexed {
         let mut query = db
             .prepare_cached(
                 "SELECT f.path,f.sort_order FROM media_files f JOIN works w ON f.work_id=w.id
-             JOIN library_roots r ON w.root_id=r.id
-             WHERE w.id=? AND r.type IN ('local','dlsite') AND r.status!='removed'",
+             JOIN readable_local_roots r ON w.root_id=r.id
+             WHERE w.id=?",
             )
             .ok()?;
         let mut rows = query.query([self.work]).ok()?;

@@ -5,6 +5,7 @@ import { NowPlayingView as PlaybackDetail } from "../../../src/renderer/componen
 import { useNowPlayingQueue } from "../../../src/renderer/hooks/useNowPlayingQueue";
 import { usePlaybackSubtitles } from "../../../src/renderer/hooks/usePlaybackSubtitles";
 import { PlaybackScrubContext } from "../../../src/renderer/hooks/usePlaybackScrub";
+import { SleepTimerContext, useSleepTimer } from "../../../src/renderer/hooks/useSleepTimer";
 import { audioClock } from "../../../src/renderer/mobile/audioClock";
 import type { WorkSummary } from "../../../src/renderer/components/types";
 import type { SubtitleCue } from "../../../src/shared/types";
@@ -70,6 +71,12 @@ const subtitleProps = {
   subtitleFontScale: "medium" as const,
 };
 
+function movePointer(target: Element, pointerType: "mouse" | "touch") {
+  // jsdom lacks PointerEvent, so fireEvent.pointerMove drops pointerType.
+  const event = new MouseEvent("pointermove", { bubbles: true, buttons: pointerType === "touch" ? 1 : 0 });
+  fireEvent(target, Object.assign(event, { pointerType }));
+}
+
 afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
@@ -91,6 +98,45 @@ describe("video resources", () => {
       queueIndex={0} queueLength={2} onBack={vi.fn()} onNext={vi.fn()} onPrevious={vi.fn()}
       onSeekBy={vi.fn()} onSeekTo={vi.fn()} onTogglePlay={vi.fn()} onVolumeChange={vi.fn()} />
   );
+
+  it("only previews passive mouse movement on the timeline and keeps active touch scrubbing", () => {
+    vi.stubGlobal("dlsitePlayer", { isTauri: true });
+    const { container } = render(view("movie.mp4"));
+    const slider = screen.getByLabelText("播放详情进度");
+    const preview = () => container.querySelector(".playback-preview");
+    movePointer(slider, "touch");
+    expect(preview()).toBeNull();
+    movePointer(slider, "mouse");
+    expect(preview()).toHaveAttribute("data-hover");
+    fireEvent.pointerDown(slider);
+    expect(preview()).toBeNull();
+    fireEvent.input(slider, { target: { value: "61" } });
+    movePointer(slider, "touch");
+    expect(preview()).toHaveTextContent("1:01");
+    expect(preview()).not.toHaveAttribute("data-hover");
+    fireEvent.pointerUp(slider);
+    expect(preview()).toBeNull();
+  });
+
+  it("keeps video controls visible while holding a slider and resumes idle timing after release or cancellation", () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("dlsitePlayer", { isTauri: true });
+    const { container } = render(view("movie.mp4"));
+    const stage = container.querySelector(".now-playing-video-stage");
+    const slider = screen.getByLabelText("播放详情进度");
+    const touch = (type: string, pointerId = 7) =>
+      Object.assign(new MouseEvent(type, { bubbles: true }), { pointerId, pointerType: "touch", isPrimary: true });
+    for (const release of ["pointerup", "pointercancel"]) {
+      movePointer(slider, "mouse");
+      fireEvent(slider, touch("pointerdown"));
+      fireEvent(window, touch("pointerup", 9));
+      act(() => vi.advanceTimersByTime(4000));
+      expect(stage).toHaveAttribute("data-controls-visible", "true");
+      fireEvent(window, touch(release));
+      act(() => vi.advanceTimersByTime(3000));
+      expect(stage).toHaveAttribute("data-controls-visible", "false");
+    }
+  });
 
   it("keeps the Tauri video page free of album art during URL resolution and formats only visible cues", () => {
     vi.stubGlobal("dlsitePlayer", { isTauri: true });
@@ -331,8 +377,10 @@ describe("NowPlayingView", () => {
     const lyrics = screen.getByRole("region", { name: "同步字幕" });
     const scrollTo = vi.fn();
     Object.defineProperty(lyrics, "scrollTo", { value: scrollTo });
-    button.focus();
     for (const key of ["Enter", " "]) {
+      button.focus();
+      expect(scrollTo).toHaveBeenCalledWith({ top: lyrics.scrollTop, behavior: "instant" });
+      scrollTo.mockClear();
       // jsdom does not synthesize native button clicks from keys. Verify our scroll
       // listener leaves activation untouched, then deliver that native click.
       expect(fireEvent.keyDown(button, { key })).toBe(true);
@@ -340,6 +388,7 @@ describe("NowPlayingView", () => {
       expect(scrollTo).not.toHaveBeenCalled();
       fireEvent.click(button, { detail: 0 });
       expect(onSeekTo).toHaveBeenLastCalledWith(1.25);
+      expect(lyrics).toHaveFocus();
       scrollTo.mockClear();
     }
     expect(onSeekTo).toHaveBeenCalledTimes(3);
@@ -514,7 +563,7 @@ describe("NowPlayingView", () => {
     expect(onBack).toHaveBeenCalledOnce();
   });
 
-  it("auto hides immersive chrome after three seconds and lets pointer or video clicks control it", () => {
+  it("auto hides video controls and ignores touch movement while accepting mouse motion, taps and keys", () => {
     vi.useFakeTimers();
     const onSeekBy = vi.fn();
     const onTogglePlay = vi.fn();
@@ -558,12 +607,15 @@ describe("NowPlayingView", () => {
     act(() => vi.advanceTimersByTime(1));
     expect(stage).toHaveAttribute("data-controls-visible", "false");
 
-    fireEvent.pointerMove(stage);
+    movePointer(video, "touch");
+    expect(stage).toHaveAttribute("data-controls-visible", "false");
+    movePointer(stage, "mouse");
     expect(stage).toHaveAttribute("data-controls-visible", "true");
     act(() => vi.advanceTimersByTime(2999));
-    fireEvent.pointerMove(stage);
+    movePointer(stage, "mouse");
     act(() => vi.advanceTimersByTime(2999));
     expect(stage).toHaveAttribute("data-controls-visible", "true");
+    movePointer(video, "touch");
     act(() => vi.advanceTimersByTime(1));
     expect(stage).toHaveAttribute("data-controls-visible", "false");
 
@@ -869,6 +921,35 @@ describe("Tauri 移动播放页", () => {
     expect(props.onTogglePlay).not.toHaveBeenCalled();
   });
 
+  it.each([
+    [true, "off", "接下来 · 第二章"],
+    [false, "one", "正在单曲循环"],
+  ] as const)("无字幕时播完本轨暂停优先于队列预告，取消后恢复原提示，窄屏 %s，循环 %s", async (phone, repeatMode, hint) => {
+    const props = mobile(phone);
+    const queueActions = { repeatMode, move: vi.fn(), cycleRepeat: vi.fn() };
+    function Host() {
+      const sleep = useSleepTimer(vi.fn(), props.trackName);
+      return <SleepTimerContext.Provider value={sleep}>
+        <NowPlayingView {...props} cues={[]} queueActions={queueActions} />
+      </SleepTimerContext.Provider>;
+    }
+    render(<Host />);
+    const change = async (name: string) => {
+      fireEvent.click(screen.getByRole("button", { name: "定时关闭" }));
+      await act(async () => { fireEvent.click(screen.getByRole("button", { name })); });
+    };
+    expect(screen.getByText(hint)).toBeVisible();
+    await change("播完本轨暂停");
+    expect(screen.getByText("本轨结束后暂停")).toBeVisible();
+    expect(screen.queryByText(hint)).toBeNull();
+    expect(screen.getByRole("button", { name: /^(单曲循环|循环已关闭)，点击/ }))
+      .toHaveAttribute("aria-pressed", String(repeatMode === "one"));
+    await change("取消定时");
+    expect(screen.getByText(hint)).toBeVisible();
+    expect(queueActions.cycleRepeat).not.toHaveBeenCalled();
+    expect(props.onTogglePlay).not.toHaveBeenCalled();
+  });
+
   it.each([true, false])("封面模式下未载入第一份字幕时也只显示一条等待提示，窄屏 %s", phone => {
     const props = mobile(phone);
     const { rerender } = render(<NowPlayingView {...props} />);
@@ -922,7 +1003,11 @@ describe("Tauri 移动播放页", () => {
       const event = new MouseEvent(type, { bubbles: true, clientX, clientY: 320 });
       fireEvent(bar, Object.assign(event, { pointerId, isPrimary: pointerId === 1, pointerType: "touch" }));
     };
-    fireEvent.wheel(screen.getByLabelText("同步字幕"));
+    const lyrics = screen.getByLabelText("同步字幕");
+    Object.defineProperties(lyrics, { clientHeight: { value: 200 }, scrollHeight: { value: 600 } });
+    fireEvent.wheel(lyrics, { deltaY: 42 });
+    lyrics.scrollTop = 42;
+    fireEvent.scroll(lyrics);
     expect(screen.getByText("回到当前句")).toBeInTheDocument();
     pointer("pointerdown", 170);
     expect(clock.position()).toBe(0);
@@ -1082,6 +1167,34 @@ describe("Tauri 移动播放页", () => {
     expect(screen.getByText("图片暂时无法载入")).toBeInTheDocument();
     fireEvent(window, new Event("online"));
     expect(screen.getByAltText("作品封面")).toBeInTheDocument();
+  });
+
+  it("视频在键盘操作期间保留控件，Esc 优先关闭设置，收起后不截获按键", () => {
+    vi.useFakeTimers();
+    const props = mobile(false);
+    const view = (docked: boolean) => <NowPlayingView {...props} mediaType="video" videoDocked={docked} />;
+    const { rerender } = render(view(false));
+    const stage = props.videoRef.current!.parentElement!;
+    const settings = screen.getByRole("button", { name: "播放设置" });
+    act(() => settings.focus());
+    act(() => vi.advanceTimersByTime(3200));
+    expect(stage).toHaveAttribute("data-controls-visible", "true");
+    fireEvent.click(settings);
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(props.onBack).not.toHaveBeenCalled();
+    act(() => settings.blur());
+    act(() => vi.advanceTimersByTime(3200));
+    expect(stage).toHaveAttribute("data-controls-visible", "false");
+    expect(stage.tabIndex).toBe(0);
+    fireEvent.keyDown(document, { key: "Escape", isComposing: true });
+    expect(props.onBack).not.toHaveBeenCalled();
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(props.onBack).toHaveBeenCalledOnce();
+    rerender(view(true));
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(props.onBack).toHaveBeenCalledOnce();
+    expect(stage).not.toHaveAttribute("tabindex");
   });
 
   it("视频收起时保留同一个解码元素，双击画面两侧采用用户的跳转间隔", () => {

@@ -1,15 +1,11 @@
 import type { LibraryWorkSummary, SourceType } from "../shared/types";
+import { voiceComicEmptyScan, voiceComicRevisionQuery, voiceComicScanHeaders, type VoiceComicScanStatus } from "../shared/voiceComics";
 import type { VoiceComicVersion, VoiceComicWork } from "./components/VoiceComicLibraryView";
 import { voiceComicWorkFromLibrary } from "./voiceComicCatalog";
 
 export const voiceComicTestPrefix = "/__voice-comic-test";
 
-export interface VoiceComicTestScanStatus {
-  running: boolean;
-  lastStartedAt: string | null;
-  lastCompletedAt: string | null;
-  lastError: string | null;
-}
+export type VoiceComicTestScanStatus = VoiceComicScanStatus;
 
 export interface VoiceComicTestLibrary {
   works: VoiceComicWork[];
@@ -61,6 +57,7 @@ function parseScanStatus(value: unknown): VoiceComicTestScanStatus {
     lastCompletedAt: text(status.lastCompletedAt),
     // Backend exception strings can contain filesystem paths; the browser gets a neutral failure state.
     lastError: text(status.lastError) ? "扫描未完成，请检查漫画服务后重试。" : null,
+    ...(!status.running && text(status.lastError) ? voiceComicEmptyScan(status.emptyScan) : {}),
   };
 }
 
@@ -78,9 +75,10 @@ function parseWork(value: unknown): VoiceComicWork {
     const id = text(file.id)!;
     if (fileIds.has(id)) throw new Error(invalidResponse);
     fileIds.add(id);
-    const url = voiceComicTestResourceUrl(file.url);
+    const url = voiceComicTestResourceUrl(file.url) + voiceComicRevisionQuery(file.mediaVersion);
     const type = file.type as "audio" | "video" | "image";
-    files.push({ id, type, relativePath: file.relativePath, path: file.relativePath, url, streamUrl: null });
+    files.push({ id, type, relativePath: file.relativePath, path: file.relativePath, url, streamUrl: null,
+      ...(Number.isSafeInteger(file.sizeBytes) && Number(file.sizeBytes) >= 0 ? { sizeBytes: Number(file.sizeBytes) } : {}) });
     if (type !== "video") continue;
     const rawEdition = ownValue(metadata?.voiceComicEditions, id);
     const edition = rawEdition === "translated" ? "translated" : "original";
@@ -101,7 +99,7 @@ function parseWork(value: unknown): VoiceComicWork {
     workKind: work.workKind === "single_file" ? "single_file" : "folder",
     language: text(work.language) ?? "unknown", creator: text(work.creator) ?? text(work.circle),
     title: text(work.title),
-    coverPath: work.coverPath == null ? null : voiceComicTestResourceUrl(work.coverPath),
+    coverPath: work.coverPath == null ? null : voiceComicTestResourceUrl(work.coverPath) + voiceComicRevisionQuery(work.coverVersion),
     rootPaths: [], audioCount: count("audio"), videoCount: count("video"), imageCount: count("image"),
     hasSubtitles: false, progress: 0, mediaFiles: files, subtitleFiles: [], metadataJson: metadata,
   };
@@ -109,7 +107,7 @@ function parseWork(value: unknown): VoiceComicWork {
 }
 
 export function createVoiceComicTestClient(fetcher: typeof fetch = (...args) => fetch(...args)) {
-  async function request(path: string, signal?: AbortSignal, method = "GET"): Promise<unknown> {
+  async function request(path: string, signal?: AbortSignal, method = "GET", confirmEmpty?: string): Promise<unknown> {
     const controller = new AbortController();
     const cancel = () => controller.abort();
     signal?.addEventListener("abort", cancel, { once: true });
@@ -118,7 +116,7 @@ export function createVoiceComicTestClient(fetcher: typeof fetch = (...args) => 
     try {
       const response = await fetcher(`${voiceComicTestPrefix}${path}`, {
         method, signal: controller.signal, credentials: "omit", redirect: "error", cache: "no-store",
-        headers: { Accept: "application/json" },
+        headers: { Accept: "application/json", ...voiceComicScanHeaders(confirmEmpty) },
       });
       if (!response.ok) {
         if (response.status === 503) throw new Error("漫画服务尚未配置或暂时无法连接，请检查服务端连接设置。");
@@ -188,9 +186,9 @@ export function createVoiceComicTestClient(fetcher: typeof fetch = (...args) => 
       await verifyTestLibrary(signal);
       return readScanStatus(signal);
     },
-    async startScan(signal?: AbortSignal): Promise<{ accepted: boolean; status: VoiceComicTestScanStatus }> {
+    async startScan(signal?: AbortSignal, confirmEmpty?: string): Promise<{ accepted: boolean; status: VoiceComicTestScanStatus }> {
       await verifyTestLibrary(signal);
-      const result = record(await request("/api/admin/scan", signal, "POST"));
+      const result = record(await request("/api/admin/scan", signal, "POST", confirmEmpty));
       if (!result || typeof result.accepted !== "boolean") throw new Error(invalidResponse);
       return { accepted: result.accepted, status: parseScanStatus(result.status) };
     },

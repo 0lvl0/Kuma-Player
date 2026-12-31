@@ -18,7 +18,7 @@ import {
 import type { ReactNode, RefObject } from "react";
 import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useCoverConnection } from "../hooks/useCoverConnection";
-import { useHideCoverBadges } from "../hooks/useCompactMobileLayout";
+import { useCompactMobileLayout, useHideCoverBadges } from "../hooks/useCompactMobileLayout";
 import { useWorkAction } from "../hooks/useWorkAction";
 import { ScrollFeedEnd } from "../hooks/useScrollFeed";
 import type { KikoeruFeed } from "../hooks/useKikoeruFeed";
@@ -27,9 +27,9 @@ import type { KikoeruTag } from "../../shared/kikoeru";
 import type { LibraryRootSummary, LibraryWorkSummary } from "../../shared/types";
 import { CardArtwork } from "./CardArtwork";
 import { CatalogGrid } from "./CatalogGrid";
-import { useCatalogSnapshot } from "../hooks/useCatalogSnapshot";
+import { catalogSelection, remountPosition, revealCard, useCatalogSnapshot, type CatalogPosition } from "../hooks/useCatalogSnapshot";
 import fallbackCover from "../../../build/icon-source.png";
-import connectionArt from "../assets/kuma-dusk.jpg";
+import connectionArt from "../assets/kuma-cloud-library.webp";
 import { LibraryPageHeader, LibrarySearch, useLibraryRefresh } from "./LibraryPageHeader";
 import { KikoeruTagPicker } from "./KikoeruTagPicker";
 import { PlayerNotice } from "./PlayerNotice";
@@ -41,7 +41,7 @@ import "../focused-studio.css";
 export type KikoeruConnectionStatus = "checking" | "online" | "offline";
 export type KikoeruLibraryStatus = "idle" | "loading" | "ready" | "error";
 export type KikoeruSortMode = "updated" | "release" | "rating";
-export type KikoeruSubtitleFilter = "all" | "with" | "without";
+export type KikoeruSubtitleFilter = "all" | "with";
 export type KikoeruSourceScope = "recent" | "kikoeru" | "asmr" | "local";
 const noTags: KikoeruTag[] = [];
 
@@ -70,10 +70,10 @@ export interface KikoeruLibraryViewProps {
   sourceScope?: KikoeruSourceScope;
   activeTags?: KikoeruTag[];
   otherTagRoot?: LibraryRootSummary | null;
-  returnPosition?: RefObject<{ id: string; top: number } | null>;
+  returnPosition?: RefObject<CatalogPosition | null>;
   pendingPlayId?: string | null;
   playback?: { workId: string; playing: boolean; toggle: () => void };
-  onSearchQueryChange: (query: string) => void;
+  onSearchQueryChange?: (query: string) => void;
   onSortModeChange?: (mode: KikoeruSortMode) => void;
   onSubtitleFilterChange?: (filter: KikoeruSubtitleFilter) => void;
   onSourceScopeChange?: (scope: KikoeruSourceScope) => void;
@@ -92,12 +92,6 @@ const sortLabels: Record<KikoeruSortMode, string> = {
   updated: "最近添加",
   release: "发售日期",
   rating: "评分最高",
-};
-
-const subtitleLabels: Record<KikoeruSubtitleFilter, string> = {
-  all: "全部字幕",
-  with: "有字幕",
-  without: "无字幕",
 };
 
 export function KikoeruLibraryView({
@@ -143,6 +137,7 @@ export function KikoeruLibraryView({
   onOpenAsmrPlaylists,
 }: KikoeruLibraryViewProps) {
   const works = pageWorks;
+  const compact = useCompactMobileLayout();
   const isAsmrLibrary = sourceScope === "asmr" || isAsmrServerUrl(root?.path ?? "");
   const error = scrollFeed && isAsmrLibrary && /HTTP 522\b/.test(serverError ?? "")
     ? `ASMR.ONE ${activeTags.length ? "标签筛选" : "作品列表"}请求超时（HTTP 522）。请稍后重试，或在服务器设置中更换节点。`
@@ -154,9 +149,9 @@ export function KikoeruLibraryView({
     subtitles: isAsmrLibrary || works.some(work => Object.hasOwn(work.metadataJson ?? {}, "lyric_status")),
     added: isAsmrLibrary || works.some(work => Object.hasOwn(work.metadataJson ?? {}, "created_at")),
   }), [isAsmrLibrary, works]);
-  const supportsSubtitleFilter = capabilities.subtitles || activeTags.length > 0 || subtitleFilter !== "all";
+  const subtitlesOnly = subtitleFilter === "with";
+  const supportsSubtitleFilter = capabilities.subtitles || activeTags.length > 0 || subtitlesOnly;
   const supportsAddedDate = capabilities.added || activeTags.length > 0 || sortMode === "updated";
-  const effectiveSubtitleFilter = isAsmrLibrary && subtitleFilter === "without" ? "all" : subtitleFilter;
   const resolvedConnectionStatus = connectionStatus ?? inferConnectionStatus(root);
   const results = useRef<HTMLDivElement>(null);
   useCatalogSnapshot(results, ".fs-work-card-button", returnPosition);
@@ -190,7 +185,7 @@ export function KikoeruLibraryView({
   }, [position, works, replacing]);
 
   useLayoutEffect(() => {
-    const position = returnPosition?.current;
+    const position = remountPosition(returnPosition);
     if (!returnPosition || !position || !results.current || status !== "ready" || replacing) return;
     returnPosition.current = null;
     const card = Array.from(results.current.querySelectorAll<HTMLButtonElement>(".fs-work-card-button"))
@@ -198,10 +193,11 @@ export function KikoeruLibraryView({
     if (!card) return;
     results.current.scrollTop = position.top;
     card.focus({ preventScroll: true });
-    card.scrollIntoView?.({ block: "nearest" });
+    revealCard(results.current, card.getBoundingClientRect());
   }, [returnPosition, status, works, replacing]);
 
-  const showBrowseControls = !hideLibraryFilters && !needsConnection && !authRequired;
+  const canSearch = !needsConnection && !authRequired;
+  const showBrowseControls = canSearch && !hideLibraryFilters;
   const showRefresh = showBrowseControls && root && scrollFeed && onRetry;
   const refresh = useLibraryRefresh("刷新");
   const showAccount = isAsmrLibrary && onOpenAsmrAccount;
@@ -222,6 +218,7 @@ export function KikoeruLibraryView({
       data-asmr-catalog={requestedPage !== undefined || undefined} aria-label={`${libraryTitle} 作品库`}>
       <LibraryPageHeader
         title={libraryTitle}
+        searchList={results}
         meta={<>
           {transition ?? refresh.feedback ?? (covers.failed && resolvedConnectionStatus === "online" && status === "ready" ?
             <span><button type="button" className="fs-connection fs-offline media-reconnect"
@@ -262,14 +259,24 @@ export function KikoeruLibraryView({
             </button>
           )}
         </>}
-        search={showBrowseControls && (
+        search={canSearch && onSearchQueryChange && <>
           <LibrarySearch
             value={searchQuery}
             onChange={onSearchQueryChange}
-            label="搜索作品、社团、声优或标签"
-            placeholder="搜索作品、社团、声优或标签"
+            label={hideLibraryFilters ? "搜索此播放列表" : "搜索作品、社团、声优或标签"}
+            placeholder={hideLibraryFilters ? "搜索列表内的作品、社团、声优或标签"
+              : compact && supportsSubtitleFilter ? "搜索作品" : "搜索作品、社团、声优或标签"}
           />
-        )}
+          {showBrowseControls && supportsSubtitleFilter && <button
+            className="library-header-action fs-subtitle-filter"
+            type="button"
+            aria-pressed={subtitlesOnly}
+            onClick={() => onSubtitleFilterChange?.(subtitlesOnly ? "all" : "with")}
+          >
+            <ClosedCaptioning aria-hidden="true" size={17} weight={subtitlesOnly ? "fill" : "regular"} />
+            仅看字幕
+          </button>}
+        </>}
         controls={showBrowseControls && <>
           {!isAsmrLibrary && onSourceScopeChange && (
             <div className="library-header-segments" aria-label="资料来源" role="group">
@@ -287,15 +294,6 @@ export function KikoeruLibraryView({
               ))}
             </div>
           )}
-          {supportsSubtitleFilter && <select
-            aria-label="字幕筛选"
-            onChange={(event) => onSubtitleFilterChange?.(event.target.value as KikoeruSubtitleFilter)}
-            value={effectiveSubtitleFilter}
-          >
-            {Object.entries(subtitleLabels).map(([value, label]) => (
-              <option key={value} value={value} disabled={value === "without" && isAsmrLibrary}>{label}</option>
-            ))}
-          </select>}
           <select
             aria-label="排序"
             onChange={(event) => onSortModeChange?.(event.target.value as KikoeruSortMode)}
@@ -331,13 +329,15 @@ export function KikoeruLibraryView({
           actionLabel="重新登录" onAction={isAsmrLibrary && onOpenAsmrAccount ? onOpenAsmrAccount : onConfigureServer} />
         : <LibraryResults
           key={scrollFeed?.resetKey}
-          restore={returnPosition?.current ?? position?.current ?? undefined}
+          restore={remountPosition(returnPosition) ?? position?.current ?? undefined}
           totalCount={totalCount}
           hasTagFilter={activeTags.length > 0}
+          subtitlesOnly={subtitlesOnly}
+          onClearSubtitles={onSubtitleFilterChange && (() => onSubtitleFilterChange("all"))}
           error={error}
           needsConnection={needsConnection}
           onOpenDetails={(work) => {
-            if (returnPosition) returnPosition.current = { id: work.id, top: results.current?.scrollTop ?? 0 };
+            if (returnPosition) returnPosition.current = catalogSelection(results, work.id, works.findIndex(item => item.id === work.id));
             onOpenDetails(work);
           }}
           onRetry={onRetry}
@@ -481,6 +481,8 @@ function LibraryResults({
   totalCount,
   summarizeWork,
   hasTagFilter,
+  subtitlesOnly,
+  onClearSubtitles,
   error,
   needsConnection,
   onOpenDetails,
@@ -498,6 +500,8 @@ function LibraryResults({
   totalCount: number;
   summarizeWork?: KikoeruLibraryViewProps["summarizeWork"];
   hasTagFilter: boolean;
+  subtitlesOnly: boolean;
+  onClearSubtitles?: () => void;
   error: string | null;
   needsConnection: boolean;
   onOpenDetails: (work: LibraryWorkSummary) => void;
@@ -543,6 +547,12 @@ function LibraryResults({
 
   if (works.length === 0) {
     if (emptyState) return <ResultState icon="empty" {...emptyState} />;
+    if (subtitlesOnly) return <ResultState
+      icon="empty" title="没有符合条件的带字幕作品"
+      description={searchQuery.trim() || hasTagFilter
+        ? "取消「仅看字幕」可保留其他筛选条件。" : "取消「仅看字幕」可查看全部作品。"}
+      actionLabel="取消仅看字幕" onAction={onClearSubtitles}
+    />;
     return (
       <ResultState
         description={searchQuery.trim() || hasTagFilter ? "换一个关键词或清除筛选条件后再试。" : `${sourceName} 暂时没有可显示的作品。`}

@@ -1,8 +1,9 @@
 import { isAsmrServerUrl, kikoeruImageUrl } from "../../shared/kikoeruProvider";
+import { audioExtensions, videoExtensions } from "../../shared/mediaTypes";
 import { FavoriteButton } from "./WorkFavorites";
 import { memo, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { ClosedCaptioning, MusicNotes, Playlist } from "@phosphor-icons/react";
+import { ClosedCaptioning, FilmStrip, Headphones, MusicNotes, PlayCircle, Playlist } from "@phosphor-icons/react";
 import type { WorkSummary } from "./types";
 import type { CollectionSummary } from "./types";
 import { isWorkMetadataPending, normalizeWorkMetadata } from "./workMetadata";
@@ -15,6 +16,9 @@ interface WorkCardProps {
   footer?: ReactNode;
   work: WorkSummary;
   matchedAudio?: string;
+  compactTrack?: boolean;
+  distinguishSource?: boolean;
+  recent?: boolean;
   showProgress?: boolean;
   eagerCover?: boolean;
   keepCover?: boolean;
@@ -38,10 +42,34 @@ function normalizeProgress(value: number): number {
   return Math.min(100, value <= 1 ? value * 100 : value);
 }
 
+function recentMedia(work: WorkSummary) {
+  const path = work.lastPlayedRelativePath;
+  if (path) {
+    const file = work.mediaFiles.find(item => item.relativePath === path);
+    if (file?.type === "audio" || file?.type === "video") return file.type;
+    // Recent index cards carry the last path, without loading the file manifest.
+    const extension = /\.([^./\\]+)$/.exec(path)?.[1].toLowerCase();
+    if (audioExtensions.some(ext => ext === extension)) return "audio";
+    if (videoExtensions.some(ext => ext === extension)) return "video";
+  }
+  if (work.videoCount) return work.audioCount ? "mixed" : "video";
+  return work.audioCount ? "audio" : null;
+}
+
+const mediaBadges = {
+  audio: { icon: Headphones, label: "音声" },
+  video: { icon: FilmStrip, label: "视频" },
+  comic: { icon: FilmStrip, label: "漫画" },
+  mixed: { icon: PlayCircle, label: "音视频" },
+};
+
 export const WorkCard = memo(function WorkCard({
   footer,
   work,
   matchedAudio,
+  compactTrack,
+  distinguishSource,
+  recent,
   showProgress = false,
   eagerCover = false,
   keepCover = false,
@@ -57,10 +85,11 @@ export const WorkCard = memo(function WorkCard({
   const [anchor, setAnchor] = useState<HTMLButtonElement | null>(null);
   const menu = useRef<HTMLDivElement>(null);
   const [collectionId, setCollectionId] = useState("");
-  const displayId = work.rjCode ?? work.externalId ?? sourceTypeLabel(work.sourceType);
-  const title = work.title ?? displayId;
+  const displayId = work.rjCode?.trim() || work.externalId?.trim() || sourceTypeLabel(work.sourceType);
+  const title = work.title?.trim() || displayId;
   const progress = showProgress ? normalizeProgress(work.progress) : 0;
   const progressLabel = progress > 0 ? `播放进度 ${Math.round(progress)}%` : undefined;
+  const description = matchedAudio ? [`音轨 · ${matchedAudio}`, progressLabel].filter(Boolean).join("，") : progressLabel;
   const progressLine = progress > 0 ? (
     <span aria-hidden="true" className="recent-cover-progress" style={{ width: `${progress}%` }} />
   ) : null;
@@ -106,9 +135,18 @@ export const WorkCard = memo(function WorkCard({
   const voiceComic = isVoiceComicWork(work);
   const asmr = work.sourceType === "kikoeru" && work.rootPaths?.some(isAsmrServerUrl);
   const comicEdition = voiceComic ? voiceComicEditionLabel(work) : null;
+  const offline = recent && work.id.startsWith("local:offline:");
+  const sourceKey = voiceComic ? "comic" : asmr ? "asmr" : offline ? "offline" : work.sourceType;
+  const source = sourceTypeLabel(sourceKey);
+  const sourceLabel = recent ? <b className="recent-source">{source}</b> : source;
+  const media = recent && (voiceComic ? "comic" : recentMedia(work));
+  const badge = media && mediaBadges[media];
+  const MediaIcon = badge ? badge.icon : MusicNotes;
+  const actionTitle = distinguishSource ? `${title} · ${source}` : title;
 
   return (
     <article
+      data-recent-source={recent ? sourceKey : undefined}
       style={mac ? { contain: "layout style" } : undefined}
       className="work-card" data-context-menu="作品操作" data-context-copy={title} data-context-copy-label="复制标题"
       onClick={(event) => {
@@ -117,12 +155,12 @@ export const WorkCard = memo(function WorkCard({
         }
       }}
     >
-      <button aria-label={`打开作品 ${title}`} aria-description={progressLabel} className="work-card-main" data-context-action="details" onClick={() => onSelect(work)} type="button">
+      <button aria-label={`打开作品 ${actionTitle}`} aria-description={description} className="work-card-main" data-context-action="details" onClick={() => onSelect(work)} type="button">
         <div className="cover">
           {voiceComic && work.coverPath ? <ComicCover key={work.coverPath} url={work.coverPath} title={title} layout="fill" fit="cover" recycle={recycle} />
             : work.coverPath
               ? <CardArtwork alt="" eager={eagerCover} url={gridArtwork(work, work.coverPath)} recycle={recycle} />
-              : <span className="work-art-placeholder"><MusicNotes aria-hidden="true" size={46} weight="duotone" />无封面</span>}
+              : <span className="work-art-placeholder"><MediaIcon aria-hidden="true" size={46} weight="duotone" />无封面</span>}
           {work.hasSubtitles && <span className="fs-caption-badge" aria-label="有字幕" title={window.dlsitePlayer?.isTauri ? undefined : "有字幕"}>
             <ClosedCaptioning aria-hidden="true" size={17} weight="fill" />
           </span>}
@@ -130,7 +168,10 @@ export const WorkCard = memo(function WorkCard({
           {progressLine}
         </div>
       </button>
-      <FavoriteButton work={work} />
+      {badge && <span className="recent-media-badge" data-caption={work.hasSubtitles || undefined}>
+        <MediaIcon size={14} weight="bold" aria-hidden="true" />{badge.label}
+      </span>}
+      <FavoriteButton work={work} label={actionTitle} />
       <div className="work-card-body">
         <div className="work-card-title-row">
           <strong title={title}>{title}</strong>
@@ -138,13 +179,15 @@ export const WorkCard = memo(function WorkCard({
             <button type="button" className="work-collection-trigger" data-context-action="lists"
               aria-controls={anchor ? popupId : undefined} aria-expanded={!!anchor} aria-haspopup="dialog"
               onClick={event => setAnchor(anchor ? null : event.currentTarget)}
-              aria-label={`管理列表 ${title}`} title="管理列表">
+              aria-label={`管理列表 ${actionTitle}`} title="管理列表">
               <Playlist size={17} weight={collectionIds.length ? "fill" : "regular"} aria-hidden="true" />
             </button>
           )}
         </div>
-        {matchedAudio ? <small title={matchedAudio}>音轨 · {matchedAudio}</small> : <small>
-          {voiceComic ? "音声漫画" : asmr ? "ASMR.ONE" : sourceTypeLabel(work.sourceType)}
+        {matchedAudio ? <small title={matchedAudio}>
+          <span>{sourceLabel} · </span>{!compactTrack && "音轨 · "}{matchedAudio}
+        </small> : <small>
+          {sourceLabel}
           {voiceComic ? comicEdition ? ` · ${comicEdition}` : "" : ` · ${languageLabel(work.language)}`}
           {circle ? ` · ${circle}` : ""}
         </small>}
@@ -168,8 +211,8 @@ export const WorkCard = memo(function WorkCard({
           </div>
         ) : null}
         {anchor && hasCollections ? createPortal(
-          <div ref={menu} id={popupId} role="dialog" tabIndex={-1}
-            className="work-collection-controls" aria-label={`${title} 列表操作`}
+          <div ref={menu} id={popupId} role="dialog" tabIndex={-1} data-back-popover
+            className="work-collection-controls" aria-label={`${actionTitle} 列表操作`}
             onClick={event => event.stopPropagation()}
             onKeyDown={event => {
               if (event.key === "Escape" && !event.nativeEvent.isComposing) {
@@ -178,17 +221,17 @@ export const WorkCard = memo(function WorkCard({
                 closeMenu();
               }
             }}>
-            <b title={title}>管理列表 · {title}</b>
+            <b title={actionTitle}>管理列表 · {actionTitle}</b>
             {availableCollections.length > 0 ? (
               <div>
-                <select aria-label={`${title} 加入列表`} value={collectionId} onChange={(event) => setCollectionId(event.target.value)}>
+                <select aria-label={`${actionTitle} 加入列表`} value={collectionId} onChange={(event) => setCollectionId(event.target.value)}>
                   <option value="" disabled>选择列表</option>
                   {availableCollections.map((collection) => (
                     <option key={collection.id} value={collection.id}>{collection.name}</option>
                   ))}
                 </select>
                 <button
-                  aria-label={`将 ${title} 加入所选列表`}
+                  aria-label={`将 ${actionTitle} 加入所选列表`}
                   disabled={!availableCollections.some((collection) => String(collection.id) === collectionId)}
                   onClick={() => {
                     onAddToCollection?.(Number(collectionId), work);
@@ -206,7 +249,7 @@ export const WorkCard = memo(function WorkCard({
             {activeCollectionId && (
               <button
                 className="remove-collection-item"
-                aria-label={`从当前列表移除 ${title}`}
+                aria-label={`从当前列表移除 ${actionTitle}`}
                 onClick={() => { closeMenu(); onRemoveFromCollection?.(activeCollectionId, work); }}
                 type="button"
               >
@@ -230,8 +273,11 @@ function voiceComicEditionLabel(work: WorkSummary): string | null {
   return translated ? "汉化版" : "日文原版";
 }
 
-function sourceTypeLabel(sourceType: WorkSummary["sourceType"]): string {
+function sourceTypeLabel(sourceType: WorkSummary["sourceType"] | "comic" | "asmr" | "offline"): string {
   const labels = {
+    comic: "音声漫画",
+    asmr: "ASMR.ONE",
+    offline: "离线",
     local: "本地",
     dlsite: "DLsite",
     kikoeru: "Kikoeru",

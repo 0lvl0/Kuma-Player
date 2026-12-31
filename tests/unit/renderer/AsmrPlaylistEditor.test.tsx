@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { channels } from "../../../src/main/ipc/channels";
 import { AsmrPlaylistButton, AsmrPlaylistEditor } from "../../../src/renderer/components/AsmrPlaylistEditor";
+import type { AsmrMembershipChange, AsmrPlaylistMembership } from "../../../src/shared/asmrPlaylists";
 import type { LibraryRootSummary, LibraryWorkSummary } from "../../../src/shared/types";
 
 const root: LibraryRootSummary = { id: 3, type: "kikoeru", path: "https://api.asmr-200.com", name: "ASMR.ONE",
@@ -13,6 +14,183 @@ const work: LibraryWorkSummary = { id: "kikoeru:root-3:12", sourceType: "kikoeru
 
 describe("AsmrPlaylistEditor", () => {
   afterEach(() => { vi.unstubAllGlobals(); });
+
+  function batch(mobile: boolean) {
+    const client = new QueryClient();
+    const onBackgroundError = vi.fn();
+    const rows = ["通勤", "睡前", "周末"].map((name, index) => ({ id: index + 1, name, included: false, workCount: 0 }));
+    const snapshot = () => rows.map(row => ({ ...row }));
+    const read = vi.fn(async (): Promise<AsmrPlaylistMembership[]> => snapshot());
+    const requests: AsmrMembershipChange[] = [];
+    const complete: ((message?: string) => void)[] = [];
+    const invoke = vi.fn(async (channel: string, input: AsmrMembershipChange) => {
+      if (channel === channels.asmrPlaylistsMemberships) return read();
+      if (channel !== channels.asmrPlaylistsSetMembership) throw new Error("意外请求");
+      requests.push(input);
+      return new Promise((resolve, reject) => complete.push(message => {
+        if (message) return reject(new Error(message));
+        const row = rows.find(row => String(row.id) === input.playlistId)!;
+        row.included = input.included;
+        row.workCount = Number(row.included);
+        resolve(snapshot());
+      }));
+    });
+    vi.stubGlobal("dlsitePlayer", { isTauri: true, isMobile: mobile, invoke });
+    const view = (username: string, workId = 12) => <QueryClientProvider client={client}>
+      <AsmrPlaylistEditor root={root} username={username} onLogin={vi.fn()} onBackgroundError={onBackgroundError}>
+        <AsmrPlaylistButton work={{ ...work, id: `kikoeru:root-3:${workId}` }} placement="card" />
+      </AsmrPlaylistEditor>
+    </QueryClientProvider>;
+    const { rerender } = render(view("alice"));
+    const open = () => fireEvent.click(screen.getByRole("button", { name: /将 林间小憩 加入/ }));
+    const close = () => fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+    const check = (name: string) => screen.getByRole("checkbox", { name });
+    const finish = async (index: number, message?: string) => {
+      await waitFor(() => expect(requests).toHaveLength(index + 1));
+      await act(async () => complete[index](message));
+    };
+    open();
+    return { client, requests, read, snapshot, check, open, close, finish, onBackgroundError, view, rerender };
+  }
+
+  it.each([false, true])("多选立即反馈、关窗重开保持队列，撤销一项只保存最终意图，移动端 %s", async mobile => {
+    const { requests, read, check, open, close, finish } = batch(mobile);
+    fireEvent.click(await screen.findByRole("checkbox", { name: "通勤" }));
+    expect(check("通勤")).toBeChecked();
+    await waitFor(() => expect(requests).toHaveLength(1));
+    fireEvent.click(check("睡前"));
+    fireEvent.click(check("周末"));
+    fireEvent.click(check("周末"));
+    expect(check("睡前")).toBeChecked();
+    expect(check("睡前")).toHaveAttribute("aria-busy", "true");
+    expect(check("周末")).not.toBeChecked();
+    close();
+    open();
+    expect(check("通勤")).toBeChecked();
+    expect(check("睡前")).toBeChecked();
+    fireEvent.click(check("通勤"));
+    expect(check("通勤")).not.toBeChecked();
+    await finish(0);
+    expect(check("通勤")).not.toBeChecked();
+    expect(check("睡前")).toBeChecked();
+    await finish(1);
+    await finish(2);
+    expect(await screen.findByText("已移出「通勤」")).toBeVisible();
+    expect(requests.map(({ playlistId, included }) => [playlistId, included])).toEqual([
+      ["1", true], ["2", true], ["1", false],
+    ]);
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  it("重开后失败的行单独回退并标明名称，后面的选择继续同步", async () => {
+    const { check, open, close, finish, onBackgroundError } = batch(true);
+    fireEvent.click(await screen.findByRole("checkbox", { name: "通勤" }));
+    fireEvent.click(check("睡前"));
+    close();
+    open();
+    await finish(0, "网络中断");
+    expect(check("通勤")).not.toBeChecked();
+    expect(check("睡前")).toBeChecked();
+    await finish(1);
+    expect(check("睡前")).toBeChecked();
+    expect(screen.getByRole("alert")).toHaveTextContent("「通勤」网络中断");
+    expect(onBackgroundError).not.toHaveBeenCalled();
+    fireEvent.click(check("通勤"));
+    await finish(2);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it.each([false, true])("重开复用新鲜结果，过期后的后台读取不阻塞选择或覆盖已保存结果，移动端 %s", async mobile => {
+    const { client, read, snapshot, check, open, close, finish } = batch(mobile);
+    await screen.findByRole("checkbox", { name: "通勤" });
+    close();
+    open();
+    expect(screen.getAllByRole("checkbox")).toHaveLength(3);
+    expect(read).toHaveBeenCalledTimes(1);
+    close();
+    await client.invalidateQueries({ queryKey: ["asmr-playlists"], refetchType: "none" });
+    let resolve!: (rows: AsmrPlaylistMembership[]) => void;
+    const stale = snapshot();
+    read.mockImplementationOnce(() => new Promise(done => { resolve = done; }));
+    open();
+    expect(screen.getAllByRole("checkbox")).toHaveLength(3);
+    expect(read).toHaveBeenCalledTimes(2);
+    fireEvent.click(check("通勤"));
+    await finish(0);
+    await act(async () => resolve(stale));
+    expect(check("通勤")).toBeChecked();
+    expect(screen.getByText("已加入「通勤」")).toBeVisible();
+    close();
+    open();
+    expect(check("通勤")).toBeChecked();
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
+  it("超时核对期间继续保存其他行，旧确认不覆盖后续选择，重开优先读取不确定结果", async () => {
+    const { read, snapshot, check, open, close, finish, requests } = batch(true);
+    fireEvent.click(await screen.findByRole("checkbox", { name: "通勤" }));
+    let resolve!: (rows: AsmrPlaylistMembership[]) => void;
+    const stale = snapshot();
+    read.mockImplementationOnce(() => new Promise(done => { resolve = done; }));
+    await finish(0, "请求超时");
+    expect(screen.getByText("正在核对同步结果…")).toBeVisible();
+    fireEvent.click(check("睡前"));
+    await finish(1);
+    await act(async () => resolve(stale));
+    expect(check("通勤")).not.toBeChecked();
+    expect(check("睡前")).toBeChecked();
+    expect(screen.getByRole("alert")).toHaveTextContent("尚未确认修改");
+    close();
+    open();
+    expect(check("睡前")).toBeChecked();
+    expect(read).toHaveBeenCalledTimes(3);
+    expect(requests.map(row => row.playlistId)).toEqual(["1", "2"]);
+  });
+
+  it("超时核对尚未结束时允许撤回同一行，较晚返回的旧结果不能重新勾上", async () => {
+    const { read, snapshot, check, finish, requests } = batch(false);
+    fireEvent.click(await screen.findByRole("checkbox", { name: "通勤" }));
+    let resolve!: (rows: AsmrPlaylistMembership[]) => void;
+    const stale = snapshot();
+    stale[0].included = true;
+    read.mockImplementationOnce(() => new Promise(done => { resolve = done; }));
+    await finish(0, "请求超时");
+    fireEvent.click(check("通勤"));
+    expect(check("通勤")).not.toBeChecked();
+    await finish(1);
+    await act(async () => resolve(stale));
+    expect(check("通勤")).not.toBeChecked();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(requests.map(row => row.included)).toEqual([true, false]);
+  });
+
+  it("只保留最近的作品，打开其他作品不会先显示上一部的私人列表", async () => {
+    const { client, open, close, view, rerender } = batch(false);
+    for (let workId = 13; workId < 30; workId++) {
+      await screen.findByRole("checkbox", { name: "通勤" });
+      close();
+      rerender(view("alice", workId));
+      open();
+      expect(screen.queryByRole("checkbox")).toBeNull();
+    }
+    await screen.findByRole("checkbox", { name: "通勤" });
+    expect(client.getQueryCache().findAll({ queryKey: ["asmr-playlists"] })).toHaveLength(16);
+  });
+
+  it("更换账号后丢弃未发送的修改，切回原账号重新读取，不泄露旧缓存", async () => {
+    const { requests, open, finish, rerender, view, onBackgroundError } = batch(true);
+    fireEvent.click(await screen.findByRole("checkbox", { name: "通勤" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "睡前" }));
+    await waitFor(() => expect(requests).toHaveLength(1));
+    rerender(view("bob"));
+    rerender(view("alice"));
+    open();
+    expect(screen.queryByRole("checkbox")).toBeNull();
+    expect(await screen.findByRole("checkbox", { name: "通勤" })).not.toBeChecked();
+    await finish(0, "请求超时");
+    expect(requests).toHaveLength(1);
+    expect(onBackgroundError).not.toHaveBeenCalled();
+  });
 
   async function startSave(mobile: boolean, confirmed = false) {
     const client = new QueryClient();

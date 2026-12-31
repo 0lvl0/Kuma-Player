@@ -28,6 +28,7 @@ export const channels = {
   windowClose: "window:close",
   windowIsMaximized: "window:isMaximized",
   windowMaximizedChanged: "window:maximizedChanged",
+  windowCloseWhileSaving: "window:closeWhileSaving",
   libraryScan: "library:scan",
   libraryScanPause: "library:scanPause",
   libraryScanResume: "library:scanResume",
@@ -156,6 +157,7 @@ export const ipcInvokeChannels = [
 export const ipcEventChannels = [
   channels.mediaCacheCompletenessChanged,
   channels.windowMaximizedChanged,
+  channels.windowCloseWhileSaving,
   channels.libraryScanProgress,
   channels.libraryWorkFound,
   channels.libraryMetadataUpdated,

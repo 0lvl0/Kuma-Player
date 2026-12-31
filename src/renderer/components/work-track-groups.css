@@ -19,11 +19,11 @@
 .app-shell .work-detail-group-heading .work-detail-group-current { flex: none; }
 .app-shell .work-detail-group-heading .work-detail-group-caret { color: var(--fs-text-muted); }
 .work-detail-group-heading[aria-expanded="true"] .work-detail-group-caret { transform: rotate(90deg); }
-.app-shell .work-detail :where([data-mouse-hover]) button.work-detail-group-heading:active,
+:where(html[data-mouse-hover]) .app-shell .work-detail button.work-detail-group-heading:active,
 .app-shell .work-detail button.work-detail-group-heading:focus-visible {
   background: var(--fs-blue-soft);
 }
-.app-shell .work-detail :where([data-mouse-hover]) button.work-detail-group-heading:hover {
+:where(html[data-mouse-hover]) .app-shell .work-detail button.work-detail-group-heading:hover {
   background: var(--fs-control-hover);
 }
 @media (prefers-reduced-motion: no-preference) {
@@ -61,7 +61,7 @@
   background: currentColor;
   box-shadow: -7px 0 currentColor, 7px 0 currentColor;
 }
-.app-shell .work-detail :where([data-mouse-hover]) .mobile-track-more:active,
+:where(html[data-mouse-hover]) .app-shell .work-detail .mobile-track-more:active,
 .app-shell .work-detail .mobile-track-more:focus-visible {
   background: var(--fs-blue-soft);
   color: var(--fs-accent);

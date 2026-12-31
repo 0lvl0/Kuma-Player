@@ -14,6 +14,13 @@
 .fs-library-view .library-header-toolbar { grid-area: 2 / 1; }
 .fs-library-view .library-header-notice { grid-area: 3 / 1; }
 .fs-library-view .library-header-search { max-width: none; }
+.mobile-app .fs-library-view .library-header-search:has(+ .fs-subtitle-filter) { flex-basis: 110px; }
+.mobile-app .fs-subtitle-filter + .library-header-controls { flex-grow: 0; }
+.fs-library-view .library-page-header .fs-subtitle-filter[aria-pressed="true"] {
+  border-color: var(--fs-accent);
+  background: var(--fs-accent-soft);
+  color: var(--fs-accent);
+}
 /* Keep the header and the last row of page buttons stationary as the connection changes. */
 .fs-library-view[data-asmr-catalog] .library-header-meta { flex-basis: 276px; flex-wrap: nowrap; }
 .fs-library-view[data-asmr-catalog] .library-header-meta > span + span { flex: none; }
@@ -68,7 +75,7 @@
   background: var(--fs-accent-soft);
   overflow-wrap: anywhere;
 }
-.fs-active-filter button:hover { border-color: var(--fs-accent); }
+:where(html[data-mouse-hover]) .fs-active-filter button:hover { border-color: var(--fs-accent); }
 
 .fs-library-results {
   container-type: inline-size;
@@ -127,7 +134,7 @@
   object-fit: cover;
 }
 .fs-work-cover { transition: transform 260ms var(--fs-ease); }
-.fs-work-card:hover .fs-work-cover { transform: scale(1.04); }
+:where(html[data-mouse-hover]) .fs-work-card:hover .fs-work-cover { transform: scale(1.04); }
 
 .fs-quick-play {
   position: absolute;
@@ -149,13 +156,17 @@
   pointer-events: none;
 }
 .fs-quick-play[aria-busy="true"],
-.fs-work-card:is(:hover, :focus-within) .fs-quick-play {
+:where(html[data-mouse-hover]) .fs-work-card:hover .fs-quick-play,
+.fs-work-card:has(:focus-visible) .fs-quick-play {
   transform: translateY(0);
   pointer-events: auto;
   opacity: 1;
 }
-.fs-quick-play:hover { background: var(--fs-play-hover); }
-.fs-quick-play:active { scale: .94; }
+:where(html[data-mouse-hover]) .fs-grid .fs-work-card .fs-quick-play:hover {
+  background-color: var(--fs-play-hover);
+  color: var(--fs-on-play);
+}
+:where(html[data-mouse-hover]) .fs-quick-play:active { scale: .94; }
 
 .fs-caption-badge {
   position: absolute;
@@ -169,7 +180,28 @@
   background: rgb(10 10 16 / 76%);
   transition: opacity 140ms;
 }
-.fs-grid .fs-work-card:is(:hover, :focus-within):has(.fs-quick-play) .fs-caption-badge { opacity: 0; }
+/* Keep both controls in place when a desktop alternates between touch and mouse. */
+@media (any-pointer: coarse) {
+  :where(html:not(.mobile-app)) .fs-work-card .fs-quick-play {
+    top: 2px;
+    right: 2px;
+    width: 44px;
+    height: 44px;
+    border: 5px solid transparent;
+    background: #191523c9 padding-box;
+    color: white;
+    box-shadow: none;
+    opacity: 1;
+    transform: none;
+    pointer-events: auto;
+  }
+  :where(html:not(.mobile-app)) .fs-work-card:has(.fs-quick-play) .fs-caption-badge { right: 48px; }
+}
+@media not (any-pointer: coarse) {
+  :where(html[data-mouse-hover]:not(.mobile-app)) .fs-work-card:hover:has(.fs-quick-play) .fs-caption-badge,
+  :where(html:not(.mobile-app)) .fs-work-card:has(:focus-visible):has(.fs-quick-play) .fs-caption-badge,
+  :where(html:not(.mobile-app)) .fs-work-card:has(.fs-quick-play[aria-busy="true"]) .fs-caption-badge { opacity: 0; }
+}
 
 .fs-work-card-copy {
   display: grid;
@@ -187,7 +219,8 @@
 }
 .fs-work-card-copy strong { font-size: 14px; font-weight: 620; }
 .fs-work-card-copy small { color: var(--fs-text-muted); font-size: 13px; }
-.fs-work-card:is(:hover, :focus-within) strong { color: var(--fs-accent-hover); }
+:where(html[data-mouse-hover]) .fs-work-card:hover strong,
+.fs-work-card:has(:focus-visible) strong { color: var(--fs-accent-hover); }
 
 .fs-library-results:has(> .fs-loading-grid) {
   display: flex;
@@ -301,7 +334,7 @@
   font-variant-numeric: tabular-nums;
 }
 
-.fs-pagination button:hover:not(:disabled) {
+:where(html[data-mouse-hover]) .fs-pagination button:hover:not(:disabled) {
   color: var(--fs-text);
   border-color: var(--fs-border-strong);
   background: var(--fs-control-hover);
@@ -345,7 +378,7 @@
   }
 }
 
-.fs-result-state button:hover { background: var(--fs-accent-hover); }
+:where(html[data-mouse-hover]) .fs-result-state button:hover { background: var(--fs-accent-hover); }
 @media (max-width: 1100px), (max-height: 700px) {
   .fs-work-grid { row-gap: 18px; --column-gap: 13px; }
   .fs-library-results { padding-top: 16px; }

@@ -54,7 +54,7 @@
   white-space: nowrap;
   cursor: pointer;
 }
-.library-header-back:active { opacity: .65; }
+:where(html[data-mouse-hover]) .library-header-back:active { opacity: .65; }
 
 .library-header-identity {
   display: flex;
@@ -135,8 +135,8 @@
   cursor: pointer;
 }
 
-.library-page-header .library-header-action:hover:not(:disabled),
-.library-header-controls select:hover:not(:disabled) {
+:where(html[data-mouse-hover]) .library-page-header .library-header-action:hover:not(:disabled),
+:where(html[data-mouse-hover]) .library-header-controls select:hover:not(:disabled) {
   border-color: var(--fs-border-strong);
   background-color: var(--fs-control-hover);
 }
@@ -163,7 +163,8 @@
   cursor: text;
 }
 
-.library-header-search:focus-within {
+.library-header-search:focus-within,
+.library-page-header:has(+ .library-pull[data-ready]) .library-header-search {
   border-color: var(--fs-blue);
   box-shadow: 0 0 0 2px var(--fs-blue-soft);
 }
@@ -220,7 +221,7 @@
   cursor: pointer;
 }
 
-.library-page-header .library-header-segments button:hover {
+:where(html[data-mouse-hover]) .library-page-header .library-header-segments button:hover {
   color: var(--fs-text);
   background: var(--fs-control-hover);
 }
@@ -268,7 +269,7 @@
   border-radius: 50%;
   background: transparent;
 }
-.library-header-search button:hover { background: var(--fs-border); color: var(--fs-text); }
+:where(html[data-mouse-hover]) .library-header-search button:hover { background: var(--fs-border); color: var(--fs-text); }
 
 .library-header-action {
   max-width: 100%;
@@ -287,7 +288,7 @@
   background-position: right 10px center;
   background-repeat: no-repeat;
 }
-.app-shell .library-header-controls select:hover { background-color: var(--fs-control-hover); }
+:where(html[data-mouse-hover]) .app-shell .library-header-controls select:hover { background-color: var(--fs-control-hover); }
 @media (max-width: 1100px), (max-height: 700px) {
   .library-page-header { --library-control-height: 34px; }
   .library-header-heading { min-height: 60px; padding-block: 11px; gap: 8px; }
@@ -298,4 +299,66 @@
   .library-header-search kbd { display: none; }
   .library-header-controls select { font-size: 12px; padding-inline: 8px 24px; background-position: right 6px center; }
   .library-page-header .library-header-action { padding-inline: 9px; font-size: 12px; }
+}
+
+/* Keep the prompt outside the scrollport. It occupies no space, even in
+   the online catalog where the heading and results share a CSS grid. */
+.library-pull {
+  --pull: 0;
+  --fill: 0;
+  position: relative;
+  z-index: 2;
+  flex: none;
+  grid-area: 4 / 1;
+  align-self: start;
+  width: 100%;
+  height: 0;
+  pointer-events: none;
+  opacity: clamp(0, calc(1.8 * var(--pull) - .46), 1);
+  transform: translateY(calc(27px * var(--pull)));
+}
+.library-pull-label {
+  display: flex;
+  width: fit-content;
+  max-width: 90%;
+  margin: auto;
+  align-items: center;
+  gap: 8px;
+  color: var(--fs-text);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 20px;
+  white-space: nowrap;
+  transform: translateY(-50%) scale(calc(.9 + .1 * min(1, var(--pull))));
+}
+.library-pull-scope {
+  color: var(--fs-text-muted);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.library-pull-icon { display: grid; place-items: center; flex: none; color: var(--fs-accent); }
+.library-pull-icon > * { grid-area: 1 / 1; }
+.library-pull-icon > svg:first-child {
+  width: 28px;
+  height: 28px;
+  transform: rotate(-90deg);
+  stroke-dasharray: 1;
+  stroke-dashoffset: calc(1 - var(--fill));
+}
+.library-pull-action { flex: none; height: 20px; overflow: hidden; }
+.library-pull-action > span { display: block; transition: transform 175ms var(--fs-ease); }
+.library-pull-action > span + span { color: var(--fs-accent); }
+.library-pull[data-ready] .library-pull-action > span { transform: translateY(-100%); }
+.catalog-page > .library-pull + * { overscroll-behavior-y: none; }
+
+@media (prefers-reduced-motion: reduce) {
+  .library-pull { opacity: var(--fill); transform: translateY(25px); }
+  .library-pull-label {
+    padding: 4px 10px;
+    border-radius: 20px;
+    background: var(--fs-surface-raised);
+    transform: translateY(-50%);
+  }
+  .library-pull-action > span { transition: none; }
 }

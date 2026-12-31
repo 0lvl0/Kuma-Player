@@ -174,6 +174,17 @@ pub(super) fn clear(core: &Core, db: &Connection, id: u64) -> Fallible<Value> {
     let tx = db.unchecked_transaction()?;
     tx.execute("DELETE FROM works WHERE root_id=?", [id])?;
     if matches!(root["type"].as_str(), Some("local" | "dlsite")) {
+        // A subsequent picker grant may explicitly reuse this mount point.
+        // Retain the previous identity to distinguish the original disk.
+        tx.execute(
+            "INSERT OR IGNORE INTO local_root_identity(root_id,token)
+             SELECT root_id,'unknown' FROM local_source_conflicts WHERE root_id=?",
+            [id],
+        )?;
+        tx.execute(
+            "UPDATE local_root_identity SET cleared=1 WHERE root_id=?",
+            [id],
+        )?;
         let path = required(&root["path"], 32768)?;
         let prefix = format!(
             "{}{}",

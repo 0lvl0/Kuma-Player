@@ -1,4 +1,5 @@
 :root {
+  -webkit-tap-highlight-color: transparent;
   color-scheme: dark;
   font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", system-ui, sans-serif;
   background: #0c0f12;
@@ -73,11 +74,9 @@ button:focus-visible { outline: 2px solid var(--fs-blue); outline-offset: 2px; }
 .voice-comic-web-icon-button { min-width: 44px; flex: 0 0 auto; }
 .voice-comic-web-button { border-color: var(--fs-border); background: var(--fs-control); color: var(--fs-text); }
 .voice-comic-web-icon-button:disabled { opacity: .45; cursor: default; }
-@media (hover: hover) {
-  .voice-comic-web-nav button:not(:disabled):hover,
-  .voice-comic-web-icon-button:hover,
-  .voice-comic-web-button:hover { background: var(--fs-control-hover); color: var(--fs-text); }
-}
+:where(html[data-mouse-hover]) .voice-comic-web-nav button:not(:disabled):hover,
+:where(html[data-mouse-hover]) .voice-comic-web-icon-button:hover,
+:where(html[data-mouse-hover]) .voice-comic-web-button:hover { background: var(--fs-control-hover); color: var(--fs-text); }
 
 .voice-comic-web-main {
   max-width: 1320px;

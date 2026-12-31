@@ -2,6 +2,7 @@ import { ArrowClockwise, Books, ClockCounterClockwise, FilmSlate, Play, SignOut 
 import { useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { ComicCover } from "../components/ComicCover";
+import { usePointerInput } from "../hooks/usePointerInput";
 import { VoiceComicLibraryView, type VoiceComicVersion, type VoiceComicWork } from "../components/VoiceComicLibraryView";
 import { createVoiceComicTestClient, voiceComicTestPrefix, voiceComicTestResourceUrl } from "../voiceComicTestClient";
 import { formatWatchPosition, readWatchHistory, type WatchRecord } from "./history";
@@ -60,6 +61,7 @@ function RecentPlayback({ works, history, onPlay, onBrowse }: RecentPlaybackProp
 }
 
 export function App() {
+  usePointerInput();
   const [view, setView] = useState<View>("catalog");
   const [works, setWorks] = useState<VoiceComicWork[] | null>(null);
   const [history, setHistory] = useState(readWatchHistory);
@@ -97,8 +99,9 @@ export function App() {
   const play = (work: VoiceComicWork, version: VoiceComicVersion) => {
     const mediaUrl = version.mediaUrl;
     try {
-      if (!mediaUrl?.startsWith(mediaPrefix)
-        || voiceComicTestResourceUrl(mediaUrl.slice(voiceComicTestPrefix.length)) !== mediaUrl) throw new Error();
+      if (!mediaUrl?.startsWith(mediaPrefix)) throw new Error();
+      const path = mediaUrl.replace(/\?v=[a-f0-9]{24}$/, "");
+      if (voiceComicTestResourceUrl(path.slice(voiceComicTestPrefix.length)) !== path) throw new Error();
     } catch {
       setPlayIssue(true);
       return;

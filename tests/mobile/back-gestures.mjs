@@ -45,7 +45,7 @@ const bundle = await build({
       const sections = <>
         <MobilePage name="index" covered={state === "preference"}>目录</MobilePage>
         {state === "preference" && <MobilePage name="preference" covered={false}>
-          <button className="mobile-settings-back" onClick={() => dismiss(() => set("settings"))}>上一级</button>
+          <button className="mobile-settings-back" data-page-back onClick={() => dismiss(() => set("settings"))}>上一级</button>
         </MobilePage>}
       </>;
       return <main className="workspace">

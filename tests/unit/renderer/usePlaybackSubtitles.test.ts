@@ -180,7 +180,7 @@ it("按音轨和字幕文件分别校准，记住防剧透，换签和重开后�
 });
 
 it("偏移限制在正负 30 秒，存储不可写时仍可在本次播放调整", async () => {
-  invoke.mockReset().mockResolvedValue([]);
+  invoke.mockReset().mockResolvedValue([cue("校准")]);
   const media: LibraryMediaItem = { type: "audio", path: "/music/a.wav", relativePath: "a.wav", url: "file",
     matchedSubtitle: { path: "/music/a.srt", relativePath: "a.srt", url: "file" } };
   const { result } = renderHook(() => usePlaybackSubtitles("A", media, "A"));
@@ -245,6 +245,175 @@ function play(album = onlineAlbum()) {
   return renderHook(({ work, index }) => usePlaybackSubtitles(work.id, work.mediaFiles[index], work.id, work),
     { initialProps: { work: album, index: 0 } });
 }
+
+function offlineAlbum(downloaded: boolean) {
+  const file = (relativePath: string) => ({ relativePath, path: "/offline/" + relativePath, url: "file" });
+  const matchedSubtitle = downloaded ? file("A.lrc") : null;
+  return {
+    id: "local:offline:album", sourceType: "local",
+    mediaFiles: [{ ...file("A.mp3"), type: "audio", matchedSubtitle }],
+    subtitleFiles: [file("manual.srt"), ...(matchedSubtitle ? [matchedSubtitle] : [])],
+  } as LibraryWorkSummary;
+}
+
+it("忽略损坏、无显示时长及不可见的行，保留合法重叠和译文，不缓存无效结果", async () => {
+  const invalid = [
+    null, {}, { ...cue("零时长"), endMs: 0 }, { ...cue("倒序", 200), endMs: 100 },
+    { ...cue("无时间"), startMs: NaN }, { ...cue("无结束"), endMs: Infinity },
+    cue(" \t\n\u200b\ufeff"), { ...cue(""), translatedText: "被覆盖", editedText: "" },
+  ];
+  const valid = [
+    { ...cue(""), translatedText: "译文" }, { ...cue("", 10), editedText: "修订" }, cue("♪", 20),
+  ];
+  invoke.mockReset().mockResolvedValueOnce([]).mockResolvedValueOnce(invalid)
+    .mockResolvedValueOnce([...invalid, ...valid.slice().reverse()]);
+  const read = () => readSubtitle(remoteId, remoteFile("A")).request;
+  await expect(read()).rejects.toThrow("没有可显示的台词");
+  await expect(read()).rejects.toThrow("没有可显示的台词");
+  await expect(read()).resolves.toEqual(valid);
+  await expect(read()).resolves.toEqual(valid);
+  expect(invoke).toHaveBeenCalledTimes(3);
+});
+
+it("空字幕不能顶掉手选和校准，重试修复后的文件才生效，本地权限丢失仍清除", async () => {
+  vi.stubGlobal("dlsitePlayer", { isTauri: true });
+  const work = offlineAlbum(true);
+  const [manual, automatic] = work.subtitleFiles;
+  invoke.mockReset().mockResolvedValueOnce({ revision: "1", cues: [cue("自动")] })
+    .mockResolvedValueOnce({ revision: "2", cues: [cue("手选")] })
+    .mockResolvedValueOnce({ revision: "3", cues: [] })
+    .mockResolvedValueOnce({ revision: "4", cues: [cue("修复")] })
+    .mockRejectedValueOnce(new Error("字幕中没有可显示的台词，请检查时间轴和内容。"))
+    .mockRejectedValueOnce(new Error("此字幕不在当前资料库中。"));
+  const { result } = play(work);
+  await waitFor(() => expect(result.current.path).toBe(automatic.path));
+  await act(async () => result.current.select(manual));
+  act(() => result.current.timing.setDelayMs(-500));
+  const original = result.current.cues;
+  await act(async () => result.current.selectForDetail(automatic));
+  expect(result.current.detailSelection).toMatchObject({ path: manual.path, failed: { path: automatic.path } });
+  expect(result.current.error).toContain("没有可显示的台词");
+  expect(result.current.cues).toBe(original);
+  expect(result.current.timing.delayMs).toBe(-500);
+  await act(async () => result.current.selection?.retry?.());
+  expect(result.current.path).toBe(automatic.path);
+  expect(result.current.cues).toEqual([cue("修复")]);
+  expect(invoke).toHaveBeenLastCalledWith("subtitle:parse", { path: automatic.path, localRevision: "" });
+  await act(async () => result.current.select(automatic));
+  expect(result.current.cues).toEqual([cue("修复")]);
+  await act(async () => result.current.select(automatic));
+  expect(result.current.cues).toHaveLength(0);
+});
+
+it("播放前改选空字幕仍沿用上一次预选，播放时复用时间轴", async () => {
+  const work = onlineAlbum();
+  invoke.mockReset().mockResolvedValueOnce([cue("手选")]).mockResolvedValueOnce([]);
+  const { result, rerender } = renderHook((playing: boolean) => usePlaybackSubtitles(
+    playing ? work.id : undefined, playing ? work.mediaFiles[0] : null, work.id, playing ? work : null,
+  ), { initialProps: false });
+  await act(async () => result.current.selectForDetail(remoteFile("手选")));
+  await act(async () => result.current.selectForDetail(remoteFile("B")));
+  expect(result.current.feedback).toContain("没有可显示的台词");
+  expect(result.current.detailSelection).toMatchObject({ path: remoteFile("手选").path, failed: { path: remoteFile("B").path } });
+  await act(async () => rerender(true));
+  expect(result.current.path).toBe(remoteFile("手选").path);
+  expect(result.current.cues).toEqual([cue("手选")]);
+  expect(invoke).toHaveBeenCalledTimes(2);
+});
+
+it.each(["开始播放", "切轨回来", "主动改选"])("空字幕在%s后才返回，恢复已确认手选但不抢新操作", async scenario => {
+  const work = onlineAlbum();
+  let finish!: (value: unknown) => void;
+  const pending = new Promise(resolve => { finish = resolve; });
+  invoke.mockReset().mockImplementation(async (_channel, { path }) =>
+    path === remoteFile("B").url ? pending : [cue(path)]);
+  const { result, rerender } = renderHook((index: number) => usePlaybackSubtitles(
+    index < 0 ? undefined : work.id, work.mediaFiles[index] ?? null, work.id, index < 0 ? null : work,
+  ), { initialProps: -1 });
+  await act(async () => result.current.selectForDetail(remoteFile("手选")));
+  if (scenario === "切轨回来") {
+    await act(async () => rerender(0));
+    act(() => result.current.timing.setDelayMs(500));
+  }
+  act(() => { void result.current.selectForDetail(remoteFile("B")); });
+  if (scenario === "切轨回来") await act(async () => rerender(1));
+  await act(async () => rerender(0));
+  expect(result.current.selection?.pendingPath).toBe(remoteFile("B").path);
+  if (scenario === "主动改选") await act(async () => result.current.select(remoteFile("A")));
+  await act(async () => finish([]));
+  if (scenario === "主动改选") {
+    expect(result.current.path).toBe(remoteFile("A").path);
+    expect(result.current.error).toBeNull();
+  } else {
+    expect(result.current.detailSelection).toMatchObject({ path: remoteFile("手选").path, failed: { path: remoteFile("B").path } });
+    expect(result.current.timing.delayMs).toBe(scenario === "切轨回来" ? 500 : 0);
+    expect(result.current.error).toContain("没有可显示的台词");
+    expect(invoke).toHaveBeenCalledTimes(2);
+  }
+});
+
+it("预选空文件返回较晚，恢复自动匹配，后续仍跟随自动匹配变化", async () => {
+  const work = onlineAlbum();
+  let finish!: (value: unknown) => void;
+  invoke.mockReset().mockReturnValueOnce(new Promise(resolve => { finish = resolve; }))
+    .mockImplementation(async (_channel, { path }) => [cue(path)]);
+  const { result, rerender } = renderHook((index: number) => usePlaybackSubtitles(
+    index < 0 ? undefined : work.id, work.mediaFiles[index] ?? null, work.id, index < 0 ? null : work,
+  ), { initialProps: -1 });
+  act(() => { void result.current.selectForDetail(remoteFile("手选")); });
+  await act(async () => rerender(0));
+  expect(invoke).toHaveBeenCalledTimes(1);
+  await act(async () => finish([]));
+  expect(result.current.path).toBe(remoteFile("A").path);
+  expect(result.current.selection?.error).toContain("没有可显示的台词");
+  await act(async () => rerender(1));
+  work.mediaFiles[0].matchedSubtitle = remoteFile("B");
+  await act(async () => rerender(0));
+  expect(result.current.path).toBe(remoteFile("B").path);
+  expect(invoke).toHaveBeenCalledTimes(3);
+});
+
+it("离线音轨播放中补下同名字幕，目录更新后直接读取一次并结束等待", async () => {
+  vi.stubGlobal("dlsitePlayer", { isTauri: true });
+  invoke.mockReset().mockResolvedValue({ revision: "1", cues: [cue("新字幕")] });
+  const work = offlineAlbum(false);
+  const { result, rerender } = play(work);
+  act(() => clearLocalSubtitles(work.id));
+  expect(invoke).not.toHaveBeenCalled();
+  await act(async () => rerender({ work: offlineAlbum(true), index: 0 }));
+  expect(result.current.cues).toEqual([cue("新字幕")]);
+  expect(result.current.path).toBe("/offline/A.lrc");
+  expect(result.current.selection).toBeUndefined();
+  await act(async () => rerender({ work: offlineAlbum(true), index: 0 }));
+  expect(invoke).toHaveBeenCalledExactlyOnceWith("subtitle:parse", { path: "/offline/A.lrc", localRevision: "" });
+});
+
+it("补下同名字幕不打断正在读取或已经选用的手选字幕", async () => {
+  let finish!: (data: unknown) => void;
+  invoke.mockReset().mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  const work = offlineAlbum(false);
+  const { result, rerender } = play(work);
+  act(() => { void result.current.select(work.subtitleFiles[0]); });
+  rerender({ work: offlineAlbum(true), index: 0 });
+  expect(result.current.selection?.pendingPath).toBe("/offline/manual.srt");
+  await act(async () => finish([cue("手选")]));
+  rerender({ work, index: 0 });
+  rerender({ work: offlineAlbum(true), index: 0 });
+  expect(result.current.cues).toEqual([cue("手选")]);
+  expect(invoke).toHaveBeenCalledTimes(1);
+});
+
+it("补下的字幕解析失败后，重复更新目录不自动重试", async () => {
+  invoke.mockReset().mockRejectedValueOnce(new Error("解析失败")).mockResolvedValue([cue("重试成功")]);
+  const { result, rerender } = play(offlineAlbum(false));
+  await act(async () => rerender({ work: offlineAlbum(true), index: 0 }));
+  await act(async () => rerender({ work: offlineAlbum(true), index: 0 }));
+  expect(result.current.selection?.error).toBe("解析失败");
+  expect(invoke).toHaveBeenCalledTimes(1);
+  await act(async () => result.current.selection?.retry?.());
+  expect(result.current.cues).toEqual([cue("重试成功")]);
+  expect(invoke).toHaveBeenCalledTimes(2);
+});
 
 it("撤销来源 1 只清它的正文、手选、预选和未完成请求，不波及来源 10", async () => {
   const first = onlineAlbum();

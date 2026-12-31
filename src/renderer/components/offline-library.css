@@ -24,7 +24,7 @@
   padding: 0;
   cursor: pointer;
 }
-.offline-album > button:first-child:hover { color: var(--fs-accent); }
+:where(html[data-mouse-hover]) .offline-album > button:first-child:hover { color: var(--fs-accent); }
 .offline-album span, .offline-progress > div, .offline-files label span {
   flex: 1;
   min-width: 0;
@@ -48,7 +48,7 @@
 .offline-empty p { max-width: 32em; text-wrap: balance; }
 .offline-empty > div { display: flex; justify-content: center; flex-wrap: wrap; gap: 10px; }
 .app-shell .offline-empty button + button { background: var(--fs-control); border: 1px solid var(--fs-border); color: var(--fs-text); }
-.app-shell .offline-empty button + button:hover { background: var(--fs-control-hover); }
+:where(html[data-mouse-hover]) .app-shell .offline-empty button + button:hover { background: var(--fs-control-hover); }
 .offline-card-footer {
   display: flex;
   align-items: center;
@@ -69,12 +69,12 @@
   font-weight: 600;
   cursor: pointer;
 }
-.offline-card-footer button:hover { text-decoration: underline; }
+:where(html[data-mouse-hover]) .offline-card-footer button:hover { text-decoration: underline; }
 .offline-manager-content { max-width: 960px; margin: 0 auto; padding-top: 22px; }
 .offline-manager-content h1 { margin: 0 0 8px; font-size: clamp(18px, 2.1vw, 26px); line-height: 1.45; overflow-wrap: anywhere; }
 .offline-manager-content .offline-caption { margin: 0 0 20px; font-size: 14px; color: var(--fs-text-muted); }
 .offline-files label { min-height: 52px; padding: 9px 4px; cursor: pointer; border-top: 1px solid var(--fs-border); }
-.offline-files label:hover { background: var(--fs-control-hover); }
+:where(html[data-mouse-hover]) .offline-files label:hover { background: var(--fs-control-hover); }
 .offline-files label:has(:checked) { background: var(--fs-accent-soft); }
 .offline-files label small { color: var(--fs-text-muted); font-variant-numeric: tabular-nums; }
 .offline-files input[type="checkbox"] { flex: none; width: 18px; height: 18px; accent-color: var(--fs-accent); }

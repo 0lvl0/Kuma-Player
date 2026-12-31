@@ -26,7 +26,7 @@
 }
 .recent-start button:focus-visible { outline: 2px solid var(--fs-accent); outline-offset: 2px; }
 .recent-start button:disabled { opacity: .65; cursor: wait; }
-.recent-start button:active { background: var(--fs-control-hover); }
+:where(html[data-mouse-hover]) .recent-start button:active { background: var(--fs-control-hover); }
 .recent-start-actions { display: flex; gap: 12px; margin-block: 22px 30px; }
 .recent-start-actions button {
   justify-content: center;
@@ -51,11 +51,9 @@
 .recent-start-services svg:last-child { margin-inline-start: auto; color: var(--fs-text-faint); }
 .recent-start-services strong { font-size: 15px; }
 .recent-start-services small { display: block; font-size: 13px; margin-top: 3px; line-height: 1.45; color: var(--fs-text-muted); }
-@media (hover: hover) {
-  .recent-start-services button:hover { background: var(--fs-control); }
-  .recent-start-actions button:hover:not(:disabled) { background: var(--fs-control-hover); }
-  .recent-start-actions button:first-child:hover { background: var(--fs-accent-hover); }
-}
+:where(html[data-mouse-hover]) .recent-start-services button:hover { background: var(--fs-control); }
+:where(html[data-mouse-hover]) .recent-start-actions button:hover:not(:disabled) { background: var(--fs-control-hover); }
+:where(html[data-mouse-hover]) .recent-start-actions button:first-child:hover { background: var(--fs-accent-hover); }
 @media (max-width: 540px) {
   .recent-start { padding-top: 4px; font-size: 13px; }
   .recent-start h2 { font-size: 22px; }

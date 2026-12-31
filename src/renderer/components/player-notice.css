@@ -15,8 +15,8 @@
 }
 .notice-message > svg { flex: none; }
 [data-dismissible], .notice-detail:not([data-touch]) { cursor: pointer; }
-.app-shell .app-notice[data-dismissible]:hover,
-.notice-detail:not([data-touch]):hover { border-color: currentColor; }
+:where(html[data-mouse-hover]) .app-shell .app-notice[data-dismissible]:hover,
+:where(html[data-mouse-hover]) .notice-detail:not([data-touch]):hover { border-color: currentColor; }
 .notice-retry {
   flex: none;
   padding: 5px 9px;
@@ -27,7 +27,7 @@
   font-size: 12px;
   font-weight: 600;
 }
-.notice-retry:hover { background: var(--fs-control-hover); }
+:where(html[data-mouse-hover]) .notice-retry:hover { background: var(--fs-control-hover); }
 
 .app-shell .app-notice[data-fading] {
   transition: opacity 240ms ease-out;
@@ -52,7 +52,8 @@
   background: var(--fs-play);
   box-shadow: 0 2px 8px var(--fs-shadow);
 }
-.notice-confirm:is(:hover, :focus-visible) { background: var(--fs-play-hover); }
+:where(html[data-mouse-hover]) .notice-confirm:hover,
+.notice-confirm:focus-visible { background: var(--fs-play-hover); }
 .notice-detail:not([hidden]) {
   position: absolute;
   right: calc(100% + 8px);
@@ -91,7 +92,8 @@
   background: transparent;
   color: var(--fs-text);
 }
-.notice-close:is(:hover, :focus-visible) { background: var(--fs-control-hover); }
+:where(html[data-mouse-hover]) .notice-close:hover,
+.notice-close:focus-visible { background: var(--fs-control-hover); }
 @media (max-width: 420px) {
   .notice-detail[data-touch]:not([hidden]) {
     display: grid;

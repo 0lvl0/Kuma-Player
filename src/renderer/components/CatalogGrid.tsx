@@ -1,4 +1,5 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { selectionShift, type CatalogPosition } from "../hooks/useCatalogSnapshot";
 import "./catalog-grid.css";
 
 type Range = { columns: number; pitch: number; from: number; to: number; offset: number; height: number; cardHeight: number };
@@ -6,13 +7,20 @@ type Range = { columns: number; pitch: number; from: number; to: number; offset:
 // the first 40-work server page as well, before it is covered by the player.
 const firstBatch = 24;
 
+// A taller viewport or fewer rows can clamp scrollTop without user input.
+function scrolledSince(list: HTMLElement, previous: number) {
+  const top = Math.max(0, list.scrollTop);
+  return Math.abs(top - previous) > 1 &&
+    (top > previous || top + list.clientHeight < list.scrollHeight - 1);
+}
+
 /** Keep the native scroll surface and its end sentinel. Only equal-height
  * rows can be windowed using the measured CSS columns and pitch. */
 export function CatalogGrid<T extends { id: string }>({ items, children, className, restore }: {
   items: T[];
   children: (value: T, index: number, total?: number) => ReactNode;
   className: string;
-  restore?: { id: string; top: number };
+  restore?: CatalogPosition;
 }) {
   const grid = useRef<HTMLDivElement>(null);
   const count = items.length;
@@ -22,20 +30,23 @@ export function CatalogGrid<T extends { id: string }>({ items, children, classNa
   const fixedCells = hostApi?.isTauri && !hostApi.isMobile &&
     (hostApi.platform === "darwin" || hostApi.platform === "win32");
   const supportsWindowing = hostApi?.isMobile || fixedCells;
-  const windowed = supportsWindowing && count > firstBatch && typeof ResizeObserver !== "undefined";
+  // A short result still needs its reading position when columns reflow.
+  // Only recycling offscreen cards depends on the number of works.
+  const trackPosition = supportsWindowing && count > 0 && typeof ResizeObserver !== "undefined";
+  const windowed = trackPosition && count > firstBatch;
   const [range, setRange] = useState<Range | null>(null);
-  const reposition = useRef<number | null>(null);
+  const reposition = useRef<{ from?: number; to: number } | null>(null);
   const anchor = useRef<{ index: number; fraction: number; top: number; end: boolean } | null>(null);
   const [initial] = useState(() => {
     if (!restore || !windowed) return;
     const index = items.findIndex(item => item.id === restore.id);
-    if (index >= 0) return { top: restore.top, index };
+    if (index >= 0) return { top: restore.top, index, selected: !!restore.origin };
   });
   const target = useRef(initial);
   useLayoutEffect(() => {
     const host = grid.current;
     const list = host?.parentElement?.parentElement;
-    if (!windowed || !host || !list) {
+    if (!trackPosition || !host || !list) {
       target.current = undefined;
       anchor.current = null;
       setRange(null);
@@ -54,7 +65,9 @@ export function CatalogGrid<T extends { id: string }>({ items, children, classNa
     const update = () => {
       if (!pitch) return;
       const rows = Math.ceil(count / columns);
-      const top = Math.max(0, reposition.current ?? list.scrollTop);
+      const from = reposition.current?.from;
+      if (from !== undefined && scrolledSince(list, from)) reposition.current = null;
+      const top = Math.max(0, reposition.current?.to ?? list.scrollTop);
       const row = Math.min(rows - 1, Math.floor(top / pitch));
       // Seed a restored position before its first scroll event. A resize may
       // already have changed the column count when that event arrives.
@@ -64,13 +77,14 @@ export function CatalogGrid<T extends { id: string }>({ items, children, classNa
       }
       // Advance the desktop buffer in pairs, keeping a full screen in both
       // directions. Track the actual scroll anchor even between updates.
-      const first = fixedCells ? row - row % 2 : row;
+      // Short lists keep every card mounted and only render on remeasurement.
+      const first = !windowed ? 0 : fixedCells ? row - row % 2 : row;
       if (first === lastRow) return;
       lastRow = first;
       // One screen on either side covers inertia and the image preload margin.
       const buffer = Math.ceil(Math.max(660, viewport) / pitch) + 1;
       const start = Math.max(0, first - buffer);
-      const end = Math.min(rows, first + buffer * 2 + (fixedCells ? 1 : 0));
+      const end = windowed ? Math.min(rows, first + buffer * 2 + (fixedCells ? 1 : 0)) : rows;
       setRange({
         columns, pitch, from: start * columns, to: end * columns, offset: start * pitch,
         height: rows * pitch - gap, cardHeight: pitch - gap,
@@ -93,25 +107,27 @@ export function CatalogGrid<T extends { id: string }>({ items, children, classNa
       const step = height + gap;
       if (!step) return;
       if (target.current) {
-        const { top, index } = target.current;
+        const { top, index, selected } = target.current;
         const offset = Math.floor(index / nextColumns) * step;
-        reposition.current = offset + step > top && offset < top + list.clientHeight ? top : offset;
+        if (selected) {
+          // The initial section can be a slice around a deep selection.
+          // Compute its final row in the full extent before revealing it.
+          const start = host.getBoundingClientRect().top - list.getBoundingClientRect().top + list.scrollTop + offset - top;
+          reposition.current = { to: top + selectionShift(start, start + height, list.clientHeight) };
+        } else {
+          reposition.current = { to: offset + step > top && offset < top + list.clientHeight ? top : offset };
+        }
         target.current = undefined;
       } else if (pitch && anchor.current && (columns !== nextColumns || pitch !== step || viewport !== list.clientHeight)) {
         // A scroll can land between the sidebar change and ResizeObserver.
-        // The extent still uses the previous pitch. Capture the latest row
-        // unless the taller viewport simply clamped the existing position.
+        // Capture the latest row unless reflow simply clamped the position.
         const top = Math.max(0, list.scrollTop);
-        if (fixedCells && Math.abs(top - anchor.current.top) > 1 &&
-            (top > anchor.current.top || top + list.clientHeight < list.scrollHeight - 1)) {
+        if (scrolledSince(list, anchor.current.top)) {
           remember(top, Math.floor(top / pitch));
         }
         // Keep the original work even if it is no longer first in its new row.
         const { index, fraction, end } = anchor.current;
-        reposition.current = end ? Infinity : (Math.floor(index / nextColumns) + fraction) * step;
-      } else if (!pitch && anchor.current) {
-        // Appending a page keeps the previous position, not the new bottom.
-        anchor.current.end = false;
+        reposition.current = { from: top, to: end ? Infinity : (Math.floor(index / nextColumns) + fraction) * step };
       }
       width = list.clientWidth;
       viewport = list.clientHeight;
@@ -129,18 +145,28 @@ export function CatalogGrid<T extends { id: string }>({ items, children, classNa
       list.removeEventListener("scroll", update);
       reposition.current = null;
     };
-  }, [count, windowed, fixedCells]);
+  }, [count, trackPosition, windowed, fixedCells]);
   useLayoutEffect(() => {
     if (!range) return;
     const list = grid.current?.parentElement?.parentElement;
-    if (list && reposition.current !== null) {
-      list.scrollTop = reposition.current === Infinity ? list.scrollHeight : reposition.current;
-      if (anchor.current) {
-        anchor.current.top = list.scrollTop;
-        anchor.current.end = list.scrollTop > 0 && list.scrollHeight - list.clientHeight - list.scrollTop <= 1;
+    const move = reposition.current;
+    reposition.current = null;
+    // On append, recheck the bottom after committing the new extent. An extra
+    // work can fill the existing row without adding another row to scroll to.
+    if (!list || (!move && !anchor.current?.end)) return;
+    if (move) {
+      // A newer scroll may already be visible before its event is delivered.
+      if (move.from !== undefined && scrolledSince(list, move.from)) return;
+      list.scrollTop = move.to === Infinity ? list.scrollHeight : move.to;
+    }
+    if (anchor.current) {
+      anchor.current.top = list.scrollTop;
+      anchor.current.end = list.scrollTop > 0 && list.scrollHeight - list.clientHeight - list.scrollTop <= 1;
+      if (!list.scrollTop) {
+        anchor.current.index = 0;
+        anchor.current.fraction = 0;
       }
     }
-    reposition.current = null;
   }, [range]);
   // A deep return needs a focusable target even before the first measurement.
   // Mount a small section around that item, never the entire restored feed.
@@ -166,8 +192,8 @@ export function CatalogGrid<T extends { id: string }>({ items, children, classNa
   </div>;
   // WebKit can clamp scrollTop while React removes old cards, before the new
   // cards mount. Keep the native scroll extent independent of those mutations.
-  return supportsWindowing ? <div className="catalog-extent" data-columns={section?.columns} data-row-pitch={section?.pitch}
-    style={section ? { height: section.height, position: "relative", overflowAnchor: "none" } : undefined}>
+  return supportsWindowing ? <div className="catalog-extent" data-columns={range?.columns} data-row-pitch={range?.pitch}
+    style={{ height: section?.height, position: section ? "relative" : undefined, overflowAnchor: "none" }}>
     {content}
   </div> : content;
 }

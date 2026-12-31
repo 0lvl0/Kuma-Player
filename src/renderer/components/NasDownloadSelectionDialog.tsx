@@ -133,7 +133,8 @@ export function NasDownloadSelectionDialog({ preview, preparing, submitting, err
   preview: NasDownloadPreview | null; preparing: boolean; submitting: boolean; error: string | null;
   onClose: () => void; onRetry: () => void; onConfirm: (paths: string[]) => void;
 }) {
-  return <ModalDialog titleId="nas-selection-title" descriptionId="nas-selection-description" className="nas-selection-dialog" onClose={onClose}>
+  return <ModalDialog titleId="nas-selection-title" descriptionId="nas-selection-description"
+    className="nas-selection-dialog" busy={submitting} onClose={onClose}>
     <div className="nas-selection-heading">
       <h3 id="nas-selection-title">选择下载内容</h3>
       <button className="nas-selection-close" type="button" aria-label="关闭下载内容选择" disabled={submitting} onClick={onClose}><X size={20} /></button>

@@ -9,7 +9,7 @@ import { ModalDialog } from "./ModalDialog";
 import { editionLabels, formatDuration, pageLayout, productCode, sharedVersionFolder, tagKey, useOfficialComicTags, withComicTags } from "./comicPresentation";
 import { ComicCover } from "./ComicCover";
 import { CatalogGrid } from "./CatalogGrid";
-import { useCatalogSnapshot } from "../hooks/useCatalogSnapshot";
+import { catalogSelection, remountPosition, revealCard, useCatalogSnapshot, type CatalogPosition } from "../hooks/useCatalogSnapshot";
 import { FavoriteButton } from "./WorkFavorites";
 import { LibraryPageHeader, LibrarySearch } from "./LibraryPageHeader";
 import { getDlsiteProductPage } from "./workMetadata";
@@ -39,7 +39,7 @@ export interface VoiceComicWork {
 export interface VoiceComicLibraryViewProps {
   paging?: ComicPaging;
   onOpenDetail?: (id: string) => void;
-  returnPosition?: RefObject<{ id: string; top: number } | null>;
+  returnPosition?: RefObject<CatalogPosition | null>;
   works?: VoiceComicWork[];
   layout?: "desktop" | "web";
   unconnectedArt?: string;
@@ -52,6 +52,7 @@ export interface VoiceComicLibraryViewProps {
   onReconnect?: () => void;
   scan?: {
     start: () => void;
+    emptyScan?: { id: string; workCount: number; confirm: () => void };
     disabled: boolean;
     scanUnavailable: boolean;
     message: string | null;
@@ -71,6 +72,8 @@ export function VoiceComicLibraryView({
   const mobile = window.dlsitePlayer?.isMobile;
   const desktop = layout === "desktop";
   const [localQuery, changeQuery] = useState("");
+  const [confirmingScan, setConfirmingScan] = useState<string | null>(null);
+  const keepIndex = useRef<HTMLButtonElement>(null);
   const [localFilter, changeFilter] = useState<Filter>("all");
   const [localTag, changeTag] = useState<string | null>(null);
   const [localOfficial, changeOfficial] = useState(() => new Map<string, VoiceComicDlsiteTag[]>());
@@ -89,7 +92,7 @@ export function VoiceComicLibraryView({
   const key = paging?.scrollFeed.resetKey;
   const positions = paging?.positions;
   const rows = useRef({ key, works });
-  const restore = returnPosition?.current ?? (key ? positions?.get(key) : undefined);
+  const restore = remountPosition(returnPosition) ?? (key ? positions?.get(key) : undefined);
   useLayoutEffect(() => {
     const list = scroll.current;
     const previous = rows.current;
@@ -112,7 +115,7 @@ export function VoiceComicLibraryView({
     if (!list || paging?.pending) return;
     // Focus belongs to the page we came from even when this host doesn't
     // keep a separate history of filter positions.
-    const target = returnPosition?.current;
+    const target = remountPosition(returnPosition);
     const saved = key ? positions?.get(key) : undefined;
     list.scrollTop = target?.top ?? (saved && rows.current.works.some(work => work.id === saved.id) ? saved.top : 0);
     if (target && returnPosition) {
@@ -120,6 +123,7 @@ export function VoiceComicLibraryView({
       const card = Array.from(list.querySelectorAll<HTMLButtonElement>(".voice-comic-card"))
         .find(button => button.dataset.workId === target.id);
       card?.focus({ preventScroll: true });
+      if (card) revealCard(list, card.getBoundingClientRect());
     }
     if (!key || !positions) return;
     const remember = () => {
@@ -194,6 +198,7 @@ export function VoiceComicLibraryView({
   const hasWorks = works.length > 0 || Boolean(paging?.available);
   const showBrowse = hasWorks || (mobile && paging?.pending);
   const hasFilters = Boolean(query.trim() || activeTag || filter !== "all");
+  const waitingForFilter = paging?.waitingForNetwork && (hasFilters || sort !== "catalog");
   const tags = selectedWork && (
     <div className="voice-comic-tags" role="group" aria-label="作品标签">
       {selectedWork.tags.length ? selectedWork.tags.map((tag) => <button key={tag} type="button" className="voice-comic-tag-chip"
@@ -204,13 +209,16 @@ export function VoiceComicLibraryView({
     </div>
   );
   const scanFeedback = scan?.error || scan?.message;
+  const emptyScan = scan?.emptyScan;
 
   return <section className="voice-comic-page catalog-page" aria-label="音声漫画作品库">
     <LibraryPageHeader
       title="音声漫画"
+      searchList={desktop ? scroll : undefined}
       meta={showBrowse || scan || preview ? <>
         {showBrowse || scan ? <span aria-live="polite">
-          {paging ? paging.pending ? "正在加载…" : paging.total == null
+          {paging ? paging.waitingForNetwork ? "等待联网" : paging.retainingGrid && !connectionError ? "正在筛选…"
+            : paging.pending ? "正在加载…" : paging.total == null
             ? `已加载 ${works.length} 部作品` : `${paging.total} 部作品`
             : <>{hasFilters ? `显示 ${filteredWorks.length} / ` : ""}{works.length} 部作品</>}
         </span> : null}
@@ -246,9 +254,14 @@ export function VoiceComicLibraryView({
           <Tag size={16} aria-hidden="true" weight={activeTag ? "fill" : "regular"} />标签{activeTag ? " 1" : ""}
         </button>}
       </> : undefined}
-      notice={connectionError || scanFeedback || activeTag ? <>
+      notice={connectionError || scanFeedback || activeTag || waitingForFilter ? <>
         {connectionError ? <span role="alert">{connectionError}</span> : null}
         {scanFeedback ? <span id={`${dialogId}-scan`} role={scan?.error ? "alert" : "status"}>{scanFeedback}</span> : null}
+        {emptyScan && <button type="button" className="library-header-action" aria-haspopup="dialog"
+          onClick={() => setConfirmingScan(emptyScan.id)}>清空索引…</button>}
+        {waitingForFilter && <><span role="status">
+          {paging.retainingGrid ? "暂时显示原列表，联网后自动筛选。" : "联网后自动筛选。"}
+        </span><button type="button" className="library-header-action" onClick={paging.cancelFilter}>取消筛选</button></>}
         {activeTag ? <div className="voice-comic-active-tag" role="group" aria-label="当前标签筛选">
           <span>标签筛选</span>
           <button type="button" className="voice-comic-tag-chip" aria-label={`清除标签筛选 ${tagLabel(activeTag)}`}
@@ -259,8 +272,25 @@ export function VoiceComicLibraryView({
       </> : undefined}
     />
     {paging?.tagsOpen && <ComicTagPicker paging={paging} />}
+    {emptyScan && confirmingScan === emptyScan.id && <ModalDialog
+      role="alertdialog" initialFocusRef={keepIndex} titleId={`${dialogId}-empty-title`}
+      descriptionId={`${dialogId}-empty-description`} onClose={() => setConfirmingScan(null)}>
+      <h3 id={`${dialogId}-empty-title`}>确认 NAS 目录已清空？</h3>
+      <p className="dialog-description" id={`${dialogId}-empty-description`}>
+        如果 NAS 暂时断开，请保留原列表。确认后会重新扫描，仍未发现作品时才会清空服务端的 {emptyScan.workCount} 部作品索引，所有连接的设备都会受影响。原文件和播放记录会保留。
+      </p>
+      <div className="dialog-actions">
+        <button type="button" ref={keepIndex} onClick={() => setConfirmingScan(null)}>保留原列表</button>
+        <button type="button" className="danger-button" onClick={() => {
+          setConfirmingScan(null);
+          emptyScan.confirm();
+        }}>确认清空索引</button>
+      </div>
+    </ModalDialog>}
     <div className="voice-comic-library" ref={scroll}>
-      {paging?.pending && mobile ? <LibraryPlaceholder label="正在加载漫画作品…" comic />
+      {paging?.waitingForNetwork && !works.length ? <div className="voice-comic-empty" role="status">
+        网络已断开，联网后自动读取作品。
+      </div> : paging?.pending && mobile ? <LibraryPlaceholder label="正在加载漫画作品…" comic />
         : paging?.pending ? <div className="voice-comic-empty" role="status">
         {hasFilters || sort !== "catalog" ? "正在检索漫画资料库…" : "正在加载作品…"}
       </div> : works.length === 0 && (!hasWorks || connectionError || (!hasFilters && sort === "catalog")) ? <div className="voice-comic-empty">
@@ -288,7 +318,7 @@ export function VoiceComicLibraryView({
             title={desktop && !window.dlsitePlayer?.isTauri ? `${work.title}\n${facts.join(" · ")}` : undefined}
             onClick={() => {
               if (onOpenDetail) {
-                if (returnPosition) returnPosition.current = { id: work.id, top: scroll.current?.scrollTop ?? 0 };
+                if (returnPosition) returnPosition.current = catalogSelection(scroll, work.id, index);
                 onOpenDetail(work.id);
                 return;
               }
@@ -323,7 +353,7 @@ export function VoiceComicLibraryView({
         <p>试试其他关键词，或清除筛选条件。</p>
         <button type="button" onClick={clearFilters}>清除筛选</button>
       </div>}
-      {paging && works.length > 0 && <ScrollFeedEnd loaded={works.length} feed={paging.scrollFeed} />}
+      {paging && !paging.retainingGrid && works.length > 0 && <ScrollFeedEnd loaded={works.length} feed={paging.scrollFeed} />}
     </div>
 
     {selectedWork ? <ModalDialog titleId={`${dialogId}-title`} descriptionId={playbackHint ? `${dialogId}-help` : undefined}
@@ -345,6 +375,7 @@ export function VoiceComicLibraryView({
             {!mobile && tags}
           </div>
         </div>
+        {mobile && tags}
         {selectedWork.versions.length ? <fieldset className="voice-comic-version-list">
           <legend>选择版本 <span aria-hidden="true">{selectedWork.versions.length}</span></legend>
           {selectedWork.versions.map((version) => {
@@ -367,7 +398,6 @@ export function VoiceComicLibraryView({
             </label>;
           })}
         </fieldset> : null}
-        {mobile && tags}
       </div>
       <div className="voice-comic-dialog-footer">
         {!desktop && productLink}

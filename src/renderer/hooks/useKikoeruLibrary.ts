@@ -68,7 +68,6 @@ export function useKikoeruLibrary({
   const effectiveSearch = useDebouncedSearch(search);
   const waitingForSearch = Boolean(batchSize && search !== effectiveSearch);
   const isAsmr = isAsmrServerUrl(root?.path ?? "");
-  const effectiveSubtitleFilter = subtitleFilter === "without" && isAsmr ? "all" : subtitleFilter;
   const tags = [...activeTags].sort((a, b) => a.id - b.id);
   const tagFilter = !tags.length ? undefined
     : tags.length === 1 && !effectiveSearch ? { tagId: tags[0].id }
@@ -101,7 +100,7 @@ export function useKikoeruLibrary({
   });
 
   // A failed page must not replace the last readable page or borrow another search's results.
-  const catalog = JSON.stringify([sourceScope, effectiveSearch, tagFilter, sortMode, effectiveSubtitleFilter]);
+  const catalog = JSON.stringify([sourceScope, effectiveSearch, tagFilter, sortMode, subtitleFilter]);
   const [lastPage, setLastPage] = useState<{ catalog: string; data: KikoeruWorksPage }>();
   const previousPage = !batchSize && isAsmr && lastPage?.catalog === catalog && lastPage.data.currentPage !== page
     ? lastPage.data : undefined;
@@ -109,7 +108,7 @@ export function useKikoeruLibrary({
     ? ["kikoeru", root?.id, root?.path, "works", "scroll", batchSize, catalog] as const
     : undefined, [root?.id, root?.path, batchSize, catalog]);
   const queryKey = scrollKey ??
-    ["kikoeru", root?.id, root?.path, "works", page, effectiveSearch, tagFilter, sortMode, effectiveSubtitleFilter];
+    ["kikoeru", root?.id, root?.path, "works", page, effectiveSearch, tagFilter, sortMode, subtitleFilter];
   const request: WorksRequest = {
     rootId: root?.id ?? 0,
     pageSize: batchSize ?? 50,
@@ -117,7 +116,7 @@ export function useKikoeruLibrary({
     ...tagFilter,
     sort: sortMode,
     order: "desc",
-    subtitle: effectiveSubtitleFilter,
+    subtitle: subtitleFilter,
   };
   const canRead = enabled && !authFailure && catalogEnabled && Boolean(root && root.status !== "removed");
   const listQuery = useQuery<CatalogPage>({
@@ -129,7 +128,7 @@ export function useKikoeruLibrary({
         && previousQuery?.queryKey[5] === batchSize && !previousQuery.state.isInvalidated ? previous : undefined
       : isAsmr ? previousPage : (previous, previousQuery) => !tagFilter
       && previousQuery?.queryKey[1] === root?.id && previousQuery?.queryKey[2] === root?.path
-      && !previousQuery?.queryKey[6] && previousQuery?.queryKey[8] === effectiveSubtitleFilter
+      && !previousQuery?.queryKey[6] && previousQuery?.queryKey[8] === subtitleFilter
       ? previous : undefined,
     staleTime: 30_000,
     // ASMR.ONE can take the full upstream timeout to report an unavailable origin.
@@ -290,7 +289,7 @@ export function useKikoeruLibrary({
     networkMode: "always",
     // Take the identity before connecting, as the account list can reload during login.
     onMutate: () => accountsQuery.isSuccess ? accountsQuery.data : [],
-    mutationFn: (connection: { serverUrl: string; username?: string; password?: string }) => {
+    mutationFn: (connection: { serverUrl: string; username?: string; password?: string; manualAsmrNode?: boolean }) => {
       if (!onlineManager.isOnline()) return Promise.reject(new Error("网络已断开，恢复后请重新连接。"));
       if (!enabled) return Promise.reject(new Error("远程资料库已关闭。"));
       return api.invoke<KikoeruConnectResult>(channels.kikoeruConnect, {
@@ -403,7 +402,7 @@ export function upstreamWorkId(work: LibraryWorkSummary): string {
   return work.id.split(":").pop() ?? work.id;
 }
 
-function useDebouncedSearch(value: string) {
+export function useDebouncedSearch(value: string) {
   const [debounced, setDebounced] = useState(value);
 
   useEffect(() => {

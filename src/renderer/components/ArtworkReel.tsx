@@ -6,6 +6,7 @@ import fallbackCover from "../../../build/icon-source.png";
 import { consumePanWheel, galleryPan, macTrackpad, reelAxis, type GalleryPan } from "../hooks/reelGesture";
 import { dragVelocity, releaseProgress, releaseSlope } from "../hooks/gestureMotion";
 import { useArtworkZoom } from "../hooks/useArtworkZoom";
+import { useImageZoom } from "../hooks/useImageZoom";
 import { ArtworkPreview } from "./ArtworkPreview";
 import { WorkImage } from "./WorkImageTile";
 import { swipeThreshold, type useWorkGallery } from "../hooks/useWorkGallery";
@@ -56,6 +57,7 @@ export function ArtworkReel({ images, index, offset: step, move, detailTitle, fa
   const detail = detailTitle !== undefined;
   const [showPosition, setShowPosition] = useState(false);
   const suppressClick = useRef(false);
+  const viewer = useRef<HTMLDivElement>(null);
   const surface = useRef<HTMLDivElement>(null);
   const current = useRef<HTMLImageElement>(null);
   const drag = useRef<Drag | null>(null);
@@ -280,7 +282,16 @@ export function ArtworkReel({ images, index, offset: step, move, detailTitle, fa
     if (held.canPage && (!held.touch || held.touch.axis === "page")) settle(0);
   }
 
+  // The inner reel is still moving into place during the first 310 ms.
+  useImageZoom(viewer, fullscreen ? selected.url : undefined, "img:not([aria-hidden]):not([hidden])", () => {
+    cancelDrag();
+    stop();
+    place(0);
+    setOutgoing(null);
+  }, () => zoom(false));
+
   const pan = useEffectEvent(({ phase, distance }: GalleryPan) => {
+    if (viewer.current?.hasAttribute("data-magnified")) return;
     const time = performance.now();
     if (phase === "start") {
       const reel = surface.current;
@@ -443,12 +454,12 @@ export function ArtworkReel({ images, index, offset: step, move, detailTitle, fa
   // Only sort the mounted pair and bounded set of retained neighbours.
   const mounted = [...pages].sort(([a], [b]) => (urls.get(a) ?? -1) - (urls.get(b) ?? -1));
   return (
-    <div className={detail ? "artwork-viewer work-detail-cover-view" : "artwork-viewer"}
+    <div ref={viewer} className={detail ? "artwork-viewer work-detail-cover-view" : "artwork-viewer"}
       popover={fullscreen ? "manual" : undefined}
       tabIndex={fullscreen ? -1 : undefined}
       role={fullscreen ? "dialog" : undefined} aria-modal={fullscreen || undefined}
       aria-label={fullscreen ? "全屏查看图片" : undefined}
-      aria-description={fullscreen ? "单击任意位置或按 Esc 退出全屏" : undefined}
+      aria-description={fullscreen ? "双击切换原图大小和适应屏幕，双指捏合缩放，放大后拖动查看。单击或按 Esc 退出全屏" : undefined}
       onContextMenu={event => { if (fullscreen) event.preventDefault(); }}
       onKeyDown={event => {
         if (event.nativeEvent.isComposing || event.ctrlKey || event.metaKey || event.altKey) return;

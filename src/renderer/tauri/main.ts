@@ -13,7 +13,26 @@ const mobile = host === "ios" || host === "android" ? host : undefined;
 if (mobile) document.documentElement.classList.add("mobile-app");
 const platform = mobile ?? (navigator.platform.startsWith("Mac") ? "darwin"
   : navigator.platform.startsWith("Win") ? "win32" : "linux");
+// Native commands can start out of order. Seed once per page load so a reload
+// can still control a subtitle window retained by the desktop host.
+let subtitleIntent = Date.now() * 1000;
+let subtitleFrame: unknown;
+let checkId = Date.now() * 1000;
 const bridge: RendererApi = {
+  appUpdates: platform === "linux" ? undefined : {
+    allowAutomaticCheck: import.meta.env.PROD,
+    currentVersion: () => request("app:version"),
+    cancelCheck: channel => request("app:update", { op: "cancelCheck", channel, id: checkId }),
+    hasBetaCode: () => request("app:update", { op: "hasCode", channel: "beta" }),
+    check: (channel, code) => request("app:update", { op: "check", channel, id: ++checkId, ...(channel === "beta" && code ? { code } : {}) }),
+    open: (channel, { version, build }) => request("app:update", { op: "open", channel, version, build }),
+    desktop: mobile ? undefined : {
+      download: (channel, { version, build }) => request("app:update", { op: "download", channel, version, build }),
+      cancel: channel => request("app:update", { op: "cancel", channel }),
+      install: (channel, { version, build }) => request("app:update", { op: "install", channel, version, build }),
+      onProgress: listener => subscribe("app:updateProgress", listener),
+    },
+  },
   queueHistory: queueHistoryTransport(),
   offline: {
     summary: verify => request("library:offline", { op: "summary", verify }),
@@ -56,6 +75,18 @@ const bridge: RendererApi = {
   addCollectionWorks: (collectionId, workIds) => request("collection:addWorks", { collectionId, workIds }),
   invoke(channel, payload) {
     if (!isIpcInvokeChannel(channel)) return Promise.reject(new Error("未知的播放器操作。"));
+    if (channel === "subtitleWindow:update") {
+      subtitleFrame = payload;
+      return request(channel, { intent: ++subtitleIntent, frame: payload });
+    }
+    if (channel === "subtitleWindow:show") {
+      // Show is self-contained even if its preceding update arrives late.
+      return request(channel, { intent: ++subtitleIntent, frame: subtitleFrame });
+    }
+    if (channel === "subtitleWindow:hide") {
+      subtitleFrame = undefined;
+      return request(channel, { intent: ++subtitleIntent });
+    }
     return request(channel, payload);
   },
   on(channel, listener) {
