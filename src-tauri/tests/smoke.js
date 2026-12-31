@@ -42,6 +42,16 @@
     const versionLabel = `版本 ${version} · Build ${build}`;
     check(el('.settings-version').textContent === versionLabel, versionLabel);
     const settings = el('.settings-view');
+    const lightChoice = await wait('appearance ready',()=>el('input[name="appearance"][value="light"]:enabled'));
+    lightChoice.click();
+    await wait('light setting applied',()=>lightChoice.checked && document.documentElement.dataset.theme==='light');
+    const darkChoice = el('input[name="appearance"][value="dark"]');
+    darkChoice.click();
+    await wait('dark setting applied',()=>darkChoice.checked && document.documentElement.dataset.theme==='dark');
+    const systemChoice = el('input[name="appearance"][value="system"]');
+    systemChoice.click();
+    await wait('system setting restored',()=>systemChoice.checked && document.documentElement.dataset.theme===
+      (matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'));
     check(settings.querySelector('[name="libraryPageSize"]').value==='40','40 works by default');
     const backSeconds = el('[name="playbackSeekBackwardSeconds"]');
     const rightClick = node => node.dispatchEvent(new MouseEvent('contextmenu',{
@@ -114,11 +124,14 @@
     const bounds = selector => el(selector).getBoundingClientRect();
     button('编辑标题').click();
     const edit = await wait('edit detail title',()=>el('input[aria-label="作品标题"]'));
-    const longTitle = '测试音声 · ' + '雨落山间与远处的海岸线 '.repeat(15);
+    const longTitle = '测试音声 · ' + '雨落山间与远处的海岸线 '.repeat(15).trimEnd();
+    edit.focus();
+    await wait('title editor focused',()=>document.activeElement===edit);
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(edit,longTitle);
     edit.dispatchEvent(new Event('input',{bubbles:true}));
-    await delay(30);
-    edit.blur();
+    await wait('title entered',()=>edit.value===longTitle);
+    edit.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
+    await wait('title saved',()=>el('.work-detail-stage-title h1')?.textContent===longTitle);
     const fold = await wait('long title collapses',()=>el('.work-detail-title-toggle[aria-expanded="false"]'));
     const titleHeight = () => bounds('.work-detail-stage-title h1').height;
     const folded = titleHeight();
@@ -330,12 +343,14 @@
     bar.dispatchEvent(pointer('pointerup'));
     bar.dispatchEvent(new MouseEvent('click',{bubbles:true,detail:1}));
     await delay(60);
-    check(!el('.audio-now-playing') && !document.documentElement.dataset.playerMotion,'drag release does not open player');
+    // The transition marker is present with an empty value in both directions.
+    const playerInMotion = () => document.documentElement.hasAttribute('data-player-motion');
+    check(!el('.audio-now-playing') && !playerInMotion(),'drag release does not open player');
     const animated = document.startViewTransition && !matchMedia('(prefers-reduced-motion: reduce)').matches;
     bar.click();
-    if (animated) check(document.documentElement.dataset.playerMotion==='expand','player expands from bar');
+    if (animated) check(playerInMotion(),'player expands from bar');
     await wait('cream audio stage',()=>el('.app-shell[data-cream-player] .audio-now-playing'));
-    await wait('player expansion settled',()=>!document.documentElement.dataset.playerMotion);
+    await wait('player expansion settled',()=>!playerInMotion());
     const wideTitle = bounds('.now-playing-work-title h1');
     const art = bounds('.now-playing-gallery-art');
     const reading = bounds('.now-playing-content');
@@ -360,19 +375,20 @@
       'photo menu visible');
     imageMenu.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
     await wait('dismiss photo menu only',()=>!imageMenu.isConnected && el('.audio-now-playing'));
-    const reel = el('.gallery-reel');
+    // The detail reel can remain mounted behind the expanded player.
+    const reel = playingPhoto().closest('.gallery-reel');
     // Untrusted test events have no system pointer to capture.
     const originalCapture = reel.setPointerCapture;
     reel.setPointerCapture = ()=>{};
     const pan = (type,x) => reel.dispatchEvent(new PointerEvent(type,{
-      bubbles:true,cancelable:true,pointerId:42,button:0,isPrimary:true,clientX:x,clientY:art.y+60
+      bubbles:true,cancelable:true,pointerId:42,pointerType:'mouse',button:0,isPrimary:true,clientX:x,clientY:art.y+60
     }));
     const photo = playingPhoto();
     const startX = photo.getBoundingClientRect().left;
     check(!pan('pointerdown',art.x+30),'artwork cancels WebView default drag');
     pan('pointermove',art.x+150);
     await wait('filmstrip tracks mouse with adjacent image',()=>
-      Math.abs(photo.getBoundingClientRect().left-startX-120)<1 && reel.querySelectorAll('img').length===2);
+      Math.abs(photo.getBoundingClientRect().left-startX-120)<1 && reel.querySelectorAll('img:not([hidden])').length===2);
     pan('pointercancel',art.x+150);
     reel.setPointerCapture = originalCapture;
     await wait('cancelled pan returns to cover',()=>!reel.dataset.moving && Math.abs(photo.getBoundingClientRect().left-startX)<1);
@@ -431,14 +447,23 @@
       const o=await send('smoke:overlay');
       return o?.shown && o.width>40 && o;
     });
+    check(document.documentElement.dataset.theme==='light','subtitle window preserves selected theme');
     check(cc.getAttribute('aria-pressed')==='true' && !el('.player-extra [role="dialog"]'),'CC pressed without menu');
     button('字幕设置').click();
     const popup = await wait('subtitle settings',()=>el('.now-playing-subtitle-popover'));
     const sizes = [...popup.querySelectorAll('input[type="radio"]')];
     const previews = sizes.map(input=>parseFloat(getComputedStyle(input.nextElementSibling).fontSize));
     check(sizes.length===3 && previews[0]<previews[1] && previews[1]<previews[2],'three increasing font previews');
-    check(popup.querySelectorAll('select').length===1 && popup.querySelector('select').value===subtitle.path
-      && !popup.querySelector('button'),'only file picker and sizes');
+    check(popup.querySelectorAll('select').length===1 && popup.querySelector('select').value===subtitle.path,
+      'selected subtitle matches the file picker');
+    const timing = popup.querySelector('[aria-label="字幕校准"]');
+    const shift = timing?.querySelector('output');
+    check(shift?.textContent==='无偏移' && timing.querySelector('[role="switch"]')
+      && timing.querySelector('[aria-label="字幕提前 0.5 秒"]'), 'subtitle timing and spoiler controls');
+    timing.querySelector('[aria-label="字幕延后 0.5 秒"]').click();
+    await wait('subtitle delay adjusts',()=>shift.textContent==='延后 0.5 秒');
+    timing.querySelector('[aria-label="重置字幕校准"]').click();
+    await wait('subtitle delay resets',()=>shift.textContent==='无偏移');
     sizes[2].click();
     await wait('larger lyrics and native overlay',async()=>el('.now-playing-lyrics').dataset.fontScale==='large'
       && (await send('smoke:overlay'))?.width>overlay.width);
@@ -455,9 +480,9 @@
     await wait('restore cream stage',()=>el('[data-cream-player]') && style('.now-playing-lyrics p.active').color===cueColor);
     check(audio===el('audio') && audio.paused && Math.abs(audio.currentTime-6)<.05,'appearance retains playback');
     el('.player-time').click();
-    if (animated) check(document.documentElement.dataset.playerMotion==='collapse','player collapses to bar');
+    if (animated) check(playerInMotion(),'player collapses to bar');
     await wait('return from cream player',()=>button('播放第一个视频 03.mp4'));
-    await wait('player collapse settled',()=>!document.documentElement.dataset.playerMotion);
+    await wait('player collapse settled',()=>!playerInMotion());
     check(bar===el('.player-bar') && audio===el('audio') && audio.paused && Math.abs(audio.currentTime-6)<.05,
       'bar and playback survive both transitions');
     await invoke('subtitleWindow:update',{text:'黄昏时分\n夕暮れ'});
