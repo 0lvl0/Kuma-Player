@@ -10,7 +10,7 @@ static READY: AtomicBool = AtomicBool::new(false);
 
 pub fn sync(app: &AppHandle, core: &Core) -> tauri::Result<()> {
     let enabled = core.setting("app.closeToTray") == true;
-    let result = configure(app, enabled);
+    let result = configure(app, enabled, super::theme(core));
     READY.store(enabled && result.is_ok(), Ordering::Release);
     result
 }
@@ -54,8 +54,9 @@ fn notify(app: &AppHandle) -> windows::core::Result<()> {
     notifier.Show(&toast)
 }
 
-fn configure(app: &AppHandle, enabled: bool) -> tauri::Result<()> {
-    let dark = app.get_webview_window("main").and_then(|w| w.theme().ok()) == Some(Theme::Dark);
+fn configure(app: &AppHandle, enabled: bool, preference: Option<Theme>) -> tauri::Result<()> {
+    let dark = preference.or_else(|| app.get_webview_window("main").and_then(|w| w.theme().ok()))
+        == Some(Theme::Dark);
     let icon = if dark {
         tauri::image::Image::from_bytes(include_bytes!("../../build/icon-dark.png"))?
     } else if let Some(default) = app.default_window_icon() {

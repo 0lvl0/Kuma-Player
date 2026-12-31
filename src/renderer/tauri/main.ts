@@ -51,6 +51,7 @@ const bridge: RendererApi = {
     clear: () => request("diagnostics:clear"),
   },
   isTauri: true, isMobile: Boolean(mobile),
+  onAppearanceChange: platform === "win32" ? listener => subscribe("kuma:appearance", listener) : undefined,
   platform, supportsMediaCache: true, supportsNasDownload: true, supportsVoiceComics: true,
   addCollectionWorks: (collectionId, workIds) => request("collection:addWorks", { collectionId, workIds }),
   invoke(channel, payload) {

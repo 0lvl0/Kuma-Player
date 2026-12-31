@@ -19,7 +19,11 @@ function isDark() {
 export function useDarkAppearance(playerExpanded: boolean) {
   const systemDark = useSyncExternalStore(subscribe, isDark);
   const preference = useContext(AppearanceContext)?.choice;
-  const dark = window.dlsitePlayer?.isMobile && preference && preference !== "system"
+  // A frameless Windows WebView can keep reporting the system scheme even
+  // after the native window theme changes. Use the saved choice directly.
+  const host = window.dlsitePlayer;
+  const explicit = host?.isMobile || (host?.isTauri && host.platform === "win32");
+  const dark = explicit && preference && preference !== "system"
     ? preference === "dark" : systemDark;
 
   // The player always has a dark backdrop. Pass the saved choice back on
@@ -69,16 +73,26 @@ export function AppearanceProvider({ children }: { children: ReactNode }) {
   const latestRequest = useRef(0);
 
   useEffect(() => {
-    let disposed = false;
+    let initialReadPending = true;
+    const stop = window.dlsitePlayer?.onAppearanceChange?.(value => {
+      if (isAppearance(value)) {
+        initialReadPending = false;
+        setChoice(value);
+        setError("");
+      }
+    });
     void api.invoke(channels.settingsGet, appearanceSettingKey).then(value => {
-      if (!disposed) setChoice(isAppearance(value) ? value : "system");
+      if (initialReadPending) setChoice(isAppearance(value) ? value : "system");
     }).catch(() => {
-      if (!disposed) {
+      if (initialReadPending) {
         setChoice("system");
         setError("未能读取外观设置");
       }
     });
-    return () => { disposed = true; };
+    return () => {
+      initialReadPending = false;
+      stop?.();
+    };
   }, []);
 
   async function change(value: Appearance, onSaved?: () => void) {

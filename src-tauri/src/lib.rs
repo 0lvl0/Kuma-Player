@@ -94,6 +94,7 @@ fn theme(core: &Core) -> Option<Theme> {
         _ => None,
     }
 }
+
 #[cfg(desktop)]
 fn reveal(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
@@ -281,7 +282,17 @@ async fn player(
             let previous = core.setting("app.closeToTray") == true;
             let result = core.dispatch(action, p).await?;
             if key == "app.appearance" {
+                #[cfg(not(target_os = "windows"))]
                 window.set_theme(theme(&core)).map_err(message)?;
+                #[cfg(target_os = "windows")]
+                {
+                    // Keep WebView2's media query tied to the OS for "system".
+                    // The frameless window draws its own chrome and theme.
+                    window
+                        .emit("kuma:appearance", core.setting(&key))
+                        .map_err(message)?;
+                    let _ = tray::sync(app, &core);
+                }
             }
             #[cfg(target_os = "windows")]
             if key == "app.closeToTray" && tray::sync(app, &core).is_err() {
@@ -389,7 +400,7 @@ pub fn run() {
                     .inner_size(1180., 760.)
                     .min_inner_size(920., 620.)
                     .center()
-                    .theme(theme(&core))
+                    .theme(if cfg!(windows) { None } else { theme(&core) })
                     .decorations(!cfg!(target_os = "windows"))
                     .on_navigation(|url| allowed(url, "main"))
                     .on_new_window(move |url, _| {

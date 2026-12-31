@@ -15,6 +15,7 @@ export interface RendererApi {
   platform?: string;
   isTauri?: boolean;
   setWindowAppearance?: (appearance: import("./appearance.js").Appearance) => Promise<void>;
+  onAppearanceChange?: (listener: (value: unknown) => void) => () => void;
   routes?: import("./serviceRoutes.js").ServiceRoutes;
   recoverGateway?: (resetRoutes?: boolean) => Promise<{ restarted: boolean }>;
   planPlayback?: (snapshot: PlaybackSnapshot) => Promise<PlaybackPlan>;
