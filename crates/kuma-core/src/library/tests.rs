@@ -247,6 +247,123 @@ async fn local_edits_resume_and_collections_survive_rescan_and_restart() {
 }
 
 #[tokio::test]
+async fn scan_depth_change_requires_clearing_only_a_populated_index() {
+    let (_tmp, core, path) = fixture();
+    assert_eq!(scan(&core, &path, 0).await["works"], json!([]));
+    fs::create_dir(path.join("Album")).unwrap();
+    fs::write(path.join("Album/song.mp3"), b"audio").unwrap();
+    for depth in [1, 0] {
+        let first = scan(&core, &path, depth).await;
+        let id = &first["works"][0]["id"];
+        invoke(
+            &core,
+            "library:updateWork",
+            json!({"stableId":id,"title":"自编标题","creator":"作者","tags":["睡前"]}),
+        )
+        .await;
+        allow_scan(&core, &path).unwrap();
+        let error = dispatch(
+            &core,
+            "library:scan",
+            json!({"rootPath":path,"workDirectoryDepth":1-depth}),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("移除索引") && error.contains("手动编辑"));
+        let root = roots::by_id(&core.db.lock().unwrap(), 1).unwrap();
+        assert_eq!(root["workDirectoryDepth"], depth);
+        assert_eq!(root["workCount"], 1);
+        let rescanned = scan(&core, &path, depth).await;
+        let card = &rescanned["works"][0];
+        assert_eq!(card["id"], *id);
+        assert_eq!(card["title"], "自编标题");
+        assert_eq!(card["creator"], "作者");
+        assert_eq!(card["metadataJson"]["genres"], json!(["睡前"]));
+        invoke(&core, "library:clearRootIndex", json!({"rootId":1})).await;
+    }
+}
+
+#[tokio::test]
+async fn rescan_refreshes_folder_artwork_after_edits_and_keeps_downloaded_covers() {
+    let (_tmp, core, path) = fixture();
+    fs::write(path.join("song.mp3"), b"audio").unwrap();
+    fs::write(path.join("cover.jpg"), b"old").unwrap();
+    let first = scan(&core, &path, 0).await;
+    let id = &first["works"][0]["id"];
+    invoke(
+        &core,
+        "library:updateWork",
+        json!({"stableId":id,"title":"自编标题"}),
+    )
+    .await;
+    let saved_cover = || {
+        core.db
+            .lock()
+            .unwrap()
+            .query_row("SELECT cover_path FROM works", [], |r| {
+                r.get::<_, Option<String>>(0)
+            })
+            .unwrap()
+            .map(PathBuf::from)
+    };
+    let original = saved_cover().unwrap();
+    let renamed = original.with_file_name("new.jpg");
+    fs::rename(&original, &renamed).unwrap();
+    let updated = scan(&core, &path, 0).await;
+    assert_eq!(updated["works"][0]["title"], "自编标题");
+    assert_eq!(saved_cover().as_ref(), Some(&renamed));
+    // Older versions could already have stored the stale path with a fresh digest.
+    core.db
+        .lock()
+        .unwrap()
+        .execute("UPDATE works SET cover_path=?", [original.to_str()])
+        .unwrap();
+    scan(&core, &path, 0).await;
+    assert_eq!(saved_cover().as_ref(), Some(&renamed));
+    fs::remove_file(&renamed).unwrap();
+    scan(&core, &path, 0).await;
+    assert_eq!(saved_cover(), None);
+    let cached = core.data_dir.join("covers/RJ123456.jpg");
+    fs::create_dir_all(cached.parent().unwrap()).unwrap();
+    fs::write(&cached, b"download").unwrap();
+    core.db
+        .lock()
+        .unwrap()
+        .execute("UPDATE works SET cover_path=?", [cached.to_str()])
+        .unwrap();
+    fs::write(original, b"folder").unwrap();
+    scan(&core, &path, 0).await;
+    assert_eq!(saved_cover(), Some(cached));
+}
+
+#[tokio::test]
+async fn rescan_refreshes_sizes_when_directory_time_is_unchanged() {
+    let (_tmp, core, path) = fixture();
+    let track = path.join("song.mp3");
+    fs::write(&track, b"abc").unwrap();
+    let first = scan(&core, &path, 0).await;
+    let id = &first["works"][0]["id"];
+    #[cfg(unix)]
+    let stamp = fs::metadata(&path).unwrap().modified().unwrap();
+    fs::write(&track, b"abcdef").unwrap();
+    #[cfg(unix)]
+    fs::File::open(&path).unwrap().set_modified(stamp).unwrap();
+    scan(&core, &path, 0).await;
+    let detail = invoke(&core, "library:workFiles", id.clone()).await;
+    assert_eq!(detail["mediaFiles"][0]["sizeBytes"], 6);
+    let manifest: String = core
+        .db
+        .lock()
+        .unwrap()
+        .query_row("SELECT files FROM directory_cache", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&manifest).unwrap()[0]["size"],
+        6
+    );
+}
+
+#[tokio::test]
 async fn vanished_top_level_work_does_not_abort_remaining_scan() {
     let (tmp, core, path) = fixture();
     for name in ["a", "b", "c"] {

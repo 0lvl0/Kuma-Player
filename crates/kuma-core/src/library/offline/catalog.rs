@@ -48,10 +48,6 @@ pub(crate) fn recover(core: &Core) -> Fallible<()> {
     Ok(())
 }
 
-fn present(file: &IndexedFile) -> bool {
-    fs::symlink_metadata(&file.path).is_ok_and(|m| m.is_file() && m.len() == file.size)
-}
-
 fn entries(db: &Connection, stable: &str) -> Fallible<Vec<IndexedFile>> {
     let mut query = db.prepare(
         "SELECT f.type,f.path,f.relative_path,f.size_bytes,f.duration_ms
@@ -79,12 +75,21 @@ pub(super) fn list(core: &Core, db: &Connection, filter: Option<String>) -> Fall
     )?;
     let mut albums = vec![];
     for row in query.query_map([filter], |r| r.get::<_, u64>(0))? {
-        let work = files::single(core, db, row?)?;
+        let mut work = files::single(core, db, row?)?;
         let entries = entries(db, required(&work["id"], 512)?)?;
-        let files: Vec<_> = entries
-            .iter()
-            .map(|f| json!({"relativePath":f.relative,"type":f.kind,"sizeBytes":f.size,"missing":!present(f)}))
-            .collect();
+        let mut files = Vec::with_capacity(entries.len());
+        let mut counts = HashMap::new();
+        for f in &entries {
+            let missing = !present(&f.path, f.size);
+            if !missing {
+                *counts.entry(f.kind.as_str()).or_insert(0) += 1;
+            }
+            files.push(json!({"relativePath":f.relative,"type":f.kind,"sizeBytes":f.size,"missing":missing}));
+        }
+        work["audioCount"] = json!(counts.get("audio").copied().unwrap_or_default());
+        work["videoCount"] = json!(counts.get("video").copied().unwrap_or_default());
+        work["imageCount"] = json!(counts.get("image").copied().unwrap_or_default());
+        work["hasSubtitles"] = json!(counts.contains_key("subtitle"));
         albums.push(json!({"work":work,"files":files}));
     }
     Ok(json!({"albums":albums,"availableBytes":transfer::available(&core.data_dir)}))
@@ -120,7 +125,7 @@ pub(super) fn prepare(
     managed_root(&tx, base)?;
     tx.commit()?;
     let mut saved = entries(db, id)?;
-    saved.retain(present);
+    saved.retain(|f| present(&f.path, f.size));
     Ok((dir, saved))
 }
 

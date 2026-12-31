@@ -198,8 +198,14 @@ async fn player(
             Ok(Value::Null)
         }
         #[cfg(mobile)]
-        "kikoeru:connect" | "library:clearRootIndex" | "library:clearPendingMetadataWorks" => {
+        "kikoeru:connect"
+        | "library:clearRootIndex"
+        | "library:clearPendingMetadataWorks"
+        | "library:manageImport" => {
             let result = core.dispatch(action, p).await;
+            if action == "library:manageImport" {
+                flush_scan(app);
+            }
             native_audio::revalidate().await;
             result
         }

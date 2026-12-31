@@ -4,8 +4,10 @@ import { DatabaseSync } from "node:sqlite";
 import type { LibraryIndex, ServerMediaFile, ServerWork } from "./types.js";
 
 // Pre-existing indexes kept video mtimes and the last successful scan, but no per-work addition time.
+// For per-work lookups, the type index alone would scan every video in the library.
 const legacyComicAddedAt = `MIN(works.scanned_at, COALESCE((
-  SELECT MIN(modified_at) FROM media_files WHERE work_id = works.id AND type = 'video'
+  SELECT MIN(modified_at) FROM media_files INDEXED BY idx_media_files_work_id
+  WHERE work_id = works.id AND type = 'video'
 ), works.scanned_at))`;
 
 interface PreviousComic {
@@ -32,6 +34,8 @@ export class IndexStore {
 
   constructor(dbPath: string) {
     this.db = new DatabaseSync(dbPath);
+    // SQLite's built-in lower() only folds ASCII. Keep the catalog's Unicode search semantics.
+    this.db.function("kuma_lower", { deterministic: true, directOnly: true }, value => String(value).toLowerCase());
     this.migrate();
   }
 
@@ -95,26 +99,33 @@ export class IndexStore {
   }
 
   listWorks(options: { limit?: number; cursor?: string; q?: string; type?: string } = {}): { items: ServerWork[]; nextCursor: string | null } {
-    const limit = Math.min(Math.max(options.limit ?? 50, 1), 200);
-    const allWorks = this.getWorksWithFiles().filter((work) => {
-      if (options.cursor && work.id <= options.cursor) return false;
-      if (options.q) {
-        const query = options.q.toLowerCase();
-        const haystack = `${work.title ?? ""} ${work.rjCode ?? ""} ${work.id}`.toLowerCase();
-        if (!haystack.includes(query)) return false;
-      }
-      if (options.type && !work.files.some((file) => file.type === options.type)) return false;
-      return true;
-    });
-    const items = allWorks.slice(0, limit);
-    return {
-      items,
-      nextCursor: allWorks.length > limit ? items.at(-1)?.id ?? null : null,
-    };
+    const limit = Math.trunc(Math.min(Math.max(options.limit ?? 50, 1), 200));
+    if (Number.isNaN(limit)) return { items: [], nextCursor: null };
+    const clauses: string[] = [];
+    const params: string[] = [];
+    if (options.cursor) {
+      clauses.push("id > ?");
+      params.push(options.cursor);
+    }
+    if (options.q) {
+      clauses.push("instr(kuma_lower(COALESCE(title, '') || ' ' || COALESCE(rj_code, '') || ' ' || id), ?) > 0");
+      params.push(options.q.toLowerCase());
+    }
+    if (options.type) {
+      clauses.push(`EXISTS (SELECT 1 FROM media_files INDEXED BY idx_media_files_work_id
+        WHERE work_id = works.id AND type = ?)`);
+      params.push(options.type);
+    }
+    // The extra ID signals another page without loading its files or metadata.
+    const where = clauses.length ? "WHERE " + clauses.join(" AND ") : "";
+    const rows = this.db.prepare(`SELECT id FROM works ${where} ORDER BY id LIMIT ?`)
+      .all(...params, limit + 1) as { id: string }[];
+    const ids = rows.slice(0, limit).map(row => row.id);
+    return { items: this.getWorksWithFiles(ids), nextCursor: rows.length > limit ? ids.at(-1)! : null };
   }
 
   getWork(id: string): ServerWork | null {
-    return this.getWorksWithFiles().find((work) => work.id === id) ?? null;
+    return this.getWorksWithFiles([id])[0] ?? null;
   }
 
   getFile(id: string): ServerMediaFile | null {
@@ -173,21 +184,25 @@ export class IndexStore {
     }
   }
 
-  private getWorksWithFiles(): ServerWork[] {
+  private getWorksWithFiles(ids: string[]): ServerWork[] {
+    if (!ids.length) return [];
+    const placeholders = ids.map(() => "?").join(", ");
     const workRows = this.db
       .prepare(
         `
         SELECT id, source_type, external_id, rj_code, work_kind, language, creator, title,
           circle, root_path, cover_asset_id, metadata_json,
           CASE WHEN id GLOB 'voice-comic:*' THEN COALESCE(added_at, ${legacyComicAddedAt}) END AS comic_added_at
-        FROM works
+        FROM works WHERE id IN (${placeholders})
         ORDER BY id
       `,
       )
-      .all() as unknown as WorkRow[];
+      .all(...ids) as unknown as WorkRow[];
+    if (!workRows.length) return [];
     const fileRows = this.db
-      .prepare("SELECT id, work_id, type, absolute_path, relative_path, size_bytes, modified_at FROM media_files ORDER BY relative_path")
-      .all() as unknown as MediaFileRow[];
+      .prepare(`SELECT id, work_id, type, absolute_path, relative_path, size_bytes, modified_at
+        FROM media_files WHERE work_id IN (${placeholders}) ORDER BY relative_path`)
+      .all(...ids) as unknown as MediaFileRow[];
     const filesByWorkId = new Map<string, ServerMediaFile[]>();
     for (const row of fileRows) {
       const files = filesByWorkId.get(row.work_id) ?? [];

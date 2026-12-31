@@ -1,7 +1,12 @@
 import { listen } from "@tauri-apps/api/event";
 import { request } from "./transport";
 
+function dismissAfterFailure() {
+  void request("subtitleOverlay:failed").catch(() => {});
+}
+
 window.subtitleOverlayHost = {
+  dismissAfterFailure,
   onUpdate(listener) {
     let active = true;
     let updated = false;
@@ -20,4 +25,4 @@ document.addEventListener("contextmenu", event => event.preventDefault());
 document.addEventListener("mousedown", event => {
   if (event.button === 0) void request("window:drag").catch(() => {});
 });
-void import("../../subtitle-renderer/main");
+void import("../../subtitle-renderer/main").catch(dismissAfterFailure);

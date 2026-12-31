@@ -9,6 +9,7 @@ declare global {
     subtitleOverlayHost?: {
       onUpdate(listener: (payload: unknown) => void): () => void;
       reportLayout(size: { height: number; width: number }): void;
+      dismissAfterFailure?(): void;
     };
   }
 }

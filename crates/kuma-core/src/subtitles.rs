@@ -194,7 +194,8 @@ fn parse(path: &str, text: &str) -> Result<Value, String> {
             }
         }
     } else if matches!(ext.as_str(), "srt" | "vtt") || (infer && clean.contains("-->")) {
-        for block in clean.split("\n\n") {
+        static SEPARATOR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\n\s*\n").unwrap());
+        for block in SEPARATOR.split(&clean) {
             let mut lines = block.lines().map(str::trim).filter(|s| !s.is_empty());
             let Some((from, to)) = lines.find_map(|l| l.split_once("-->")) else {
                 continue;
@@ -256,6 +257,23 @@ mod tests {
             assert_eq!(rows[index]["endMs"], end);
             assert_eq!(rows[index]["sourceText"], "おはよう");
             assert_eq!(rows[index]["translatedText"], "早安");
+        }
+    }
+
+    #[test]
+    fn whitespace_separators_keep_future_cues_out_of_current_text() {
+        for path in ["track.srt", "track.vtt", "https://example.test/track/1"] {
+            let rows = parse(
+                path,
+                "1\r\n00:00:01.000 --> 00:00:02.000\r\n原文\r\n \r\n\
+                 2\r\n00:00:01.000 --> 00:00:02.000\r\n译文\r\n\t\r\n\
+                 3\r\n00:00:12.000 --> 00:00:15.000\r\n下一句",
+            )
+            .unwrap();
+            assert_eq!(rows.as_array().unwrap().len(), 2, "{path}");
+            assert_eq!(rows[0]["sourceText"], "原文");
+            assert_eq!(rows[0]["translatedText"], "译文");
+            assert_eq!(rows[1], cue(12000, 15000, "下一句"));
         }
     }
 

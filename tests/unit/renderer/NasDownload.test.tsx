@@ -572,6 +572,44 @@ describe("NAS download settings and jobs", () => {
     expect(invoke).toHaveBeenCalledWith(channels.nasDownloadConfigure, { serviceUrl: "" });
   });
 
+  it("checks the next automatic retry and stops for manual-only failures and scans", async () => {
+    vi.useFakeTimers();
+    try {
+      const later = { ...job, state: "failed", retryInSeconds: 300 };
+      const waiting = { ...job, id: "scan", state: "scan_pending", retryInSeconds: 90 };
+      const list = vi.fn().mockResolvedValueOnce([later, waiting])
+        .mockResolvedValueOnce([{ ...later, retryInSeconds: 210 }, { ...waiting, retryInSeconds: null }])
+        .mockResolvedValueOnce([{ ...job, state: "completed" }, { ...waiting, retryInSeconds: null },
+          { ...later, id: "permanent", retryInSeconds: null }]);
+      install({ [channels.nasDownloadJobs]: list });
+      const { result } = renderHook(() => useNasDownloadJobs(true, config.serviceUrl));
+      await act(async () => {});
+      await act(async () => vi.advanceTimersByTimeAsync(89_999));
+      expect(list).toHaveBeenCalledTimes(1);
+      await act(async () => vi.advanceTimersByTimeAsync(1));
+      expect(list).toHaveBeenCalledTimes(2);
+      await act(async () => vi.advanceTimersByTimeAsync(210_000));
+      expect(result.current.jobs?.[0].state).toBe("completed");
+      await act(async () => vi.advanceTimersByTimeAsync(600_000));
+      expect(list).toHaveBeenCalledTimes(3);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("rechecks failures on older services without polling them every three seconds", async () => {
+    vi.useFakeTimers();
+    try {
+      const list = vi.fn().mockResolvedValueOnce([{ ...job, state: "failed" }])
+        .mockResolvedValueOnce([{ ...job, state: "completed" }]);
+      install({ [channels.nasDownloadJobs]: list });
+      const { result } = renderHook(() => useNasDownloadJobs(true, config.serviceUrl));
+      await act(async () => {});
+      await act(async () => vi.advanceTimersByTimeAsync(59_999));
+      expect(list).toHaveBeenCalledTimes(1);
+      await act(async () => vi.advanceTimersByTimeAsync(1));
+      expect(result.current.jobs?.[0].state).toBe("completed");
+    } finally { vi.useRealTimers(); }
+  });
+
   it("polls active jobs only, stops on read failure and resumes on demand", async () => {
     vi.useFakeTimers();
     try {

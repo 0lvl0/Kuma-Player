@@ -585,6 +585,7 @@ async fn same_name_tracks_keep_their_media_id_through_updates_and_reconnection()
     first["mediaId"] = json!("first");
     let mut second = first.clone();
     second["mediaId"] = json!("second");
+    second["occurrence"] = json!(1);
     p.send(set(1, &[first.clone(), second.clone()])).await;
     p.send(p.event("playing", 2200)).await;
     let invalid = edit(1, json!({"refresh":[[0,second]]}));
@@ -599,13 +600,43 @@ async fn same_name_tracks_keep_their_media_id_through_updates_and_reconnection()
     let catalog = json!(p.engine.catalog());
     assert_eq!(
         catalog[0],
-        json!([second["workId"], "01.wav", "audio", "second"])
+        json!([second["workId"], "01.wav", "audio", "second", 1])
     );
     assert_eq!(
         catalog[1],
-        json!([first["workId"], "01.wav", "audio", "first"])
+        json!([first["workId"], "01.wav", "audio", "first", 0])
     );
     assert!(!catalog.to_string().contains("http"));
+}
+
+#[tokio::test]
+async fn reconnect_retains_the_actual_decoder_while_removing_non_adjacent_gaps() {
+    let mut p = Player::new().await;
+    let mut twin = p.tracks[0].clone();
+    twin["occurrence"] = json!(1);
+    let [a, b] = [p.tracks[0].clone(), p.tracks[1].clone()];
+    p.send(set(1, &[a.clone(), b.clone(), twin, b, a])).await;
+    let retain = edit(1, json!({"retain":[0,2,4]}));
+    p.send(p.event("ended", 10000)).await;
+    // A newly reached item cannot be removed by a stale browser cursor.
+    assert!(p
+        .engine
+        .apply(&p.core, retain.clone(), false)
+        .await
+        .is_err());
+    p.send(p.event("ended", 10000)).await;
+    let playing = p.send(p.event("playing", 3200)).await;
+    let updated = p.send(retain.clone()).await;
+    assert_eq!(state(&updated)["id"], state(&playing)["id"]);
+    assert_eq!(state(&updated)["positionMs"], 3200);
+    assert_eq!(state(&updated)["revision"], 2);
+    assert_eq!(state(&updated)["index"], 1);
+    assert_eq!(state(&updated)["queueLength"], 3);
+    assert!(updated.commands.iter().all(|c| c["op"] == "controls"));
+    let catalog = p.engine.catalog_value();
+    assert_eq!(catalog[1][4], 1);
+    assert_eq!(catalog[2][4], 0);
+    ignored(p.send(retain).await);
 }
 
 #[tokio::test]
@@ -666,6 +697,12 @@ async fn invalid_deltas_cannot_partially_mutate_the_queue_or_remove_a_background
         json!({"move":[-1,1]}),
         json!({"move":[1,2],"order":[0,2,1]}),
         json!({"move":[1,1]}),
+        json!({"retain":[]}),
+        json!({"retain":[0,2]}),
+        json!({"retain":[1,1]}),
+        json!({"retain":[1,0]}),
+        json!({"retain":[1,3]}),
+        json!({"retain":[1,-1]}),
         json!({"splice":{"at":1,"remove":1,"insert":[]}}),
         json!({"splice":{"at":0,"remove":2,"insert":[]}}),
         json!({"splice":{"at":0,"remove":0,"insert":[]}}),
@@ -786,6 +823,59 @@ async fn bounded_network_retry_preserves_position_and_never_restarts_user_pause(
     let video = p.send(json!({"op":"select","index":2})).await;
     single(&video, "stop");
     assert_eq!(state(&video)["phase"], "web");
+}
+
+#[tokio::test]
+async fn headphones_removed_cancels_network_resume_even_without_a_decoder() {
+    for already_recovering in [false, true] {
+        let mut p = Player::new().await;
+        p.send(set(1, &p.tracks[..2])).await;
+        p.send(p.event("playing", 4300)).await;
+        for op in ["load", "stop"] {
+            let mut failure = p.event("error", 0);
+            failure["payload"]["code"] = json!("network");
+            single(&p.send(failure).await, op);
+        }
+        if already_recovering {
+            single(&p.send(json!({"op":"recover"})).await, "load");
+        }
+        let unplugged = p.engine.headphones_removed(&p.core).await.unwrap();
+        assert_eq!(state(&unplugged)["autoplay"], false);
+        assert_eq!(state(&unplugged)["positionMs"], 4300);
+        if already_recovering {
+            single(&unplugged, "pause");
+            ignored(p.send(p.event("playing", 4300)).await);
+        } else {
+            assert!(unplugged.commands.is_empty());
+            assert_eq!(state(&unplugged)["phase"], "error");
+            assert_eq!(state(&unplugged)["code"], "network");
+        }
+        ignored(p.send(json!({"op":"recover"})).await);
+        let resumed = p.send(json!({"op":"toggle"})).await;
+        if already_recovering {
+            single(&resumed, "play");
+        } else {
+            assert_eq!(single(&resumed, "load")["positionMs"], 4300);
+        }
+    }
+}
+
+#[tokio::test]
+async fn headphones_removed_does_not_repeat_a_native_pause_or_take_over_web_media() {
+    let mut p = Player::new().await;
+    ignored(p.engine.headphones_removed(&p.core).await.unwrap());
+    p.send(set(1, &p.tracks)).await;
+    p.send(p.event("playing", 3200)).await;
+    p.send(p.event("paused", 3300)).await;
+    ignored(p.engine.headphones_removed(&p.core).await.unwrap());
+    ignored(p.send(p.event("playing", 3400)).await);
+    single(&p.send(json!({"op":"play"})).await, "play");
+    single(&p.send(json!({"op":"pause"})).await, "pause");
+    ignored(p.engine.headphones_removed(&p.core).await.unwrap());
+    let web = p.send(json!({"op":"select","index":2})).await;
+    assert_eq!(state(&web)["phase"], "web");
+    ignored(p.engine.headphones_removed(&p.core).await.unwrap());
+    assert_eq!(p.engine.state(false), *state(&web));
 }
 
 #[tokio::test]

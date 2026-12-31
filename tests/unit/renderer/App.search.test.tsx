@@ -13,10 +13,18 @@ const works: LibraryWorkSummary[] = ["A 海风", "B RJ123456", "C 星夜", "D �
   metadataJson: { voiceActors: [{ name: "小白" }], genres: [i === 1 ? "旅行" : "助眠"] },
 }));
 
-function mount(mobile: boolean, search: (terms: string[]) => unknown) {
+function mount(mobile: boolean, search: (terms: string[]) => unknown, withFolders = false) {
   vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
   const ids = works.map(work => work.id);
   const invoke = vi.fn(async (channel: string, payload?: unknown) => {
+    if (withFolders && channel === channels.libraryListRoots) {
+      return ["A", "B"].map((name, i) => ({
+        id: i + 1, name, path: "/" + name, type: "local", workDirectoryDepth: 1, status: "available", workCount: 2,
+      }));
+    }
+    if (withFolders && channel === channels.libraryListWorks) {
+      return works.map((work, i) => ({ ...work, rootPaths: [(i < 2 ? "/A/" : "/B/") + i], filesDeferred: false }));
+    }
     if (channel === channels.libraryListWorks) return works;
     if (channel === channels.librarySearchMedia) return search((payload as { terms: string[] }).terms);
     if (channel === channels.favoriteList) return ids.slice(0, 3).map(id => ({ id, remote: null }));
@@ -84,6 +92,22 @@ describe.each([false, true])("跨字段搜索，移动端 %s", mobile => {
     searchFor("");
     expect(titles()).toEqual(works.map(work => work.title));
   });
+});
+
+it("本地路径筛选不影响自建列表已保存的搜索结果", async () => {
+  mount(false, () => [], true);
+  await screen.findByText("C 星夜");
+  fireEvent.click(button(/^睡前/));
+  searchFor("小白");
+  const matches = titles();
+  expect(matches).toHaveLength(3);
+  fireEvent.click(button("本地文件夹"));
+  fireEvent.click(button("筛选目录 A"));
+  expect(titles()).toHaveLength(2);
+  fireEvent.click(button(/^睡前/));
+  expect(screen.queryByRole("tree", { name: "本地路径筛选" })).toBeNull();
+  expect(screen.getByRole("searchbox", { name: "搜索作品" })).toHaveValue("小白");
+  expect(titles()).toEqual(matches);
 });
 
 it("忽略迟到的索引结果，检索期间不提前报空，失败时保留可匹配的元数据", async () => {

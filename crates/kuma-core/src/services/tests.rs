@@ -286,6 +286,33 @@ async fn nas_verifies_before_switching_and_filters_credentials() {
 }
 
 #[tokio::test]
+async fn nas_job_retry_delay_is_optional_and_validated() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open(&dir);
+    let server = Server::new().await;
+    server.import(&core);
+    for delay in [json!(45), json!(0), Value::Null] {
+        let mut pending = job();
+        pending["state"] = json!("failed");
+        pending["retryInSeconds"] = delay;
+        server.json(json!([pending]));
+        assert_eq!(
+            call(&core, "nasDownload:jobs", Value::Null).await,
+            json!([pending])
+        );
+    }
+    for invalid in [json!(-1), json!("soon"), json!(1.5)] {
+        let mut pending = job();
+        pending["retryInSeconds"] = invalid;
+        server.json(json!([pending]));
+        assert!(core
+            .dispatch("nasDownload:jobs", Value::Null)
+            .await
+            .is_err());
+    }
+}
+
+#[tokio::test]
 async fn nas_issued_manifest_and_explicit_actions() {
     let dir = tempfile::tempdir().unwrap();
     let core = open(&dir);

@@ -115,6 +115,16 @@ async fn selective_offline_survives_restart_and_clear_without_server() {
         .await
         .unwrap();
     assert_eq!(lines[0]["sourceText"], "雨声");
+    std::fs::write(track["matchedSubtitle"]["path"].as_str().unwrap(), b"x").unwrap();
+    let damaged = core
+        .dispatch("library:workFiles", id.clone())
+        .await
+        .unwrap();
+    assert_eq!(damaged["subtitleFiles"], json!([]));
+    assert!(damaged["mediaFiles"][0]["matchedSubtitle"].is_null());
+    let album = core.dispatch(channel, json!({"op":"list"})).await.unwrap();
+    assert_eq!(album["albums"][0]["work"]["hasSubtitles"], false);
+    assert_eq!(album["albums"][0]["files"][1]["missing"], true);
     let remove = |path: &str| json!({"op":"remove","id":id,"paths":[path]});
     assert!(core
         .dispatch(channel, remove("../other.mp3"))
@@ -222,10 +232,22 @@ async fn offline_cancel_keeps_complete_files_and_retries_in_manifest_order() {
     std::fs::remove_file(path).unwrap();
     let info = core.dispatch(action, json!({"op":"list"})).await.unwrap();
     assert_eq!(info["albums"][0]["files"][1]["missing"], true);
+    assert_eq!(info["albums"][0]["work"]["audioCount"], 1);
+    let remaining = core
+        .dispatch("library:workFiles", id.clone())
+        .await
+        .unwrap();
+    assert_eq!(remaining["mediaFiles"].as_array().unwrap().len(), 1);
+    assert_eq!(remaining["mediaFiles"][0]["relativePath"], "01.mp3");
     let retry = core
         .dispatch(action, download(json!([file(2, "b")])))
         .await
         .unwrap();
     assert_eq!(retry["added"], 1);
+    let repaired = core
+        .dispatch("library:workFiles", id.clone())
+        .await
+        .unwrap();
+    assert_eq!(repaired["mediaFiles"][1]["relativePath"], "02.mp3");
     assert_eq!(std::fs::read_dir(&album_dir).unwrap().count(), 2);
 }

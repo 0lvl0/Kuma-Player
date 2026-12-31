@@ -45,6 +45,10 @@ pub(super) fn directory(core: &Core) -> Fallible<PathBuf> {
         .join("KumaOffline"))
 }
 
+pub(super) fn present(path: &str, size: u64) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == size)
+}
+
 fn local_id(scope: &str, remote: &str) -> String {
     let hash = Sha256::digest(format!("{scope}/{remote}"));
     format!("local:offline:{}", hex::encode(hash))

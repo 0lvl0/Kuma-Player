@@ -22,7 +22,7 @@ import { WindowsTitleBar } from "./components/WindowsTitleBar";
 import { RecentStart, type SetupService } from "./components/RecentStart";
 import { LibraryGrid } from "./components/LibraryGrid";
 import { MediaViewer } from "./components/MediaViewer";
-import { ClearPendingMetadataWorksDialog, ClearRootIndexDialog, LibraryDepthDialog, ManageCollectionDialog, UrlInputDialog, type CollectionChange } from "./components/Dialogs";
+import { ClearPendingMetadataWorksDialog, ClearRootIndexDialog, LibraryDepthDialog, ManageCollectionDialog, ManageImportDialog, UrlInputDialog, type CollectionChange } from "./components/Dialogs";
 import { NowPlayingView } from "./components/NowPlayingView";
 import {
   PlayerBar,
@@ -455,8 +455,9 @@ function AppContent() {
   const lightbox = useImageLightbox();
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
-  // A slow track listing or NAS reconnect must never replace a newer selection.
+  // A slow track listing or NAS reconnect must never override a new selection or an explicit pause.
   const playbackRequestRef = useRef(0);
+  const cancelPendingPlayback = useCallback(() => { playbackRequestRef.current++; }, []);
   const lastSubtitleTextRef = useRef<string | null>(null);
   const playback = usePlaybackSession();
   const selectedWorkRef = useRef<WorkSummary | null>(null);
@@ -600,10 +601,7 @@ function AppContent() {
   });
   const activeDetailVideo = currentMediaType === "video" && playbackWork?.id === selectedWork?.id
     ? playingMedia
-    : activeMedia?.type === "video"
-      && selectedWork?.mediaFiles.some((media) => media.type === "video" && media.path === activeMedia.path)
-      ? activeMedia
-      : null;
+    : null;
   const kikoeruRoot = activeRemoteRoot(libraryRoots, "kikoeru");
   const asmrRoot = activeRemoteRoot(libraryRoots, "asmr");
   const favoriteWorks = useMemo(() => showingFavorites ? resolveFavorites(favorites.entries, allWorks, asmrRoot) : [],
@@ -692,6 +690,9 @@ function AppContent() {
       setSelectedWork(current => current?.id.startsWith("local:offline:")
         ? updated.find(work => work.id === current.id) ?? null : current);
     }).catch(() => setScanMessage("离线目录刷新失败，请重新打开。"));
+  }, (id, paths) => {
+    const removed = new Set(paths);
+    playback.detachSource((work, track) => work.id === id && removed.has(track.relativePath));
   });
   const { setManaging: setOfflineManager } = downloads;
   const needsIndex = activeView === "library" || showingFavorites || activeView.startsWith("collection:");
@@ -1288,7 +1289,7 @@ function AppContent() {
       startMediaPlayback(selectedWork, media, selection);
     } else if (media.type === "image" && selectedWork) {
       // 收集同作品所有图片，打开灯箱
-      const images = selectedWork.mediaFiles.filter((f) => f.type === "image");
+      const images = selection?.imageOrder ?? selectedWork.mediaFiles.filter((f) => f.type === "image");
       lightbox.openLightbox(images, media);
     }
   }, [lightbox, selectedWork, startMediaPlayback]);
@@ -1451,21 +1452,18 @@ function AppContent() {
     [playbackWork?.id, playingMedia.type, playingMedia.id, playingMedia.relativePath].join("\0"), native.active);
 
   const handleTogglePlayback = useCallback(() => {
-    if (native.active) {
-      playbackRequestRef.current++;
-      return native.toggle();
-    }
+    cancelPendingPlayback();
+    if (native.active) return native.toggle();
     if (retryMedia) return retryMedia();
     const element = getActivePlaybackElement();
     if (!element) return;
-    playbackRequestRef.current++;
     if (retryFailedStream(element)) return;
     if (element.paused) {
       resumeCurrent();
     } else {
       pauseStream(element);
     }
-  }, [getActivePlaybackElement, native.active, native.toggle, resumeCurrent, retryMedia]);
+  }, [cancelPendingPlayback, getActivePlaybackElement, native.active, native.toggle, resumeCurrent, retryMedia]);
 
   const handleSeekBy = useCallback((offsetSeconds: number) => {
     if (native.active) return native.seek(native.clock.position() + offsetSeconds);
@@ -1772,9 +1770,11 @@ function AppContent() {
       }
     };
     setHandler("play", () => {
+      cancelPendingPlayback();
       resumeCurrent();
     });
     setHandler("pause", () => {
+      cancelPendingPlayback();
       pauseStream(getActivePlaybackElement());
     });
     setHandler("previoustrack", canPrevious ? previousTrack : null);
@@ -1801,7 +1801,7 @@ function AppContent() {
     getActivePlaybackElement,
     handleSeekBy,
     handleSeekTo,
-    canPrevious, canNext, previousTrack, nextTrack, native.active,
+    canPrevious, canNext, previousTrack, nextTrack, native.active, cancelPendingPlayback,
     resumeCurrent,
     playbackSeekIntervals.backwardSeconds,
     playbackSeekIntervals.forwardSeconds,
@@ -1811,6 +1811,10 @@ function AppContent() {
     () => libraryRoots.filter((root) => (root.type === "local" || root.type === "dlsite") && root.status !== "removed"),
     [libraryRoots],
   );
+  const manageImport = mobile && window.dlsitePlayer?.manageImport;
+  const sourcePanelRoots = useMemo(() => manageImport
+    ? [...currentLibraryRoots, ...libraryRoots.filter(root => root.imported && root.status === "removed")]
+    : currentLibraryRoots, [manageImport, currentLibraryRoots, libraryRoots]);
   const scanRequest = (root: LibraryRootSummary): LibraryScanPayload => ({
     rootType: root.type, rootPath: root.path, workDirectoryDepth: root.workDirectoryDepth,
   });
@@ -2228,7 +2232,7 @@ function AppContent() {
         isScanning={isScanning}
         isScanPaused={isScanPaused}
         libraryRoot={currentLibraryRootLabel}
-        libraryRoots={activeCollection || showingFavorites ? [] : currentLibraryRoots}
+        libraryRoots={activeCollection || showingFavorites ? [] : sourcePanelRoots}
         onAddLibrary={addLibrary}
         refreshingCollection={showingOffline ? downloads.index.isFetching : refreshingCollection}
         onRescan={showingOffline ? () => void downloads.index.refetch() : activeCollection || showingFavorites
@@ -2344,6 +2348,7 @@ function AppContent() {
           onOpenNowPlaying={() => transitionPlayer(true)} />
       ) : (
         <PlayerBar
+          onPlaybackIntent={cancelPendingPlayback}
           initialVolume={sessionVolume.current}
           handoff={native.fallback}
           retryHandoff={retryHandoff}
@@ -2456,7 +2461,26 @@ function AppContent() {
           onConfirm={() => void handleClearPendingMetadataWorks(clearPendingMetadataDialogStableIds)}
         />
       ) : null}
-      {clearRootIndexDialogRoot ? (
+      {clearRootIndexDialogRoot?.imported && manageImport ? (
+        <ManageImportDialog
+          root={clearRootIndexDialogRoot}
+          onCancel={() => setClearRootIndexDialogRoot(null)}
+          onSubmit={async op => {
+            const root = clearRootIndexDialogRoot;
+            await manageImport(root.id, op);
+            if (op === "hide") {
+              playbackRequestRef.current++;
+              playback.detachSource(work => work.id.startsWith(`local:root-${root.id}:`));
+              setLibraryRoot(current => current === root.path ? null : current);
+            }
+            const results = await Promise.allSettled([refreshWorks(), refreshLibraryRoots(), refreshCollections(),
+              ...(op === "delete" ? [favorites.refetch()] : [])]);
+            setScanMessage(results.some(result => result.status === "rejected")
+              ? "操作已完成，请重新打开本机资料库以刷新。" : null);
+            setSuccessNotice({ text: op === "restore" ? "已恢复作品" : op === "delete" ? "已删除应用内副本" : "已隐藏，可在「来源」中恢复" });
+          }}
+        />
+      ) : clearRootIndexDialogRoot ? (
         <ClearRootIndexDialog
           root={clearRootIndexDialogRoot}
           onCancel={() => setClearRootIndexDialogRoot(null)}

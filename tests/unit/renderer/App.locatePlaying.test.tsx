@@ -18,9 +18,9 @@ const works: LibraryWorkSummary[] = ["海岸", "星夜"].map((title, i) => ({
 const button = (name: string) => screen.getByRole("button", { name });
 const click = (name: string) => fireEvent.click(button(name));
 
-function mount(mobile = false, nativeAudio?: NativeAudio) {
+function mount(mobile = false, nativeAudio?: NativeAudio, library = works) {
   const invoke = vi.fn(async (channel: string) => {
-    if (channel === channels.libraryListWorks) return works;
+    if (channel === channels.libraryListWorks) return library;
     if (channel === channels.settingsGet || channel === channels.playbackGetState) return null;
     return [];
   });
@@ -161,6 +161,49 @@ it.each([false, true])("混合目录定位当前视频，视频节点和播放�
   click("返回作品库");
   await screen.findByRole("button", { name: "打开作品 海岸" });
   expect(screen.queryByRole("region", { name: "作品详情" })).toBeNull();
+});
+
+it.each([false, true])("文件队列从视频切到音频后清除视频播放标记，移动端 %s", async mobile => {
+  const work = { ...works[0], audioCount: 1, mediaFiles: [
+    { ...works[0].mediaFiles[3], relativePath: "附录/00.mp4" },
+    { ...works[0].mediaFiles[0], relativePath: "附录/01.wav" },
+  ] };
+  const { container } = mount(mobile, undefined, [work]);
+  fireEvent.click(await screen.findByRole("button", { name: "打开作品 海岸" }));
+  fireEvent.click(await screen.findByRole("tab", { name: /文件/ }));
+  click("播放视频 00.mp4");
+  const video = await screen.findByLabelText("正在播放视频缩略图") as HTMLVideoElement;
+  await waitFor(() => expect(video.paused).toBe(false));
+  expect(button("播放视频 00.mp4")).toHaveAttribute("aria-current", "true");
+  click("下一项");
+  await waitFor(() => expect(container.querySelector("audio")?.paused).toBe(false));
+  expect(screen.queryByLabelText("正在播放视频缩略图")).toBeNull();
+  expect(button("播放视频 00.mp4")).not.toHaveAttribute("aria-current", "true");
+  fireEvent.click(screen.getByRole("tab", { name: /文件/ }));
+  expect(button("播放音轨 01.wav")).toHaveAttribute("aria-current", "true");
+});
+
+it.each([false, true])("图片翻页遵循打开时的文件树或图片列表顺序，移动端 %s", async mobile => {
+  const images = ["插画/1.jpg", "0.jpg", "插画/10.jpg", "插画/2.jpg"].map(relativePath => ({
+    id: relativePath, type: "image" as const, relativePath,
+    path: "/music/" + relativePath, url: "file:///music/" + relativePath,
+  }));
+  mount(mobile, undefined, [{ ...works[0], imageCount: images.length, mediaFiles: [...works[0].mediaFiles, ...images] }]);
+  fireEvent.click(await screen.findByRole("button", { name: "打开作品 海岸" }));
+  for (const [tab, expected] of [
+    [/文件/, ["插画/2.jpg", "插画/10.jpg", "0.jpg"]],
+    [/图片/, ["0.jpg", "插画/10.jpg", "插画/2.jpg"]],
+  ] as const) {
+    fireEvent.click(await screen.findByRole("tab", { name: tab }));
+    click("预览图片 1.jpg");
+    const dialog = await screen.findByRole("dialog", { name: "图片查看" });
+    expect(within(dialog).getByRole("img")).toHaveAttribute("alt", "插画/1.jpg");
+    for (const path of expected) {
+      fireEvent.keyDown(dialog, { key: "ArrowRight" });
+      expect(within(dialog).getByRole("img")).toHaveAttribute("alt", path);
+    }
+    fireEvent.keyDown(dialog, { key: "Escape" });
+  }
 });
 
 it("锁屏切歌后重载，文件队列仍能直接展开新的分支文件", async () => {

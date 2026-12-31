@@ -28,6 +28,7 @@ const bridge: RendererApi = {
     onChange: callback => subscribe("routes:changed", callback),
   },
   nativeAudio: mobile ? nativeTransport() : undefined,
+  manageImport: mobile ? (rootId, op) => request("library:manageImport", { rootId, op }) : undefined,
   setWindowAppearance: mobile === "ios" ? appearance => request("window:appearance", appearance) : undefined,
   sleepTimer: mobile ? {
     read: () => request("audio:command", { op: "sleepTimer" }),

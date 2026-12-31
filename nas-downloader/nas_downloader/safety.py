@@ -248,7 +248,7 @@ class SafeTree:
             if error.errno not in (errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST):
                 raise
 
-    def inventory(self) -> tuple[set[str], set[str]]:
+    def inventory(self, *, publish_permissions: bool = False) -> tuple[set[str], set[str]]:
         files, directories = set(), set()
 
         def walk(fd: int, prefix: str, depth: int):
@@ -267,10 +267,17 @@ class SafeTree:
                         os.close(child)
                 elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
                     files.add(relative)
+                    if publish_permissions:
+                        with self.open(relative, os.O_RDONLY) as f:
+                            os.fchmod(f.fileno(), 0o644)
                 else:
                     raise DownloadError("作品目录包含链接或异常文件，无法确认完整性。")
                 if len(files) + len(directories) > 100_000:
                     raise DownloadError("本地作品目录超过安全文件数限制。")
+            if publish_permissions:
+                # Change the directory we actually walked, including empty directories.
+                os.fchmod(fd, 0o755)
+                os.fsync(fd)
 
         walk(self.fd, "", 0)
         return files, directories
@@ -312,13 +319,15 @@ def rename_noreplace(source: Path, destination: Path):
             function = getattr(libc, "renameat2", None)
             if function is None:
                 raise DownloadError("系统缺少原子不覆盖重命名支持。")
-            result = function(src.fd, os.fsencode(source.name), dst.fd, os.fsencode(destination.name), 1)
+            flags = 1  # RENAME_NOREPLACE
         elif sys.platform == "darwin":
             function = libc.renameatx_np
-            result = function(src.fd, os.fsencode(source.name), dst.fd, os.fsencode(destination.name), 4)
+            flags = 4  # RENAME_EXCL
         else:
             raise DownloadError("当前系统不支持安全原子入库。")
-        if result:
+        function.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+        function.restype = ctypes.c_int
+        if function(src.fd, os.fsencode(source.name), dst.fd, os.fsencode(destination.name), flags):
             number = ctypes.get_errno()
             if number in (errno.EEXIST, errno.ENOTEMPTY):
                 raise DownloadError("目标作品目录已存在，未覆盖任何文件。")

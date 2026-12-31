@@ -8,6 +8,8 @@ export interface NasDownloadJob {
   title: string;
   sourceUrl: string;
   state: NasDownloadState;
+  /** Missing on older services. Null means manual retry, zero means due or already scanning. */
+  retryInSeconds?: number | null;
   totalFiles: number;
   completedFiles: number;
   totalBytes: number;

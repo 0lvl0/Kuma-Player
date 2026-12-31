@@ -159,6 +159,51 @@ export function UrlInputDialog({
   );
 }
 
+export function ManageImportDialog({ root, onCancel, onSubmit }: {
+  root: LibraryRootSummary;
+  onCancel: () => void;
+  onSubmit: (op: "hide" | "restore" | "delete") => Promise<void>;
+}) {
+  const hidden = root.status === "removed";
+  const [deleting, setDeleting] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const submit = async (op: "hide" | "restore" | "delete") => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await onSubmit(op);
+      onCancel();
+    } catch (cause) {
+      setBusy(false);
+      setError(cause instanceof Error ? cause.message : "操作失败，请重试。");
+    }
+  };
+  const title = deleting ? "永久删除应用内副本" : hidden ? "管理已隐藏的作品" : "隐藏本机作品";
+  return <ModalDialog key={String(deleting)} className="import-dialog" role="alertdialog" titleId="import-title" descriptionId="import-description"
+    onClose={() => { if (!busy) onCancel(); }}>
+    <h3 id="import-title">{title}</h3>
+    <p className="dialog-description" id="import-description">
+      「{root.name}」{deleting
+        ? "的应用内文件、编辑资料和播放进度将永久删除，收藏和列表关联也会移除。系统文件中的原件不受影响。"
+        : hidden
+          ? "的副本仍占用本机空间。恢复后可从原有进度继续播放，无需重新导入。"
+          : "将从资料库和播放列表中隐藏。文件、编辑资料和进度都会保留，仍占用本机空间。可在「本机 → 来源」中恢复或删除副本。"}
+    </p>
+    {root.lastScannedAt && <p className="dialog-description">上次扫描 {new Date(root.lastScannedAt).toLocaleString("zh-CN")}</p>}
+    {error && <p role="alert">{error}</p>}
+    <div className="dialog-actions">
+      <button type="button" disabled={busy} onClick={onCancel}>取消</button>
+      {hidden && !deleting && root.workCount > 0 &&
+        <button type="button" disabled={busy} onClick={() => { setError(""); setDeleting(true); }}>删除副本</button>}
+      <button type="button" disabled={busy} className={deleting ? "danger-button" : undefined}
+        onClick={() => void submit(deleting ? "delete" : hidden ? "restore" : "hide")}>
+        {busy ? "处理中…" : deleting ? "确认永久删除" : hidden ? "恢复作品" : "隐藏作品"}
+      </button>
+    </div>
+  </ModalDialog>;
+}
+
 export function ClearRootIndexDialog({
   root,
   onCancel,

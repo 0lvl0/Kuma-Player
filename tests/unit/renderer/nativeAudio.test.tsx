@@ -673,3 +673,87 @@ it("随机中将已在下一位的曲目设为下一首，也能保存更新后�
   });
   expect(actions("select")).toHaveLength(0);
 });
+
+it("重载后同名同编号音轨按原目录序号恢复，不用队列顺序猜测", async () => {
+  const first = { ...a, id: "same" };
+  const second = { ...first, path: "second", url: "renewed" };
+  const video = { ...first, type: "video" as const };
+  const album = { ...work, mediaFiles: [first, video, second] };
+  const saved = state({ revision: 61, queueLength: 2, catalog: [
+    [album.id, a.relativePath, "audio", "same", 1],
+    [album.id, a.relativePath, "audio", "same", 0],
+  ] });
+  const { invoke, result, actions } = suite(saved);
+  invoke.mockResolvedValue([album]);
+  await waitFor(() => expect(result.current.session?.track).toBe(second));
+  expect(result.current.session?.queue).toEqual([second, first]);
+  expect(queueTracks(result.current.session!).map(row => row.occurrence ?? 0)).toEqual([1, 0]);
+  expect(actions("stop")).toHaveLength(0);
+  expect(actions("edit")).toHaveLength(0);
+  expect(actions("set")).toHaveLength(0);
+  // Missing directory occurrence or ambiguous legacy ID must not select its twin.
+  expect(await liveSession(state({ catalog: [[album.id, a.relativePath, "audio", "same"]] }))).toBeNull();
+  invoke.mockResolvedValue([{ ...album, mediaFiles: [first] }]);
+  expect(await liveSession(saved)).toBeNull();
+});
+
+it.each([0, 1])("重载只剔除缺失的作品和文件，按原生确认的下标 %i 和新版本继续控制", async index => {
+  const saved = state({ revision: 62, index: 1, queueLength: 4, repeatMode: "all", catalog: [
+    ["missing", "gone.wav"], [work.id, a.relativePath], [work.id, "gone.wav"], [work.id, b.relativePath],
+  ] });
+  const { result, actions, command, emit } = suite(saved);
+  window.dlsitePlayer.queueHistory = { read: vi.fn(), save: vi.fn(), forget: vi.fn() };
+  command.mockImplementation(async request => {
+    if (request.op === "snapshot") return saved;
+    if (request.op !== "edit") return null;
+    return state({ revision: request.revision, index, sequence: 3, queueLength: 2, positionMs: 23700 });
+  });
+  await waitFor(() => expect(result.current.session?.track).toBe([a, b][index]));
+  expect(result.current.session?.queue).toEqual([a, b]);
+  expect(result.current.session?.queueIndex).toBe(index);
+  expect(result.current.transport.clock.position()).toBe(23.7);
+  expect(actions("edit")).toMatchObject([{
+    baseRevision: 62, retain: [1, 3], repeatMode: "all", history: { kind: "selection" },
+  }]);
+  const edit = actions("edit")[0];
+  if (edit.op !== "edit") throw new Error("未同步原生队列");
+  expect(edit.revision).toBeGreaterThan(saved.revision);
+  emit(state({ revision: saved.revision, index: 1 - index, sequence: 4 }));
+  expect(result.current.session?.track).toBe([a, b][index]);
+  act(() => result.current.transport.issue({ op: "pause" }));
+  expect(actions("pause")).toEqual([{ op: "pause", revision: edit.revision }]);
+  expect(actions("stop")).toHaveLength(0);
+  expect(actions("set")).toHaveLength(0);
+  expect(actions("select")).toHaveLength(0);
+});
+
+it.each(["缺失", "权限失效", "编辑期间切到缺失项", "编辑被拒绝"])("重载时当前项%s，仅停止已核对的版本", async reason => {
+  let saved = state({ revision: 63, queueLength: 2, index: reason === "缺失" ? 1 : 0,
+    ...(reason === "权限失效" ? { code: "permission", phase: "error" } : {}),
+    catalog: [[work.id, a.relativePath], [work.id, "gone.wav"]],
+  });
+  const { command, actions, result, opts } = suite(saved);
+  command.mockImplementation(async request => {
+    if (request.op === "snapshot") return saved;
+    if (request.op === "edit" && reason === "编辑期间切到缺失项") saved = { ...saved, index: 1 };
+    return null;
+  });
+  await waitFor(() => expect(actions("stop")).toEqual([{ op: "stop", revision: 63 }]));
+  expect(actions("edit")).toHaveLength(reason.startsWith("编辑") ? 1 : 0);
+  expect(opts.onError).toHaveBeenCalledWith(expect.any(String));
+  expect(result.current.session).toBeNull();
+  expect(actions("set")).toHaveLength(0);
+});
+
+it("目录读取期间已切走的缺失曲目可以删除，不能停止新曲目", async () => {
+  const saved = state({ revision: 64, queueLength: 2, catalog: [[work.id, "gone.wav"], [work.id, b.relativePath]] });
+  const { command, actions, result } = suite(saved);
+  command.mockImplementation(async request => {
+    if (request.op === "snapshot") return { ...saved, index: 1 };
+    if (request.op === "edit") return state({ revision: request.revision, index: 0, queueLength: 1 });
+    return null;
+  });
+  await waitFor(() => expect(result.current.session?.track).toBe(b));
+  expect(actions("edit")).toMatchObject([{ baseRevision: 64, retain: [1] }]);
+  expect(actions("stop")).toHaveLength(0);
+});

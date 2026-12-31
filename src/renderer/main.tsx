@@ -1,5 +1,4 @@
-import React from "react";
-import ReactDOM from "react-dom/client";
+import { renderWithRecovery } from "./RenderBoundary";
 import App from "./App";
 import { AppearanceProvider } from "./appearance";
 import "./styles.css";
@@ -12,12 +11,7 @@ import "./transport.css";
 try { localStorage.removeItem("translation.apiKey"); }
 catch { /* Storage may be disabled. Retry the legacy cleanup on the next launch. */ }
 
-const root = ReactDOM.createRoot(document.getElementById("root") as HTMLElement);
-root.render(
-  <React.StrictMode>
-    <AppearanceProvider><App /></AppearanceProvider>
-  </React.StrictMode>,
-);
+const root = renderWithRecovery("main", <AppearanceProvider><App /></AppearanceProvider>);
 
 // A full mobile WebView reload may leave subscriptions, image surfaces and
 // pending effects alive in the outgoing document. Never tear down a parked

@@ -675,6 +675,62 @@ it.each([false, true])("离线下载从详情、文件管理返回保留搜索�
   expect(await returned.findByRole("button", { name: "打开作品 雨夜" })).toBeVisible();
 });
 
+it.each([false, true])("在另一作品播放时仅在成功移除离线副本后清理下一首，移除失败 %s", async failed => {
+  const { store, id, file } = renderOfflineApp(false, true);
+  if (failed) store.remove.mockRejectedValueOnce(new Error("文件正在使用"));
+  const click = async (name: string | RegExp) => fireEvent.click(await screen.findByRole("button", { name }));
+  await click("打开作品 ASMR 作品");
+  await click(/播放音轨 ASMR 作品/);
+  await click("返回作品库");
+  const page = await openOfflinePage(false);
+  fireEvent.click(await page.findByRole("button", { name: "打开作品 离线副本" }));
+  fireEvent.contextMenu(await screen.findByRole("button", { name: /播放音轨 NAS 作品/ }));
+  fireEvent.click(await screen.findByRole("menuitem", { name: "下一首播放" }));
+  await click("返回作品库");
+  await click("播放队列");
+  expect(await screen.findByRole("button", { name: /播放队列第 2 项.*NAS 作品/ })).toBeVisible();
+  await click("播放队列");
+  await click("管理离线文件 离线副本");
+  fireEvent.click(await screen.findByRole("checkbox", { name: /NAS 作品/ }));
+  await click(/移除所选/);
+  await click(/确认移除/);
+  await waitFor(() => expect(store.remove).toHaveBeenCalledWith(id, [file.relativePath]));
+  await screen.findByText(failed ? "文件正在使用" : "已移除所选本机文件");
+  await click("播放队列");
+  expect(await screen.findByRole("button", { name: /播放队列第 1 项.*ASMR 作品/ })).toHaveAttribute("aria-pressed", "true");
+  const next = screen.queryByRole("button", { name: /播放队列第 2 项/ });
+  if (failed) expect(next).toBeVisible();
+  else expect(next).toBeNull();
+});
+
+it.each([
+  { mobile: false, failed: false },
+  { mobile: true, failed: true },
+])("关闭后完成的离线任务不会把结果带到另一来源的同编号作品，移动端 $mobile，失败 $failed", async ({ mobile, failed }) => {
+  const { store, sourceFile } = renderOfflineApp(mobile);
+  let finish!: () => void;
+  store.download.mockImplementationOnce(() => new Promise((resolve, reject) => {
+    finish = () => failed ? reject(new Error("下载中断")) : resolve({ id: "local:offline:nas", added: 1, cancelled: false });
+  }));
+  const click = async (name: string | RegExp) => fireEvent.click(await screen.findByRole("button", { name }));
+  await click("打开作品 NAS 作品");
+  await click("下载到本机");
+  fireEvent.click(await screen.findByRole("checkbox", { name: "选择 " + sourceFile.relativePath }));
+  await click("下载所选文件");
+  await waitFor(() => expect(store.download).toHaveBeenCalled());
+  await click("关闭离线下载");
+  await click("返回作品库");
+  await act(async () => finish());
+  const message = failed ? "下载中断" : "已离线保存 1 个文件";
+  await screen.findByText("「NAS 作品」" + message);
+  await click("打开作品 ASMR 作品");
+  await click("下载到本机");
+  const other = within(await screen.findByRole("dialog", { name: "下载到本机" }));
+  await other.findByRole("checkbox", { name: "选择 ASMR 作品.mp3" });
+  expect(other.queryByText(message)).toBeNull();
+  expect(other.queryByRole("button", { name: /打开已下载/ })).toBeNull();
+});
+
 it.each([false, true])("按需离线只提交所选，从离线作品详情返回同一页面并逐项移除，移动端 %s", async mobile => {
   const { bridge, store: { download, remove }, id, file, nasWork, sourceFile } = renderOfflineApp(mobile);
   const click = async (name: string | RegExp) => fireEvent.click(await screen.findByRole("button", { name }));

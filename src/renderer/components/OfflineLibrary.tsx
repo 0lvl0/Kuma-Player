@@ -60,7 +60,8 @@ function ManageFiles({ album, busy, remove, playing }: {
 // Navigation can unmount the grid and chooser independently. Keep transfers
 // and their completion callbacks alive in the main application.
 export function useOfflineDownloads(store: OfflineStore | undefined, visible: boolean,
-  onChange: (message: string, failed: boolean) => void) {
+  onChange: (message: string, failed: boolean) => void,
+  onRemoved: (id: string, paths: string[]) => void) {
   const [source, setSource] = useState<WorkSummary | null>(null);
   const [managing, setManaging] = useState("");
   const client = useQueryClient();
@@ -77,15 +78,17 @@ export function useOfflineDownloads(store: OfflineStore | undefined, visible: bo
         return (cancelled ? "已取消，已保存 " : "已离线保存 ") + added + " 个文件";
       }
       await store!.remove(op.id, op.paths);
-      setManaging("");
+      onRemoved(op.id, op.paths);
+      setManaging(current => current === op.id ? "" : current);
       return "已移除所选本机文件";
     },
-    onSettled: async (message, error) => {
+    onSettled: async (message, error, op) => {
       await Promise.all([
         client.invalidateQueries({ queryKey: ["offline"] }),
         client.invalidateQueries({ queryKey: ["offline-progress"] }),
       ]);
-      onChange(error?.message ?? message ?? "", !!error);
+      const summary = error?.message ?? message ?? "";
+      onChange("download" in op ? `「${op.download.title}」${summary}` : summary, !!error);
     },
   });
   const activity = useQuery({
@@ -133,7 +136,12 @@ export function useOfflineDownloads(store: OfflineStore | undefined, visible: bo
     <button type="button" className="nas-download-secondary" disabled={cancel.isPending}
       onClick={() => cancel.mutate(active.workId)}>取消下载</button>
   </div> : change.isPending ? <p role="status">正在处理所选文件…</p> : null;
-  const issue = cancel.error ?? change.error;
+  // Transfers outlive the picker. Progress is shared, but completion and
+  // error text belong to the work that started the operation.
+  const op = change.variables;
+  const matchesSource = !source || (op && "download" in op && op.download.workId === source.id);
+  const issue = (!source || cancel.variables === source.id ? cancel.error : null)
+    ?? (matchesSource ? change.error : null);
   return {
     source, setSource, closePicker, managing, setManaging,
     works, summary, footer, index, busy, status, issue,
@@ -143,7 +151,7 @@ export function useOfflineDownloads(store: OfflineStore | undefined, visible: bo
       workId: work.id, upstreamId: upstreamWorkId(work), title: work.title || getWorkDisplayCode(work) || "未命名作品",
       creator: work.creator, rjCode: getWorkDisplayCode(work), selected,
     } }),
-    message: change.isSuccess ? change.data : null,
+    message: matchesSource && change.isSuccess ? change.data : null,
   };
 }
 

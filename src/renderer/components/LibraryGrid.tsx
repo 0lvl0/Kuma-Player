@@ -183,7 +183,9 @@ export function LibraryGrid({
     () => libraryRoots.filter((root) => root.status === "unreachable"),
     [libraryRoots],
   );
-  const [selectedPath, setSelectedPath] = useState(() => returnPosition?.current?.path ?? null);
+  const [localPath, setSelectedPath] = useState(() => returnPosition?.current?.path ?? null);
+  // Collections share the library grid but search across all their folders.
+  const selectedPath = activeCollectionId === null ? localPath : null;
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const favorites = mode === "favorites";
   const isTimeline = mode === "recent" || favorites || mode === "offline";
@@ -368,7 +370,8 @@ export function LibraryGrid({
   let emptyMessage = libraryRoot
     ? "未发现作品，请确认资料库目录内有音声文件。"
     : "添加本地音声资料库目录后，作品会自动识别并显示在这里。";
-  if (mobile) emptyMessage = "从本机导入音频或视频，随时离线播放。";
+  if (mobile) emptyMessage = libraryRoots.some(r => r.imported && r.status === "removed")
+    ? "在「来源」中恢复已隐藏的作品，或导入新文件。" : "从本机导入音频或视频，随时离线播放。";
   if (hasFilter) emptyMessage = "没有匹配的作品。";
   else if (favorites) emptyMessage = collectionMessage ?? "点击作品封面左上角的爱心，就能把作品收藏到这里。";
   else if (isTimeline) emptyMessage = "暂无最近播放。播放一部当前可用的作品后会出现在这里。";
@@ -406,7 +409,7 @@ export function LibraryGrid({
               onReconnectRoot={onReconnectRoot}
               onRescanRoot={onRescanRoot}
               reconnectingRootId={reconnectingRootId}
-              roots={libraryRoots.filter((root) => root.status !== "removed")}
+              roots={libraryRoots.filter((root) => root.status !== "removed" || (mobile && root.imported))}
             />}
             {activeCollection && onManageCollection ? (
               <button className="library-header-action" disabled={refreshingCollection}
@@ -729,7 +732,15 @@ function LibrarySourcePanel({
             <p className="source-panel-empty">暂无来源</p>
           ) : (
             <ul className="source-panel-list">
-              {roots.map((root) => (
+              {roots.map((root) => root.status === "removed" ? (
+                <li className="source-panel-item" key={root.id}>
+                  <span className="source-panel-name">{root.name}</span>
+                  <span className="source-panel-count">已隐藏</span>
+                  <button type="button" disabled={isScanning || reconnectingRootId !== null}
+                    aria-label={`管理副本 ${root.name}`}
+                    onClick={() => { setOpen(false); onClearRootIndex?.(root); }}>管理</button>
+                </li>
+              ) : (
                 <li className="source-panel-item" key={root.id}>
                   <span className={`status-dot ${root.status}`} title={root.status === "available" ? "可达" : "不可达"} />
                   <span className="source-panel-name" title={root.path}>{root.name}</span>
@@ -765,10 +776,10 @@ function LibrarySourcePanel({
                     <ArrowsClockwise aria-hidden="true" size={15} />
                   </button>
                   <button
-                    aria-label={`移除 ${root.name}`}
+                    aria-label={`${root.imported ? "隐藏" : "移除"} ${root.name}`}
                     disabled={isScanning || reconnectingRootId !== null}
-                    onClick={() => onClearRootIndex?.(root)}
-                    title="移除"
+                    onClick={() => { if (root.imported) setOpen(false); onClearRootIndex?.(root); }}
+                    title={root.imported ? "隐藏" : "移除"}
                     type="button"
                   >
                     <X aria-hidden="true" size={15} />

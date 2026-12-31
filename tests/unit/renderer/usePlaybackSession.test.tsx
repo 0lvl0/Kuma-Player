@@ -120,6 +120,26 @@ describe("usePlaybackSession", () => {
     expect(result.current.queueActions.restore).toBeUndefined();
   });
 
+  it("移除离线文件只清理指定作品的对应队列项，撤销随机也不会恢复它", () => {
+    const a = media("01.mp3"), b = media("01.mp3"), c = media("02.mp3");
+    const offline = { ...work([b, c]), id: "local:offline:test" };
+    const { result } = renderHook(() => usePlaybackSession());
+    act(() => result.current.start({ work: work([a]), track: a }));
+    act(() => result.current.enqueue(offline, b, "next"));
+    act(() => result.current.enqueue(offline, c, "end"));
+    act(() => result.current.queueActions.shuffle!());
+    act(() => result.current.detachSource((owner, track) =>
+      owner.id === offline.id && track.relativePath === b.relativePath));
+    expect(result.current.session?.queue).toEqual([a, c]);
+    expect(Array.from(result.current.session?.owners?.keys() ?? [])).not.toContain(b);
+    act(() => result.current.queueActions.restore!());
+    expect(result.current.session?.track).toBe(a);
+    expect(result.current.session?.queue).toEqual([a, c]);
+    act(() => result.current.next());
+    expect(result.current.session?.work).toBe(offline);
+    expect(result.current.session?.track).toBe(c);
+  });
+
   it("远程源的重名同编号条目按目录序号换签，切换账号只清掉相关队列", () => {
     const files = (v: number) => [0,1].map(i => ({ ...media("a.wav"),path:`https://example/${i}?v=${v}` }));
     const original = files(1),fresh = files(2);

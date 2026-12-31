@@ -23,7 +23,7 @@ export interface NativeAudioState {
   // Only requested when the WebView is recreated around a running process.
   temporary?: boolean;
   fromFileTree?: boolean;
-  catalog?: [workId: string, relativePath: string, type?: QueueTrack["type"], mediaId?: string | null][];
+  catalog?: [workId: string, relativePath: string, type?: QueueTrack["type"], mediaId?: string | null, occurrence?: number][];
   repeatMode?: PlaybackSnapshot["repeatMode"];
 }
 export interface QueueTrack {
@@ -52,6 +52,7 @@ interface QueueSnapshot {
 // Positions are relative to baseRevision, never to the WebView's playhead.
 export type QueueEdit =
   | { order?: number[] }
+  | { retain: number[] }
   | { move: [from: number, to: number] }
   | { splice: { at: number; remove: number; insert: QueueTrack[] } }
   | { refresh: [index: number, track: QueueTrack][] };

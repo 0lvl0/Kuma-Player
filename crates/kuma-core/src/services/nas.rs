@@ -358,6 +358,7 @@ fn short_tokens_hide_affected_diagnostics_without_mangling_links() {
 }
 
 fn validate_job(job: &mut Value, token: &str) -> Result<(), String> {
+    let retry_delay = job.get("retryInSeconds").cloned();
     fields(
         job,
         &[
@@ -415,6 +416,12 @@ fn validate_job(job: &mut Value, token: &str) -> Result<(), String> {
         })
     {
         return Err(INVALID.into());
+    }
+    if let Some(delay) = retry_delay {
+        if !delay.is_null() && !integer(&delay) {
+            return Err(INVALID.into());
+        }
+        job["retryInSeconds"] = delay;
     }
     diagnostic(&mut job["error"], token)
 }

@@ -29,6 +29,11 @@ pub struct ScanState {
 }
 
 impl ScanState {
+    #[cfg(any(target_os = "ios", target_os = "android", test))]
+    pub(super) fn busy(&self) -> Fallible<bool> {
+        Ok(lock(&self.control)?.active)
+    }
+
     pub(super) fn control(&self, action: &str) -> Fallible<Value> {
         let mut state = lock(&self.control)?;
         if state.active {
@@ -349,7 +354,7 @@ impl Scanner<'_> {
             }
         } else {
             self.dirs += 1;
-            for (path, is_dir) in read(&base)? {
+            for (path, is_dir, entry) in read(&base)? {
                 if self.stopped()? {
                     break;
                 }
@@ -372,7 +377,7 @@ impl Scanner<'_> {
                 } else {
                     self.visited += 1;
                     if let Some(kind @ ("audio" | "video")) = classify(&path) {
-                        let item = read_file(&base, &path, kind)?;
+                        let item = indexed_file(&base, &path, kind, file_size(&entry)?)?;
                         self.index_work(&path, true, &[item])?;
                     } else {
                         self.ignored.push(path.clone());
@@ -420,10 +425,10 @@ impl Scanner<'_> {
             self.dirs += 1;
             self.report("scanning", Some(&dir));
             let items = read(&dir)?;
-            let leaf = items.iter().all(|(_, is_dir)| !*is_dir);
+            let leaf = items.iter().all(|(_, is_dir, _)| !*is_dir);
             let mtime = if leaf { Some(modified(&dir)?) } else { None };
             let mut local = Vec::new();
-            for (path, is_dir) in items {
+            for (path, is_dir, entry) in items {
                 if self.stopped()? {
                     return Ok(());
                 }
@@ -433,7 +438,9 @@ impl Scanner<'_> {
                 }
                 self.visited += 1;
                 if let Some(kind) = classify(&path) {
-                    local.push((path, kind));
+                    let size = file_size(&entry)?;
+                    self.report("scanning", Some(&path));
+                    local.push((path, kind, size));
                 } else {
                     self.ignored.push(path);
                 }
@@ -450,12 +457,11 @@ impl Scanner<'_> {
             } else {
                 None
             };
-            // Never restore a partial manifest. Paths and types come from this
-            // enumeration even when the expensive per-file stat calls are skipped.
+            // In-place edits can change file sizes without touching directory mtime.
             if let Some(mut entries) = cached.filter(|cache| {
                 cache.len() == local.len()
-                    && cache.iter().zip(&local).all(|(entry, (path, kind))| {
-                        Path::new(&entry.path) == path && entry.kind == *kind
+                    && cache.iter().zip(&local).all(|(entry, (path, kind, size))| {
+                        Path::new(&entry.path) == path && entry.kind == *kind && entry.size == *size
                     })
             }) {
                 for item in &mut entries {
@@ -465,12 +471,11 @@ impl Scanner<'_> {
                 continue;
             }
             let first = files.len();
-            for (path, kind) in local {
+            for (path, kind, size) in local {
                 if self.stopped()? {
                     return Ok(());
                 }
-                files.push(read_file(work, &path, kind)?);
-                self.report("scanning", Some(&path));
+                files.push(indexed_file(work, &path, kind, size)?);
             }
             if let Some(time) = mtime {
                 if time != modified(&dir)? {
@@ -622,7 +627,7 @@ fn retry<T>(f: impl Fn() -> io::Result<T>) -> io::Result<T> {
     f()
 }
 
-fn read(path: &Path) -> Fallible<Vec<(PathBuf, bool)>> {
+fn read(path: &Path) -> Fallible<Vec<(PathBuf, bool, fs::DirEntry)>> {
     // Never traverse a nested symlink, including one swapped in after reading
     // its parent. A failed read aborts before the old index can be reconciled.
     let mut entries = retry(|| {
@@ -637,7 +642,7 @@ fn read(path: &Path) -> Fallible<Vec<(PathBuf, bool)>> {
                 if entry.file_name().to_str().is_none() {
                     return Err(io::ErrorKind::InvalidData.into());
                 }
-                out.push((entry.path(), kind.is_dir()));
+                out.push((entry.path(), kind.is_dir(), entry));
             }
         }
         Ok(out)
@@ -654,16 +659,22 @@ fn modified(dir: &Path) -> Fallible<String> {
     })
 }
 
-fn read_file(base: &Path, path: &Path, kind: &str) -> Fallible<IndexedFile> {
-    let info = retry(|| fs::symlink_metadata(path))?;
+fn file_size(entry: &fs::DirEntry) -> Fallible<u64> {
+    // DirEntry::metadata does not follow symlinks and can reuse the size
+    // returned by directory enumeration on Windows, including network shares.
+    let info = retry(|| entry.metadata())?;
     if !info.is_file() {
         return Err("媒体路径已变更，请重试。".into());
     }
+    Ok(info.len())
+}
+
+fn indexed_file(base: &Path, path: &Path, kind: &str, size: u64) -> Fallible<IndexedFile> {
     Ok(IndexedFile {
         kind: kind.to_owned(),
         path: path.to_str().ok_or("文件名编码无效。")?.to_owned(),
         relative: relative(base, path)?,
-        size: info.len(),
+        size,
         ..Default::default()
     })
 }

@@ -1,0 +1,28 @@
+.render-recovery {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  overflow: auto;
+  padding: max(24px, env(safe-area-inset-top)) max(20px, env(safe-area-inset-right))
+    max(24px, env(safe-area-inset-bottom)) max(20px, env(safe-area-inset-left));
+  background: var(--fs-bg);
+  color: var(--fs-text);
+  font: 16px/1.6 system-ui, sans-serif;
+}
+.render-recovery > div { margin: auto; width: min(100%, 26rem); }
+.render-recovery h1 { margin: 0; font-size: 24px; }
+.render-recovery p { margin: 12px 0; color: var(--fs-text-muted); }
+.render-recovery [role="status"] { font-size: 14px; }
+.render-recovery-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 24px; }
+.render-recovery button, .render-recovery textarea {
+  min-height: 44px;
+  padding: 8px 14px;
+  border: 1px solid var(--fs-border-strong);
+  border-radius: 9px;
+  background: var(--fs-control);
+  color: inherit;
+  font: inherit;
+}
+.render-recovery button { cursor: pointer; }
+.render-recovery button:first-child { background: var(--fs-blue); color: var(--fs-on-accent); }
+.render-recovery textarea { width: 100%; resize: vertical; }

@@ -77,20 +77,44 @@ fn remote_files_match(db: &Connection, work: u64, files: &[IndexedFile]) -> Fall
 
 pub(super) fn store(db: &Connection, entry: Entry<'_>, mark_played: bool) -> Fallible<u64> {
     let digest = entry.remote.is_none().then(|| local_digest(&entry));
+    let mut downloaded_cover = None;
     if let Some(hash) = &digest {
         let mut existing = db.prepare_cached(
-            "SELECT w.id FROM works w JOIN file_search s ON w.id=s.work_id
+            "SELECT w.id,w.cover_path,w.metadata_json IS NOT NULL,s.digest IS ?3
+             FROM works w LEFT JOIN file_search s ON w.id=s.work_id
              JOIN library_roots r ON r.id=w.root_id
              WHERE w.stable_id=?1 AND w.root_id=?2 AND r.status!='removed'
-               AND w.source_type='local' AND s.digest=?3",
+               AND w.source_type='local'",
         )?;
-        if let Some(id) = existing
+        if let Some((id, cover, has_metadata, unchanged)) = existing
             .query_row(params![entry.id, entry.root, hash.as_slice()], |row| {
-                row.get(0)
+                Ok((
+                    row.get::<_, u64>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, bool>(2)?,
+                    row.get::<_, bool>(3)?,
+                ))
             })
             .optional()?
         {
-            return Ok(id);
+            // Manual edits also set metadata_json. Only artwork outside the
+            // indexed folder can be a separate metadata download.
+            if has_metadata
+                && cover
+                    .as_deref()
+                    .is_some_and(|p| !Path::new(p).starts_with(entry.base))
+            {
+                downloaded_cover = cover;
+            } else if unchanged && cover.as_deref() != entry.cover {
+                // Older builds could store a stale local cover with a fresh digest.
+                db.execute(
+                    "UPDATE works SET cover_path=? WHERE id=?",
+                    params![entry.cover, id],
+                )?;
+            }
+            if unchanged {
+                return Ok(id);
+            }
         }
     }
     let mut audio = 0;
@@ -127,13 +151,12 @@ pub(super) fn store(db: &Connection, entry: Entry<'_>, mark_played: bool) -> Fal
         image_count=excluded.image_count,has_subtitles=excluded.has_subtitles,
         title=CASE WHEN ?3='local' AND works.metadata_json IS NOT NULL THEN works.title ELSE excluded.title END,
         creator=CASE WHEN ?3='local' THEN works.creator ELSE excluded.creator END,
-        cover_path=CASE WHEN ?3='local' AND works.metadata_json IS NOT NULL
-            THEN coalesce(works.cover_path,excluded.cover_path) ELSE excluded.cover_path END,
+        cover_path=excluded.cover_path,
         metadata_json=coalesce(excluded.metadata_json,works.metadata_json),
         last_played_at=coalesce(excluded.last_played_at,works.last_played_at)
       WHERE works.root_id=excluded.root_id RETURNING id")?.query_row(
       params![entry.id,entry.root,source,entry.kind,entry.base,entry.language,external,entry.rj,entry.title,
-          creator,entry.cover,metadata,audio,video,image,subs,stamp], |r|r.get::<_,u64>(0))?;
+          creator,downloaded_cover.as_deref().or(entry.cover),metadata,audio,video,image,subs,stamp], |r|r.get::<_,u64>(0))?;
     // Keep the history and metadata upsert above even for a track change
     // in the same album. The saved progress already belongs to these rows.
     if entry.remote.is_some() && remote_files_match(db, id, entry.files)? {
@@ -262,10 +285,17 @@ pub(super) fn detail(core: &Core, db: &Connection, stable: &str) -> Fallible<Val
         .optional()?.ok_or("作品已移除，请刷新资料库。")?;
     let mut q = db.prepare("SELECT * FROM media_files WHERE work_id=? ORDER BY sort_order")?;
     let mut rows = q.query([id])?;
+    let is_offline = stable.starts_with("local:offline:");
     let mut media = Vec::new();
     let mut subs = Vec::new();
     while let Some(row) = rows.next()? {
         let path = row.get::<_, String>("path")?;
+        let size = row.get::<_, u64>("size_bytes")?;
+        // Keep broken downloads in the manager for removal or retry, but
+        // never issue playback URLs or match subtitles for them.
+        if is_offline && !offline::present(&path, size) {
+            continue;
+        }
         let url = if remote {
             path.clone()
         } else {
@@ -283,7 +313,7 @@ pub(super) fn detail(core: &Core, db: &Connection, stable: &str) -> Fallible<Val
         }
         item["type"] = json!(kind);
         item["durationMs"] = json!(row.get::<_, Option<u64>>("duration_ms")?);
-        item["sizeBytes"] = json!(row.get::<_, u64>("size_bytes")?);
+        item["sizeBytes"] = json!(size);
         if let Some(url) = row.get::<_, Option<String>>("stream_url")? {
             item["streamUrl"] = json!(url);
         }
@@ -464,14 +494,15 @@ impl<'a> SubtitleIndex<'a> {
             if let Some(sub) = folder.exact.get(name) {
                 return Some(*sub);
             }
-            if let Some(sub) = track(name).and_then(|n| folder.track.get(&n)) {
+            let number = track(name);
+            if let Some(sub) = number.and_then(|n| folder.track.get(&n)) {
                 return Some(*sub);
             }
-            if let Some((_, sub)) = folder
-                .ordered
-                .iter()
-                .find(|(stem, _)| stem.contains(name) || name.contains(stem))
-            {
+            // Equal track numbers matched above. Don't let Track1 match Track10.
+            if let Some((_, sub)) = folder.ordered.iter().find(|(stem, _)| {
+                (stem.contains(name) || name.contains(stem))
+                    && (number.is_none() || track(stem).is_none())
+            }) {
                 return Some(*sub);
             }
         }
@@ -497,5 +528,27 @@ pub(super) fn map_urls(v: &mut Value, map: impl Fn(&str) -> String + Copy) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod subtitle_tests {
+    use super::*;
+
+    #[test]
+    fn conflicting_track_numbers_never_match_by_substring() {
+        let files = [
+            "CD/Track10.srt",
+            "字幕/Track1.lrc",
+            "CD/1.srt",
+            "字幕/11.zh.srt",
+        ]
+        .map(|path| json!({"relativePath": path}));
+        let index = SubtitleIndex::new(&files);
+        assert_eq!(index.find("CD/11.mp3"), None);
+        assert_eq!(index.find("CD/Track1.wav"), Some(&files[2]));
+        assert_eq!(index.find("CD/Track10.wav"), Some(&files[0]));
+        let fallback = SubtitleIndex::new(&files[..2]);
+        assert_eq!(fallback.find("CD\\Track1.wav"), Some(&files[1]));
     }
 }

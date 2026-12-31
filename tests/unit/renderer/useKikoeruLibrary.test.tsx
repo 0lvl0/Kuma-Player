@@ -66,6 +66,8 @@ function setup(
   subtitleFilter: "all" | "with" | "without" = "all",
 ) {
   const invoke = vi.spyOn(api, "invoke").mockImplementation(async (channel) => {
+    if (channel === channels.kikoeruAccounts) return [] as never;
+    if (channel === channels.kikoeruConnect) return { root } as never;
     if (channel === channels.kikoeruGetTracks) return await onTracks() as never;
     if (channel === channels.kikoeruGetWork) return work as never;
     if (channel === channels.kikoeruListWorks) {
@@ -117,9 +119,16 @@ function serverPage(page: number, size: number, total: number): KikoeruWorksPage
 }
 function setupFeed(load: (params: FeedRequest) => Promise<KikoeruWorksPage>, initialProps = feedOptions) {
   const list = vi.fn(load);
+  let username = "A";
   vi.spyOn(api, "invoke").mockImplementation(async (channel, payload) => {
     if (channel === channels.kikoeruListWorks) return await list(payload as FeedRequest) as never;
-    if (channel === channels.kikoeruConnect) return { root: initialProps.root } as never;
+    if (channel === channels.kikoeruAccounts) {
+      return [{ serverUrl: initialProps.root?.path, username, hasSavedPassword: true }] as never;
+    }
+    if (channel === channels.kikoeruConnect) {
+      username = (payload as { username?: string }).username?.trim() ?? username;
+      return { root: initialProps.root } as never;
+    }
     return [] as never;
   });
   const client = new QueryClient({ defaultOptions: { queries: { retryDelay: 0 } } });
@@ -184,6 +193,54 @@ describe("Kikoeru 和 ASMR.ONE 作品滚动加载", () => {
     expect(result.current.pageData).toBeUndefined();
     await waitFor(() => expect(result.current.pageData?.items).toHaveLength(1));
     expect(list.mock.calls.map(([p]) => p.tagId)).toEqual([undefined, 7, 7, undefined]);
+  });
+
+  it.each([false, true])("同地址换账号后，新目录等待或失败时均不显示旧目录，移动端 %s", async mobile => {
+    vi.stubGlobal("dlsitePlayer", { isTauri: true, isMobile: mobile });
+    try {
+      let fail!: (reason: Error) => void;
+      const pending = new Promise<KikoeruWorksPage>((_, reject) => { fail = reject; });
+      let switched = false;
+      const { result, rerender } = setupFeed(async () => switched ? pending : serverPage(1, 40, 3));
+      await waitFor(() => expect(result.current.pageData?.items).toHaveLength(3));
+      if (mobile) rerender({ ...feedOptions, catalogEnabled: false });
+      switched = true;
+      await act(async () => { await result.current.connect({ serverUrl: root.path, username: "B" }); });
+      if (mobile) rerender(feedOptions);
+      await waitFor(() => expect(result.current.listQuery.isFetching).toBe(true));
+      expect(result.current.pageData).toBeUndefined();
+      await act(async () => fail(new Error("offline")));
+      await waitFor(() => expect(result.current.listQuery.isError).toBe(true));
+      expect(result.current.pageData).toBeUndefined();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("换账号时旧账号的首屏仍在请求，迟到的结果不能替换新目录", async () => {
+    let finish!: (page: KikoeruWorksPage) => void;
+    const pending = new Promise<KikoeruWorksPage>(resolve => { finish = resolve; });
+    let switched = false;
+    const { result, list } = setupFeed(async () => switched ? serverPage(1, 40, 2) : pending);
+    await waitFor(() => expect(list).toHaveBeenCalledTimes(1));
+    switched = true;
+    await act(async () => { await result.current.connect({ serverUrl: root.path, username: "B" }); });
+    await waitFor(() => expect(result.current.pageData?.items).toHaveLength(2));
+    await act(async () => finish(serverPage(1, 40, 5)));
+    expect(result.current.pageData?.items).toHaveLength(2);
+  });
+
+  it.each([undefined, " A "])("同一账号重连后刷新失败仍保留可读目录，用户名 %s", async username => {
+    let reconnected = false;
+    const { result } = setupFeed(async () => {
+      if (reconnected) throw new Error("offline");
+      return serverPage(1, 40, 3);
+    });
+    await waitFor(() => expect(result.current.pageData?.items).toHaveLength(3));
+    reconnected = true;
+    await act(async () => { await result.current.connect({ serverUrl: root.path, username }); });
+    await waitFor(() => expect(result.current.listQuery.isError).toBe(true));
+    expect(result.current.pageData?.items).toHaveLength(3);
   });
 
   it("移动端收到内存警告后保留当前页面，释放闲置筛选", async () => {
@@ -472,6 +529,20 @@ describe("Kikoeru 和 ASMR.ONE 作品滚动加载", () => {
 });
 
 describe("useKikoeruLibrary forced directory refresh", () => {
+  it("同地址换账号时，旧的文件请求不能沿用新账号的查询结果", async () => {
+    let finish!: (value: KikoeruTrackResult) => void;
+    const response = new Promise<KikoeruTrackResult>(resolve => { finish = resolve; });
+    let switched = false;
+    const { result } = setup(async () => switched ? tracks("B.mp3") : response);
+    let pending!: Promise<unknown>;
+    act(() => { pending = result.current.ensureTracks(work).catch(error => error); });
+    await waitFor(() => expect(result.current.tracksQuery.isFetching).toBe(true));
+    switched = true;
+    await act(async () => { await result.current.connect({ serverUrl: root.path, username: "B" }); });
+    await act(async () => { finish(tracks("A.mp3")); });
+    expect(await pending).toEqual(expect.objectContaining({ message: "Kikoeru 来源已切换，请重新打开作品。" }));
+  });
+
   it("rejects late tracks after switching sources so they cannot start playback", async () => {
     let finish!: (value: KikoeruTrackResult) => void;
     const response = new Promise<KikoeruTrackResult>((resolve) => { finish = resolve; });

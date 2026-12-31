@@ -4,7 +4,7 @@ import { parseTimestampToMs } from "../time.js";
 export function parseSrt(input: string): ParsedCue[] {
   return input
     .replace(/\r/g, "")
-    .split(/\n{2,}/)
+    .split(/\n\s*\n/)
     .flatMap((block) => {
       const lines = block
         .split("\n")

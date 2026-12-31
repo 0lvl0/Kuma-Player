@@ -23,7 +23,8 @@ export async function request<T>(channel: string, payload?: unknown) {
     }
     const result = await invoke<T>("player", { channel, payload: payload ?? null });
     if (channel === "mediaCache:clear" || channel === "kikoeru:connect" || channel === "voiceComic:setup"
-      || channel === "library:clearRootIndex" || channel === "library:scan" || channel === "library:refreshMetadata"
+      || channel === "library:clearRootIndex" || channel === "library:manageImport"
+      || channel === "library:scan" || channel === "library:refreshMetadata"
       || (channel === "library:offline" && (payload as { op?: string })?.op === "remove")) {
       clearCoverPool();
       clearRemoteSubtitles();

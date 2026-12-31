@@ -19,7 +19,7 @@ from nas_downloader.manifest import MAX_REQUEST_BYTES, manifest_id, select_manif
 from nas_downloader.safety import ManifestLimitError, check_tree_limits, work_id
 from nas_downloader.store import ScopeConflict, Store, public_job
 from nas_downloader.worker import Worker
-from test_downloader import API, CDN, Base, FakeKikoeru, FakeRemote, LoopbackServer
+from test_downloader import API, CDN, Base, FakeKikoeru, FakeRemote, LoopbackServer, Response
 
 
 def variant_remote():
@@ -274,6 +274,57 @@ class DownloadScopeTests(Base):
 
 @unittest.skipUnless(os.name == "posix", "Requires real POSIX SafeTree, directory fsync and kernel no-replace publication")
 class SelectedPublicationTests(Base):
+    def test_resume_refreshes_expired_urls_by_path_without_broadening_the_selection(self):
+        preview = self.worker.preview("RJ123456", API)
+        selected = ["音频", "说明.txt"]
+        prepared = self.worker.prepare_submission("RJ123456", API, preview["manifestId"], selected)
+        job = self.store.create("RJ123456", API, manifest_id=preview["manifestId"],
+                                selected_paths=selected, prepared=prepared)
+        old = CDN + "/readme"
+        self.remote.scripted[old] = [
+            Response(b"he", headers={"Content-Length": "5", "ETag": '"v1"'},
+                     callback=lambda: self.store.pause(job["id"])),
+            Response(status=403)]
+        self.assertEqual(self.process(job)["state"], "paused")
+        new = old + "?signature=renewed"
+        self.remote.nodes[1]["mediaDownloadUrl"] = new
+        self.remote.content[new] = b"world"
+        self.remote.nodes.reverse()
+        self.store.retry(job["id"])
+        done = self.process(self.store.take())
+        self.assertEqual(done["state"], "completed", done["error"])
+        self.assertEqual(done["selectedPaths"], selected)
+        self.assertEqual([url for url, _ in self.remote.requests], [CDN + "/audio", old, old, new])
+        self.assertEqual(self.remote.requests[-2][1]["Range"], "bytes=2-")
+        self.assertNotIn("Range", self.remote.requests[-1][1])
+        final = self.config.library / "RJ123456"
+        self.assertEqual((final / "说明.txt").read_bytes(), b"world")
+        self.assertFalse((final / "附赠.zip").exists())
+
+    def test_expired_link_cannot_extend_a_directory_selected_in_the_preview(self):
+        preview = self.worker.preview("RJ123456", API)
+        prepared = self.worker.prepare_submission("RJ123456", API, preview["manifestId"], ["音频"])
+        job = self.store.create("RJ123456", API, manifest_id=preview["manifestId"],
+                                selected_paths=["音频"], prepared=prepared)
+        self.remote.scripted[CDN + "/audio"] = [Response(status=403)]
+        self.remote.nodes[0]["children"].append({"type": "audio", "title": "02.wav", "size": 3,
+                                                  "mediaDownloadUrl": CDN + "/zip"})
+        failed = self.process(job)
+        self.assertEqual(failed["state"], "failed")
+        self.assertIn("清单已变化", failed["error"])
+        self.assertEqual(len(self.remote.requests), 1)
+        self.assertEqual([item["path"] for item in failed["files"]], ["音频/01.wav"])
+        self.assertFalse((self.config.library / "RJ123456").exists())
+
+    def test_expired_link_full_tree_refresh_rejects_changed_checksum(self):
+        job = self.worker.prepare(self.job())
+        self.remote.nodes[0]["children"][0]["sha256"] = "0" * 64
+        self.remote.scripted[CDN + "/audio"] = [Response(status=410)]
+        failed = self.process(job)
+        self.assertEqual(failed["state"], "failed")
+        self.assertIn("清单已变化", failed["error"])
+        self.assertEqual(len(self.remote.requests), 1)
+
     def test_full_worker_publishes_only_selected_original_files_and_empty_subdirectories(self):
         remote = variant_remote()
         worker = Worker(self.config, self.store, remote, self.kikoeru)

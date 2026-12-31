@@ -51,6 +51,8 @@ pub fn attach(core: Weak<Core>) {
                     (op, op == "snapshot" && action["catalog"] == true)
                 }
                 Ok(Message::Decoder(_)) => ("event", false),
+                #[cfg(any(target_os = "ios", test))]
+                Ok(Message::HeadphonesRemoved) => ("headphonesRemoved", false),
                 Err(_) => ("stop", false),
             };
             let snapshot = op == "snapshot";
@@ -73,6 +75,10 @@ pub fn attach(core: Weak<Core>) {
                     reply_only,
                     None,
                 ),
+                #[cfg(any(target_os = "ios", test))]
+                Ok(Message::HeadphonesRemoved) => {
+                    (engine.headphones_removed(&core).await, None, false, None)
+                }
                 Err(deadline) => {
                     // Also wake WebView playback (video or an audio fallback).
                     core.emit("audio:sleepTimerExpired", json!(deadline));
@@ -219,6 +225,13 @@ pub async fn command(action: Value) -> Reply {
 
 pub async fn revalidate() {
     let _ = enqueue(json!({"op":"revalidate"}), false).await;
+}
+
+#[cfg(target_os = "ios")]
+pub fn headphones_removed() {
+    if let Some(inbox) = COMMANDS.get() {
+        inbox.headphones_removed();
+    }
 }
 
 async fn enqueue(action: Value, reply_only: bool) -> Reply {

@@ -9,7 +9,7 @@ use tokio::sync::{oneshot, Notify, Semaphore};
 
 const REQUESTS: usize = 64;
 const CLOCK_LIMIT: usize = REQUESTS - 12;
-const LIMIT: usize = 256;
+const LIMIT: usize = 256; // Commands and callbacks; two extra slots for route loss.
 
 pub(super) struct Inbox {
     queue: Mutex<VecDeque<Message>>,
@@ -53,6 +53,30 @@ impl Inbox {
         Ok(())
     }
 
+    #[cfg(any(target_os = "ios", test))]
+    pub(super) fn headphones_removed(&self) {
+        let Ok(mut queue) = self.queue.lock() else {
+            return;
+        };
+        if self.requests.is_closed() || matches!(queue.back(), Some(Message::HeadphonesRemoved)) {
+            return;
+        }
+        // Never wait on a UI permit or merge into a stale decoder load.
+        // During route flapping keep the first pause and the most recent
+        // one, in case a play request was enqueued between them.
+        if let Some((i, _)) = queue
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| matches!(m, Message::HeadphonesRemoved))
+            .nth(1)
+        {
+            queue.remove(i);
+        }
+        queue.push_back(Message::HeadphonesRemoved);
+        drop(queue);
+        self.available.notify_one();
+    }
+
     pub(super) fn decoder(&self, event: DecoderEvent) {
         let Ok(mut queue) = self.queue.lock() else {
             return;
@@ -92,17 +116,17 @@ impl Inbox {
     }
 
     fn compact(queue: &mut VecDeque<Message>, event: DecoderEvent) {
-        // All callbacks now belong to this load. At most 64 requests can
-        // separate >=128 callbacks into 65 runs, so an adjacent pair exists.
-        // Treat the incoming event as a virtual last element (never push #257).
+        // All callbacks now belong to this load. At most 64 requests and
+        // two route events separate >=126 callbacks into at most 67 runs.
+        // Treat the incoming event as a virtual last element.
         let mut fallback = None;
         let pair = (0..queue.len()).rev().find(|&i| {
             let Message::Decoder(left) = &queue[i] else {
                 return false;
             };
             let right = match queue.get(i + 1) {
-                Some(Message::Request { .. }) => return false,
                 Some(Message::Decoder(right)) => right,
+                Some(_) => return false,
                 None => &event,
             };
             fallback.get_or_insert(i);
@@ -135,7 +159,7 @@ impl Inbox {
                 e,
                 queue.iter().map_while(|m| match m {
                     Message::Decoder(next) => Some(next),
-                    Message::Request { .. } => None,
+                    _ => None,
                 }),
             );
         }
@@ -246,6 +270,41 @@ mod tests {
         assert!(inbox.queue.lock().unwrap().iter().all(
             |item| matches!(item, Message::Decoder(e) if e.load_id()==2 && e.error_code().is_none())
         ));
+    }
+
+    #[tokio::test]
+    async fn route_loss_survives_full_request_slots_and_callback_overload() {
+        let inbox = Inbox::new();
+        let engine = Engine::default();
+        for i in 0..LIMIT - REQUESTS {
+            inbox.decoder(event(i));
+        }
+        for n in 0..REQUESTS {
+            let (send, _) = oneshot::channel();
+            inbox.request(json!(n), true, send).await.unwrap();
+        }
+        for n in 0..100 {
+            inbox.headphones_removed();
+            inbox.decoder(event(n));
+        }
+        inbox.headphones_removed();
+        assert!(inbox.queue.lock().unwrap().len() <= LIMIT + 2);
+        let mut requests = 0;
+        let mut pauses = 0;
+        while let Some(message) = inbox.pop(&engine) {
+            match message {
+                Message::Request { action, .. } => {
+                    assert_eq!(action, requests);
+                    requests += 1;
+                }
+                Message::HeadphonesRemoved => {
+                    assert_eq!(requests, REQUESTS);
+                    pauses += 1;
+                }
+                Message::Decoder(_) => {}
+            }
+        }
+        assert_eq!(pauses, 2);
     }
 
     #[tokio::test]

@@ -27,6 +27,9 @@ impl Queue {
         let mut recheck = false;
         if let Some(order) = fields.get("order") {
             self.permute(order)?;
+        } else if let Some(rows) = fields.get("retain") {
+            self.retain_rows(rows)?;
+            recheck = true;
         } else if let Some(value) = fields.remove("move") {
             let [from, to] = serde_json::from_value(value).map_err(|_| INVALID)?;
             self.move_row(from, to)?;
@@ -71,6 +74,35 @@ impl Queue {
         }
         self.repeat_mode = repeat;
         Ok(recheck)
+    }
+
+    // A reconnect can discover several gaps at once. Keep the original
+    // grants and exact decoder row, even if playback advanced in the interim.
+    fn retain_rows(&mut self, rows: &Value) -> Result<(), String> {
+        let rows = rows
+            .as_array()
+            .filter(|rows| rows.len() < self.tracks.len())
+            .ok_or(INVALID)?;
+        let mut tracks = Vec::with_capacity(rows.len());
+        let mut previous = None;
+        let mut current = None;
+        for row in rows {
+            let index = row
+                .as_u64()
+                .filter(|&i| i < self.tracks.len() as u64)
+                .ok_or(INVALID)? as u32;
+            if previous.is_some_and(|last| index <= last) {
+                return Err(INVALID.into());
+            }
+            if index == self.index {
+                current = Some(tracks.len() as u32);
+            }
+            previous = Some(index);
+            tracks.push(Arc::clone(&self.tracks[index as usize]));
+        }
+        self.index = current.ok_or(INVALID)?;
+        self.tracks = tracks;
+        Ok(())
     }
 
     fn move_row(&mut self, from: usize, to: usize) -> Result<(), String> {

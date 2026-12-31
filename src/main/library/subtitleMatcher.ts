@@ -5,7 +5,7 @@ import type { LibrarySubtitleItem } from "../../shared/types.js";
  * 策略优先级：
  * 1. 同目录下完全同名（忽略扩展名）
  * 2. 同目录下 track number 匹配（01.mp3 ↔ 01.lrc）
- * 3. 同目录下部分名包含
+ * 3. 同目录下部分名包含，排除轨号冲突
  * 4. 任意目录下文件名相同
  */
 export function findMatchingSubtitle(
@@ -44,7 +44,8 @@ export function findMatchingSubtitle(
     const subPath = normalize(sub.relativePath);
     const subDir = subPath.substring(0, subPath.lastIndexOf("/"));
     const subName = subPath.substring(subPath.lastIndexOf("/") + 1).replace(/\.[^.]+$/, "");
-    return subDir === audioDir && (subName.includes(audioName) || audioName.includes(subName));
+    return subDir === audioDir && (subName.includes(audioName) || audioName.includes(subName))
+      && (audioTrackNum === null || extractTrackNumber(subName) === null);
   });
   if (partialMatch) return partialMatch;
 

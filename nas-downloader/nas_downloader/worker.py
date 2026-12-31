@@ -25,6 +25,10 @@ LEGACY_COVER_FIELDS = ("mainCoverUrl", "samCoverUrl", "thumbnailCoverUrl")
 LEGACY_AUXILIARY_FILES = frozenset((".kuma-source/work.json", ".kuma-source/manifest.json", ".kuma-import.json"))
 
 
+class MediaAddressRejected(DownloadError):
+    """An expired signed address may be replaced by the same work's current manifest."""
+
+
 def redacted_metadata(value):
     if isinstance(value, dict):
         return {k: redacted_metadata(v) for k, v in value.items()
@@ -179,7 +183,7 @@ class Worker:
             self.stop.wait(30)
 
     def cancel_check(self, job_id: str):
-        if self.stop.is_set() or self.store.get(job_id)["pauseRequested"]:
+        if self.stop.is_set() or self.store.pause_requested(job_id):
             raise Paused()
 
     def update(self, job_id: str, **patch):
@@ -355,6 +359,7 @@ class Worker:
                 item["done"] = False
                 self.update(job_id, currentFile=item["path"])
                 error = None
+                refreshed = False
                 for attempt in range(3):
                     self.cancel_check(job_id)
                     try:
@@ -366,6 +371,10 @@ class Worker:
                     except (DownloadError, requests.RequestException, OSError) as caught:
                         error = caught
                         if attempt < 2:
+                            if isinstance(caught, MediaAddressRejected) and not refreshed:
+                                self.cancel_check(job_id)
+                                self.refresh_media_addresses(job)
+                                refreshed = True
                             until = time.monotonic() + self.config.retry_delay * 2 ** attempt
                             while time.monotonic() < until:
                                 self.cancel_check(job_id)
@@ -408,6 +417,31 @@ class Worker:
         manifest = self.read_manifest(job["workId"], job["sourceUrl"])
         patch = self.prepared_patch(manifest, job.get("manifestId"), job.get("selectedPaths"))
         return self.update(job["id"], **patch) if persist else {**job, **patch}
+
+    def refresh_media_addresses(self, job: dict):
+        # prepare checks the original preview id and selection. Legacy full-tree
+        # jobs have no preview id, so verify their persisted scope and digests too.
+        fresh = self.prepare(job, persist=False)
+        replacements = {item["path"]: item for item in fresh["files"]}
+        files = job["files"]
+        changed = "来源文件清单已变化，未更改下载范围或覆盖暂存内容。"
+        if (set(job.get("directories", [])) != set(fresh["directories"])
+                or {item["path"] for item in files} != replacements.keys()):
+            raise DownloadError(changed)
+        for item in files:
+            new = replacements[item["path"]]
+            if (tuple(new.get("digest") or ()) != tuple(item.get("digest") or ())
+                    or (new["size"] is not None and new["size"] != item["size"])):
+                raise DownloadError(changed)
+        for item in files:
+            address = replacements[item["path"]]["url"]
+            if not item["done"] and item["url"] != address:
+                item["url"] = address
+                if not item.get("digest"):
+                    # An ETag alone cannot bind a partial file to a different URL.
+                    # download_file drops unverified parts before its next request.
+                    item.update(validator=None, partialBytes=0)
+        self.progress(job["id"], files)
 
     def read_manifest(self, code: str, source: str, *, independent: bool = False) -> dict:
         code, source = work_id(code), source_url(source)
@@ -514,6 +548,8 @@ class Worker:
         response = self.remote.get(item["url"], headers=headers)
         try:
             if response.status_code not in (200, 206):
+                if response.status_code in (401, 403, 404, 410):
+                    raise MediaAddressRejected(f"文件下载失败（HTTP {response.status_code}）。")
                 if response.status_code == 416:
                     tree.unlink(part)
                     item["partialBytes"] = 0
@@ -528,6 +564,7 @@ class Worker:
                 if not re.fullmatch(r"\d+", length):
                     raise DownloadError("上游文件长度响应无效。")
                 length = int(length)
+            replace_partial = response.status_code == 200 and offset > 0
             if response.status_code == 200:
                 offset = 0
                 total = length
@@ -552,14 +589,16 @@ class Worker:
                 item["validator"] = None
                 item["partialBytes"] = 0
                 raise DownloadError("断点续传时文件版本发生变化，将重新下载该文件。")
-            item["validator"] = validator
-            item["size"] = expected
-            item["partialBytes"] = offset
-            self.progress(job_id, files)
             flags = os.O_RDWR | os.O_CREAT
             with tree.open(part, flags, True) as output:
                 output.truncate(offset)
+                if replace_partial:
+                    # A full response to If-Range replaces the old version. Never
+                    # persist its new validator while the old prefix is still on disk.
+                    os.fsync(output.fileno())
                 output.seek(offset)
+                item.update(validator=validator, size=expected, partialBytes=offset)
+                self.progress(job_id, files)
                 last_saved = time.monotonic()
                 for chunk in response.iter_content(1024 * 1024):
                     self.cancel_check(job_id)
@@ -574,7 +613,9 @@ class Worker:
                     item["partialBytes"] = output.tell()
                     if time.monotonic() - last_saved >= 0.5:
                         output.flush()
-                        self.progress(job_id, files)
+                        with self.store.lock:
+                            self.cancel_check(job_id)
+                            self.store.checkpoint_transfer(job_id, index, item["partialBytes"])
                         last_saved = time.monotonic()
                 output.flush()
                 os.fsync(output.fileno())
@@ -605,18 +646,8 @@ class Worker:
 
     def publish_permissions(self, payload: Path):
         # Kikoeru may use a different uid. Keep private queue/staging 0700, publish read-only data.
-        for root, directories, files in os.walk(payload, followlinks=False):
-            for name in directories:
-                p = Path(root) / name
-                if p.is_symlink():
-                    raise DownloadError("提交前发现符号链接，已停止入库。")
-                os.chmod(p, 0o755, follow_symlinks=False)
-            with SafeTree(Path(root)) as tree:
-                for name in files:
-                    with tree.open(name, os.O_RDONLY) as f:
-                        os.fchmod(f.fileno(), 0o644)
-                os.fsync(tree.fd)
-        os.chmod(payload, 0o755, follow_symlinks=False)
+        with SafeTree(payload) as tree:
+            tree.inventory(publish_permissions=True)
 
     def finish_scan(self, job: dict):
         if not self.recover_commit(job):

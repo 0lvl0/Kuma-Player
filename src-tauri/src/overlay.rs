@@ -13,6 +13,10 @@ impl Overlay {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+
+    fn renderer_failed(&self) {
+        *self.status() = Status::default();
+    }
 }
 #[derive(Default)]
 struct Status {
@@ -178,6 +182,16 @@ pub fn handle(app: &AppHandle, channel: &str, payload: Value) -> Result<Value, S
             Ok(json!({"ok":true}))
         }
         "subtitleOverlay:ready" => Ok(state.status().value.clone()),
+        "subtitleOverlay:failed" => {
+            // A failed non-focusable window cannot handle a retry. Drop it so
+            // the next explicit CC toggle gets a fresh renderer and layout.
+            state.renderer_failed();
+            if let Some(w) = app.get_webview_window("subtitle") {
+                let _ = w.hide();
+                w.destroy().map_err(super::message)?;
+            }
+            Ok(Value::Null)
+        }
         "subtitleOverlay:layout" => {
             if let Some(w) = app.get_webview_window("subtitle") {
                 resize(&w, &payload)?;
@@ -192,6 +206,26 @@ pub fn handle(app: &AppHandle, channel: &str, payload: Value) -> Result<Value, S
         }
         _ => Err("无效的字幕操作。".into()),
     }
+}
+
+#[test]
+fn failed_overlay_stays_hidden_until_reopened_and_measured() {
+    let overlay = Overlay::default();
+    *overlay.status() = Status {
+        enabled: true,
+        measured: true,
+        value: json!({"text":"old"}),
+    };
+    assert!(overlay.status().visible());
+    overlay.renderer_failed();
+    let mut status = overlay.status();
+    assert!(status.value.is_null());
+    assert!(!status.enabled);
+    status.value = json!({"text":"new"});
+    status.enabled = true;
+    assert!(!status.visible());
+    status.measured = true;
+    assert!(status.visible());
 }
 
 #[test]

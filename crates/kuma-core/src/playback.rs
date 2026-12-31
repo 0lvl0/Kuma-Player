@@ -139,9 +139,9 @@ enum Start {
     Resume,
 }
 
-/// Work, relative path, media kind and optional source identifier. Borrow
-/// strings during the single reconnect serialization. Never include URLs.
-pub type CatalogRow<'a> = (&'a str, &'a str, &'a str, Option<&'a str>);
+/// The last field is the occurrence in the original directory, independent
+/// of queue edits. Borrow strings for reconnect and never include URLs.
+pub type CatalogRow<'a> = (&'a str, &'a str, &'a str, Option<&'a str>, u32);
 
 impl Engine {
     pub fn track_timer(&self) -> Option<u64> {
@@ -154,6 +154,31 @@ impl Engine {
         }
         self.track_timer = id;
         Ok(())
+    }
+
+    /// A route loss applies to the session even when a network failure has
+    /// already detached the decoder. The WebView handles its own media.
+    pub async fn headphones_removed(&mut self, core: &Arc<Core>) -> Result<Transition, String> {
+        let mut out = Transition::default();
+        self.progress = None;
+        // Swift usually paused first. Don't mistake its acknowledgement for
+        // an interruption that a delayed Playing event could resume.
+        self.interrupted = false;
+        if !self.autoplay {
+            return Ok(out);
+        }
+        if self.active {
+            // A retry or track change may have overtaken the Swift pause.
+            self.control(core, &mut out, "pause", &Value::Null).await?;
+            self.remote_serial = self.transport_serial;
+        } else if self.code == Some("network") {
+            // Retain the failure and checkpoint for an explicit retry.
+            self.autoplay = false;
+        } else {
+            return Ok(out);
+        }
+        out.state = Some(self.state(false));
+        Ok(out)
     }
 
     /// Only for a reconnecting view. Regular time events stay constant-size.
@@ -174,6 +199,7 @@ impl Engine {
                 t.relative_path.as_ref(),
                 t.kind(),
                 t.media_id.as_deref(),
+                t.occurrence,
             )
         })
     }

@@ -82,6 +82,8 @@ export type LibraryWorkDirectoryDepth = 0 | 1;
 
 export interface LibraryRootSummary {
   id: number;
+  /** A private, recoverable mobile picker copy verified by the host. */
+  imported?: boolean;
   type: LibraryRootType;
   path: string;
   name: string;

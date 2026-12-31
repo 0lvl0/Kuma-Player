@@ -30,17 +30,24 @@ pub(crate) fn restore(core: &Core) -> Fallible<usize> {
     let tx = db.unchecked_transaction()?;
     let roots = {
         let mut query = tx.prepare(
-            "SELECT id,path FROM library_roots WHERE type='local' AND status!='removed'
+            "SELECT id,path,status='removed' FROM library_roots WHERE type='local'
              AND mount_url IS NULL AND mount_path IS NULL",
         )?;
         let rows = query.query_map([], |row| {
-            Ok((row.get::<_, u64>(0)?, row.get::<_, String>(1)?))
+            Ok((
+                row.get::<_, u64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, bool>(2)?,
+            ))
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
     let mut moved = 0;
-    for (id, old) in roots {
+    for (id, old, hidden) in roots {
         let Some(next) = target(&old) else { continue };
+        if hidden && !imports::batch(Path::new(&next), &imports) {
+            continue;
+        }
         if tx
             .prepare_cached("SELECT 1 FROM library_roots WHERE path=?1")?
             .exists([&next])?
@@ -48,7 +55,14 @@ pub(crate) fn restore(core: &Core) -> Fallible<usize> {
             continue;
         }
         roots::rebind(&tx, id, &old, &next, false)?;
-        roots::mark_remote(&tx, id, None)?;
+        if !hidden {
+            roots::mark_remote(&tx, id, None)?;
+        } else {
+            // Older builds removed media rows on hide. Rebase their exact
+            // position keys as well without making the root accessible.
+            tx.execute("UPDATE OR IGNORE playback_positions SET file_path=?2||substr(file_path,length(?1)+1)
+                WHERE substr(file_path,1,length(?1)+1)=?1||'/'", params![old, next])?;
+        }
         // Directory manifests embed absolute paths. Drop only those under the
         // moved root, avoiding SQL wildcard interpretation of folder names.
         tx.execute(

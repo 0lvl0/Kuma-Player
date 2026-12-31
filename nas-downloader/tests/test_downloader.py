@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import shutil
+import sqlite3
 import stat
 import tempfile
 import threading
@@ -218,6 +219,24 @@ class SafetyTests(Base):
 
 @unittest.skipUnless(os.name == "posix", "Full publication requires POSIX SafeTree and atomic no-replace rename")
 class WorkerTests(Base):
+    def test_permissions_use_descriptors_and_reject_links(self):
+        payload = self.config.staging / "payload"
+        empty = payload / "folder/empty"
+        empty.mkdir(parents=True, mode=0o700)
+        track = payload / "folder/track.wav"
+        track.write_bytes(b"test")
+        with patch("os.chmod", side_effect=NotImplementedError):
+            self.worker.publish_permissions(payload)
+        for directory in (payload, empty.parent, empty):
+            self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE(track.stat().st_mode), 0o644)
+        outside = self.config.staging / "private"
+        outside.mkdir(mode=0o700)
+        (empty / "link").symlink_to(outside, target_is_directory=True)
+        with self.assertRaises(DownloadError):
+            self.worker.publish_permissions(payload)
+        self.assertEqual(stat.S_IMODE(outside.stat().st_mode), 0o700)
+
     def assert_identity_rejected_before_file_writes(self, job):
         self.assertEqual(job["state"], "failed")
         self.assertIsNone(job["files"])
@@ -490,6 +509,32 @@ class WorkerTests(Base):
         self.assertEqual(readme_requests[1]["Range"], "bytes=2-")
         self.assertEqual((self.config.library / "RJ123456/说明.txt").read_bytes(), b"hello")
 
+    def test_interrupted_full_response_to_if_range_never_reuses_the_old_prefix(self):
+        key = self.job()["id"]
+        url = CDN + "/readme"
+        self.remote.scripted[url] = [
+            Response(b"he", headers={"Content-Length": "5", "ETag": '"old"'},
+                     callback=lambda: self.store.pause(key)),
+            Response(b"world", headers={"ETag": '"v1"'})]
+        self.worker.process(key)
+        self.store.retry(key)
+        persist = self.worker.progress
+        def stop_after_validator(job_id, files):
+            persist(job_id, files)
+            if files[1]["validator"] == '"v1"':
+                raise SystemExit("simulated interruption")
+        with patch.object(self.worker, "progress", side_effect=stop_after_validator), self.assertRaises(SystemExit):
+            self.worker.process(key)
+        self.remote.content[url] = b"world"
+        self.store.close()
+        self.store = Store(self.config.data / "jobs.sqlite3")
+        self.worker.store = self.store
+        self.assertEqual(self.process(self.store.take())["state"], "completed")
+        self.assertEqual((self.config.library / "RJ123456/说明.txt").read_bytes(), b"world")
+        requests_for_file = [headers for address, headers in self.remote.requests if address == url]
+        self.assertEqual(requests_for_file[1]["If-Range"], '"old"')
+        self.assertNotIn("Range", requests_for_file[2])
+
     def test_hash_mismatch_never_publishes_or_completes(self):
         self.remote.content[CDN + "/audio"] = b"xxxx"
         job = self.process()
@@ -541,6 +586,8 @@ class WorkerTests(Base):
         self.assertEqual(job["state"], "failed")
         self.assertTrue(job["autoRetry"])
         self.assertIn("自动重试", job["error"])
+        with patch("nas_downloader.store.time.time", return_value=job["nextAttempt"] - 20.2):
+            self.assertEqual(public_job(job)["retryInSeconds"], 21)
         self.assertIsNone(self.store.take())
         self.store.update(job["id"], nextAttempt=0)
         taken = self.store.take()
@@ -561,6 +608,7 @@ class WorkerTests(Base):
         job = self.process()
         self.assertEqual(job["state"], "failed")
         self.assertFalse(job["autoRetry"])
+        self.assertIsNone(public_job(job)["retryInSeconds"])
         self.store.update(job["id"], nextAttempt=0)
         self.assertIsNone(self.store.take())
 
@@ -800,6 +848,84 @@ class OriginalArchiveTests(Base):
 
 
 class StateAndTransportTests(Base):
+    def test_older_service_update_invalidates_progress_when_reupgrading(self):
+        job = self.worker.prepare(self.job())
+        key = job["id"]
+        self.store.update(key, state="downloading")
+        self.store.checkpoint_transfer(key, 0, 2)
+        self.assertEqual(self.store.get(key)["downloadedBytes"], 2)
+        self.store.close()
+        # Simulate rollback after a crash. The old writer only updates jobs.value.
+        path = self.config.data / "jobs.sqlite3"
+        legacy = sqlite3.connect(path)
+        try:
+            for item in job["files"]:
+                item.update(done=True, partialBytes=item["size"])
+            job.update(state="completed", completedFiles=job["totalFiles"], downloadedBytes=job["totalBytes"])
+            legacy.execute("UPDATE jobs SET value=? WHERE id=?", (json.dumps(job), key))
+            legacy.commit()
+        finally:
+            legacy.close()
+        self.store = Store(path)
+        restored = self.store.get(key)
+        self.assertEqual((restored["state"], restored["downloadedBytes"]), ("completed", job["totalBytes"]))
+        self.assertEqual(restored["files"][0]["partialBytes"], job["files"][0]["size"])
+        self.assertEqual(self.store.db.execute("SELECT COUNT(*) FROM transfer_progress").fetchone()[0], 0)
+
+    def test_public_scan_delay_distinguishes_due_waiting_and_manual_retry(self):
+        job = self.job()
+        self.assertNotIn("retryInSeconds", public_job(job))
+        job.update(state="scan_pending", committed=True)
+        self.assertEqual(public_job(job)["retryInSeconds"], 0)
+        job.update(nextAttempt=200.5)
+        with patch("nas_downloader.store.time.time", return_value=100):
+            self.assertEqual(public_job(job)["retryInSeconds"], 101)
+        job.update(scanRequiresAction=True)
+        self.assertIsNone(public_job(job)["retryInSeconds"])
+
+    def test_chunk_checks_and_checkpoints_skip_manifest_and_survive_restart(self):
+        job = self.worker.prepare(self.job())
+        key = job["id"]
+        self.store.update(key, state="downloading")
+        with patch("nas_downloader.store.json.loads", side_effect=AssertionError("read whole manifest")), \
+             patch("nas_downloader.store.json.dumps", side_effect=AssertionError("rewrote whole manifest")):
+            self.worker.cancel_check(key)
+            self.store.checkpoint_transfer(key, 1, 2)
+            self.store.checkpoint_transfer(key, 1, 3)
+        self.assertEqual(self.store.public_jobs()[0]["downloadedBytes"], 3)
+        self.assertEqual(self.store.get(key)["files"][1]["partialBytes"], 3)
+        self.store.close()
+        self.store = Store(self.config.data / "jobs.sqlite3")
+        self.worker.store = self.store
+        restored = self.store.get(key)
+        self.assertEqual((restored["state"], restored["downloadedBytes"]), ("queued", 3))
+        self.assertEqual(self.store.db.execute("SELECT COUNT(*) FROM transfer_progress").fetchone()[0], 0)
+        self.assertEqual(self.store.db.execute("PRAGMA synchronous").fetchone()[0], 2)
+        self.store.pause(key)
+        self.store.close()
+        self.store = Store(self.config.data / "jobs.sqlite3")
+        self.worker.store = self.store
+        with self.assertRaises(Paused):
+            self.worker.cancel_check(key)
+        self.store.retry(key)
+        self.worker.cancel_check(key)
+        self.assertEqual(self.store.get(key)["downloadedBytes"], 3)
+
+    def test_pausing_after_chunk_keeps_progress_in_the_complete_checkpoint(self):
+        key = self.job()["id"]
+        def pause():
+            self.assertEqual(self.store.public_jobs()[0]["downloadedBytes"], 2)
+            self.store.pause(key)
+        self.remote.scripted[CDN + "/audio"] = [
+            Response(b"ab", headers={"Content-Length": "4", "ETag": '"v1"'}, callback=pause)]
+        with patch("nas_downloader.worker.time.monotonic", side_effect=range(100)):
+            self.worker.process(key)
+        job = self.store.get(key)
+        self.assertEqual((job["state"], job["downloadedBytes"], job["files"][0]["partialBytes"]), ("paused", 2, 2))
+        self.store.retry(key)
+        self.assertEqual(self.process(job)["state"], "completed")
+        self.assertEqual(self.remote.requests[1][1]["Range"], "bytes=2-")
+
     def test_due_scan_gets_a_turn_even_if_queued_rows_were_inserted_first(self):
         first, second, retry = [self.store.create(code, API) for code in ("RJ123456", "RJ123457", "RJ123458")]
         self.store.update(retry["id"], committed=True, state="scan_pending")

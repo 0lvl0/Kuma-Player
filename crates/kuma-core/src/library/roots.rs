@@ -131,6 +131,24 @@ pub fn mark_remote(db: &Connection, id: u64, reason: Option<&str>) -> Result<(),
 
 pub(super) fn register_local(db: &Connection, path: &str, kind: &str, depth: u8) -> Fallible<u64> {
     let tx = db.unchecked_transaction()?;
+    // A different grouping replaces every stable work ID during reconciliation.
+    if tx
+        .prepare(
+            "SELECT 1 FROM library_roots r WHERE r.path=? AND r.type IN ('local','dlsite')
+             AND r.depth<>? AND EXISTS (SELECT 1 FROM works WHERE root_id=r.id)",
+        )?
+        .exists(params![path, depth])?
+    {
+        let current = if depth == 0 {
+            "主资料库"
+        } else {
+            "单部作品"
+        };
+        return Err(format!(
+            "该文件夹已按「{current}」添加。更改层级前，请在「来源」中选择「移除索引」。移除后将丢失手动编辑的资料。"
+        )
+        .into());
+    }
     let stamp = now();
     if kind == "dlsite" {
         tx.execute("UPDATE library_roots SET status='removed',updated_at=? WHERE type='dlsite' AND path!=?",

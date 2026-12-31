@@ -125,6 +125,8 @@ export function useKikoeruLibrary({
   const sourceScope = `${root?.id ?? ""}:${root?.path ?? ""}`;
   const sourceScopeRef = useRef(sourceScope);
   sourceScopeRef.current = sourceScope;
+  const accountGeneration = useRef(0);
+  const currentAccount = accountGeneration.current;
   const [tracksTarget, setTracksTarget] = useState<{ workId: string; source: string } | null>(null);
   const selectedUpstreamId = selectedWork ? upstreamWorkId(selectedWork) : null;
   const mobile = !!window.dlsitePlayer?.isMobile;
@@ -368,6 +370,8 @@ export function useKikoeruLibrary({
   }, [history, queryClient, root, tracksQuery.data, tracksWorkId]);
 
   const connectMutation = useMutation({
+    // Take the identity before connecting, as the account list can reload during login.
+    onMutate: () => accountsQuery.isSuccess ? accountsQuery.data : [],
     mutationFn: (connection: { serverUrl: string; username?: string; password?: string }) => {
       if (!enabled) return Promise.reject(new Error("远程资料库已关闭。"));
       return api.invoke<KikoeruConnectResult>(channels.kikoeruConnect, {
@@ -376,13 +380,21 @@ export function useKikoeruLibrary({
         ...(root && !isAsmr && root.path !== connection.serverUrl ? { switchSource: true } : {}),
       });
     },
-    onSuccess: ({ root: connectedRoot }) => {
-      // A different account can reconnect to the same source address.
-      queryClient.removeQueries({
-        queryKey: ["kikoeru", connectedRoot.id],
-        predicate: query => query.queryKey[4] === "scroll" && !query.getObserversCount(),
-      });
-      void queryClient.invalidateQueries({ queryKey: ["kikoeru", connectedRoot.id] });
+    onSuccess: ({ root: connectedRoot }, { username }, previousAccounts) => {
+      const previousUser = previousAccounts.find(account => account.serverUrl === connectedRoot.path)?.username;
+      const source = { queryKey: ["kikoeru", connectedRoot.id] };
+      if (username !== undefined && username.trim() !== previousUser) {
+        // Invalidation keeps old rows during a refetch (even on failure) and can
+        // reuse an in-flight first page. Reset hidden mobile observers as well.
+        activeAppend.current?.abort();
+        accountGeneration.current++;
+        setLastPage(undefined);
+        setLastCheck(undefined);
+        setTracksTarget(null);
+        void queryClient.resetQueries(source);
+      } else {
+        void queryClient.invalidateQueries(source);
+      }
       return refreshKikoeruAccounts(queryClient);
     },
   });
@@ -395,9 +407,18 @@ export function useKikoeruLibrary({
     }
     const workId = upstreamWorkId(work);
     const queryKey = ["kikoeru", root.id, root.path, "tracks", workId];
+    // A cancelled fetch can adopt the replacement fetch for the same query key.
+    const checkSource = () => {
+      if (sourceScopeRef.current !== sourceScope || accountGeneration.current !== currentAccount) {
+        throw new Error("Kikoeru 来源已切换，请重新打开作品。");
+      }
+    };
     // A refresh must supersede any older request for this exact work and source.
-    if (options.force) await queryClient.cancelQueries({ queryKey, exact: true });
-    if (sourceScopeRef.current !== sourceScope) throw new Error("Kikoeru 来源已切换，请重新打开作品。");
+    checkSource();
+    if (options.force) {
+      await queryClient.cancelQueries({ queryKey, exact: true });
+      checkSource();
+    }
     setTracksTarget({ workId, source: sourceScope });
     const result = await queryClient.fetchQuery({
       queryKey,
@@ -406,7 +427,7 @@ export function useKikoeruLibrary({
       retry: false,
       queryFn: () => api.invoke<KikoeruTrackResult>(channels.kikoeruGetTracks, { rootId: root.id, workId }),
     });
-    if (sourceScopeRef.current !== sourceScope) throw new Error("Kikoeru 来源已切换，请重新打开作品。");
+    checkSource();
     return result;
   }
 

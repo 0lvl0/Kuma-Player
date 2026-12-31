@@ -22,6 +22,8 @@ enum Message {
         response: oneshot::Sender<Reply>,
     },
     Decoder(DecoderEvent),
+    #[cfg(any(target_os = "ios", test))]
+    HeadphonesRemoved,
 }
 
 const UNAVAILABLE: &str = "系统播放器暂时不可用。";

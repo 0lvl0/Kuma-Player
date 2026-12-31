@@ -348,17 +348,15 @@ export function usePlaybackSession() {
     });
   }, []);
 
-  const detachSource = useCallback((matches: (work: LibraryWorkSummary) => boolean) => {
+  const detachSource = useCallback((matches: (work: LibraryWorkSummary, track: PlayableMediaItem) => boolean) => {
     setSession(current => {
-      if (!current || matches(current.work)) return null;
-      if (!current.owners) return current;
-      const owners = new Map(current.owners);
-      for (const [item, owner] of owners) if (matches(owner)) owners.delete(item);
-      if (owners.size === current.owners.size) return current;
-      const keep = (row: PlayableMediaItem) => !current.owners?.has(row) || owners.has(row);
+      if (!current || matches(current.work, current.track)) return null;
+      const keep = (row: PlayableMediaItem) => !matches(current.owners?.get(row) ?? current.work, row);
       const queue = current.queue.filter(keep);
-      return { ...current, owners, queue, queueIndex:queue.indexOf(current.track),
-        beforeShuffle:current.beforeShuffle?.filter(keep) };
+      const beforeShuffle = current.beforeShuffle?.filter(keep);
+      if (queue.length === current.queue.length && beforeShuffle?.length === current.beforeShuffle?.length) return current;
+      const owners = current.owners && new Map([...current.owners].filter(([item]) => keep(item)));
+      return { ...current, owners, queue, queueIndex: queue.indexOf(current.track), beforeShuffle };
     });
   }, []);
 

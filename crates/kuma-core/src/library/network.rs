@@ -255,9 +255,16 @@ pub(super) async fn reconnect(core: &Arc<Core>, p: &Value) -> Fallible<Value> {
         if next != raw && core.setting("library.rootPath") == raw {
             core.set_setting("library.rootPath", &json!(next))?;
         }
+        let root = roots::by_id(db,id)?;
+        #[cfg(any(target_os = "ios", target_os = "android", test))]
+        let root = {
+            let mut root = root;
+            imports::annotate(core, db, std::slice::from_mut(&mut root))?;
+            root
+        };
         Ok(
             json!({"connected":connected,"needsConfiguration":configure,"suggestedMountUrl":mount_url,
-            "message":message,"root":roots::by_id(db,id)?}),
+            "message":message,"root":root}),
         )
     }).await
 }

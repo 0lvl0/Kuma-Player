@@ -23,6 +23,7 @@ const jobSchema = z.object({
   title: shortText,
   sourceUrl: z.string().max(2048),
   state: z.enum(["queued", "preparing", "downloading", "verifying", "paused", "failed", "scan_pending", "completed", "exists"]),
+  retryInSeconds: nonNegativeInteger.nullish(),
   totalFiles: nonNegativeInteger,
   completedFiles: nonNegativeInteger,
   totalBytes: nonNegativeInteger,

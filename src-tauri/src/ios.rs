@@ -62,7 +62,12 @@ pub extern "C" fn kuma_ios_event(code: i32) {
         1 => "interrupted",
         2 => "resume-allowed",
         3 => "resume-denied",
-        4 => "headphones-removed",
+        4 => {
+            // Queue the native pause before notifying the WebView. A failed
+            // AVPlayer may already have detached and cannot emit Paused.
+            super::native_audio::headphones_removed();
+            "headphones-removed"
+        }
         5 => "audio-reset",
         6 => {
             super::trim_media(&core);

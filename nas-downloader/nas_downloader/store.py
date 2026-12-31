@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import sqlite3
 import threading
@@ -15,6 +16,10 @@ from .safety import source_url, work_id
 
 PUBLIC_FIELDS = ("id", "workId", "title", "sourceUrl", "state", "totalFiles", "completedFiles", "totalBytes", "downloadedBytes", "currentFile", "error", "destination", "createdAt", "updatedAt")
 ACTIVE_STATES = ("preparing", "downloading", "verifying")
+JOB_WITH_PROGRESS = """
+    SELECT j.value, t.file_index, t.partial_bytes, t.updated_at
+    FROM jobs AS j LEFT JOIN transfer_progress AS t ON j.id = t.job_id
+"""
 
 
 class ScopeConflict(DownloadError):
@@ -41,11 +46,27 @@ def historical_work_id(value: str) -> str:
 
 def public_job(job: dict) -> dict:
     result = {key: job[key] for key in PUBLIC_FIELDS}
+    if job["state"] in ("failed", "scan_pending"):
+        # Send a relative delay so clients need not share the NAS clock. Null
+        # means only an explicit retry can resume this job.
+        pending = job.get("autoRetry", False) if job["state"] == "failed" else not job.get("scanRequiresAction", False)
+        result["retryInSeconds"] = max(0, math.ceil(job.get("nextAttempt", 0) - time.time())) if pending else None
     try:
         result["workId"] = historical_work_id(result["workId"])
     except DownloadError:
         pass  # Preserve readable history for legacy ids outside the current range.
     return result
+
+
+def read_job(row) -> dict:
+    value, index, partial, updated_at = row
+    job = json.loads(value)
+    if index is not None:
+        item = job["files"][index]
+        job["downloadedBytes"] += partial - item.get("partialBytes", 0)
+        item["partialBytes"] = partial
+        job["updatedAt"] = updated_at
+    return job
 
 
 class Store:
@@ -58,9 +79,27 @@ class Store:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=FULL")
         self.db.execute("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, work_id TEXT UNIQUE NOT NULL, value TEXT NOT NULL)")
+        # One file is in flight per job. Keep its frequent byte-count updates separate
+        # from the private file manifest until the next complete job checkpoint.
+        self.db.execute("""CREATE TABLE IF NOT EXISTS transfer_progress (
+            job_id TEXT PRIMARY KEY, file_index INTEGER NOT NULL,
+            partial_bytes INTEGER NOT NULL, updated_at TEXT NOT NULL
+        )""")
+        # A rollback may run an older writer that only knows jobs.value. Keep
+        # invalidation in SQLite so stale byte counts cannot survive its writes.
+        self.db.execute("""CREATE TRIGGER IF NOT EXISTS clear_transfer_progress
+            AFTER UPDATE OF value ON jobs BEGIN
+                DELETE FROM transfer_progress WHERE job_id = NEW.id;
+            END""")
         self.db.commit()
+        self._paused = set()
         with self.lock:
-            interrupted = [(job["id"], job.get("committed")) for job in self._jobs() if job["state"] in ACTIVE_STATES]
+            interrupted = []
+            for job in self._jobs():
+                if job["pauseRequested"]:
+                    self._paused.add(job["id"])
+                if job["state"] in ACTIVE_STATES:
+                    interrupted.append((job["id"], job.get("committed")))
             for job_id, committed in interrupted:
                 self.update(job_id, state="scan_pending" if committed else "queued", error=None)
 
@@ -72,8 +111,8 @@ class Store:
         # Callers own the lock. Keep at most one private manifest at a time
         # when polling a queue that may have hundreds of completed works.
         order = "ASC" if oldest_first else "DESC"
-        for row in self.db.execute("SELECT value FROM jobs ORDER BY rowid " + order):
-            yield json.loads(row[0])
+        for row in self.db.execute(JOB_WITH_PROGRESS + " ORDER BY j.rowid " + order):
+            yield read_job(row)
 
     def all(self) -> list[dict]:
         with self.lock:
@@ -89,10 +128,20 @@ class Store:
 
     def get(self, job_id: str) -> dict:
         with self.lock:
-            row = self.db.execute("SELECT value FROM jobs WHERE id=?", (job_id,)).fetchone()
+            row = self.db.execute(JOB_WITH_PROGRESS + " WHERE j.id=?", (job_id,)).fetchone()
             if row is None:
                 raise DownloadError("下载任务不存在。")
-            return json.loads(row[0])
+            return read_job(row)
+
+    def pause_requested(self, job_id: str) -> bool:
+        # Store is the queue's only writer. Publish pause changes only after commit.
+        with self.lock:
+            return job_id in self._paused
+
+    def checkpoint_transfer(self, job_id: str, index: int, partial_bytes: int):
+        with self.lock, self.db:
+            self.db.execute("INSERT OR REPLACE INTO transfer_progress VALUES (?, ?, ?, ?)",
+                            (job_id, index, partial_bytes, now()))
 
     def find_work(self, work: str) -> dict | None:
         canonical = work_id(work)
@@ -136,8 +185,12 @@ class Store:
             job = self.get(job_id)
             job.update(patch)
             job["updatedAt"] = now()
-            self.db.execute("UPDATE jobs SET value=? WHERE id=?", (json.dumps(job, ensure_ascii=False), job_id))
-            self.db.commit()
+            with self.db:
+                self.db.execute("UPDATE jobs SET value=? WHERE id=?", (json.dumps(job, ensure_ascii=False), job_id))
+            if job["pauseRequested"]:
+                self._paused.add(job_id)
+            else:
+                self._paused.discard(job_id)
             return job
 
     def pause(self, job_id: str) -> dict:

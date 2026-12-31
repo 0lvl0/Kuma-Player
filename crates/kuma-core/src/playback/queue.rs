@@ -27,7 +27,7 @@ pub(crate) struct Track {
     kind: MediaKind,
     size_bytes: Option<u64>,
     title: TrackTitle,
-    occurrence: u32,
+    pub(super) occurrence: u32,
 }
 
 #[derive(Eq, PartialEq, Hash)]

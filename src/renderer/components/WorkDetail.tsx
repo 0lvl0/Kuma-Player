@@ -46,6 +46,7 @@ import "./work-track-groups.css";
 
 export interface MediaSelection {
   folderQueue?: LibraryMediaItem[];
+  imageOrder?: LibraryMediaItem[];
   resume?: boolean;
 }
 
@@ -165,6 +166,14 @@ function buildTree(
   }
 
   return sortNodes(root);
+}
+
+function treeImages(nodes: TreeNode[], images: LibraryMediaItem[] = []): LibraryMediaItem[] {
+  for (const node of nodes) {
+    if (node.children) treeImages(node.children, images);
+    else if (node.mediaItem?.type === "image") images.push(node.mediaItem);
+  }
+  return images;
 }
 
 function groupAudioTracks(tracks: LibraryMediaItem[]): TrackGroup[] {
@@ -598,6 +607,9 @@ function WorkDetailContent({
     () => needsTree ? buildTree(work.mediaFiles, work.subtitleFiles) : [],
     [needsTree, work.mediaFiles, work.subtitleFiles],
   );
+  const handleTreeMedia = useCallback<WorkDetailProps["onSelectMedia"]>((media, selection) => {
+    handleSelectMedia(media, media.type === "image" ? { imageOrder: treeImages(tree) } : selection);
+  }, [handleSelectMedia, tree]);
 
   const moveTab = (event: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
     if (event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return;
@@ -724,7 +736,7 @@ function WorkDetailContent({
               current={activeAudio ?? selectedVideo}
               cachedAudio={cachedAudio}
               nodes={tree}
-              onSelectMedia={handleSelectMedia}
+              onSelectMedia={handleTreeMedia}
               onSelectSubtitle={handleSelectSubtitle}
             />
           </div>

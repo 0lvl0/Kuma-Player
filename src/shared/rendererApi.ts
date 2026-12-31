@@ -29,6 +29,7 @@ export interface RendererApi {
     clear: () => Promise<void>;
   };
   isMobile?: boolean;
+  manageImport?: (rootId: number, op: "hide" | "restore" | "delete") => Promise<void>;
   queueHistory?: import("./queueHistory").QueueHistory;
   nativeAudio?: NativeAudio;
   sleepTimer?: {

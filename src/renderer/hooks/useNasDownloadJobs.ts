@@ -10,6 +10,15 @@ export function nasDownloadError(prefix: string, error: unknown): string {
   return `${prefix}：${detail}`;
 }
 
+function nextPollMs(job: NasDownloadJob): number {
+  if (["queued", "preparing", "downloading", "verifying"].includes(job.state)) return 3000;
+  if (job.state !== "failed" && job.state !== "scan_pending") return Infinity;
+  if (job.retryInSeconds === null) return Infinity;
+  // Legacy services don't distinguish temporary failures from manual retries.
+  if (job.retryInSeconds === undefined) return job.state === "failed" || job.error ? 60_000 : 3000;
+  return Math.max(3000, Math.min(job.retryInSeconds, 300) * 1000);
+}
+
 /** A failed read keeps the last snapshot until the user retries. */
 export function useNasDownloadJobs(enabled: boolean, serviceUrl: string) {
   const [jobs, setJobs] = useState<NasDownloadJob[] | null>(null);
@@ -58,9 +67,10 @@ export function useNasDownloadJobs(enabled: boolean, serviceUrl: string) {
   }, [enabled, serviceUrl, attempt]);
 
   useEffect(() => {
-    if (!enabled || refreshing || busyIds.length || error ||
-      !jobs?.some(job => ["queued", "preparing", "downloading", "verifying", "scan_pending"].includes(job.state))) return;
-    const timer = setTimeout(() => setAttempt(value => value + 1), 3000);
+    if (!enabled || refreshing || busyIds.length || error || !jobs?.length) return;
+    const delay = jobs.reduce((next, job) => Math.min(next, nextPollMs(job)), Infinity);
+    if (!Number.isFinite(delay)) return;
+    const timer = setTimeout(() => setAttempt(value => value + 1), delay);
     return () => clearTimeout(timer);
   }, [enabled, refreshing, busyIds, error, jobs]);
 

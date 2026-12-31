@@ -5,7 +5,7 @@ export interface ImageLightboxState {
   open: boolean;
   images: LibraryMediaItem[];
   index: number;
-  /** 打开灯箱并按 path 定位到对应图片；找不到时从第一张开始。 */
+  /** 沿用图片列表或文件树的顺序，从选中项开始翻页。 */
   openLightbox: (images: LibraryMediaItem[], media: LibraryMediaItem) => void;
   closeLightbox: () => void;
 }
@@ -17,9 +17,9 @@ export function useImageLightbox(): ImageLightboxState {
   const [index, setIndex] = useState(0);
 
   const openLightbox = useCallback((nextImages: LibraryMediaItem[], media: LibraryMediaItem) => {
-    const sorted = [...nextImages].sort((a, b) => a.relativePath.localeCompare(b.relativePath));
-    const targetIndex = sorted.findIndex((image) => image.path === media.path);
-    setImages(sorted);
+    const selected = nextImages.indexOf(media);
+    const targetIndex = selected >= 0 ? selected : nextImages.findIndex((image) => image.path === media.path);
+    setImages(nextImages);
     setIndex(targetIndex >= 0 ? targetIndex : 0);
     setOpen(true);
   }, []);

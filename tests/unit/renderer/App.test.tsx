@@ -1907,6 +1907,60 @@ describe("App library scanning", () => {
     }
   });
 
+  it.each(["底栏", "空格键", "系统媒体键", "作品卡片"])("%s 暂停后，迟到的作品目录不能切歌或恢复播放", async mode => {
+    const slow = createKikoeruWork("慢速作品");
+    const playing = createKikoeruWork("当前作品", {
+      id: "kikoeru:root-test:100002", metadataJson: { kikoeruWorkId: "100002" },
+    });
+    let finish!: (tracks: KikoeruTrackResult) => void;
+    const pending = new Promise<KikoeruTrackResult>(resolve => { finish = resolve; });
+    const { invoke, root, tracks } = installKikoeruBridge({
+      work: slow,
+      extra: (channel, payload) => {
+        if (channel === channels.kikoeruListWorks) {
+          return { items: [slow, playing], currentPage: 1, pageSize: 50, totalCount: 2, totalPages: 1 };
+        }
+        const workId = (payload as { workId?: string } | undefined)?.workId;
+        if (channel === channels.kikoeruGetWork && workId === "100002") return playing;
+        if (channel === channels.kikoeruGetTracks && workId === "100001") return pending;
+      },
+    });
+    const original = Object.getOwnPropertyDescriptor(navigator, "mediaSession");
+    let pause: MediaSessionActionHandler | null = null;
+    Object.defineProperty(navigator, "mediaSession", { configurable: true, value: {
+      setActionHandler(action: MediaSessionAction, handler: MediaSessionActionHandler | null) {
+        if (action === "pause") pause = handler;
+      },
+    } });
+    const { play } = installStatefulMediaMocks();
+    const { container, unmount } = renderLibrary("Kikoeru");
+    try {
+      fireEvent.click(await screen.findByRole("button", { name: "播放作品 当前作品" }));
+      await screen.findByRole("button", { name: "暂停作品 当前作品" });
+      const audio = container.querySelector("audio")!;
+      expect(audio.paused).toBe(false);
+      fireEvent.click(screen.getByRole("button", { name: "播放作品 慢速作品" }));
+      expect(invoke).toHaveBeenCalledWith(channels.kikoeruGetTracks, { rootId: root.id, workId: "100001" });
+      if (mode === "空格键") fireEvent.keyDown(document.body, { key: " ", code: "Space" });
+      else if (mode === "系统媒体键") act(() => pause!({ action: "pause" }));
+      else fireEvent.click(screen.getByRole("button", { name: mode === "底栏" ? "暂停" : "暂停作品 当前作品" }));
+      expect(audio.paused).toBe(true);
+      await act(async () => {
+        finish(createKikoeruTracks({
+          mediaFiles: [{ type: "audio", path: "/slow.mp3", relativePath: "slow.mp3", url: "http://kikoeru.local:8888/slow.mp3" }],
+        }));
+        await pending;
+      });
+      expect(audio.paused).toBe(true);
+      expect(audio.src).toBe(tracks.mediaFiles[0].url);
+      expect(play).toHaveBeenCalledTimes(1);
+    } finally {
+      unmount();
+      if (original) Object.defineProperty(navigator, "mediaSession", original);
+      else Reflect.deleteProperty(navigator, "mediaSession");
+    }
+  });
+
   it("keeps the last Kikoeru quick play selection when an earlier track request finishes late", async () => {
     const first = createKikoeruWork("慢速作品");
     const second = createKikoeruWork("后选作品", {

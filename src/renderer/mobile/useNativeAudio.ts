@@ -4,7 +4,7 @@ import type { usePlaybackSession, PlaybackSession } from "../hooks/usePlaybackSe
 import { gatewayReady } from "../tauri/mediaRecovery";
 import { nativeHistory, occurrence } from "../playbackHistory";
 import { audioClock } from "./audioClock";
-import { audioIdentity, liveSession, queueDifference, queueTracks } from "./nativeQueue";
+import { audioIdentity, liveSession, queueDifference, queueTracks, type LiveSession } from "./nativeQueue";
 
 type Playback = ReturnType<typeof usePlaybackSession>;
 type Status = Pick<NativeAudioState, "phase" | "autoplay" | "canPrevious" | "canNext" | "durationMs" | "volume" | "code">
@@ -161,36 +161,67 @@ export function useNativeAudio(playback: Playback, options: {
     }
     if (!pending && (!saved.catalog?.length || saved.phase === "web")) return;
     const cached = prior?.revision === saved.revision ? prior.session : null;
-    let restored = cached;
+    let restored: LiveSession | null = cached;
     let readFailed = false;
     if (!restored) {
+      const sourceRevision = saved.revision;
+      const recheckIndex = async () => {
+        const actual = valid() ? await bridge.command({ op: "snapshot" }) : null;
+        return actual?.revision === sourceRevision ? actual.index : undefined;
+      };
       try {
-        restored = await liveSession(saved);
+        restored = await liveSession(saved, recheckIndex);
       } catch {
         // A temporary directory read failure is not a revoked grant. Never
         // retry a missing entry, and let newer playback supersede this retry.
         await new Promise(resolve => window.setTimeout(resolve, 180));
         if (!valid()) return;
-        try { restored = await liveSession(saved); } catch { readFailed = true; }
+        try { restored = await liveSession(saved, recheckIndex); } catch { readFailed = true; }
       }
     }
     if (!valid()) return;
-    const current = cached ? saved : await bridge.command({ op: "snapshot" });
+    let current = cached ? saved : await bridge.command({ op: "snapshot" });
     if (!valid() || !current || current.revision !== saved.revision || current.phase === "stopped" ||
         (!pending && current.phase === "web")) return;
-    const track = restored?.queue[current.index];
-    if (!restored || !track) {
-      void bridge.command({ op: "stop", revision: saved.revision }).catch(() => {});
+    const unavailable = (state: NativeAudioState, message?: string) => {
+      void bridge.command({ op: "stop", revision: state.revision }).catch(() => {});
       if (pending) {
         binding.current = null;
         clearStatus();
         latest.current.options.onStopped();
       }
-      latest.current.options.onError(readFailed
+      latest.current.options.onError(message ?? (state.code === "permission" ? errorText(state.code) : readFailed
         ? "暂时无法读取后台队列，请重新打开作品继续播放。"
-        : "后台音轨已不在资料库中，请重新打开作品。");
-      return;
+        : "后台音轨已不在资料库中，请重新打开作品。"));
+    };
+    if (!restored || (!cached && current.code === "permission")) return unavailable(current);
+    if (restored.retained) {
+      const { retained, ...compact } = restored;
+      if (!retained.includes(current.index)) return unavailable(current);
+      // Never bind compacted UI positions to the old native revision. The
+      // decoder can still move during this edit, so trust its returned index.
+      const next = advanceRevision();
+      const changed = await bridge.command({
+        op: "edit", baseRevision: current.revision, revision: next, retain: retained,
+        repeatMode: compact.repeatMode,
+        ...(window.dlsitePlayer?.queueHistory ? { history: nativeHistory(compact, false) } : {}),
+      }).catch(() => null);
+      if (!valid()) return;
+      const confirmed = changed ?? await bridge.command({ op: "snapshot" });
+      if (!valid() || !confirmed || confirmed.phase === "stopped" || (!pending && confirmed.phase === "web")) return;
+      if (confirmed.revision === saved.revision) {
+        // The decoder may have advanced into a missing row and rejected the edit.
+        if (!retained.includes(confirmed.index) || confirmed.code === "permission") return unavailable(confirmed);
+        return unavailable(confirmed, "暂时无法同步后台队列，请重新打开作品。");
+      }
+      if (confirmed.revision !== next) return;
+      if (confirmed.queueLength !== compact.queue.length) return unavailable(confirmed, "暂时无法同步后台队列，请重新打开作品。");
+      if (confirmed.code === "permission") return unavailable(confirmed);
+      restored = compact;
+      current = confirmed;
     }
+    const track = restored.queue[current.index];
+    if (!track) return unavailable(current);
     const session = { ...restored, queueIndex: current.index, track, work: restored.owners?.get(track) ?? restored.work };
     binding.current = { session, index: current.index, revision: current.revision, seeking: 0, sequence: 0,
       revisions: new Set([current.revision]) };

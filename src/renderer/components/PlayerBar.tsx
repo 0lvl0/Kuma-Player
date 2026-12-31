@@ -72,6 +72,7 @@ export interface PlayerBarProps {
   onTimeUpdate?: (currentTimeSeconds: number) => void;
   onComicProgress?: (workId: string, path: string, positionMs: number, durationMs: number | null) => void;
   onProgressSaved?: (workId: string, progress: number) => void;
+  onPlaybackIntent?: () => void;
   onStop?: () => void;
   onPrevious?: () => void;
   onNext?: () => void;
@@ -158,6 +159,7 @@ export function PlayerBar({
   onTimeUpdate,
   onComicProgress,
   onProgressSaved,
+  onPlaybackIntent,
   onStop,
   onPrevious,
   onNext,
@@ -697,6 +699,7 @@ export function PlayerBar({
   }, [currentFilePath, currentMediaType, persistPlaybackState]);
 
   const togglePlay = useCallback(() => {
+    onPlaybackIntent?.();
     if (retryMedia) return retryMedia();
     const el = getActiveMediaElement();
     if (!el) return;
@@ -710,7 +713,7 @@ export function PlayerBar({
     } else {
       pauseStream(el);
     }
-  }, [getActiveMediaElement, getInactiveMediaElement, onPlaybackError, retryMedia]);
+  }, [getActiveMediaElement, getInactiveMediaElement, onPlaybackError, onPlaybackIntent, retryMedia]);
 
   // Global Space play/pause. Buttons, links and form controls keep their native
   // Space activation, so this handler only fires for non-interactive targets.

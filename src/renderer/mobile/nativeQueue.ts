@@ -120,21 +120,32 @@ export function queueDifference(a: PlaybackSession, b: PlaybackSession): QueueEd
 }
 
 type Files = Pick<LibraryWorkSummary, "mediaFiles" | "subtitleFiles">;
-type Directory = Map<string, PlayableMediaItem | PlayableMediaItem[]>;
+type Directory = Record<QueueTrack["type"], Map<string, PlayableMediaItem | PlayableMediaItem[]>>;
+type CatalogRow = NonNullable<NativeAudioState["catalog"]>[number];
+export type LiveSession = PlaybackSession & { retained?: number[] };
 
-// Store an array only for collisions. Legacy snapshots without a media ID
-// may resolve unique names but must never silently choose a duplicate.
-function catalogEntry(entries: Directory, name: string, type?: QueueTrack["type"], mediaId?: string | null) {
-  const candidates = entries.get(name);
-  const matches = (item: PlayableMediaItem) => (!type || item.type === type) && (!mediaId || item.id === mediaId);
-  if (!Array.isArray(candidates)) return candidates && matches(candidates) ? candidates : undefined;
+// Occurrence is counted by type and name in the original directory, never
+// by playback order. Older hosts can only identify unambiguous rows.
+function catalogEntry(entries: Directory, [, name, type, mediaId, ordinal]: CatalogRow) {
+  let candidates = entries[type ?? "audio"].get(name);
+  if (!type) {
+    const video = entries.video.get(name);
+    if (candidates && video) return;
+    candidates ??= video;
+  }
+  const matches = (item: PlayableMediaItem) => !mediaId || item.id === mediaId;
+  if (!Array.isArray(candidates)) return candidates && !ordinal && matches(candidates) ? candidates : undefined;
+  if (ordinal !== undefined) {
+    const item = candidates[ordinal];
+    return item && matches(item) ? item : undefined;
+  }
   const items = candidates.filter(matches);
   return items.length === 1 ? items[0] : undefined;
 }
 
 // Recover a UI around a live process. Resolve only the works in its queue
 // against the current library. Never serialize a signed URL into localStorage.
-export async function liveSession(state: NativeAudioState): Promise<PlaybackSession | null> {
+export async function liveSession(state: NativeAudioState, recheckIndex?: () => Promise<number | undefined>): Promise<LiveSession | null> {
   const catalog = state.catalog;
   if (!catalog?.length || !catalog[state.index]) return null;
   // Keep just one directory lookup index alive, even for a large mix.
@@ -147,44 +158,55 @@ export async function liveSession(state: NativeAudioState): Promise<PlaybackSess
   });
   const ids = [...slots.keys()];
   const owners = ids.length > 1 || state.temporary ? new Map<PlayableMediaItem, LibraryWorkSummary>() : undefined;
-  const queue = new Array<PlayableMediaItem>(catalog.length);
-  let current: LibraryWorkSummary | undefined;
+  let queue = new Array<PlayableMediaItem>(catalog.length);
+  let resolved = 0;
+  let singleWork: LibraryWorkSummary | undefined;
   for (let i = 0; i < ids.length; i += 32) {
     const queueWorkIds = ids.slice(i, i + 32);
     const works = await api.invoke<LibraryWorkSummary[]>(channels.libraryListWorks, { queueWorkIds });
     const found = new Map(works.map(work => [work.id, work]));
     for (const id of queueWorkIds) {
       let work = found.get(id);
-      if (!work) return null;
-      if (work.filesDeferred || !work.mediaFiles.length) {
+      if (!work) continue;
+      if (work.filesDeferred ?? !work.mediaFiles.length) {
         const contents = await api.invoke<Files>(channels.libraryWorkFiles, id);
         work = { ...work, ...contents, filesDeferred: false };
       }
-      const entries: Directory = new Map();
+      const entries: Directory = { audio: new Map(), video: new Map() };
       for (const file of work.mediaFiles) {
         if (file.type !== "audio" && file.type !== "video") continue;
         const item = file as PlayableMediaItem;
-        const existing = entries.get(file.relativePath);
+        const directory = entries[file.type];
+        const existing = directory.get(file.relativePath);
         if (Array.isArray(existing)) existing.push(item);
-        else entries.set(file.relativePath, existing ? [existing, item] : item);
+        else directory.set(file.relativePath, existing ? [existing, item] : item);
       }
       for (const index of slots.get(id)!) {
-        const [,name,type,mediaId] = catalog[index];
-        const item = catalogEntry(entries, name, type, mediaId);
-        if (!item) return null;
+        const item = catalogEntry(entries, catalog[index]);
+        if (!item) continue;
         queue[index] = item;
+        resolved++;
         owners?.set(item, work);
-        if (index === state.index) current = work;
+        if (!owners) singleWork = work;
       }
       slots.delete(id);
     }
   }
+  // The item reported before the directory lookup may have finished while
+  // we were reading. Never substitute a neighbour for a missing playhead.
+  if (!resolved) return null;
+  const index = queue[state.index] ? state.index : await recheckIndex?.();
+  if (index === undefined || !queue[index]) return null;
+  const track = queue[index];
+  const current = owners?.get(track) ?? singleWork;
   if (!current) return null;
-  const track = queue[state.index];
+  const retained = resolved === queue.length ? undefined : Array.from(queue.keys()).filter(i => queue[i]);
+  if (retained) queue = retained.map(i => queue[i]);
   const previous = !owners ? restorePlayback(current, track, await loadPlayback(current)) : null;
   const sameOrder = previous?.queue.length === queue.length && previous.queue.every((item, i) => item === queue[i]);
   return {
-    work: current, track, queue, queueIndex: state.index, repeatMode: state.repeatMode ?? "off",
+    work: current, track, queue, queueIndex: retained?.indexOf(index) ?? index, repeatMode: state.repeatMode ?? "off",
+    ...(retained ? { retained } : {}),
     ...(owners && state.fromFileTree ? { fromFileTree: true } : {}),
     ...(owners ? { owners, queueMode: "selection" } :
       sameOrder ? { beforeShuffle: previous.beforeShuffle, queueMode: previous.queueMode } : { queueMode: "manual" }),

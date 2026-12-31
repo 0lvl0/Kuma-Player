@@ -95,6 +95,9 @@ impl Player {
                 Message::Request { action, .. } => {
                     self.engine.apply(&self.core, action, false).await.unwrap()
                 }
+                Message::HeadphonesRemoved => {
+                    self.engine.headphones_removed(&self.core).await.unwrap()
+                }
                 Message::Decoder(e) => {
                     let result = self
                         .engine
@@ -131,6 +134,32 @@ impl Player {
             .unwrap()["positionMs"]
             .clone()
     }
+}
+
+#[tokio::test]
+async fn unplug_is_ordered_after_network_failure_and_before_recovery() {
+    let mut p = Player::new().await;
+    p.callback("playing", 1);
+    for id in 1..=2 {
+        p.inbox.decoder(
+            serde_json::from_value(json!({
+                "id":id, "serial":id, "event":"error", "code":"network"
+            }))
+            .unwrap(),
+        );
+    }
+    p.inbox.headphones_removed();
+    p.request("recover").await;
+    p.request("play").await;
+    let (state, stops) = p.consume(5).await;
+    assert_eq!(stops, 1);
+    assert_eq!(state["phase"], "error");
+    assert_eq!(state["autoplay"], false);
+    assert_eq!(state["id"], 2);
+    let (resumed, _) = p.consume(1).await;
+    assert_eq!(resumed["id"], 3);
+    assert_eq!(resumed["autoplay"], true);
+    assert_eq!(resumed["positionMs"], 2500);
 }
 
 #[tokio::test]

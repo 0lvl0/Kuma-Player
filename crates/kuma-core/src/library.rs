@@ -12,6 +12,8 @@ use std::{
 
 mod collections;
 mod files;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod imports;
 #[cfg(any(target_os = "ios", test))]
 pub(crate) mod ios_imports;
 mod metadata;
@@ -102,6 +104,8 @@ pub async fn dispatch(core: &Arc<Core>, channel: &str, payload: Value) -> Result
 
 async fn handle(core: &Arc<Core>, channel: &str, payload: Value) -> Fallible<Value> {
     match channel {
+        #[cfg(any(target_os = "ios", target_os = "android", test))]
+        "library:manageImport" => return imports::manage(core, &payload).await,
         "library:offline" => return offline::dispatch(core, payload).await,
         "library:scan" => return scan::start(core, &payload).await,
         "library:scanPause" | "library:scanResume" | "library:scanStop" => {
@@ -130,7 +134,31 @@ async fn handle(core: &Arc<Core>, channel: &str, payload: Value) -> Fallible<Val
         let _pending = pending;
         let db = lock(&core.db)?;
         match channel.as_str() {
-            "library:listRoots" => Ok(Value::Array(roots::list(&db, payload["type"].as_str())?)),
+            "library:listRoots" | "library:clearRootIndex" => {
+                let result = if channel == "library:listRoots" {
+                    Value::Array(roots::list(&db, payload["type"].as_str())?)
+                } else {
+                    let id = index(&payload["rootId"])?;
+                    #[cfg(any(target_os = "ios", target_os = "android", test))]
+                    {
+                        let mut root = roots::by_id(&db, id)?;
+                        imports::annotate(&core, &db, std::slice::from_mut(&mut root))?;
+                        if root["imported"] == true {
+                            return Err("请在本机来源中管理导入副本。".into());
+                        }
+                    }
+                    roots::clear(&core, &db, id)?
+                };
+                #[cfg(any(target_os = "ios", target_os = "android", test))]
+                let result = {
+                    let mut result = result;
+                    if let Some(roots) = result.as_array_mut() {
+                        imports::annotate(&core, &db, roots)?;
+                    }
+                    result
+                };
+                Ok(result)
+            }
             "library:listWorks" => match payload.get("queueWorkIds") {
                 Some(ids) => files::queue_works(&core, &db, ids),
                 None if payload["recentOnly"] == true => files::recent(&core, &db),
@@ -138,7 +166,6 @@ async fn handle(core: &Arc<Core>, channel: &str, payload: Value) -> Fallible<Val
             },
             "library:workFiles" => files::detail(&core, &db, required(&payload, 8192)?),
             "library:searchMedia" => files::search(&db, &payload),
-            "library:clearRootIndex" => roots::clear(&core, &db, index(&payload["rootId"])?),
             "library:clearPendingMetadataWorks" => metadata::clear(&db, &payload),
             "library:updateWork" => metadata::edit(&db, &payload),
             c if c.starts_with("playback:") => playback::request(&core, &db, c, &payload),
