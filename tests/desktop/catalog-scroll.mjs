@@ -135,8 +135,30 @@ try {
   }
   await page.evaluate(() => {
     window.dlsitePlayer.isMobile = false;
+    window.dlsitePlayer.platform = "win32";
     document.documentElement.classList.remove("mobile-app");
   });
+  // At 150% a maximized 4K window has room for seven covers. Keep the
+  // same track width even for a single search result.
+  for (const mode of ["online", "comic", "local"]) {
+    for (const size of [40, 1]) {
+      await page.evaluate(([mode, size]) => window.show(mode, size), [mode, size]);
+      const grid = list.locator(".fs-work-grid, .voice-comic-grid, .work-grid");
+      await grid.waitFor();
+      await resize(2560, 1356);
+      const metrics = await grid.evaluate(el => {
+        const style = getComputedStyle(el);
+        const cover = el.querySelector(".fs-cover-frame, .voice-comic-cover, .cover").getBoundingClientRect();
+        const title = el.querySelector(".fs-work-card-copy strong, .voice-comic-card-title, .work-card-title-row strong");
+        return { columns: style.gridTemplateColumns.split(" ").length, gap: parseFloat(style.columnGap),
+          width: cover.width, height: cover.height, title: parseFloat(getComputedStyle(title).fontSize),
+          overflow: el.scrollWidth > el.clientWidth };
+      });
+      assert.equal(metrics.columns, 7, mode);
+      assert.ok(metrics.width >= 290 && metrics.width < 310 && Math.abs(metrics.height - .75 * metrics.width) < 1, mode);
+      assert.ok(metrics.gap >= 22 && metrics.title >= 17 && !metrics.overflow, mode);
+    }
+  }
   await resize(1860, 1100);
   for (const [platform, mode] of [["darwin", "online"], ["darwin", "comic"], ["win32", "online"], ["win32", "comic"]]) {
     await page.evaluate(value => { window.dlsitePlayer.platform = value; }, platform);
@@ -220,6 +242,11 @@ try {
     await card(selected).waitFor();
     assert.equal(await page.evaluate(() => document.activeElement.dataset.workId), selected);
     assert.ok(Math.abs(await list.evaluate(el => el.scrollTop) - top) <= 1);
+    for (const [width, columns] of [[1919, 6], [1920, 7], [2560, 7]]) {
+      await resize(width, 1356);
+      assert.equal(await list.locator(".catalog-extent").getAttribute("data-columns"), String(columns));
+    }
+    await card(selected).waitFor();
     await resize(1130, 790);
     await card(selected).waitFor();
     await scroll(1);

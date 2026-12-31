@@ -12,6 +12,40 @@
 }
 .app-shell .work-card-title-row { align-items: start; }
 .app-shell .fs-work-card-copy { grid-template-columns: minmax(0, 1fr); }
+
+/* Use the window width so toggling the sidebar never adds a column.
+   Keep empty tracks for short search results. */
+@media (min-width: 1600px) {
+  :root:not(.mobile-app) .app-shell .catalog-page {
+    --desktop-catalog-columns: 6;
+    --library-page-inset: min(2vw, 64px);
+  }
+
+  :root:not(.mobile-app) .app-shell .catalog-page :is(.fs-work-grid, .work-grid, .voice-comic-grid) {
+    grid-template-columns: repeat(var(--desktop-catalog-columns), minmax(0, 1fr));
+    gap: clamp(24px, 1.25vw, 44px) clamp(18px, 1vw, 32px);
+  }
+
+  :root:not(.mobile-app) .app-shell .catalog-page :is(.fs-work-card-copy > strong, .work-card-title-row > strong, .voice-comic-card-title) {
+    font-size: clamp(14px, 9.5px + 0.3vw, 20px);
+  }
+
+  :root:not(.mobile-app) .app-shell .catalog-page .library-page-header {
+    --library-control-height: clamp(38px, 28px + 0.65vw, 49px);
+  }
+
+  :root:not(.mobile-app) .app-shell .catalog-page :is(
+    .fs-work-card-copy > small, .work-card-body > small, .voice-comic-card-circle,
+    .library-header-search input, .library-header-controls select, .library-header-action
+  ) {
+    font-size: clamp(13px, 9px + 0.23vw, 17px);
+  }
+}
+
+@media (min-width: 1920px) {
+  :root:not(.mobile-app) .app-shell .catalog-page { --desktop-catalog-columns: 7; }
+}
+
 .mobile-app .fs-work-card .fs-work-card-copy {
   align-content: start;
   min-height: var(--catalog-copy-height);
