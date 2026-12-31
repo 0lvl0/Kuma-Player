@@ -2,7 +2,9 @@
 
 Kuma Player 是一款跨平台音声播放器，支持 macOS、Windows、iOS、iPadOS 和 Android。你可以播放本地文件，连接自建的 Kikoeru 音声库，或直接浏览 ASMR.ONE。
 
-[安装与个人签名](web/guide/articles/install.md) · [快速开始](docs/getting-started.md) · [播放与字幕](web/guide/articles/playback.md) · [常见问题](web/guide/articles/faq.md) · [反馈与建议](https://github.com/0lvl0/Kuma-Player/issues/new/choose)
+[安装与个人签名](web/guide/articles/install.md) · [快速开始](docs/getting-started.md) · [播放与字幕](web/guide/articles/playback.md) · [更新日志](CHANGELOG.md) · [常见问题](web/guide/articles/faq.md) · [反馈与建议](https://github.com/0lvl0/Kuma-Player/issues/new/choose)
+
+当前开发版本为 **0.3.0，尚未正式发布**。已安装的版本和构建号可在「设置 → 软件更新」中查看。各平台的安装方式和更新渠道见[安装指南](web/guide/articles/install.md)。
 
 ## 开始听
 
@@ -11,6 +13,12 @@ Kuma Player 是一款跨平台音声播放器，支持 macOS、Windows、iOS、i
 - **ASMR.ONE**　点「浏览 ASMR.ONE」即可匿名播放。登录后可以管理自己的[播放列表](web/guide/articles/lists.md)。
 
 点开作品，选择一条音轨开始播放。下次在同一台设备上打开「最近播放」，就能接着听。
+
+## 查找作品与返回
+
+在列表顶部下拉，看到「松开搜索」后松手，就能搜索当前资料库或播放列表。电脑也可按 `⌘ K` 或 `Ctrl K`。同名作品可通过「最近播放」上的来源、媒体类型和漫画版本来区分。
+
+在触屏上用单指横滑，在触控板上用双指横滑。多图封面可以翻图，详情内容区可以切换分类。没有上一项时，右滑和点当前页的返回按钮一样。例如，从 ASMR.ONE 歌单右滑先回到列表目录，再右滑回到作品库。
 
 ## 播放与收藏
 
@@ -36,7 +44,7 @@ npm ci --ignore-scripts
 npm run dev
 ```
 
-[桌面端构建与测试](docs/tauri-desktop.md) · [移动端构建与测试](docs/tauri-mobile.md)
+[桌面端构建与测试](docs/tauri-desktop.md) · [移动端构建与测试](docs/tauri-mobile.md) · [构建使用文档](web/guide/README.md) · [更新服务与签名](deploy/player-updates/README.md)
 
 ## 许可证
 
