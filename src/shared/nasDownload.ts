@@ -41,9 +41,23 @@ export interface NasWorkInventory {
   state: "exists" | "missing" | "unknown";
   inLibrary: boolean | null;
   indexed: boolean | null;
+  /** Older downloaders matched folder names without checking the files inside. */
+  mediaStatus?: "present" | "placeholder" | "link" | "unreadable";
   destination: string | null;
   job: NasDownloadJob | null;
   message: string | null;
+}
+
+export function nasInventoryNotice(inventory?: NasWorkInventory | null): string | undefined {
+  switch (inventory?.mediaStatus) {
+    case "present": return;
+    case "placeholder": return "NAS 有同名路径，但未找到有效音视频文件。请核对目录后重新检查。";
+    case "link": return "NAS 同名路径包含链接，未确认媒体文件。请核对链接或目录后重新检查。";
+    case "unreadable": return "无法完整检查 NAS 作品目录。请检查挂载和读取权限后重新检查。";
+  }
+  if (inventory?.inLibrary && inventory.indexed !== true) {
+    return "NAS 检测到同名目录，旧版下载服务未核实媒体文件。请核对目录或升级服务后重新检查。";
+  }
 }
 export interface NasDownloadEntry {
   path: string;

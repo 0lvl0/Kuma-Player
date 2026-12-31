@@ -25,8 +25,9 @@ async function start(options: Partial<Parameters<typeof createNasServer>[0]> = {
   const url = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
   return { url, stop: () => new Promise<void>((resolve) => server.close(() => resolve())) };
 }
-async function scan(url: string) {
-  expect((await fetch(`${url}/api/admin/scan`, { method: "POST", headers })).status).toBe(202);
+async function scan(url: string, confirmEmpty?: string) {
+  const scanHeaders = confirmEmpty ? { ...headers, "X-Kuma-Confirm-Empty": confirmEmpty } : headers;
+  expect((await fetch(`${url}/api/admin/scan`, { method: "POST", headers: scanHeaders })).status).toBe(202);
   for (let i = 0; i < 100; i++) {
     const status = await (await fetch(`${url}/api/admin/scan/status`, { headers })).json();
     if (!status.running) return status;
@@ -36,6 +37,78 @@ async function scan(url: string) {
 }
 
 describe("isolated voice comic service", () => {
+  it("keeps the index on empty scans, rejects stale confirmations and scans again before clearing", async () => {
+    const instance = await start({ scanMediaLibrary: scanVoiceComicLibrary });
+    const list = async () => (await (await fetch(`${instance.url}/api/works`, { headers })).json()).items;
+    const outside = path.join(root, "unmounted");
+    try {
+      expect((await scan(instance.url)).lastError).toBeNull();
+      await fs.writeFile(path.join(source, "RJ01000001.mp4"), "video");
+      const saved = await scan(instance.url);
+      const works = await list();
+      expect(works).toHaveLength(1);
+      await fs.rename(source, outside);
+      await fs.mkdir(source);
+      const blocked = await scan(instance.url);
+      expect(blocked).toMatchObject({ lastCompletedAt: saved.lastCompletedAt, emptyScan: { workCount: 1 } });
+      expect(blocked.lastError).toContain("原索引已保留");
+      const retry = await scan(instance.url);
+      expect(retry.emptyScan.id).not.toBe(blocked.emptyScan.id);
+      const stale = await fetch(`${instance.url}/api/admin/scan`, {
+        method: "POST", headers: { ...headers, "X-Kuma-Confirm-Empty": blocked.emptyScan.id },
+      });
+      expect(stale.status).toBe(409);
+      expect(await list()).toEqual(works);
+      await fs.rmdir(source);
+      await fs.rename(outside, source);
+      const recovered = await scan(instance.url, retry.emptyScan.id);
+      expect(recovered.lastError).toBeNull();
+      expect(recovered.emptyScan).toBeUndefined();
+      expect(await list()).toEqual(works);
+      await fs.rename(source, outside);
+      await fs.mkdir(source);
+      const empty = await scan(instance.url);
+      expect((await scan(instance.url, empty.emptyScan.id)).lastError).toBeNull();
+      expect(await list()).toEqual([]);
+      expect(await fs.readFile(path.join(outside, "RJ01000001.mp4"), "utf8")).toBe("video");
+    } finally { await instance.stop(); }
+  });
+
+  it("changes only the replaced resource revision at the same path, size and modification time", async () => {
+    const folder = path.join(source, "RJ01000001");
+    const video = path.join(folder, "original.mp4");
+    const poster = path.join(folder, "cover.jpg");
+    const mtime = new Date("2026-10-22T02:04:00Z");
+    await fs.mkdir(folder);
+    await fs.writeFile(video, "first");
+    await fs.writeFile(poster, "cover");
+    await fs.utimes(video, mtime, mtime);
+    const instance = await start({ scanMediaLibrary: scanVoiceComicLibrary });
+    const read = async () => {
+      expect((await scan(instance.url)).lastError).toBeNull();
+      return (await (await fetch(`${instance.url}/api/works`, { headers })).json()).items[0];
+    };
+    try {
+      const before = await read();
+      expect(before.mediaFiles[0]).toMatchObject({ type: "video", sizeBytes: 5, mediaVersion: expect.stringMatching(/^[0-9a-f]{24}$/) });
+      expect(before.coverVersion).toBe(before.mediaFiles[1].mediaVersion);
+      expect(await read()).toEqual(before);
+      await fs.rename(video, path.join(root, "old.mp4"));
+      await fs.writeFile(video, "other");
+      await fs.utimes(video, mtime, mtime);
+      const after = await read();
+      expect(after.id).toBe(before.id);
+      expect(after.mediaFiles[0]).toMatchObject({ id: before.mediaFiles[0].id, sizeBytes: 5 });
+      expect(after.mediaFiles[0].mediaVersion).not.toBe(before.mediaFiles[0].mediaVersion);
+      expect(after.mediaFiles[1]).toEqual(before.mediaFiles[1]);
+      expect(after.coverVersion).toBe(before.coverVersion);
+      await fs.writeFile(poster, "new cover");
+      const latest = await read();
+      expect(latest.coverVersion).not.toBe(before.coverVersion);
+      expect(latest.mediaFiles[0]).toEqual(after.mediaFiles[0]);
+    } finally { await instance.stop(); }
+  });
+
   it("protects its index, scan, cached covers and video while keeping health public", async () => {
     const instance = await start();
     try {

@@ -166,15 +166,81 @@ class SelectionTests(Base):
     def test_inventory_checks_actual_directory_and_index_without_creating_jobs(self):
         self.assertEqual(self.worker.inventory("RJ123456")["state"], "missing")
         folder = self.config.library / "分类" / "[rj00123456] title"
-        folder.mkdir(parents=True)
+        (folder / "CD1").mkdir(parents=True)
+        (folder / "CD1" / "01.Mp3").write_bytes(b"audio")
         result = self.worker.inventory("rj00123456")
-        self.assertEqual(result["state"], "exists")
-        self.assertTrue(result["inLibrary"])
+        if os.name == "posix":
+            self.assertEqual(result["state"], "exists")
+            self.assertEqual(result["mediaStatus"], "present")
+            self.assertTrue(result["inLibrary"])
+        else:
+            self.assertEqual(result["state"], "unknown")
+            self.assertEqual(result["mediaStatus"], "unreadable")
+            self.assertIsNone(result["inLibrary"])
         self.assertFalse(result["indexed"])
         self.assertEqual(result["destination"], str(folder.relative_to(self.config.library)))
         self.assertEqual(self.store.all(), [])
         self.assertEqual(self.remote.requests, [])
         self.assertEqual(self.remote.json_requests, [])
+
+    @unittest.skipUnless(os.name == "posix", "Requires POSIX directory descriptors")
+    def test_empty_or_metadata_only_directory_blocks_writes_until_rechecked(self):
+        folder = self.config.library / "RJ123456"
+        folder.mkdir()
+        for name, data in [(None, None), ("cover.jpg", b"cover"), ("01.wav", b""), ("._01.wav", b"data")]:
+            if name:
+                (folder / name).write_bytes(data)
+            result = self.worker.inventory("RJ123456")
+            self.assertEqual(result["state"], "unknown")
+            self.assertIsNone(result["inLibrary"])
+            self.assertEqual(result["mediaStatus"], "placeholder")
+            self.assertIn("重新检查", result["message"])
+        job = self.process()
+        self.assertEqual(job["state"], "failed")
+        self.assertIn("同名", job["error"])
+        self.assertEqual((folder / "cover.jpg").read_bytes(), b"cover")
+        self.assertEqual(self.remote.json_requests, [])
+        (folder / "01.wav").write_bytes(b"audio")
+        self.assertEqual(self.worker.inventory("RJ123456")["mediaStatus"], "present")
+        self.assertEqual(self.process(self.store.retry(job["id"]))["state"], "exists")
+        self.assertEqual(self.remote.requests, [])
+
+    @unittest.skipUnless(os.name == "posix", "Requires POSIX directory descriptors and symlinks")
+    def test_directory_links_and_file_links_never_confirm_media_or_allow_writes(self):
+        folder = self.config.library / "RJ123456"
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "01.wav").write_bytes(b"audio")
+        for target in (outside, outside / "missing", outside / "01.wav"):
+            folder.symlink_to(target)
+            result = self.worker.inventory("RJ123456")
+            self.assertEqual(result["state"], "unknown")
+            self.assertEqual(result["mediaStatus"], "link")
+            self.assertIsNone(result["inLibrary"])
+            folder.unlink()
+        folder.mkdir()
+        (folder / "01.wav").symlink_to(outside / "01.wav")
+        self.assertEqual(self.worker.inventory("RJ123456")["mediaStatus"], "link")
+        self.assertEqual(self.process()["state"], "failed")
+        self.assertTrue((folder / "01.wav").is_symlink())
+        self.assertEqual((outside / "01.wav").read_bytes(), b"audio")
+        self.assertEqual(self.remote.json_requests, [])
+
+    @unittest.skipUnless(os.name == "posix", "Requires POSIX directory descriptors")
+    def test_unreadable_directory_is_distinct_from_a_placeholder(self):
+        folder = self.config.library / "RJ123456"
+        folder.mkdir()
+        with patch("nas_downloader.safety.SafeTree.media_status", side_effect=PermissionError("SECRET")):
+            result = self.worker.inventory("RJ123456")
+            self.assertEqual(result["state"], "unknown")
+            self.assertEqual(result["mediaStatus"], "unreadable")
+            self.assertIsNone(result["inLibrary"])
+            self.assertIn("权限", result["message"])
+            self.assertNotIn("SECRET", json.dumps(result))
+            self.assertEqual(self.process()["state"], "failed")
+        self.assertEqual(self.worker.inventory("RJ123456")["mediaStatus"], "placeholder")
+        folder.rmdir()
+        self.assertEqual(self.worker.inventory("RJ123456")["state"], "missing")
 
     def test_inventory_errors_are_unknown_never_missing_and_existing_evidence_wins(self):
         self.kikoeru.error = RuntimeError("https://secret:password@private/?token=SECRET")
@@ -183,7 +249,8 @@ class SelectionTests(Base):
         self.assertIsNone(result["indexed"])
         self.assertNotIn("SECRET", json.dumps(result))
         (self.config.library / "RJ123456").mkdir()
-        self.assertEqual(self.worker.inventory("RJ123456")["state"], "exists")
+        with patch.object(self.worker, "media_status", return_value="present"):
+            self.assertEqual(self.worker.inventory("RJ123456")["state"], "exists")
         self.kikoeru.error = None
         with patch.object(self.worker, "existing_directory", side_effect=PermissionError()):
             self.assertEqual(self.worker.inventory("RJ123456")["state"], "unknown")

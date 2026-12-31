@@ -119,7 +119,7 @@ export async function scanVoiceComicLibrary(libraryRoot: string, options: VoiceC
 
   async function inspect(entryPath: string) {
     if (!isWithin(root, entryPath)) throw new Error(`来源路径越出资料库：${entryPath}`);
-    const stat = await fs.lstat(entryPath);
+    const stat = await fs.lstat(entryPath, { bigint: true });
     if (stat.isSymbolicLink()) throw new Error(`资料库中不允许符号链接：${entryPath}`);
     const actual = await fs.realpath(entryPath);
     if (!isWithin(root, actual) || actual !== entryPath) throw new Error(`来源路径经过链接或越出资料库：${entryPath}`);
@@ -138,7 +138,9 @@ export async function scanVoiceComicLibrary(libraryRoot: string, options: VoiceC
     if (!type) { summary.ignoredFileCount += 1; return []; }
     return [{
       type, absolutePath: entryPath, relativePath: path.relative(root, entryPath).split(path.sep).join("/"),
-      sizeBytes: stat.size, modifiedAt: stat.mtime.toISOString(),
+      sizeBytes: Number(stat.size), modifiedAt: stat.mtime.toISOString(),
+      // Keep the playback ID stable. Detect same-size replacements without reading each video again.
+      mediaVersion: hash([stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs, stat.birthtimeNs].join(":")).slice(0, 24),
     }];
   }
 
@@ -152,7 +154,7 @@ export async function scanVoiceComicLibrary(libraryRoot: string, options: VoiceC
     const code = sourceCode(name);
     const id = code ? `voice-comic:${code}` : `voice-comic:local-${hash(`${kind}\0${name}`)}`;
     const sources = groups.get(id) ?? [];
-    const createdMs = stat.birthtimeMs > 0 ? stat.birthtimeMs : stat.mtimeMs;
+    const createdMs = Number(stat.birthtimeMs > 0 ? stat.birthtimeMs : stat.mtimeMs);
     sources.push({ relativePath: name, absolutePath: sourcePath, kind, code, createdMs, files });
     groups.set(id, sources);
   }

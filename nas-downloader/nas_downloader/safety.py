@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 from .config import API_HOSTS, DownloadError
 
 MAX_MANIFEST_ENTRIES = 50_000
+MEDIA_EXTENSIONS = frozenset({".wav", ".mp3", ".flac", ".m4a", ".ogg", ".mp4", ".webm", ".mkv"})
 
 
 class ManifestLimitError(DownloadError):
@@ -247,6 +248,48 @@ class SafeTree:
         except OSError as error:
             if error.errno not in (errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST):
                 raise
+
+    def media_status(self, relative: str) -> str:
+        """Stop at the first readable, nonempty audio/video file. Never follow links."""
+        visited = 0
+        saw_link = False
+
+        def inspect(parent: int, name: str, depth: int) -> bool:
+            nonlocal visited, saw_link
+            check_tree_limits(visited, depth)
+            fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            try:
+                with os.scandir(fd) as entries:
+                    for entry in entries:
+                        visited += 1
+                        check_tree_limits(visited, depth)
+                        if entry.name.startswith(".") or entry.name == "@eaDir":
+                            continue
+                        if entry.is_symlink():
+                            saw_link = True
+                        elif entry.is_dir(follow_symlinks=False):
+                            if inspect(fd, entry.name, depth + 1):
+                                return True
+                        elif (entry.is_file(follow_symlinks=False)
+                              and Path(entry.name).suffix.lower() in MEDIA_EXTENSIONS):
+                            media = os.open(entry.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=fd)
+                            try:
+                                info = os.fstat(media)
+                                if stat.S_ISREG(info.st_mode) and info.st_size > 0:
+                                    return True
+                            finally:
+                                os.close(media)
+                return False
+            finally:
+                os.close(fd)
+
+        with self.parent(relative) as (parent, name):
+            mode = os.stat(name, dir_fd=parent, follow_symlinks=False).st_mode
+            if stat.S_ISLNK(mode):
+                return "link"
+            if stat.S_ISDIR(mode) and inspect(parent, name, 0):
+                return "present"
+            return "link" if saw_link else "placeholder"
 
     def inventory(self, *, publish_permissions: bool = False) -> tuple[set[str], set[str]]:
         files, directories = set(), set()

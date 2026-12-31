@@ -23,3 +23,15 @@ docker compose -f server/docker-compose.example.yml exec -T nas-media-server cat
 | `GET /api/media/:fileId` | 媒体流，支持 Range |
 | `POST /api/admin/scan` | 启动扫描 |
 | `GET /api/admin/scan/status` | 扫描状态 |
+
+## 升级音声漫画服务
+
+空目录保护和媒体版本信息需要升级 NAS 上的服务。按[部署说明](../docs/voice-comic-import.md)在原 Compose 项目中重新构建，保留 `comic-data` 卷。服务启动时会自动为旧索引添加版本字段。确认媒体目录挂载正常后，在播放器的「音声漫画」页面点一次「扫描 NAS 目录」，为现有文件生成版本信息。
+
+同一路径替换文件后需要再次扫描。新客户端根据可选的 `mediaVersion` 和 `coverVersion` 刷新变化的媒体和本地封面，沿用原有作品和续播记录。版本值根据文件大小、时间戳等属性生成。使用反向代理时，保留媒体和图片 URL 上的 `?v=` 参数。
+
+### 扫描结果为空时
+
+已有作品的音声漫画索引在扫描结果为零部时会保留。先检查 NAS 挂载、目录和权限，恢复后再点「扫描 NAS 目录」。如果确实已移走全部作品，可点击「清空索引…」并确认。服务会重新扫描，仍然为空时才清空共享索引。媒体文件和各设备的播放记录会保留。这项保护只处理全部作品消失的情况，部分目录缺失时仍会按扫描结果更新索引。
+
+使用 API 时，从 `GET /api/admin/scan/status` 读取 `emptyScan.workCount`（保留的作品数）和 `emptyScan.id`（本次空结果的确认码）。用户确认后，将该码作为 `X-Kuma-Confirm-Empty` 请求头再次提交 `POST /api/admin/scan`。反向代理需转发此请求头。新扫描开始或服务重启后，旧确认码失效，重复使用会返回 HTTP 409。

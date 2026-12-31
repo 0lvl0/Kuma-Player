@@ -21,6 +21,11 @@ from .safety import SafeTree, flatten_tree, rename_noreplace, source_url, valida
 from .store import Store, public_job
 
 MAX_SCAN_TIMEOUTS = 3
+INVENTORY_WARNINGS = {
+    "placeholder": "NAS 有同名路径，但未找到有效音视频文件。请核对目录后重新检查。",
+    "link": "NAS 同名路径包含链接，未确认媒体文件。请核对链接或目录后重新检查。",
+    "unreadable": "无法完整检查 NAS 作品目录。请检查挂载和读取权限后重新检查。",
+}
 LEGACY_COVER_FIELDS = ("mainCoverUrl", "samCoverUrl", "thumbnailCoverUrl")
 LEGACY_AUXILIARY_FILES = frozenset((".kuma-source/work.json", ".kuma-source/manifest.json", ".kuma-import.json"))
 
@@ -112,9 +117,18 @@ class Worker:
         messages = []
         try:
             result["destination"] = self.existing_directory(code)
-            result["inLibrary"] = result["destination"] is not None
+            if result["destination"] is None:
+                result["inLibrary"] = False
+            else:
+                status = self.media_status(result["destination"])
+                result["mediaStatus"] = status
+                if status == "present":
+                    result["inLibrary"] = True
+                else:
+                    messages.append(INVENTORY_WARNINGS[status])
         except (OSError, DownloadError):
-            messages.append("无法完整检查 NAS 作品目录。")
+            result["mediaStatus"] = "unreadable"
+            messages.append(INVENTORY_WARNINGS["unreadable"])
         reader = self.kikoeru_factory()
         try:
             result["indexed"] = reader.contains(code)
@@ -303,18 +317,38 @@ class Worker:
     def existing_directory(self, code: str) -> str | None:
         secure_directory(self.config.library, False)
         number = int(code[2:])
+        pattern = re.compile(r"(?<![A-Za-z0-9])RJ([0-9]{1,10})(?![0-9])", re.IGNORECASE)
         count = 0
+        def matches(name):
+            return any(int(match.group(1)) == number for match in pattern.finditer(name))
+
         def cannot_read(error):
             raise error
-        for root, directories, _ in os.walk(self.config.library, followlinks=False, onerror=cannot_read):
+        for root, directories, files in os.walk(self.config.library, followlinks=False, onerror=cannot_read):
             for name in directories:
                 count += 1
                 if count > 200_000:
                     raise DownloadError("作品目录过多，无法可靠完成目录查重。")
-                for match in re.finditer(r"(?<![A-Za-z0-9])RJ([0-9]{1,10})(?![0-9])", name, re.IGNORECASE):
-                    if int(match.group(1)) == number:
-                        return str((Path(root) / name).relative_to(self.config.library))
+                if matches(name):
+                    return str((Path(root) / name).relative_to(self.config.library))
+            # os.walk puts broken links and links to files in 'files'. These
+            # still occupy a path, as does a regular file at the publish target.
+            for name in files:
+                if "rj" not in name.lower() or not matches(name):
+                    continue
+                path = Path(root) / name
+                if (name == code and path.parent == self.config.library) or path.is_symlink():
+                    return str(path.relative_to(self.config.library))
         return None
+
+    def media_status(self, destination: str) -> str:
+        if os.name != "posix":
+            return "unreadable"  # No directory descriptors with O_NOFOLLOW.
+        try:
+            with SafeTree(self.config.library) as library:
+                return library.media_status(destination)
+        except (OSError, DownloadError):
+            return "unreadable"
 
     def process_job(self, job_id: str):
         self.cancel_check(job_id)
@@ -333,6 +367,9 @@ class Worker:
             return
         existing = self.existing_directory(job["workId"])
         if existing:
+            status = self.media_status(existing)
+            if status != "present":
+                raise DownloadError(INVENTORY_WARNINGS[status])
             self.update(job_id, state="exists", destination=existing, error=None)
             return
         if job["files"] is None:

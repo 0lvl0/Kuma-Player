@@ -40,6 +40,25 @@ export interface VoiceComicScanStatus {
   lastStartedAt: string | null;
   lastCompletedAt: string | null;
   lastError: string | null;
+  emptyScan?: { id: string; workCount: number };
+}
+
+export function voiceComicEmptyScan(value: unknown): Pick<VoiceComicScanStatus, "emptyScan"> {
+  if (!value || typeof value !== "object" || !("id" in value) || !("workCount" in value)) return {};
+  const { id, workCount } = value;
+  return typeof id === "string" && /^[a-f0-9]{32}$/.test(id)
+    && typeof workCount === "number" && Number.isSafeInteger(workCount) && workCount > 0
+    ? { emptyScan: { id, workCount } } : {};
+}
+
+export function voiceComicScanHeaders(confirmEmpty?: string): Record<string, string> {
+  if (confirmEmpty === undefined) return {};
+  if (!/^[a-f0-9]{32}$/.test(confirmEmpty)) throw new Error("请重新扫描后再确认。");
+  return { "X-Kuma-Confirm-Empty": confirmEmpty };
+}
+
+export function voiceComicRevisionQuery(value: unknown): string {
+  return typeof value === "string" && /^[a-f0-9]{24}$/.test(value) ? `?v=${value}` : "";
 }
 
 export interface VoiceComicScanResult {

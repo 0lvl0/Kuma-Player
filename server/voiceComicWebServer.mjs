@@ -328,8 +328,10 @@ function contentTypeForProxy(type) {
 
 function proxy(request, response, config, route, url, method = request.method) {
   const headers = { authorization: `Bearer ${config.token}`, "accept-encoding": "identity" };
-  if (request.headers.range && /^\/api\/(?:assets|media)\//.test(route)) headers.range = request.headers.range;
-  const target = new URL(`${route}${route === "/api/works" ? url.search : ""}`, config.upstream);
+  const file = /^\/api\/(?:assets|media)\//.test(route);
+  if (request.headers.range && file) headers.range = request.headers.range;
+  const versioned = file && /^\?v=[0-9a-f]{24}$/.test(url.search);
+  const target = new URL(`${route}${route === "/api/works" || versioned ? url.search : ""}`, config.upstream);
   const transport = target.protocol === "https:" ? https : http;
   const upstream = transport.request(target, { method, headers }, (result) => {
     clearTimeout(responseTimeout);
