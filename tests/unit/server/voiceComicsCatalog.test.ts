@@ -139,17 +139,27 @@ describe("scanVoiceComicLibrary", () => {
     expect(after.size).toBe(before.size);
   });
 
-  it("拒绝目录/文件符号链接及含糊编号，不静默漏掉来源", async () => {
+  it("拒绝目录链接及含糊编号，不静默漏掉来源", async () => {
     await write("RJ123456/movie.mp4");
     const link = path.join(root, "外部链接");
-    await fs.symlink(os.tmpdir(), link, "dir");
+    await fs.symlink(os.tmpdir(), link, process.platform === "win32" ? "junction" : "dir");
     await expect(scanVoiceComicLibrary(root)).rejects.toThrow(/不允许符号链接/);
     await fs.unlink(link);
-    await fs.symlink(path.join(root, "RJ123456/movie.mp4"), path.join(root, "RJ123456/another.mp4"), "file");
-    await expect(scanVoiceComicLibrary(root)).rejects.toThrow(/不允许符号链接/);
-    await fs.unlink(path.join(root, "RJ123456/another.mp4"));
     await write("RJ123456 BJ123456/movie.mp4");
     await expect(scanVoiceComicLibrary(root)).rejects.toThrow(/多个作品编号/);
+  });
+
+  it("拒绝嵌套的视频文件符号链接", async ({ skip }) => {
+    const movie = await write("RJ123456/movie.mp4");
+    try {
+      await fs.symlink(movie, path.join(root, "RJ123456/another.mp4"), "file");
+    } catch (error) {
+      if (process.platform === "win32" && (error as NodeJS.ErrnoException).code === "EPERM") {
+        skip("当前 Windows 账户没有创建文件符号链接的权限");
+      }
+      throw error;
+    }
+    await expect(scanVoiceComicLibrary(root)).rejects.toThrow(/不允许符号链接/);
   });
 
   it("目录消失或元数据失败时报告扫描错误，避免提交残缺索引", async () => {

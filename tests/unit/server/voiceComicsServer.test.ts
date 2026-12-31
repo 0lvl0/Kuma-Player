@@ -76,7 +76,17 @@ describe("isolated voice comic service", () => {
       expect(await response.text()).toBe("234");
       // A symlink substituted after the scan cannot expose a file outside the source.
       const originalPath = path.join(source, work.mediaFiles[0].relativePath);
-      await fs.unlink(originalPath); await fs.symlink(cover, originalPath);
+      await fs.unlink(originalPath);
+      if (process.platform === "win32") {
+        // A directory junction redirects the indexed path even without the
+        // Windows privilege required for creating file symlinks.
+        await fs.copyFile(cover, path.join(data, path.basename(originalPath)));
+        await fs.rmdir(path.dirname(originalPath));
+        await fs.symlink(data, path.dirname(originalPath), "junction");
+      } else {
+        await fs.symlink(cover, originalPath);
+      }
+      expect(await fs.readFile(originalPath, "utf8")).toBe("cover");
       expect((await fetch(instance.url + work.mediaFiles[0].url, { headers })).status).toBe(404);
     } finally { await instance.stop(); }
   });
@@ -135,7 +145,8 @@ describe("voice comic startup configuration", () => {
     expect(() => assertSeparateVoiceComicData(source, data)).not.toThrow();
     expect(() => assertSeparateVoiceComicData(source, path.join(source, "new-data"))).toThrow();
     expect(() => assertSeparateVoiceComicData(source, root)).toThrow();
-    const link = path.join(data, "source-link"); await fs.symlink(source, link);
+    const link = path.join(data, "source-link");
+    await fs.symlink(source, link, process.platform === "win32" ? "junction" : "dir");
     expect(() => assertSeparateVoiceComicData(source, path.join(link, "new-data"))).toThrow();
   });
 });

@@ -8,6 +8,8 @@ import { importNasConfigFromArgs } from "../../../../src/main/security/nasConfig
 let directory: string;
 let file: string;
 const config = { serviceUrl: "http://100.64.0.8:8081", token: "private-example-token" };
+// The one-shot importer requires a UID and a private POSIX file mode.
+const hasPosixOwner = typeof process.getuid === "function";
 function save(value: unknown = config) { writeFileSync(file, JSON.stringify(value), { mode: 0o600 }); }
 function argument(path = file) { return `--import-nas-config=${path}`; }
 
@@ -21,7 +23,15 @@ describe("explicit private NAS config import", () => {
     expect(commit).not.toHaveBeenCalled();
   });
 
-  it("imports only the two supported fields and consumes only the specified file", () => {
+  it.skipIf(hasPosixOwner)("leaves private files untouched when ownership cannot be checked", () => {
+    save();
+    const commit = vi.fn();
+    expect(importNasConfigFromArgs(["player", argument()], commit)).toBe("failed");
+    expect(commit).not.toHaveBeenCalled();
+    expect(readFileSync(file, "utf8")).toBe(JSON.stringify(config));
+  });
+
+  it.runIf(hasPosixOwner)("imports only the two supported fields and consumes only the specified file", () => {
     save();
     const sibling = join(directory, "keep.json");
     writeFileSync(sibling, "preserve", { mode: 0o600 });
@@ -56,7 +66,7 @@ describe("explicit private NAS config import", () => {
     expect(existsSync(file)).toBe(true);
   });
 
-  it("rejects another user's file", () => {
+  it.runIf(hasPosixOwner)("rejects another user's file", () => {
     save();
     const uid = process.getuid!();
     vi.spyOn(process as { getuid: () => number }, "getuid").mockReturnValue(uid + 1);
@@ -65,16 +75,23 @@ describe("explicit private NAS config import", () => {
     expect(commit).not.toHaveBeenCalled();
   });
 
-  it.each(["symlink", "hardlink", "directory"]) ("rejects a %s", (kind) => {
+  it.each(["symlink", "hardlink", "directory"])("rejects a %s", (kind) => {
     const target = join(directory, "original.json");
     writeFileSync(target, JSON.stringify(config), { mode: 0o600 });
-    if (kind === "symlink") symlinkSync(target, file);
+    if (kind === "symlink") {
+      if (process.platform === "win32") {
+        const folder = join(directory, "other");
+        mkdirSync(folder);
+        symlinkSync(folder, file, "junction");
+      } else symlinkSync(target, file);
+    }
     if (kind === "hardlink") linkSync(target, file);
     if (kind === "directory") mkdirSync(file, { mode: 0o600 });
     const commit = vi.fn();
     expect(importNasConfigFromArgs([argument()], commit)).toBe("failed");
     expect(commit).not.toHaveBeenCalled();
     expect(existsSync(target)).toBe(true);
+    expect(existsSync(file)).toBe(true);
   });
 
   it("rejects over 64 KiB without calling the config client", () => {
@@ -99,7 +116,7 @@ describe("explicit private NAS config import", () => {
     expect(existsSync(file)).toBe(true);
   });
 
-  it("refuses to delete a file replaced while configuring", () => {
+  it.runIf(hasPosixOwner)("refuses to delete a file replaced while configuring", () => {
     save();
     const commit = vi.fn((_input, consume) => {
       unlinkSync(file);
@@ -110,7 +127,7 @@ describe("explicit private NAS config import", () => {
     expect(readFileSync(file, "utf8")).toBe("do not remove");
   });
 
-  it("refuses to consume a source whose permissions changed during the transaction", () => {
+  it.runIf(hasPosixOwner)("refuses to consume a source whose permissions changed during the transaction", () => {
     save();
     const commit = vi.fn((_input, consume) => { chmodSync(file, 0o644); consume(); });
     expect(importNasConfigFromArgs([argument()], commit)).toBe("failed");
