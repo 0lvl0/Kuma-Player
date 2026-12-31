@@ -2,7 +2,6 @@ import { flushSync } from "react-dom";
 import { onlineManager, QueryClient, QueryClientProvider, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { channels } from "../main/ipc/channels";
-import type { LibraryScanPayload, LibraryScanResponse } from "../main/ipc/libraryHandlers";
 import { api } from "./api/client";
 import connectionArt from "./assets/kuma-dusk.jpg";
 import { useImageLightbox } from "./hooks/useImageLightbox";
@@ -48,12 +47,15 @@ import {
 import { currentSubtitleText } from "./subtitleTimeline";
 import { isWorkMetadataPending, normalizeWorkMetadata } from "./components/workMetadata";
 import type { CollectionSummary, WorkSummary } from "./components/types";
-import type { ClearPendingMetadataWorksResult, LibraryCollectionSummary, LibraryMediaItem, LibraryRootReconnectResult, LibraryRootSummary, LibraryRootType, LibraryWorkSummary, SubtitleFontScale } from "../shared/types";
+import type {
+  ClearPendingMetadataWorksResult, LibraryCollectionSummary, LibraryMediaItem,
+  LibraryRootReconnectResult, LibraryRootSummary, LibraryRootType, LibraryScanPayload,
+  LibraryScanResponse, LibraryWorkSummary, ScanProgress, SubtitleFontScale,
+} from "../shared/types";
 import type { KikoeruTag, KikoeruTrackResult } from "../shared/kikoeru";
 import { isAsmrServerUrl, normalizeKikoeruBaseUrl } from "../shared/kikoeruProvider";
 import { asmrAutoSelectSettingKey, asmrServers } from "../shared/asmrServers";
 import { useAsmrServers } from "./hooks/useAsmrServers";
-import type { ScanProgress } from "../main/library/libraryScanner";
 import { loadPlayback, rememberPlayback, rememberWebPlayback, resumeTarget } from "./playbackHistory";
 import type { SavedQueue } from "../shared/queueHistory";
 import { type EnqueueFile, usePlaybackSession } from "./hooks/usePlaybackSession";

@@ -1,8 +1,7 @@
 // @vitest-environment node
 import { describe, expect, it, vi } from "vitest";
-import { NasDownloadClient, normalizeNasDownloadServiceUrl } from "../../../src/main/library/nasDownloadClient";
+import { NasDownloadClient, normalizeNasDownloadServiceUrl, type NasDownloadStorage, type SavedNasDownloadConfig } from "../../../src/main/library/nasDownloadClient";
 import { createNasInventory } from "../../../src/main/library/nasInventory";
-import type { NasDownloadStorage, SavedNasDownloadConfig } from "../../../src/main/security/nasDownloadStorage";
 import type { NasDownloadJob, NasDownloadStatus, NasDownloadPreview } from "../../../src/shared/nasDownload";
 
 const status: NasDownloadStatus = {

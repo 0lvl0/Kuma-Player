@@ -219,6 +219,44 @@ fn service_policy_and_encrypted_import() {
 }
 
 #[tokio::test]
+async fn clearing_nas_forgets_only_the_active_credentials_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open(&dir);
+    let kept = Server::new().await;
+    let removed = Server::new().await;
+    for server in [&kept, &removed] {
+        server.json(status());
+        call(
+            &core,
+            "nasDownload:configure",
+            json!({"serviceUrl":server.base,"token":NAS}),
+        )
+        .await;
+    }
+    call(&core, "nasDownload:configure", json!({"serviceUrl":""})).await;
+    drop(core);
+
+    let core = open(&dir);
+    let config = call(&core, "nasDownload:config", Value::Null).await;
+    assert_eq!(config["hasToken"], false);
+    assert_eq!(config["serviceUrl"], "");
+    assert_eq!(config["otherServiceUrls"], json!([kept.base]));
+    assert!(core
+        .dispatch("nasDownload:configure", json!({"serviceUrl":removed.base}))
+        .await
+        .is_err());
+    assert_eq!(removed.requests().len(), 1);
+    kept.json(status());
+    call(
+        &core,
+        "nasDownload:configure",
+        json!({"serviceUrl":kept.base}),
+    )
+    .await;
+    assert_eq!(kept.requests()[1]["auth"], format!("Bearer {NAS}"));
+}
+
+#[tokio::test]
 async fn nas_verifies_before_switching_and_filters_credentials() {
     let dir = tempfile::tempdir().unwrap();
     let core = open(&dir);
@@ -523,10 +561,34 @@ async fn comic_proxy_covers_range_and_offline_edition_resume() {
     drop(core);
     let core = open(&dir);
     core.start_media().await.unwrap();
+    core.db
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO voice_comic_history(source_id,work_id,snapshot_json,last_media_id,last_played_at)
+             VALUES (?,'broken','{broken','invalid','2026-12-01')",
+            [config["sourceId"].as_str().unwrap()],
+        )
+        .unwrap();
     let recent = call(&core, "voiceComic:recentWorks", Value::Null).await;
+    assert_eq!(recent.as_array().unwrap().len(), 1);
     assert_eq!(recent[0]["metadataJson"]["voiceComicLastPlayedMediaId"], id);
     assert_eq!(recent[0]["metadataJson"]["voiceComicLastPositionMs"], 35000);
     assert_eq!(recent[0]["progress"], 0.35);
+    // After restart the catalog is empty. An offline edition change must use the saved snapshot.
+    let original = &recent[0]["mediaFiles"][0]["id"];
+    call(
+        &core,
+        "voiceComic:rememberWork",
+        json!({"workId":recent[0]["id"],"mediaId":original}),
+    )
+    .await;
+    let switched = call(&core, "voiceComic:recentWorks", Value::Null).await;
+    assert_eq!(
+        &switched[0]["metadataJson"]["voiceComicLastPlayedMediaId"],
+        original
+    );
+    assert_eq!(switched[0]["progress"], 0.8);
     let new_cover = recent[0]["coverPath"].as_str().unwrap();
     assert_ne!(new_cover, cover);
     assert_eq!(
@@ -562,6 +624,16 @@ async fn comic_switch_rejects_stale_capabilities_and_foreign_endpoints() {
     let work = a.catalog(&core).await;
     let input = json!({"workId":work["id"],"mediaId":work["mediaFiles"][0]["id"]});
     call(&core, "voiceComic:rememberWork", input.clone()).await;
+    let save = |item: &Value, position: u64| {
+        call(
+            &core,
+            "playback:saveState",
+            json!({
+                "filePath":item["mediaFiles"][0]["path"],"positionMs":position,"durationMs":100000
+            }),
+        )
+    };
+    save(&work, 12000).await;
     let payload = json!({"serviceUrl":b.base});
     assert!(call(&core, "voiceComic:setup", payload).await["error"].is_string());
     assert!(b.requests().is_empty());
@@ -597,13 +669,28 @@ async fn comic_switch_rejects_stale_capabilities_and_foreign_endpoints() {
         call(&core, "voiceComic:recentWorks", Value::Null).await,
         json!([])
     );
+    let other = b.catalog(&core).await;
+    assert_eq!(other["rjCode"], work["rjCode"]);
+    assert_ne!(
+        other["mediaFiles"][0]["path"],
+        work["mediaFiles"][0]["path"]
+    );
+    call(
+        &core,
+        "voiceComic:rememberWork",
+        json!({"workId":other["id"],"mediaId":other["mediaFiles"][0]["id"]}),
+    )
+    .await;
+    save(&other, 63000).await;
+    let second = call(&core, "voiceComic:recentWorks", Value::Null).await;
+    assert_eq!(second[0]["progress"], 0.63);
     a.json(json!({"libraryKind":SUMMARY}));
     call(&core, "voiceComic:setup", json!({"serviceUrl":a.base})).await;
     assert_eq!(call(&core, "voiceComic:getConfig", Value::Null).await, old);
-    assert_eq!(
-        call(&core, "voiceComic:recentWorks", Value::Null).await[0]["id"],
-        work["id"]
-    );
+    let restored = call(&core, "voiceComic:recentWorks", Value::Null).await;
+    assert_eq!(restored.as_array().unwrap().len(), 1);
+    assert_eq!(restored[0]["id"], work["id"]);
+    assert_eq!(restored[0]["progress"], 0.12);
     assert!(check_scope(&core, &old_scope));
     core.set_setting("voiceComic.enabled", &json!(false))
         .unwrap();
@@ -624,7 +711,7 @@ async fn comic_switch_rejects_stale_capabilities_and_foreign_endpoints() {
 }
 
 #[tokio::test]
-async fn comic_rejects_invalid_assets_and_scrubs_scan_and_tags() {
+async fn comic_rejects_invalid_assets_and_scrubs_scan() {
     let dir = tempfile::tempdir().unwrap();
     let core = open(&dir);
     let server = Server::new().await;
@@ -651,13 +738,34 @@ async fn comic_rejects_invalid_assets_and_scrubs_scan_and_tags() {
     );
     assert!(!result.to_string().contains(TOKEN));
     assert_eq!(server.requests().last().unwrap()["method"], "POST");
+}
+
+#[tokio::test]
+async fn comic_tags_match_product_and_genre_ids_and_keep_expired_labels_offline() {
+    let dir = tempfile::tempdir().unwrap();
+    // Make a refresh fail locally even on a machine with a working connection.
+    let open_offline = || {
+        let mut core = open(&dir);
+        Arc::get_mut(&mut core).unwrap().http = reqwest::Client::builder()
+            .no_proxy()
+            .resolve_to_addrs("www.dlsite.com", &[])
+            .build()
+            .unwrap();
+        core
+    };
+    let core = open_offline();
+    core.set_setting("voiceComic.enabled", &json!(true))
+        .unwrap();
     assert_eq!(
         call(&core, "voiceComic:dlsiteTags", json!("RJ123456?next=1")).await,
         json!([])
     );
-    let tags = json!([{"product_id":ID,"workno":ID,"genres":[{"id":1,"name":"幻想","name_base":"ファンタジー"}],
+    let tags = json!([{"product_id":ID,"workno":ID,"genres":[
+        {"id":2,"name":"奇幻冒险","name_base":"冒険"},
+        {"id":1,"name":"幻想","name_base":"ファンタジー"}],
         "genres_replaced":[{"id":1,"name":"奇幻"}]}]);
-    let expected = json!([{"original":"ファンタジー","label":"奇幻"}]);
+    let expected =
+        json!([{"original":"冒険","label":"奇幻冒险"},{"original":"ファンタジー","label":"奇幻"}]);
     assert_eq!(super::tags::parse(&tags, ID), Some(expected.clone()));
     assert!(super::tags::parse(&tags, "RJ123456").is_none());
     core.db
@@ -675,6 +783,26 @@ async fn comic_rejects_invalid_assets_and_scrubs_scan_and_tags() {
     assert_eq!(
         call(&core, "voiceComic:dlsiteTags", json!(ID)).await,
         expected
+    );
+    core.db
+        .lock()
+        .unwrap()
+        .execute("UPDATE voice_comic_dlsite_tags SET fetched_at=0", [])
+        .unwrap();
+    drop(core);
+    let core = open_offline();
+    assert_eq!(
+        call(&core, "voiceComic:dlsiteTags", json!(ID)).await,
+        expected
+    );
+    core.db
+        .lock()
+        .unwrap()
+        .execute("UPDATE voice_comic_dlsite_tags SET tags_json='{broken'", [])
+        .unwrap();
+    assert_eq!(
+        call(&core, "voiceComic:dlsiteTags", json!(ID)).await,
+        json!([])
     );
 }
 
@@ -754,6 +882,19 @@ async fn comic_pages_and_lightweight_search_share_the_catalog_but_not_the_cursor
         .starts_with("http://127.0.0.1:"));
     assert_eq!(selected[0]["mediaFiles"][0]["relativePath"], "movie.mp4");
     assert_eq!(selected[0]["mediaFiles"][1]["type"], "image");
+    for invalid in [&selected[0]["mediaFiles"][1], &first_work["mediaFiles"][0]] {
+        assert!(core
+            .dispatch(
+                "voiceComic:rememberWork",
+                json!({"workId":selected[0]["id"],"mediaId":invalid["id"]}),
+            )
+            .await
+            .is_err());
+    }
+    assert_eq!(
+        call(&core, "voiceComic:recentWorks", Value::Null).await,
+        json!([])
+    );
     assert!(selected[0]["mediaFiles"][0]["url"]
         .as_str()
         .unwrap()

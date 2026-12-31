@@ -1,9 +1,6 @@
 // @vitest-environment node
 import { describe, expect, it, vi } from "vitest";
 import { createNasInventory } from "../../../src/main/library/nasInventory";
-import { createInMemoryDatabase } from "../../../src/main/db/database";
-import { migrate } from "../../../src/main/db/schema";
-import { LibraryRootsRepository } from "../../../src/main/db/repositories/libraryRootsRepository";
 import type { LibraryRootSummary } from "../../../src/shared/types";
 import type { NasWorkInventory } from "../../../src/shared/nasDownload";
 
@@ -134,24 +131,5 @@ describe("independent NAS inventory", () => {
     const { inventory, fetchImpl } = setup();
     await expect(inventory({ workId: "../../secret" })).rejects.toThrow("RJ");
     expect(fetchImpl).not.toHaveBeenCalled();
-  });
-});
-
-describe("inventory source selection", () => {
-  it("includes active and retained NAS routes, and excludes ASMR and explicitly cleared roots", () => {
-    const db = createInMemoryDatabase();
-    try {
-      migrate(db);
-      const roots = new LibraryRootsRepository(db);
-      const nasId = roots.switchKikoeruSource(root.path);
-      roots.switchKikoeruSource("https://api.asmr-200.com");
-      expect(roots.listNasInventoryRoots().map((value) => value.id)).toEqual([nasId]);
-      expect(roots.getById(nasId)?.status).toBe("available");
-      db.prepare("UPDATE library_roots SET status = 'removed' WHERE id = ?").run(nasId);
-      expect(roots.listNasInventoryRoots().map((value) => value.id)).toEqual([nasId]);
-      expect(roots.getById(nasId)?.status).toBe("removed");
-      roots.clearRootIndex(nasId);
-      expect(roots.listNasInventoryRoots()).toEqual([]);
-    } finally { db.close(); }
   });
 });

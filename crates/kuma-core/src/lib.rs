@@ -354,6 +354,33 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn appearance_survives_restart_and_invalid_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::open(dir.path().into()).unwrap();
+        let key = "app.appearance";
+        for value in ["system", "light", "dark"] {
+            core.preferences("settings:update", &json!({"key":key, "value":value}))
+                .unwrap();
+            assert_eq!(
+                core.preferences("settings:get", &json!(key)).unwrap(),
+                value
+            );
+        }
+        for invalid in [json!("invalid"), json!(true), Value::Null] {
+            assert!(core
+                .preferences("settings:update", &json!({"key":key, "value":invalid}))
+                .is_err());
+        }
+        drop(core);
+        let reopened = Core::open(dir.path().into()).unwrap();
+        assert_eq!(
+            reopened.preferences("settings:get", &json!(key)).unwrap(),
+            "dark"
+        );
+    }
+
     #[test]
     fn private_storage_round_trip() {
         let dir = tempfile::tempdir().unwrap();

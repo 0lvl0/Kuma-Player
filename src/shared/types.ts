@@ -2,8 +2,7 @@ import type { MediaType } from "./mediaTypes.js";
 
 /**
  * `local` describes every work discovered from a filesystem library root.
- * The legacy filesystem values remain readable while existing databases are
- * migrated lazily by WorksRepository.
+ * Older saved work summaries can still carry the other filesystem values.
  */
 export type SourceType =
   | "local"
@@ -79,6 +78,31 @@ export interface FavoriteWork {
 export type LibraryRootStatus = "available" | "unreachable" | "removed";
 export type LibraryRootType = "local" | "dlsite" | "remote" | "kikoeru";
 export type LibraryWorkDirectoryDepth = 0 | 1;
+
+export interface LibraryScanPayload {
+  rootPath?: string;
+  rootType?: LibraryRootType;
+  workDirectoryDepth?: LibraryWorkDirectoryDepth;
+}
+
+export interface LibraryScanResponse {
+  rootPath: string | null;
+  cancelled: boolean;
+  works: LibraryWorkSummary[];
+  unclassifiedPaths: string[];
+  /** true 表示用户主动停止，已保留已扫描到的作品 */
+  stopped?: boolean;
+}
+
+export interface ScanProgress {
+  phase: "started" | "scanning" | "paused" | "completed";
+  rootPath: string;
+  visitedDirectories: number;
+  visitedFiles: number;
+  worksFound: number;
+  unclassifiedPaths: number;
+  currentPath: string | null;
+}
 
 export interface LibraryRootSummary {
   id: number;

@@ -437,6 +437,125 @@ async fn asmr_detail_inventory_checks_only_the_active_root_and_an_exact_unique_c
     assert!(lookup("RJ123456").await.is_err());
 }
 
+async fn nas_site(token: &'static str) -> Site {
+    Site::new(move |req| match req.path.as_str() {
+        "/api/health" => "OK".into_response(),
+        "/api/auth/me" => Json(json!({"token":token})).into_response(),
+        _ if req.token != format!("Bearer {token}") => StatusCode::UNAUTHORIZED.into_response(),
+        "/api/works?page=1&pageSize=1" => Json(json!({"works":[]})).into_response(),
+        "/api/work/42" => Json(json!({"id":42})).into_response(),
+        "/api/work/43" => "null".into_response(),
+        "/api/work/44" => "<html>".into_response(),
+        "/api/work/45" => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        "/api/search/RJ000045?page=1&pageSize=100" => {
+            Json(json!({"works":[],"pagination":{"currentPage":1,"totalCount":2}})).into_response()
+        }
+        _ => StatusCode::NOT_FOUND.into_response(),
+    })
+    .await
+}
+
+#[tokio::test]
+async fn inventory_skips_the_previous_nas_and_switching_back_recovers_its_session() {
+    let dir = tempdir().unwrap();
+    let core = Core::open(dir.path().into()).unwrap();
+    let first = nas_site("first").await;
+    let second = nas_site("second").await;
+    let original = core
+        .dispatch(
+            "kikoeru:connect",
+            json!({
+                "serverUrl":first.base, "username":"listener", "password":"example"
+            }),
+        )
+        .await
+        .unwrap();
+    let id = &original["root"]["id"];
+    let asmr = library::upsert_remote(&database(&core).unwrap(), MIRRORS[0], "ASMR", true).unwrap();
+    let switched = core.dispatch("kikoeru:connect", json!({
+        "rootId":id, "switchSource":true, "serverUrl":second.base, "username":"user", "password":"example"
+    })).await.unwrap();
+    let current = &switched["root"]["id"];
+    assert_ne!(current, id);
+    let lookup = |code: &str| core.dispatch("nasDownload:inventory", json!({"workId":code}));
+    let previous_calls = first.calls().len();
+    for (code, expected) in [
+        ("rj000042", "exists"),
+        ("RJ43", "unknown"),
+        ("RJ44", "unknown"),
+        ("RJ45", "unknown"),
+        ("RJ46", "missing"),
+    ] {
+        assert_eq!(lookup(code).await.unwrap()["state"], expected, "{code}");
+    }
+    assert_eq!(first.calls().len(), previous_calls);
+    let restored = core
+        .dispatch(
+            "kikoeru:connect",
+            json!({
+                "rootId":current, "switchSource":true, "serverUrl":first.base
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(&restored["root"]["id"], id);
+    assert_eq!(lookup("RJ42").await.unwrap()["state"], "exists");
+    assert_eq!(
+        first
+            .calls()
+            .iter()
+            .filter(|r| r.path == "/api/auth/me")
+            .count(),
+        1
+    );
+    let roots = library::remote_roots(&database(&core).unwrap()).unwrap();
+    assert!(roots.iter().any(|root| root == &asmr));
+}
+
+#[tokio::test]
+async fn failed_account_write_rolls_back_the_route_and_saved_session() {
+    let dir = tempdir().unwrap();
+    let core = Core::open(dir.path().into()).unwrap();
+    let first = nas_site("first").await;
+    let second = nas_site("second").await;
+    let original = core
+        .dispatch(
+            "kikoeru:connect",
+            json!({
+                "serverUrl":first.base, "username":"listener", "password":"example"
+            }),
+        )
+        .await
+        .unwrap();
+    database(&core)
+        .unwrap()
+        .execute_batch(
+            "CREATE TEMP TRIGGER reject_account AFTER INSERT ON kikoeru_accounts
+         BEGIN SELECT RAISE(FAIL, 'test write failure'); END;",
+        )
+        .unwrap();
+    let change = json!({"rootId":original["root"]["id"], "serverUrl":second.base,
+        "username":"user","password":"example"});
+    assert!(core
+        .dispatch("kikoeru:connect", change.clone())
+        .await
+        .is_err());
+    assert_eq!(
+        library::remote_roots(&database(&core).unwrap()).unwrap(),
+        vec![original["root"].clone()]
+    );
+    assert_eq!(token_for(&core, &first.base).as_deref(), Some("first"));
+    assert_eq!(token_for(&core, &second.base), None);
+    database(&core)
+        .unwrap()
+        .execute_batch("DROP TRIGGER reject_account")
+        .unwrap();
+    let changed = core.dispatch("kikoeru:connect", change).await.unwrap();
+    assert_eq!(changed["root"]["id"], original["root"]["id"]);
+    assert_eq!(changed["root"]["path"], second.base);
+    assert_eq!(token_for(&core, &second.base).as_deref(), Some("second"));
+}
+
 #[tokio::test]
 async fn inventory_keeps_empty_status_and_search_fallback_after_one_renewal() {
     for status in [200, 404, 500, 401] {

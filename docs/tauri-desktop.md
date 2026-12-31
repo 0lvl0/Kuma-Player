@@ -57,7 +57,10 @@ npm run dev
 | `npm run build:tauri-ui` | 类型检查并生成主窗口和字幕窗口的静态资源 |
 | `npm test` | 运行界面、共享模块及服务回归测试 |
 | `npm run test:rust` | 运行共享核心与宿主的单元和集成测试 |
+| `npm run e2e` | 单独运行 Rust 资料库的只读扫描和路径边界测试 |
 | `npm run test:tauri` | 用独立临时资料库启动桌面窗口，完成播放、字幕、窗口和队列检查后退出 |
+
+资料库的扫描、索引清理、收藏和续播测试都在 `crates/kuma-core` 中。只读扫描默认使用 `tests/fixtures/library`，使用临时数据库，关闭在线元数据查询。可用 `READ_ONLY_LIBRARY_PATH` 指定其他目录，相对路径从项目根目录解析。要抽查子目录，可将 `READ_ONLY_LIBRARY_SAMPLE_PATHS` 设为以逗号分隔的相对路径。测试会比较扫描前后的目录结构、文件大小和修改时间，请选用测试期间不会被其他程序修改的目录。
 
 单独执行 Cargo 的宿主命令前，先运行 `npm run build:tauri-ui`。原生窗口测试需要桌面会话和本机回环访问。测试资源、临时目录授权与测试控制命令仅在 `smoke` 特性中启用。生产包不要使用这个特性。Windows 版本会额外检查标题栏、最大化恢复和托盘注册，Mac 版本检查 MKV 播放和跳转。
 

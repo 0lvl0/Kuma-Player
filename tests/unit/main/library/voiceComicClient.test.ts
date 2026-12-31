@@ -4,11 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createInMemoryDatabase, type AppDatabase } from "../../../../src/main/db/database";
-import { migrate } from "../../../../src/main/db/schema";
-import { PlaybackRepository } from "../../../../src/main/db/repositories/playbackRepository";
-import { SqliteVoiceComicStorage } from "../../../../src/main/security/voiceComicStorage";
-import { VoiceComicClient } from "../../../../src/main/library/voiceComicClient";
+import { VoiceComicClient, type SavedVoiceComicConfig, type VoiceComicConfigStore } from "../../../../src/main/library/voiceComicClient";
 import { VoiceComicCoverCache, VoiceComicCoverPassthroughError } from "../../../../src/main/library/voiceComicCoverCache";
 
 const token = "fixture-voice-comic-token-12345678901234567890";
@@ -34,20 +30,34 @@ function rawWork() {
   };
 }
 
-let db: AppDatabase;
-let storage: SqliteVoiceComicStorage;
+function configStore() {
+  let active: SavedVoiceComicConfig | null = null;
+  const profiles = new Map<string, SavedVoiceComicConfig>();
+  return {
+    getConfig: () => active,
+    getSaved: (url: string) => profiles.get(url) ?? null,
+    otherServiceUrls: () => [...profiles.keys()].filter(url => url !== active?.serviceUrl),
+    saveConfig(config: SavedVoiceComicConfig) {
+      active = config;
+      profiles.set(config.serviceUrl, config);
+      return true;
+    },
+  } satisfies VoiceComicConfigStore;
+}
+
+let storage: ReturnType<typeof configStore>;
 let folder: string;
 let fetcher: ReturnType<typeof vi.fn<typeof fetch>>;
 let client: VoiceComicClient;
 beforeEach(async () => {
-  db = createInMemoryDatabase(); migrate(db); storage = new SqliteVoiceComicStorage(db);
+  storage = configStore();
   folder = await fs.mkdtemp(path.join(os.tmpdir(), "comic-client-"));
   encryption.isEncryptionAvailable.mockReturnValue(true); encryption.getSelectedStorageBackend.mockReturnValue("keychain");
   fetcher = vi.fn<typeof fetch>(async (input) => String(input).includes("/api/library/summary")
     ? Response.json({ libraryKind: "voice-comic-test" }) : Response.json({ items: [rawWork()], nextCursor: null }));
   client = new VoiceComicClient(storage, encryption, fetcher);
 });
-afterEach(async () => { vi.useRealTimers(); db.close(); await fs.rm(folder, { recursive: true, force: true }); vi.restoreAllMocks(); });
+afterEach(async () => { vi.useRealTimers(); await fs.rm(folder, { recursive: true, force: true }); vi.restoreAllMocks(); });
 
 async function configured() { await client.configureFromSettings({ serviceUrl, token }); return client.listWorks(); }
 function jpeg(label: string) { return Buffer.concat([Buffer.from([0xff, 0xd8]), Buffer.from(label), Buffer.from([0xff, 0xd9])]); }
@@ -97,8 +107,6 @@ describe("VoiceComicClient", () => {
     expect(JSON.stringify(works)).not.toContain(token); expect(JSON.stringify(works)).not.toContain("/private/source");
     const reopened = new VoiceComicClient(storage, encryption, fetcher);
     expect(await reopened.listWorks()).toEqual(works);
-    expect(db.prepare("SELECT count(*) AS total FROM library_roots").get()).toEqual({ total: 0 });
-    expect(db.prepare("SELECT count(*) AS total FROM works").get()).toEqual({ total: 0 });
   });
 
   it("loads every catalog page without starting a scan", async () => {
@@ -163,19 +171,6 @@ describe("VoiceComicClient", () => {
     expect(fetcher).toHaveBeenCalledTimes(calls);
   });
 
-  it("supports offline recent snapshots and resumes the remembered version using namespaced positions", async () => {
-    const work = (await configured())[0]!; const selected = work.mediaFiles[1]!;
-    client.remember({ workId: work.id, mediaId: selected.id! });
-    new PlaybackRepository(db).save({ filePath: selected.path, positionMs: 12_000, durationMs: 100_000 });
-    const offlineFetch = vi.fn<typeof fetch>().mockRejectedValue(new Error("offline"));
-    const reopened = new VoiceComicClient(storage, encryption, offlineFetch);
-    const recent = reopened.recentWorks()[0]!;
-    expect(recent.progress).toBe(0.12); expect(recent.metadataJson?.voiceComicLastPlayedMediaId).toBe(selected.id);
-    expect(recent.metadataJson?.voiceComicLastPositionMs).toBe(12_000); expect(offlineFetch).not.toHaveBeenCalled();
-    expect(reopened.remember({ workId: recent.id, mediaId: selected.id! }).lastPlayedAt).toBeTruthy();
-    expect(() => reopened.remember({ workId: recent.id, mediaId: "kikoeru:old" })).toThrow(/不属于/);
-  });
-
   it("switches to an explicitly supplied service and credential only after verification, preserving proxy prefixes", async () => {
     const [work] = await configured();
     const previous = storage.getConfig();
@@ -194,16 +189,14 @@ describe("VoiceComicClient", () => {
     expect(fetcher).not.toHaveBeenCalled();
   });
 
-  it("切回保存的漫画来源复用原密钥、来源编号和播放历史，不向陌生地址发送凭据", async () => {
-    const [work] = await configured();
-    client.remember({ workId: work.id, mediaId: work.mediaFiles[1].id! });
+  it("切回保存的漫画来源复用原密钥和来源编号，不向陌生地址发送凭据", async () => {
+    await configured();
     const before = storage.getConfig();
     const second = "https://reader.example.test/library";
     const next = await client.configureFromSettings({ serviceUrl: second, token: "second-".repeat(6) });
     expect(next.otherServiceUrls).toEqual([serviceUrl]);
-    expect(client.recentWorks()).toEqual([]);
     fetcher.mockClear();
-    const reopened = new VoiceComicClient(new SqliteVoiceComicStorage(db), encryption, fetcher);
+    const reopened = new VoiceComicClient(storage, encryption, fetcher);
     await expect(reopened.configureFromSettings({ serviceUrl: second + "-other" })).rejects.toThrow("密钥");
     expect(fetcher).not.toHaveBeenCalled();
     fetcher.mockResolvedValueOnce(new Response(null, { status: 401 }));
@@ -213,7 +206,6 @@ describe("VoiceComicClient", () => {
       configured: true, needsSetup: false, serviceUrl, otherServiceUrls: [second],
     });
     expect(storage.getConfig()).toEqual(before);
-    expect(reopened.recentWorks().map(item => item.id)).toEqual([work.id]);
   });
 
   it("handles scan availability advertised by the configured backend", async () => {

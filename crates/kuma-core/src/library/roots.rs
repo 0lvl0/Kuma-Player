@@ -1,6 +1,9 @@
 use super::*;
 use crate::kikoeru;
 
+#[cfg(test)]
+mod tests;
+
 pub(super) fn list(db: &Connection, kind: Option<&str>) -> Fallible<Vec<Value>> {
     let mut query = db.prepare(
         "SELECT r.*,(SELECT count(*) FROM works w WHERE w.root_id=r.id) AS work_count

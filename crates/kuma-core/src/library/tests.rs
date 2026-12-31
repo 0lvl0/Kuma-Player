@@ -2,6 +2,10 @@ use super::*;
 use std::fs;
 use tempfile::{tempdir, TempDir};
 
+mod catalog;
+mod local_roots;
+mod read_only;
+
 fn fixture() -> (TempDir, Arc<Core>, PathBuf) {
     let tmp = tempdir().unwrap();
     let core = Core::open(tmp.path().join("state")).unwrap();
@@ -81,6 +85,72 @@ async fn mobile_history_and_queue_reads_stay_scoped_to_live_works() {
         .unwrap();
     assert_eq!(query(selected).await.unwrap(), json!([]));
     assert_eq!(query(json!({"recentOnly":true})).await.unwrap(), json!([]));
+}
+
+#[tokio::test]
+async fn rescans_repair_empty_and_damaged_manifests_without_emitting_phantom_works() {
+    let (_tmp, core, path) = fixture();
+    for folder in ["empty", "notes", "album/rj23"] {
+        fs::create_dir_all(path.join(folder)).unwrap();
+    }
+    fs::write(path.join("notes/info.txt"), "notes").unwrap();
+    fs::write(path.join("album/rj23/song.FLAC"), "audio").unwrap();
+    fs::write(path.join("clip.MKV"), "video").unwrap();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let log = events.clone();
+    core.events(move |channel, data| match channel {
+        "library:workFound" => log.lock().unwrap().push(data["id"].clone()),
+        "library:scanProgress" if data["phase"] != "scanning" => log.lock().unwrap().push(data),
+        _ => {}
+    });
+    let first = scan(&core, &path, 1).await;
+    let cards = first["works"].as_array().unwrap();
+    assert_eq!(cards.len(), 2);
+    let album = cards.iter().find(|c| c["workKind"] == "folder").unwrap();
+    assert_eq!(album["audioCount"], 1);
+    assert!(album["rjCode"].is_null()); // Only the top-level folder supplies the code.
+    assert!(cards
+        .iter()
+        .any(|c| c["workKind"] == "single_file" && c["videoCount"] == 1));
+    for invalid in ["[]", "{broken"] {
+        events.lock().unwrap().clear();
+        let changed = core
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE directory_cache SET files=? WHERE files != '[]'",
+                [invalid],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+        let result = scan(&core, &path, 1).await;
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 4);
+        assert_eq!(events[0]["phase"], "started");
+        assert_eq!(events[1], cards[0]["id"]);
+        assert_eq!(events[2], cards[1]["id"]);
+        assert_eq!(events[3]["phase"], "completed");
+        assert_eq!(events[3]["worksFound"], 2);
+        assert_eq!(events[3]["unclassifiedPaths"], 1);
+        assert!(result["works"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["id"] == album["id"] && c["audioCount"] == 1));
+        let manifest: String = core
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT files FROM directory_cache WHERE files != '[]'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let entries: Value = serde_json::from_str(&manifest).unwrap();
+        assert_eq!(entries[0]["relative"], "rj23/song.FLAC");
+    }
 }
 
 #[tokio::test]
@@ -490,9 +560,11 @@ async fn failed_mobile_import_never_discards_a_committed_work_or_an_external_pat
 
 #[tokio::test]
 async fn historic_folder_times_and_root_cleanup_keep_sibling_manifests() {
-    let (_dir, core, root) = fixture();
+    let (_dir, core, parent) = fixture();
+    // Literal SQL wildcards must not expand the cleanup to sibling paths.
+    let root = parent.join("archive_%");
     let leaf = root.join("old");
-    fs::create_dir(&leaf).unwrap();
+    fs::create_dir_all(&leaf).unwrap();
     fs::write(leaf.join("a.mp3"), b"track").unwrap();
     #[cfg(unix)]
     fs::File::open(&leaf)

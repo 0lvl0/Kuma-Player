@@ -8,8 +8,20 @@ import type {
 } from "../../shared/nasDownload.js";
 import { normalizeNasWorkId } from "../../shared/nasDownload.js";
 import { isAsmrServerUrl, normalizeAsmrServerUrl } from "../../shared/kikoeruProvider.js";
-import type { NasDownloadStorage, SavedNasDownloadConfig } from "../security/nasDownloadStorage.js";
 import type { KikoeruSecretEncryption } from "./kikoeruAuth.js";
+
+export interface SavedNasDownloadConfig {
+  serviceUrl: string;
+  encryptedToken: string | null;
+}
+
+export interface NasDownloadStorage {
+  get(): SavedNasDownloadConfig | null;
+  otherServiceUrls?(): string[];
+  getSaved?(serviceUrl: string): SavedNasDownloadConfig | null;
+  save(config: SavedNasDownloadConfig): void;
+  clear(): void;
+}
 
 const maxResponseBytes = 8 * 1024 * 1024;
 const maxRequestBytes = 1024 * 1024;

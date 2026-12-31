@@ -1,8 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { LibraryMediaItem, LibraryWorkSummary } from "../../shared/types.js";
-import type { VoiceComicConnectionSettings, VoiceComicPublicConfig, VoiceComicRememberWorkInput, VoiceComicRememberWorkResult, VoiceComicScanResult, VoiceComicScanStatus } from "../../shared/voiceComics.js";
+import type { VoiceComicConnectionSettings, VoiceComicPublicConfig, VoiceComicScanResult, VoiceComicScanStatus } from "../../shared/voiceComics.js";
 import type { KikoeruSecretEncryption } from "./kikoeruAuth.js";
-import type { SqliteVoiceComicStorage, SavedVoiceComicConfig } from "../security/voiceComicStorage.js";
 import { normalizeVoiceComicServiceUrl } from "../security/voiceComicConfig.js";
 import { VoiceComicCoverPassthroughError, type VoiceComicCoverCache, type VoiceComicCoverImage } from "./voiceComicCoverCache.js";
 
@@ -16,7 +15,19 @@ export class VoiceComicClientError extends Error {}
 class ScanUnavailableError extends VoiceComicClientError {}
 interface Session { config: SavedVoiceComicConfig; token: string; signature: string }
 type ResourceKind = "media" | "asset" | "cover";
-type Storage = Pick<SqliteVoiceComicStorage, "getConfig" | "getSaved" | "otherServiceUrls" | "saveConfig" | "remember" | "recent" | "mergeHistory">;
+
+export interface SavedVoiceComicConfig {
+  sourceId: string;
+  serviceUrl: string;
+  encryptedToken: string;
+}
+
+export interface VoiceComicConfigStore {
+  getConfig(): SavedVoiceComicConfig | null;
+  getSaved(serviceUrl: string): SavedVoiceComicConfig | null;
+  otherServiceUrls(): string[];
+  saveConfig(config: SavedVoiceComicConfig, previous: SavedVoiceComicConfig | null): boolean;
+}
 
 function object(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
@@ -90,7 +101,7 @@ export class VoiceComicClient {
   private readonly catalog = new Map<string, LibraryWorkSummary>();
   private setupInProgress = false;
 
-  constructor(private readonly storage: Storage, private readonly encryption: KikoeruSecretEncryption,
+  constructor(private readonly storage: VoiceComicConfigStore, private readonly encryption: KikoeruSecretEncryption,
     private readonly fetchImpl: typeof fetch = fetch,
     private readonly coverCache?: Pick<VoiceComicCoverCache, "getOrFetch">,
     private readonly isEnabled: () => boolean = () => true) {}
@@ -152,7 +163,7 @@ export class VoiceComicClient {
     this.assertCurrent(session);
     this.catalog.clear();
     for (const work of result) this.catalog.set(work.id, work);
-    return this.storage.mergeHistory(result, session.config.sourceId);
+    return result;
   }
 
   async getScanStatus(): Promise<VoiceComicScanStatus | null> {
@@ -194,24 +205,6 @@ export class VoiceComicClient {
     return invalidResponse();
   }
 
-  recentWorks(): LibraryWorkSummary[] {
-    const config = this.savedConfig();
-    return config ? this.storage.recent(config.sourceId) : [];
-  }
-
-  remember(input: VoiceComicRememberWorkInput): VoiceComicRememberWorkResult {
-    const config = this.savedConfig();
-    if (!config || !input || typeof input.workId !== "string" || typeof input.mediaId !== "string") {
-      throw new VoiceComicClientError("漫画播放记录参数无效。");
-    }
-    const work = this.catalog.get(input.workId) ?? this.storage.recent(config.sourceId).find((item) => item.id === input.workId);
-    if (!work || !work.id.startsWith(`voice-comic:${config.sourceId}:work:`)
-      || !work.mediaFiles.some((media) => media.id === input.mediaId && (media.type === "audio" || media.type === "video"))) {
-      throw new VoiceComicClientError("漫画作品或版本不属于当前资料库，请刷新后重试。");
-    }
-    return { lastPlayedAt: this.storage.remember(work, input.mediaId) };
-  }
-
   async respond(request: Request): Promise<Response> {
     let controller: AbortController | undefined;
     let cleanup = () => {};
@@ -233,7 +226,7 @@ export class VoiceComicClient {
       const session = this.session();
       if (session.config.sourceId !== sourceId) return new Response(null, { status: 404 });
       const apiPath = kind === "cover" ? `/api/voice-comic/covers/${id}` : `/api/${kind === "asset" ? "assets" : "media"}/${encodeURIComponent(id)}`;
-      if (this.coverCache && this.isCoverResource(request.url, kind, session.config.sourceId)) {
+      if (this.coverCache && this.isCoverResource(request.url, kind)) {
         if (request.method === "GET") {
           const subscription = new AbortController();
           const signal = AbortSignal.any([request.signal, subscription.signal]);
@@ -330,11 +323,11 @@ export class VoiceComicClient {
     return image;
   }
 
-  private isCoverResource(url: string, kind: ResourceKind, sourceId: string): boolean {
+  private isCoverResource(url: string, kind: ResourceKind): boolean {
     if (kind === "cover") return true;
     const isCover = (work: LibraryWorkSummary) => work.coverPath === url
       && (kind === "asset" || work.mediaFiles.some((file) => file.type === "image" && file.url === url));
-    return [...this.catalog.values()].some(isCover) || this.storage.recent(sourceId).some(isCover);
+    return [...this.catalog.values()].some(isCover);
   }
 
   private savedConfig(): SavedVoiceComicConfig | null {
