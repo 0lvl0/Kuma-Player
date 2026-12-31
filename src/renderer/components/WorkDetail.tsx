@@ -208,11 +208,14 @@ function groupAudioTracks(tracks: LibraryMediaItem[]): TrackGroup[] {
   return groups;
 }
 
-function handleEditKey(event: React.KeyboardEvent<HTMLInputElement>, cancel: () => void) {
+function handleEditKey(event: React.KeyboardEvent<HTMLInputElement>, save: (value: string) => void, cancel: () => void) {
   if (event.nativeEvent.isComposing) return;
   if (event.key === "Enter") {
     event.preventDefault();
-    event.currentTarget.blur();
+    event.stopPropagation();
+    // An inactive WebView2 can drop focusout. Enter commits the current text
+    // directly, even when the last input event has not rendered yet.
+    save(event.currentTarget.value);
   } else if (event.key === "Escape") {
     event.preventDefault();
     event.stopPropagation();
@@ -546,19 +549,19 @@ function WorkDetailContent({
   const hiddenTagCount = metadata.genres.length - tagLimit;
   const selectedVideo = activeVideo !== undefined ? activeVideo : internalActiveVideo;
 
-  const handleSaveTitle = useCallback(() => {
-    if (onUpdateWork && titleValue !== (work.title ?? "")) {
-      onUpdateWork({ stableId: work.id, title: titleValue });
+  const handleSaveTitle = useCallback((value: string) => {
+    if (onUpdateWork && value !== (work.title ?? "")) {
+      onUpdateWork({ stableId: work.id, title: value });
     }
     setEditingTitle(false);
-  }, [onUpdateWork, titleValue, work.id, work.title]);
+  }, [onUpdateWork, work.id, work.title]);
 
-  const handleSaveCreator = useCallback(() => {
-    if (onUpdateWork && creatorValue.trim() !== (circle ?? "")) {
-      onUpdateWork({ stableId: work.id, creator: creatorValue.trim() });
+  const handleSaveCreator = useCallback((value: string) => {
+    if (onUpdateWork && value.trim() !== (circle ?? "")) {
+      onUpdateWork({ stableId: work.id, creator: value.trim() });
     }
     setEditingCreator(false);
-  }, [circle, creatorValue, onUpdateWork, work.id]);
+  }, [circle, onUpdateWork, work.id]);
 
   const categories: Array<{ id: DetailTab; label: string; count: number }> = [
     { id: "tracks", label: "音轨", count: audioFiles.length },
@@ -832,9 +835,9 @@ function WorkDetailContent({
                 <input
                   aria-label="作品标题"
                   autoFocus
-                  onBlur={handleSaveTitle}
+                  onBlur={(event) => handleSaveTitle(event.currentTarget.value)}
                   onChange={(event) => setTitleValue(event.target.value)}
-                  onKeyDown={(event) => handleEditKey(event, () => setEditingTitle(false))}
+                  onKeyDown={(event) => handleEditKey(event, handleSaveTitle, () => setEditingTitle(false))}
                   value={titleValue}
                 />
               </div>
@@ -863,9 +866,9 @@ function WorkDetailContent({
                   <input
                     aria-label="作品作者"
                     autoFocus
-                    onBlur={handleSaveCreator}
+                    onBlur={(event) => handleSaveCreator(event.currentTarget.value)}
                     onChange={(event) => setCreatorValue(event.target.value)}
-                    onKeyDown={(event) => handleEditKey(event, () => setEditingCreator(false))}
+                    onKeyDown={(event) => handleEditKey(event, handleSaveCreator, () => setEditingCreator(false))}
                     value={creatorValue}
                   />
                 </span>

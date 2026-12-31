@@ -839,7 +839,28 @@ describe("WorkDetail", () => {
     move(4, "Home", 0);
   });
 
-  it("ignores Enter while composing and cancels an edit with Escape", () => {
+  it.each(["win32", "darwin"])("%s commits once on Enter without relying on WebView blur and also saves on focus loss", (platform) => {
+    vi.stubGlobal("dlsitePlayer", { isTauri: true, platform });
+    const onUpdateWork = vi.fn();
+    render(<WorkDetail onBack={vi.fn()} onSelectMedia={vi.fn()} onSelectSubtitle={vi.fn()}
+      onUpdateWork={onUpdateWork} work={{ ...work, sourceType: "local" }} />);
+    fireEvent.click(screen.getByRole("button", { name: "编辑标题" }));
+    const title = screen.getByRole("textbox", { name: "作品标题" });
+    vi.spyOn(title, "blur").mockImplementation(() => {});
+    fireEvent.change(title, { target: { value: "新的作品名" } });
+    fireEvent.keyDown(title, { key: "Enter" });
+    expect(onUpdateWork).toHaveBeenCalledExactlyOnceWith({ stableId: work.id, title: "新的作品名" });
+    expect(title).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "编辑作者" }));
+    const creator = screen.getByRole("textbox", { name: "作品作者" });
+    fireEvent.change(creator, { target: { value: " 作者甲 " } });
+    fireEvent.blur(creator);
+    expect(onUpdateWork).toHaveBeenCalledTimes(2);
+    expect(onUpdateWork).toHaveBeenLastCalledWith({ stableId: work.id, creator: "作者甲" });
+  });
+
+  it.each(["win32", "darwin"])("%s ignores Enter while composing and cancels an edit with Escape", (platform) => {
+    vi.stubGlobal("dlsitePlayer", { isTauri: true, platform });
     const onUpdateWork = vi.fn();
     render(<WorkDetail onBack={vi.fn()} onSelectMedia={vi.fn()} onSelectSubtitle={vi.fn()}
       onUpdateWork={onUpdateWork} work={{ ...work, sourceType: "local" }} />);
