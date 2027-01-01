@@ -5,7 +5,7 @@ import { article, escape, groups, icon, titles } from './layout.mjs'
 
 process.chdir(import.meta.dirname)
 const read = name => readFileSync(name, 'utf8')
-const assets = ['kuma.png', ...'start player folder phone config status select kikoeru'.split(' ').map(name => name + '.webp')]
+const assets = ['kuma.png', ...'start player folder phone config status select kikoeru offline'.split(' ').map(name => name + '.webp')]
 const search = []
 const files = new Map()
 const plain = html => html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()
