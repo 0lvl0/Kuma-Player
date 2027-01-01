@@ -1,5 +1,5 @@
 import { useState, type FormEvent, type ReactNode } from "react";
-import { ServiceAddress, serviceAddress, ServiceHelp } from "./ServiceAddress";
+import { hasHttpScheme, ServiceAddress, serviceAddress, ServiceHelp } from "./ServiceAddress";
 import { ServiceRoutes } from "./ServiceRoutes";
 import { ConnectionPicker } from "./ConnectionPicker";
 
@@ -71,6 +71,11 @@ export function ServiceConnectionForm({ service, heading, settings, onSetup, dis
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (busy || draft === null || !address.trim() || confirmRemoval) return;
+    setAddress(resolved);
+    if (!hasHttpScheme(resolved)) {
+      setError("请填写有效的服务地址。");
+      return;
+    }
     if (!sameAddress && urls.includes(addressKey(resolved))) {
       setError("该地址已保存，请从下拉菜单选择后编辑。");
       return;
@@ -101,7 +106,7 @@ export function ServiceConnectionForm({ service, heading, settings, onSetup, dis
             kikoeru={kikoeru} onChange={value => { setAddress(value); setError(""); }} />
           <label>
             <span>{nas ? "下载服务 API 令牌" : "音声漫画访问密钥"}</span>
-            <input key={address} name="token" type="password" maxLength={nas ? 4096 : 256}
+            <input key={resolved} name="token" type="password" maxLength={nas ? 4096 : 256}
               placeholder={reuseToken ? (nas ? "令牌已安全保存，留空可继续使用" : "密钥已安全保存，留空可继续使用") : nas ? "输入下载服务的 API 令牌" : "输入漫画服务的访问密钥"}
               disabled={busy || confirmRemoval} required={!reuseToken} autoComplete="off" onChange={() => setError("")} />
           </label>

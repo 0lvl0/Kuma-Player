@@ -144,6 +144,59 @@ describe("SettingsView", () => {
     expect(onConnectKikoeru).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["nas.example.test:8443/k", "https://nas.example.test:8443/k"],
+    ["192.168.1.40:8888", "http://192.168.1.40:8888"],
+  ])("previews and completes %s without changing the credential target", async (input, expected) => {
+    const onConnectKikoeru = vi.fn();
+    render(<SettingsView onConnectKikoeru={onConnectKikoeru} focusServer="kikoeru" />);
+    const field = screen.getByLabelText("服务器地址");
+    fireEvent.change(field, { target: { value: input } });
+    expect(field).toHaveValue(input);
+    expect(screen.getByText("将连接 " + expected)).toBeVisible();
+    fireEvent.change(screen.getByLabelText("Kikoeru 用户名"), { target: { value: "reader" } });
+    fireEvent.change(screen.getByLabelText("Kikoeru 密码"), { target: { value: "fresh" } });
+    fireEvent.blur(field);
+    expect(field).toHaveValue(expected);
+    expect(onConnectKikoeru).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "保存并连接" }));
+    await waitFor(() => expect(onConnectKikoeru).toHaveBeenCalledWith(expected, { username: "reader", password: "fresh" }));
+  });
+
+  it("keeps a custom Kikoeru host port editable after completing the scheme", async () => {
+    const onConnectKikoeru = vi.fn();
+    render(<SettingsView onConnectKikoeru={onConnectKikoeru} focusServer="kikoeru" />);
+    const field = screen.getByLabelText("服务器地址");
+    fireEvent.change(field, { target: { value: "192.168.1.20" } });
+    fireEvent.blur(field);
+    expect(field).toHaveValue("http://192.168.1.20");
+    fireEvent.change(field, { target: { value: "192.168.1.20:41695" } });
+    fireEvent.blur(field);
+    expect(field).toHaveValue("http://192.168.1.20:41695");
+    fireEvent.change(field, { target: { value: "http://192.168.1.20:12345" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存并连接" }));
+    await waitFor(() => expect(onConnectKikoeru).toHaveBeenCalledWith("http://192.168.1.20:12345", undefined));
+  });
+
+  it("completes an ASMR address even when the form is submitted before blur", async () => {
+    const onConnectKikoeru = vi.fn();
+    render(<SettingsView onConnectKikoeru={onConnectKikoeru} focusServer="asmr" />);
+    fireEvent.change(screen.getByLabelText("ASMR.ONE 服务器地址"), { target: { value: "asmr.one" } });
+    fireEvent.click(screen.getByRole("button", { name: "连接 ASMR.ONE" }));
+    await waitFor(() => expect(onConnectKikoeru).toHaveBeenCalledWith("https://asmr.one", undefined));
+  });
+
+  it("does not let the legacy host:port parser turn an incomplete address into a different IP", () => {
+    const onConnectKikoeru = vi.fn();
+    render(<SettingsView focusServer="kikoeru" onConnectKikoeru={onConnectKikoeru} />);
+    const field = screen.getByLabelText("服务器地址");
+    fireEvent.change(field, { target: { value: "10.1:8888" } });
+    fireEvent.blur(field);
+    fireEvent.click(screen.getByRole("button", { name: "保存并连接" }));
+    expect(onConnectKikoeru).not.toHaveBeenCalled();
+    expect(screen.getByRole("alert")).toHaveTextContent("服务器地址");
+  });
+
   it.each([true, false])("lets old HTTP entries move to HTTPS with fresh credentials (current %s)", async current => {
     const onConnectKikoeru = vi.fn();
     const serverUrl = "http://library.example.test:8888";
@@ -158,7 +211,7 @@ describe("SettingsView", () => {
     expect(screen.getByRole("alert")).toHaveTextContent("HTTPS");
     expect(onConnectKikoeru).not.toHaveBeenCalled();
     const next = "https://library.example.test/kikoeru";
-    fireEvent.change(screen.getByLabelText("服务器地址"), { target: { value: next } });
+    fireEvent.change(screen.getByLabelText("服务器地址"), { target: { value: current ? next : "library.example.test/kikoeru" } });
     expect(screen.getByLabelText("Kikoeru 密码")).toHaveValue("");
     expect(screen.queryByRole("alert")).toBeNull();
     fireEvent.change(screen.getByLabelText("Kikoeru 用户名"), { target: { value: "reader" } });

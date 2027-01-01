@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import type { RouteChange, RouteMode, RouteService, RouteStatus } from "../../shared/serviceRoutes";
 import { normalizeKikoeruBaseUrl } from "../../shared/kikoeruProvider";
-import { serviceAddress } from "./ServiceAddress";
+import { hasHttpScheme, serviceAddress } from "./ServiceAddress";
 
-const names = { kikoeru: "Kikoeru", nas: "NAS 下载", comic: "音声漫画" };
+const names = { kikoeru: "Kikoeru", nas: "NAS 下载", comic: "音声漫画" } as const;
 const add = "new";
 
 function message(error: unknown) {
@@ -25,6 +25,7 @@ export function ServiceRoutes({ service, primary, disabled }: {
   const [mode, setMode] = useState<RouteMode>("auto");
   const [choice, setChoice] = useState("");
   const [address, setAddress] = useState("");
+  const resolved = serviceAddress(address, service === "nas" ? "NAS" : names[service]);
   const [pending, setPending] = useState<"save" | "check" | null>(null);
   const password = useRef<HTMLInputElement>(null);
   const revision = useRef(0);
@@ -86,8 +87,8 @@ export function ServiceRoutes({ service, primary, disabled }: {
     setPending("save");
     try {
       const kikoeru = service === "kikoeru";
-      const alternate = choice !== add ? choice : kikoeru ? normalizeKikoeruBaseUrl(address)
-        : serviceAddress(address, service === "nas" ? "NAS" : "音声漫画");
+      if (choice === add && !hasHttpScheme(resolved)) throw new Error("请填写有效的备用地址。");
+      const alternate = choice !== add ? choice : kikoeru ? normalizeKikoeruBaseUrl(resolved) : resolved;
       const change: RouteChange = { service, primary, alternate, mode: alternate ? mode : "auto" };
       if (choice === add && password.current) {
         const secret = password.current.value;
@@ -149,16 +150,18 @@ export function ServiceRoutes({ service, primary, disabled }: {
       {choice === add && <div className="settings-field-grid">
         <label>备用地址
           <input type="text" inputMode="url" value={address} maxLength={2048} autoCapitalize="none"
-            autoComplete="off" spellCheck={false} placeholder="IP:端口 或完整服务地址"
-            disabled={busy} onChange={event => { setAddress(event.target.value); setError(""); }} />
+            autoComplete="off" spellCheck={false} placeholder="IP、域名或完整服务地址"
+            disabled={busy} onChange={event => { setAddress(event.target.value); setError(""); }}
+            onBlur={() => setAddress(resolved)} />
         </label>
         {(service !== "kikoeru" || info.username) && <label>
           {service === "kikoeru" ? "备用地址密码 · " + info.username : "备用地址访问密钥"}
-          <input type="password" ref={password} key={address} autoComplete="off" disabled={busy}
+          <input type="password" ref={password} key={resolved} autoComplete="off" disabled={busy}
             maxLength={service === "comic" ? 256 : 4096} onChange={() => setError("")} />
         </label>}
       </div>}
-      <p className="settings-field-hint">主地址为 {primary}。请只关联同一{service === "nas" ? "下载服务" : "资料库"}的地址。
+      <p className="settings-field-hint"><span aria-live="polite">{choice === add && resolved !== address.trim()
+        ? `将连接 ${resolved}` : `主地址为 ${primary}`}</span>。请只关联同一{service === "nas" ? "下载服务" : "资料库"}的地址。
         {choice && mode === "auto" && "局域网不可用时自动改走另一条线路，恢复后优先直连。"}</p>
       <div className="settings-card-footer">
         <button type="button" className="settings-save-button" disabled={busy || (choice === add && !address.trim())}

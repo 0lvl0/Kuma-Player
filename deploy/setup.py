@@ -29,14 +29,27 @@ def address(value):
 
 
 def server_url(value):
-    raw = value if "://" in value else "http://" + value
+    explicit = "://" in value
+    if not explicit:
+        authority, slash, path = value.partition("/")
+        value = authority + slash + path.replace(" ", "%20")
+    raw = value if explicit else "https://" + value
     u = urlsplit(raw)
     if (u.scheme not in ("http", "https") or not u.hostname or u.username is not None or
-            u.password is not None or "?" in raw or "#" in raw or u.port == 0 or
+            u.password is not None or "?" in raw or "#" in raw or u.port == 0 or u.netloc.endswith(":") or
             any(c.isspace() for c in raw) or u.hostname in ("localhost", "127.0.0.1", "::1")):
         raise ValueError("请输入容器可访问的 Kikoeru 根地址，不含登录信息或查询参数。")
     if u.scheme == "http":
         address(u.hostname)
+    elif not explicit:
+        try:
+            ip = ipaddress.ip_address(u.hostname)
+        except ValueError:
+            if all(c in "0123456789." for c in u.hostname):
+                raise ValueError("请填写完整的 IP 地址。") from None
+        else:
+            if u.port != 443 and any(ip in net for net in LAN):
+                raw = "http://" + value
     return raw.rstrip("/")
 
 
@@ -109,7 +122,7 @@ def main():
     if download:
         if os.geteuid() == 0:
             raise ValueError("下载容器沿用执行用户的权限，请用能写入作品目录的普通用户运行。")
-        url = server_url(ask("Kikoeru 地址，局域网可填 IP:端口，域名请填完整 HTTPS 地址"))
+        url = server_url(ask("Kikoeru 地址，局域网 IP 默认使用 HTTP，域名默认使用 HTTPS"))
         account = ask("有扫描权限的 Kikoeru 用户名", "admin")
         values = dict(NAS_UID=os.getuid(), NAS_GID=os.getgid(), NAS_BIND_IP=ip, NAS_DOWNLOAD_PORT=port,
                       NAS_STORAGE_PARENT=path.parent, NAS_LIBRARY_SUBDIR=path.name, NAS_DOWNLOAD_ALLOW_DIRECT=1,

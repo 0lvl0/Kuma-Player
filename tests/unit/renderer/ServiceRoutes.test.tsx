@@ -27,6 +27,61 @@ function bridge(info: RouteStatus, mobile = false) {
 
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
+it("同一个漫画反代地址省略协议时沿用原密钥，更改路径时清空已输入的密钥", async () => {
+  bridge(initial, true);
+  const onSetup = vi.fn().mockResolvedValue(undefined);
+  render(<ServiceConnectionForm service="音声漫画" settings={{ serviceUrl: primary, hasToken: true }}
+    heading="音声漫画" onSetup={onSetup} />);
+  fireEvent.click(screen.getByRole("button", { name: "编辑音声漫画连接" }));
+  const address = screen.getByLabelText("音声漫画服务地址");
+  const token = () => screen.getByLabelText("音声漫画访问密钥");
+  fireEvent.change(address, { target: { value: "nas.example.net:443/mount/" } });
+  expect(token()).not.toBeRequired();
+  fireEvent.change(token(), { target: { value: "typed" } });
+  fireEvent.blur(address);
+  expect(token()).toHaveValue("typed");
+  fireEvent.change(address, { target: { value: "nas.example.net/other" } });
+  expect(token()).toHaveValue("");
+  expect(token()).toBeRequired();
+  fireEvent.change(address, { target: { value: "nas.example.net/mount" } });
+  fireEvent.submit(screen.getByRole("form", { name: "音声漫画连接" }));
+  await waitFor(() => expect(onSetup).toHaveBeenCalledWith({ serviceUrl: primary }));
+});
+
+it("备用线路不接受不完整的 IP 和端口组合", async () => {
+  const { routes } = bridge(initial);
+  render(<SettingsView kikoeruServerUrl={primary} onConnectKikoeru={vi.fn()} />);
+  fireEvent.click(await screen.findByText("添加备用线路"));
+  fireEvent.change(screen.getByLabelText("备用地址"), { target: { value: "10.1:8888" } });
+  fireEvent.click(screen.getByText("保存线路"));
+  expect(routes.save).not.toHaveBeenCalled();
+  expect(await screen.findByRole("alert")).toHaveTextContent("地址");
+});
+
+it("补全 NAS 主地址和备用线路的域名与反代路径，补全时保留同一地址的令牌", async () => {
+  const { routes } = bridge(initial);
+  const onSetup = vi.fn();
+  render(<ServiceConnectionForm service="NAS" settings={{serviceUrl:primary}} heading="NAS" onSetup={onSetup} />);
+  fireEvent.click(await screen.findByText("添加备用线路"));
+  const alternate = screen.getByLabelText("备用地址");
+  fireEvent.change(alternate, { target: { value: "backup.example.net:8443/remote" } });
+  fireEvent.blur(alternate);
+  expect(alternate).toHaveValue("https://backup.example.net:8443/remote");
+  fireEvent.change(screen.getByLabelText("备用地址访问密钥"), { target: { value: "other" } });
+  fireEvent.click(screen.getByText("保存线路"));
+  await waitFor(() => expect(routes.save).toHaveBeenCalledWith(expect.objectContaining({
+    service: "nas", alternate: "https://backup.example.net:8443/remote", token: "other",
+  })));
+  fireEvent.click(await screen.findByRole("button", {name:"编辑NAS 下载服务"}));
+  const field = screen.getByLabelText("NAS 下载服务地址");
+  fireEvent.change(field, {target:{value:"new.example.net/download"}});
+  fireEvent.change(screen.getByLabelText("下载服务 API 令牌"), {target:{value:"entered"}});
+  fireEvent.blur(field);
+  expect(field).toHaveValue("https://new.example.net/download");
+  fireEvent.click(screen.getByText("保存 NAS 设置"));
+  await waitFor(() => expect(onSetup).toHaveBeenCalledWith({ serviceUrl:"https://new.example.net/download", token:"entered" }));
+});
+
 it("为桌面 Kikoeru 添加独立验证的备用线路，实际选线更新不切换账号或来源", async () => {
   const { routes, notify } = bridge({ ...initial, username: "listener" });
   const onConnect = vi.fn();

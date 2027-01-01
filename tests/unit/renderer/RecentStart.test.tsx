@@ -138,10 +138,26 @@ it("只复用已选 Kikoeru 的局域网 IP，下载服务验证后才启用并�
   expect(invoke).not.toHaveBeenCalledWith(channels.nasDownloadStatus);
 });
 
-it("只为局域网 IP 补全地址，不改写公网域名、含路径的 HTTPS 地址和明确指定的端口", () => {
+it("按主机补全协议，保留端口、代理路径和手动填写的协议", () => {
   expect(serviceAddress("192.168.2.3:41810", "音声漫画")).toBe("http://192.168.2.3:41810");
+  expect(serviceAddress("192.168.2.3", "NAS")).toBe("http://192.168.2.3:8092");
+  expect(serviceAddress("192.168.2.3/", "NAS")).toBe("http://192.168.2.3:8092");
+  expect(serviceAddress("192.168.2.3/", "音声漫画")).toBe("http://192.168.2.3:8080");
+  expect(serviceAddress("192.168.2.3/comic", "音声漫画")).toBe("http://192.168.2.3/comic");
+  expect(serviceAddress("http://192.168.2.3/", "NAS")).toBe("http://192.168.2.3/");
+  expect(serviceAddress("192.168.2.3:443/comic", "音声漫画")).toBe("https://192.168.2.3:443/comic");
+  expect(serviceAddress("100.64.0.2:8888/k", "Kikoeru")).toBe("http://100.64.0.2:8888/k");
+  expect(serviceAddress("[::1]:8888", "Kikoeru")).toBe("http://[::1]:8888");
+  expect(serviceAddress("203.0.113.40", "NAS")).toBe("https://203.0.113.40");
+  expect(serviceAddress("[2001:db8::1]:8443/media", "NAS")).toBe("https://[2001:db8::1]:8443/media");
+  expect(serviceAddress(" nas.example.org:8443/media ", "NAS")).toBe("https://nas.example.org:8443/media");
+  expect(serviceAddress("nas.local:8888", "Kikoeru")).toBe("https://nas.local:8888");
+  expect(serviceAddress("nas.example.org:8443/音乐%20库", "Kikoeru")).toBe("https://nas.example.org:8443/音乐%20库");
+  expect(serviceAddress("192.168.2.3:8888/音乐 库", "Kikoeru")).toBe("http://192.168.2.3:8888/音乐%20库");
+  expect(serviceAddress("asmr.one", "ASMR.ONE")).toBe("https://asmr.one");
   expect(serviceAddress("https://nas.example.org/media", "NAS")).toBe("https://nas.example.org/media");
-  for (const input of ["203.0.113.40", "nas.example.org", "10.9.0.256", "10.1.1.1?x=y"]) {
+  for (const input of ["", "http://nas.example.org:80", "https://192.168.1.9", "smb://nas/share", "10.9.0.256",
+    "10.1.1.1?x=y", "user:secret@server.example", "localhost:99999", "10.1", "/path", "not a host"]) {
     expect(serviceAddress(input, "NAS")).toBe(input);
   }
 });

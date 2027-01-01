@@ -1,22 +1,36 @@
 import type { NasDownloadStatus } from "../../shared/nasDownload";
+import { isPrivateHttpHost } from "../../shared/serviceAddress";
 
 type Service = "NAS" | "音声漫画";
 const ports = { NAS: 8092, 音声漫画: 8080 };
 
-function lanIp(value: string) {
-  const parts = value.split(".");
-  if (parts.length !== 4 || parts.some(n => !/^(0|[1-9]\d{0,2})$/.test(n) || Number(n) > 255)) return false;
-  const [a, b] = parts.map(Number);
-  return a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31) ||
-    (a === 100 && b >= 64 && b <= 127);
+function lanIp(host: string) {
+  return isPrivateHttpHost(host) && !host.startsWith("127.") && host !== "[::1]";
 }
 
-// Only expand a literal LAN IP. Explicit URLs, including reverse proxy paths,
-// go through the service's own validation without rewriting their protocol.
-export function serviceAddress(input: string, service: Service) {
+// Do not pass unexpanded input to older host:port parsers. They can
+// interpret a partial address such as 10.1 as a different, complete IP.
+export function hasHttpScheme(address: string) {
+  return /^https?:\/\//i.test(address);
+}
+
+// Expand only a user-entered address. Saved connections and explicit URLs
+// still go through the service's normal transport and credential checks.
+export function serviceAddress(input: string, service: Service | "Kikoeru" | "ASMR.ONE") {
   const raw = input.trim();
-  const match = /^([\d.]+)(?::([1-9]\d{0,4}))?$/.exec(raw);
-  return match && lanIp(match[1]) ? `http://${match[1]}:${match[2] ?? ports[service]}` : raw;
+  if (!raw || raw.includes("://") || /[\\?#\r\n\t]/.test(raw)) return raw;
+  const authority = raw.split("/", 1)[0];
+  const match = /^(\[[\da-f:.]+\]|[^:@\[\]\s]+)(?::(\d{1,5}))?$/i.exec(authority);
+  if (!match || Number(match[2]) === 0) return raw;
+  let host: string;
+  try { host = new URL(`https://${raw}`).hostname; } catch { return raw; }
+  // URL accepts abbreviated and octal IPv4. Never guess an incomplete address.
+  if (/^[\d.]+$/.test(host) && host !== match[1]) return raw;
+  if ((service === "NAS" || service === "音声漫画") && lanIp(host) && raw.replace(/\/+$/, "") === host) {
+    return `http://${host}:${ports[service]}`;
+  }
+  const secure = service === "ASMR.ONE" || !isPrivateHttpHost(host) || Number(match[2]) === 443;
+  return `${secure ? "https" : "http"}://${raw.replaceAll(" ", "%20")}`;
 }
 
 function suggestedHost(kikoeru?: string) {
@@ -42,14 +56,16 @@ export function ServiceAddress({ service, value, onChange, kikoeru, disabled, au
     <label>
       <span>{service === "NAS" ? "NAS 下载服务地址" : "音声漫画服务地址"}</span>
       <input name="serviceUrl" type="text" inputMode="url" value={value} maxLength={2048} autoFocus={autoFocus}
-        placeholder={`192.168.1.10:${ports[service]} 或 HTTPS 地址`}
+        placeholder={`192.168.1.10:${ports[service]} 或 nas.example.com`}
         disabled={disabled} autoCapitalize="none" autoComplete="off" spellCheck={false}
-        required={!allowClear} onChange={event => onChange(event.target.value)} />
+        required={!allowClear} onChange={event => onChange(event.target.value)}
+        onBlur={() => { if (value !== url) onChange(url); }} />
     </label>
     {host && <button type="button" className="settings-secondary-button" disabled={disabled}
       onClick={() => onChange(serviceAddress(host, service))}>使用同一台 NAS · {host}:{ports[service]}</button>}
-    {url !== value.trim() ? <span className="settings-field-hint" aria-live="polite">将连接 {url}</span>
-      : !value && <span className="settings-field-hint">只填局域网 IP 时使用端口 {ports[service]}。其他端口请填 IP:端口。</span>}
+    <span className="settings-field-hint" aria-live="polite">
+      {url !== value.trim() ? `将连接 ${url}` : `域名默认使用 HTTPS。只填局域网 IP 时使用 HTTP 和端口 ${ports[service]}。`}
+    </span>
   </div>;
 }
 
@@ -58,7 +74,7 @@ export function ServiceHelp({ service }: { service: Service | "Kikoeru" }) {
     <summary style={{ cursor: "pointer", color: "var(--fs-accent)" }}>
       {service === "Kikoeru" ? "在哪里找到服务器地址？" : "在哪里找到地址和密钥？"}
     </summary>
-    {service === "Kikoeru" ? "在浏览器中打开自建 Kikoeru 首页，复制地址栏中的服务地址。首次建库需要管理员在服务端扫描音声目录。"
+    {service === "Kikoeru" ? "在浏览器中打开自建 Kikoeru 首页，复制地址栏中的服务地址。直连 Docker 时请填写映射左侧的宿主机端口，例如 12345:8888 中的 12345。首次建库需要管理员在服务端扫描音声目录。"
       : service === "NAS" ? "请向管理员索取下载服务地址和 API 令牌。自行部署时，先在 NAS 上配置下载目录和 Kikoeru 扫描账号。项目模板的令牌在 deploy/nas-download/private/downloader/api-token。"
       : "请向管理员索取漫画服务地址和访问密钥。自行部署时，先将漫画目录挂载到漫画服务。项目模板首次启动后会在容器内生成 /data/api-token。"}
   </details>;

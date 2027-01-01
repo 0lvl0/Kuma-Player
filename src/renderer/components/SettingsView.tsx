@@ -33,7 +33,7 @@ import { PlayerNotice } from "./PlayerNotice";
 import { ServiceRoutes } from "./ServiceRoutes";
 import { ConnectionPicker } from "./ConnectionPicker";
 import type { SetupService } from "./RecentStart";
-import { ServiceHelp } from "./ServiceAddress";
+import { hasHttpScheme, serviceAddress, ServiceHelp } from "./ServiceAddress";
 import { ServiceConnectionForm } from "./ServiceConnectionForm";
 import {
   maximumPlaybackSeekSeconds,
@@ -162,8 +162,9 @@ function ServerSettings({
   const usernameEdited = useRef(false);
   const preserveDraftOnAddressChange = useRef(false);
   const measuredAsmrOnMount = useRef(false);
-  const previousServerUrl = useRef(serverUrl);
-  const serverKey = accountServerKey(serverUrl);
+  const resolved = serviceAddress(serverUrl, serverName);
+  const previousServerUrl = useRef(resolved);
+  const serverKey = hasHttpScheme(resolved) ? accountServerKey(resolved) : null;
   const blockedAddress = !isAsmrAccount && serverKey !== null && !allowsKikoeruTransport(new URL(serverKey));
   const current = accountServerKey(savedServerUrl) ?? "";
   const servers = useMemo(() => {
@@ -185,8 +186,8 @@ function ServerSettings({
   const fastestAsmrServer = asmrLatencies.filter((latency) => latency.status === "online" && latency.latencyMs !== null)
     .reduce<AsmrServerLatency | null>((best, latency) => !best || latency.latencyMs! < best.latencyMs! ? latency : best, null);
   useEffect(() => {
-    if (previousServerUrl.current !== serverUrl) {
-      previousServerUrl.current = serverUrl;
+    if (previousServerUrl.current !== resolved) {
+      previousServerUrl.current = resolved;
       if (preserveDraftOnAddressChange.current) {
         preserveDraftOnAddressChange.current = false;
         return;
@@ -196,7 +197,7 @@ function ServerSettings({
       setConnectionError(null);
     }
     if (!usernameEdited.current) setUsername(savedUsername);
-  }, [serverUrl, savedUsername]);
+  }, [resolved, savedUsername]);
   useEffect(() => {
     if (editing !== null && onMeasureAsmr && !measuredAsmrOnMount.current) {
       measuredAsmrOnMount.current = true;
@@ -311,6 +312,7 @@ function ServerSettings({
       }} onSubmit={async (event) => {
       event.preventDefault();
       if (editing === null || connectionBusy || !serverUrl.trim()) return;
+      setServerUrl(resolved);
       if (!serverKey || isAsmrServerUrl(serverKey) !== isAsmrAccount) {
         setConnectionError(isAsmrAccount ? "请输入有效的 ASMR.ONE 网站或节点地址。" : "请输入有效的 Kikoeru 服务器地址。");
         return;
@@ -331,7 +333,7 @@ function ServerSettings({
       setConnectionError(null);
       setIsSubmittingConnection(true);
       try {
-        await onConnect(serverUrl.trim(), credentials);
+        await onConnect(resolved, credentials);
         setPassword("");
         if (!isAsmrAccount) setEditing(null);
       } catch {
@@ -418,15 +420,17 @@ function ServerSettings({
         <label>
           <span>{isAsmrAccount ? "ASMR.ONE 服务器地址" : "服务器地址"}</span>
           <input
-            type={isAsmrAccount ? "url" : "text"}
+            type="text"
             inputMode="url"
             required
             autoComplete="url"
+            autoCapitalize="none"
             spellCheck={false}
-            placeholder={isAsmrAccount ? defaultServerUrl : "192.168.1.20:8888 或 HTTPS 地址"}
+            placeholder={isAsmrAccount ? defaultServerUrl : "192.168.1.20:8888 或 nas.example.com"}
             aria-describedby={`${sectionId}-hint`}
             value={serverUrl}
             disabled={connectionBusy}
+            onBlur={() => setServerUrl(resolved)}
             onChange={(event) => { setServerUrl(event.target.value); setNodeSelectionMessage(null); }}
           />
         </label>
@@ -447,9 +451,10 @@ function ServerSettings({
         ) : null}
       </div>
       <p className="settings-field-hint" id={`${sectionId}-hint`}>
-        {isAsmrAccount ? "ASMR.ONE 可直接填写 https://asmr.one，账号可留空。"
+        {resolved !== serverUrl.trim() ? <span aria-live="polite">将连接 {resolved}</span>
+          : isAsmrAccount ? "ASMR.ONE 可直接填写 https://asmr.one，也可省略 https://。账号可留空。"
           : editing && serverKey !== accountServerKey(editing) ? "更换地址会另存为新连接，原密码不会发送到新地址。"
-          : "局域网可填 IP 和端口，公网或域名请填完整 HTTPS 地址。支持访客访问时，账号和密码可留空。"}
+          : "局域网 IP 默认使用 HTTP，域名和公网地址默认使用 HTTPS。支持访客访问时，账号和密码可留空。"}
       </p>
       {!isAsmrAccount && <ServiceHelp service="Kikoeru" />}
       {hasAsmrPicker ? (

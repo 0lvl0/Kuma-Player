@@ -57,6 +57,23 @@ class SetupTest(unittest.TestCase):
             setup.prepare(project, {}, "new")
         self.assertEqual((files / "api-token").read_text().strip(), token)
 
+    def test_kikoeru_address_completion(self):
+        for value, expected in (
+            ("192.168.1.4:8888", "http://192.168.1.4:8888"),
+            ("192.168.1.4:41695", "http://192.168.1.4:41695"),
+            ("100.65.1.2:443/k", "https://100.65.1.2:443/k"),
+            ("music.example.org:8443/kikoeru/", "https://music.example.org:8443/kikoeru"),
+            ("music.example.org:8443/音乐 库", "https://music.example.org:8443/音乐%20库"),
+            ("192.168.1.4:8888/音乐%20库", "http://192.168.1.4:8888/音乐%20库"),
+            ("203.0.113.40", "https://203.0.113.40"),
+            ("https://10.1.1.5", "https://10.1.1.5"),
+        ):
+            self.assertEqual(setup.server_url(value), expected)
+        for value in ("http://music.example.org", "http://203.0.113.40", "user:password@nas.example",
+                      "localhost:8888", "10.1:443", "10.1:8888", "nas.example.org:", "https:/nas.example.org"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                setup.server_url(value)
+
     def test_bad_settings_leave_no_profile(self):
         for url in ["http://127.0.0.1", "https://user:pass@nas", "https://nas/?token=bad", "http://example.org"]:
             with self.assertRaises(ValueError):
