@@ -2,7 +2,7 @@
 
 iPhone、iPad、Android 和桌面端共用本仓库的 Rust 工程。移动端应用标识为 `org.kumaplayer.mobile`，使用独立的应用目录。各设备分别保存自己的资料库和进度。
 
-本文对应 0.3.2 Build 3，详见[更新日志](../CHANGELOG.md)。Android 系统升级码为 24，与播放器显示的构建号分开计数。
+本文对应 0.3.2 的 iOS / iPadOS Build 4 和 Android Build 3，详见[更新日志](../CHANGELOG.md)。Android 系统升级码为 24，与播放器显示的构建号分开计数。
 
 在「设置」中打开自建 Kikoeru、音声漫画或 NAS 下载，可以为当前连接[添加备用线路](getting-started.md#在家直连出门自动切换)。需要直连时，请允许系统的本地网络访问权限。自动模式会在网络变化后重新选线，支持后台播放器继续请求后续分段。
 

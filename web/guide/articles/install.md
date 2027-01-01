@@ -1,5 +1,7 @@
 # 安装指南
 
+按设备选择安装包，核对文件，完成安装和个人签名。
+
 在 [GitHub Releases](https://github.com/0lvl0/Kuma-Player/releases) 选择版本，展开 Assets，按下表下载安装包。请用同一版本、同一平台的 SHA-256 校验值核对文件。标为 Source code 的压缩包供开发者使用。
 
 | 设备 | 安装文件 | 系统与签名 |

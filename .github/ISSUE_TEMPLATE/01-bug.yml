@@ -28,7 +28,7 @@ body:
     attributes:
       label: 系统版本与应用版本
       description: 在「设置」底部查看版本和 Build。无法启动时，请填安装包上的版本。服务端问题请填服务版本。
-      placeholder: 例如 iPadOS 26.1，Kuma Player 0.2.9 Build 21
+      placeholder: 例如 iPadOS 26.1，Kuma Player 0.3.2 Build 4
     validations:
       required: true
   - type: dropdown
