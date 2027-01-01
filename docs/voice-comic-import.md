@@ -1,12 +1,19 @@
-# 在 NAS 部署音声漫画
+# 在本机或 NAS 部署音声漫画
 
 音声漫画服务读取 NAS 上的漫画视频目录，为播放器提供作品目录、封面、版本和视频流。它可以独立部署。
 
-首次部署可在 NAS 的项目根目录运行 `python3 deploy/setup.py`，按[初始化工具说明](getting-started.md#音声漫画和-nas-下载)准备配置。已有配置时直接编辑 `deploy/voice-comic/.env`，保留现有设置。
+首次使用推荐[下载独立服务包](https://github.com/0lvl0/Kuma-Player/releases/download/v0.3.2/Kuma-Voice-Comic-0.3.2.zip)。解压后在 `voice-comic/` 中操作，详细步骤见[使用文档](../web/guide/articles/comics.md)。
+
+- **只在本机使用**　安装 Node.js 24 和 FFmpeg，运行 `node start-local.mjs`，按提示填写已有视频目录。播放器连接终端显示的本机地址，密钥从终端提示的文件中读取。
+- **在 NAS 上共享**　将 `config.example` 复制为 `.env`，填写视频目录和局域网 IP，再运行 `docker compose up -d --build --wait`。使用 `docker compose exec voice-comic cat /data/api-token` 查看访问密钥。
+
+视频留在原处即可。请直接选择实际目录。旧导入脚本生成的符号链接目录无法由服务扫描。
 
 ## 从源码启动
 
-在 NAS 上准备完整源码和 Docker Compose v2 或更新版本。进入源码目录后运行以下命令。
+请使用 [main 分支完整源码](https://github.com/0lvl0/Kuma-Player/archive/refs/heads/main.zip)和 Docker Compose v2 或更新版本。0.3.2 标签附带的 Source code 缺少一个 Docker 构建输入，使用上方独立服务包或最新 main 可避开这个问题。
+
+有 Python 3 时可在项目根目录运行 `python3 deploy/setup.py`，按[初始化工具说明](getting-started.md#音声漫画和-nas-下载)准备配置。也可进入源码目录手动配置。已有部署请保留配置、项目名和数据卷。
 
 ```sh
 cd deploy/voice-comic
@@ -42,8 +49,12 @@ docker compose exec voice-comic cat /data/api-token
 
 ## 漫画目录怎么摆放
 
-每个作品可用一个一级目录，也可直接把单个视频放在根目录。带同一个 RJ、BJ、VJ 编号的多个版本会合并，保留各自的视频、字幕和图片。没有编号的视频也可以收录。可将 `cover.jpg`、`folder.png` 或 `front.webp` 放在作品目录内作为本地封面。扫描要求媒体目录中的文件与目录可直接访问，遇到符号链接会停止扫描并保留上一次成功的索引。
+每个作品可用一个一级目录，也可直接把单个视频放在根目录。一级目录名或根目录视频文件名中带同一个 RJ、BJ、VJ 编号的多个版本会合并。服务可索引外挂字幕，当前播放器的漫画播放页暂不显示这类字幕。没有编号的视频也可以收录。可将 `cover.jpg`、`folder.png` 或 `front.webp` 放在作品目录内作为本地封面。扫描要求媒体目录中的文件与目录可直接访问，遇到符号链接会停止扫描并保留上一次成功的索引。
 
 默认仅扫描本地文件。需要 DLsite 标题和封面时，将 `VOICE_COMIC_ONLINE_METADATA=1` 后重新运行 `docker compose up -d` 并扫描。启用后会将匹配的作品编号发送至 DLsite 的公开接口。必要时可填写容器可访问的 `DLSITE_PROXY_URL`。
 
 需要在浏览器中播放时，见[可选网页端部署](../deploy/voice-comic-web/README.md)。
+
+## 生成独立服务包
+
+在开发电脑安装好 Node.js 24 和 Python 3，在仓库根目录执行 `npm ci --ignore-scripts` 和 `python3 tools/package-voice-comic.py`。输出为 `release/nas/Kuma-Voice-Comic-版本号.zip`。要保存到新路径，传入 `--output` 和完整文件名。打包时只读取项目提供的模板和代码，不包含实际部署配置、视频或访问密钥。

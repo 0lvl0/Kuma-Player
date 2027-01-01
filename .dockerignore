@@ -4,5 +4,6 @@
 !tsconfig.json
 !src/shared/mediaTypes.ts
 !src/shared/types.ts
+!src/shared/voiceComics.ts
 !server/*.ts
 !server/voiceComics/*.ts

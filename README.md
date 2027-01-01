@@ -33,7 +33,13 @@ Kuma Player 是一款跨平台音声播放器，支持 macOS、Windows、iOS、i
 
 已有服务器可参考[连接与线路设置](web/guide/articles/kikoeru.md)。首次搭建可查看 [Kikoeru 服务端](https://number17.online/docs/kikoeru-server/) 或 [Docker 镜像说明](https://hub.docker.com/r/number17/kikoeru)。
 
-使用 NAS 时，还可以配置[下载服务](docs/nas-download.md)，将选中的文件保存到 NAS 并交给 Kikoeru 扫描。音声漫画有独立的[部署说明](docs/voice-comic-import.md)和[网页播放器](deploy/voice-comic-web/README.md)。
+使用 NAS 时，还可以配置[下载服务](docs/nas-download.md)，将选中的文件保存到 NAS 并交给 Kikoeru 扫描。
+
+## 音声漫画
+
+只播放视频时，直接添加本地文件夹即可。想在「音声漫画」里按编号合并版本，可以下载[音声漫画服务包](https://github.com/0lvl0/Kuma-Player/releases/download/v0.3.2/Kuma-Voice-Comic-0.3.2.zip)。电脑上可用 Node.js 24 和 FFmpeg 直接启动，NAS 上用 Docker Compose 共享给多台设备。两种方式都能读取现有视频目录。
+
+[本机启动和 NAS 部署](https://0lvl0.github.io/Kuma-Player/wiki/comics.html) · [从源码构建](docs/voice-comic-import.md) · [可选网页播放器](deploy/voice-comic-web/README.md)
 
 ## 从源码运行
 

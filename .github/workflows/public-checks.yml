@@ -45,21 +45,52 @@ jobs:
           npm run test:voice-comic-web
           node --test tests/desktop-build.test.mjs tests/mobile-build.test.mjs tests/package-cleanup.test.mjs tests/voice-comic-import.test.mjs
 
+  voice-comic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        distribution: [source, zip]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        if: matrix.distribution == 'zip'
+        with:
+          node-version: '24'
+      - uses: actions/setup-python@v5
+        if: matrix.distribution == 'zip'
+        with:
+          python-version: '3.12'
+      - name: Install packaging dependencies
+        if: matrix.distribution == 'zip'
+        run: npm ci --ignore-scripts
+
       - name: Scan and stream a synthetic comic through Docker
         shell: bash
         env:
+          DISTRIBUTION: ${{ matrix.distribution }}
           COMPOSE_FILE: deploy/voice-comic/compose.yaml
-          COMPOSE_PROJECT_NAME: public-checks
+          COMPOSE_PROJECT_NAME: public-checks-${{ matrix.distribution }}
           VOICE_COMIC_BIND_IP: 127.0.0.1
           VOICE_COMIC_PORT: '0'
         run: |
           set -euo pipefail
           tmp=$(mktemp -d "${RUNNER_TEMP}/comic-ci.XXXXXX")
+          if [[ "$DISTRIBUTION" == zip ]]; then
+            archive="$tmp/Kuma-Voice-Comic.zip"
+            python3 tools/package-voice-comic.py --output "$archive"
+            unzip -q "$archive" -d "$tmp/deployment"
+            export COMPOSE_FILE="$tmp/deployment/voice-comic/compose.yaml"
+          fi
           export VOICE_COMIC_SOURCE="$tmp/library"
           trap 'docker compose down --volumes --remove-orphans; rm -rf -- "$tmp"' EXIT
           work="$VOICE_COMIC_SOURCE/Sample"
           mkdir -p "$work"
           chmod 755 "$VOICE_COMIC_SOURCE" "$work"
+          docker compose config --quiet
           docker compose build
           ffmpeg=(docker compose run --rm -T --no-deps --entrypoint ffmpeg voice-comic -hide_banner -loglevel error -f lavfi -i color=s=32x32)
           "${ffmpeg[@]}" -t 0.2 -c:v mpeg4 -movflags frag_keyframe+empty_moov -f mp4 pipe:1 > "$work/sample.mp4"

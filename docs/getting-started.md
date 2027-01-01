@@ -104,7 +104,9 @@ Kikoeru 是独立的服务。已有服务可直接连接。首次部署请参阅
 
 ### 音声漫画和 NAS 下载
 
-NAS 已经安装 Python 3 和 Docker Compose 时，把完整项目放到 NAS 上，在项目根目录运行以下命令。每次选择一个服务，两项可以分别准备。
+只用音声漫画时，下载[独立服务包](https://github.com/0lvl0/Kuma-Player/releases/download/v0.3.2/Kuma-Voice-Comic-0.3.2.zip)，按[本机或 NAS 启动说明](../web/guide/articles/comics.md)操作即可。可以直接指定视频原目录，无需另跑导入脚本。
+
+如果需要 NAS 下载服务，或打算从源码部署，请使用 [main 分支源码](https://github.com/0lvl0/Kuma-Player/archive/refs/heads/main.zip)。NAS 已安装 Python 3 和 Docker Compose 时，在项目根目录运行以下命令。每次选择一个服务，两项可以分别准备。
 
 ```sh
 python3 deploy/setup.py
