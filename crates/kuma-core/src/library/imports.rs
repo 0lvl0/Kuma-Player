@@ -213,9 +213,11 @@ mod tests {
         core.dispatch("favorite:set", json!({"id":id,"liked":true}))
             .await
             .unwrap();
+        // Playback uses the scanner's absolute path, including its Windows prefix normalization.
+        let indexed = Path::new(scan["rootPath"].as_str().unwrap());
         core.dispatch(
             "playback:saveState",
-            json!({"filePath":dir.join("song.wav"),"positionMs":4000,"durationMs":10000}),
+            json!({"filePath":indexed.join("song.wav"),"positionMs":4000,"durationMs":10000}),
         )
         .await
         .unwrap();
@@ -266,6 +268,25 @@ mod tests {
         );
     }
     #[tokio::test]
+    async fn legacy_hidden_import_keeps_its_position_after_a_container_move() {
+        let (temp, core, dir) = imported();
+        let id = prepare(&core, &dir).await;
+        // Old builds retained position keys but removed the indexed media on hide.
+        roots::clear(&core, &core.db.lock().unwrap(), 1).unwrap();
+        drop(core);
+        fs::rename(temp.path().join("A"), temp.path().join("B")).unwrap();
+        let core = Core::open(temp.path().join("B/Library/Application Support/org.kuma")).unwrap();
+        ios_imports::restore(&core).unwrap();
+        change(&core, "restore").await.unwrap();
+        let works = core
+            .dispatch("library:listWorks", Value::Null)
+            .await
+            .unwrap();
+        assert_eq!(works[0]["id"], id);
+        assert_eq!(works[0]["progress"], 0.4);
+    }
+
+    #[tokio::test]
     async fn recover_old_import_before_cleaning_only_known_files() {
         let (_tmp, core, dir) = imported();
         let id = prepare(&core, &dir).await;
@@ -313,6 +334,8 @@ mod tests {
     #[tokio::test]
     async fn refuses_user_folder_and_links() {
         let (temp, core, dir) = imported();
+        #[cfg(not(unix))]
+        let _ = dir;
         let path = temp.path().join("own");
         fs::create_dir_all(&path).unwrap();
         fs::write(path.join("song.wav"), b"original").unwrap();
