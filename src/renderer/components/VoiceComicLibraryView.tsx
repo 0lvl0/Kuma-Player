@@ -6,7 +6,7 @@ import { LibraryPlaceholder } from "./LibraryPlaceholder";
 import { ComicTagPicker } from "./ComicTagPicker";
 import type { VoiceComicDlsiteTag } from "../../shared/voiceComics";
 import { ModalDialog } from "./ModalDialog";
-import { editionLabels, formatDuration, pageLayout, productCode, sharedVersionFolder, tagKey, useOfficialComicTags, withComicTags } from "./comicPresentation";
+import { editionLabels, formatDuration, pageLayout, productCode, tagKey, useOfficialComicTags, versionFileLabels, withComicTags } from "./comicPresentation";
 import { ComicCover } from "./ComicCover";
 import { CatalogGrid } from "./CatalogGrid";
 import { catalogSelection, remountPosition, revealCard, useCatalogSnapshot, type CatalogPosition } from "../hooks/useCatalogSnapshot";
@@ -92,7 +92,7 @@ export function VoiceComicLibraryView({
   const key = paging?.scrollFeed.resetKey;
   const positions = paging?.positions;
   const rows = useRef({ key, works });
-  const restore = remountPosition(returnPosition) ?? (key ? positions?.get(key) : undefined);
+  const restore = remountPosition(scroll, returnPosition) ?? (key ? positions?.get(key) : undefined);
   useLayoutEffect(() => {
     const list = scroll.current;
     const previous = rows.current;
@@ -115,7 +115,7 @@ export function VoiceComicLibraryView({
     if (!list || paging?.pending) return;
     // Focus belongs to the page we came from even when this host doesn't
     // keep a separate history of filter positions.
-    const target = remountPosition(returnPosition);
+    const target = remountPosition(scroll, returnPosition);
     const saved = key ? positions?.get(key) : undefined;
     list.scrollTop = target?.top ?? (saved && rows.current.works.some(work => work.id === saved.id) ? saved.top : 0);
     if (target && returnPosition) {
@@ -164,7 +164,7 @@ export function VoiceComicLibraryView({
   ) : null;
   const selectedVersion = selectedWork?.versions.find((version) => version.id === selection?.versionId)
     ?? selectedWork?.versions[0];
-  const sharedFolder = selectedWork ? sharedVersionFolder(selectedWork.versions) : "";
+  const fileLabels = selectedWork ? versionFileLabels(selectedWork.versions) : [];
   const playbackHint = !selectedVersion ? "这部作品尚无可播放版本。"
     : !onPlay ? "等待连接漫画服务后，即可播放所选版本。" : null;
   useOfficialComicTags(dlsitePage ? selectedCode : null, onLoadDlsiteTags, setOfficialTags);
@@ -378,13 +378,10 @@ export function VoiceComicLibraryView({
         {mobile && tags}
         {selectedWork.versions.length ? <fieldset className="voice-comic-version-list">
           <legend>选择版本 <span aria-hidden="true">{selectedWork.versions.length}</span></legend>
-          {selectedWork.versions.map((version) => {
+          {selectedWork.versions.map((version, index) => {
             const edition = editionLabels[version.edition];
             const layout = pageLayout(version.title);
             const duration = formatDuration(version.durationMs);
-            const file = version.title.slice(sharedFolder.length);
-            const suffix = "." + version.format.toUpperCase();
-            const name = file.toUpperCase().endsWith(suffix) ? file.slice(0, -suffix.length) : file;
             return <label className="voice-comic-version" key={version.id} title={version.title}>
               <input type="radio" name={`${dialogId}-version`} value={version.id}
                 aria-label={[edition, layout, version.title, version.format, duration].filter(Boolean).join(" · ")}
@@ -392,7 +389,7 @@ export function VoiceComicLibraryView({
                 onChange={() => setSelection({ workId: selectedWork.id, versionId: version.id })} />
               <Check aria-hidden="true" size={12} weight="bold" />
               <strong>{edition}{layout ? <span>{layout}</span> : null}</strong>
-              <span className="voice-comic-version-file">{name || file}</span>
+              <span className="voice-comic-version-file">{fileLabels[index]}</span>
               <small>{version.format}</small>
               <span className="voice-comic-version-time">{duration ?? "—"}</span>
             </label>;

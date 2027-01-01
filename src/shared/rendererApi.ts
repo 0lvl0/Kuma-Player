@@ -6,6 +6,7 @@ import type { NativeAudio } from "./nativeAudio.js";
 export type SleepTimer = { track?: false; deadline: number; minutes: number }
   | { track: true; id?: number };
 export type SleepChoice = number | "track" | null;
+export type ImportAction = "hide" | "restore" | "delete" | "forget";
 
 export type UpdateChannel = "stable" | "beta";
 export type UpdateRelease = { version: string; build: number; notes: string; date?: string; cached?: boolean };
@@ -35,6 +36,7 @@ export interface RendererApi {
   isTauri?: boolean;
   appUpdates?: AppUpdates;
   setWindowAppearance?: (appearance: import("./appearance.js").Appearance) => Promise<void>;
+  setVideoStatusBarHidden?: (hidden: boolean) => void;
   onAppearanceChange?: (listener: (value: unknown) => void) => () => void;
   routes?: import("./serviceRoutes.js").ServiceRoutes;
   recoverGateway?: (resetRoutes?: boolean) => Promise<{ restarted: boolean }>;
@@ -50,7 +52,7 @@ export interface RendererApi {
     clear: () => Promise<void>;
   };
   isMobile?: boolean;
-  manageImport?: (rootId: number, op: "hide" | "restore" | "delete") => Promise<void>;
+  manageImport?: (rootId: number, op: ImportAction, workCount?: number) => Promise<void>;
   queueHistory?: import("./queueHistory").QueueHistory;
   nativeAudio?: NativeAudio;
   sleepTimer?: {

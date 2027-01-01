@@ -73,6 +73,24 @@ impl Server {
         self.reply(Json(value));
     }
 
+    fn delayed_json(
+        &self,
+        delayed: Value,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let body = futures_util::stream::once(async move {
+            started.send(()).unwrap();
+            wait.await.unwrap();
+            Ok::<_, std::io::Error>(delayed.to_string())
+        });
+        self.reply(Response::new(Body::from_stream(body)));
+        (ready, release)
+    }
+
     fn failure(&self, status: u16) {
         self.reply(
             Response::builder()
@@ -518,6 +536,238 @@ async fn inventory_retries_only_transient_reads_and_merges_evidence() {
 }
 
 #[tokio::test]
+async fn legacy_comic_art_displays_during_one_slow_upgrade_and_respects_clear_and_switch() {
+    use sha2::{Digest, Sha256};
+    use tokio::time::{timeout, Duration};
+    for action in ["update", "clear", "switch", "removed", "transient"] {
+        let dir = tempfile::tempdir().unwrap();
+        let core = open(&dir);
+        core.enable_image_updates();
+        core.start_media().await.unwrap();
+        let server = Server::new().await;
+        server.comic(&core).await;
+        let work = server.catalog(&core).await;
+        let url = work["coverPath"].as_str().unwrap();
+        let scope = comic::session(&core).unwrap().scope();
+        let old = format!("{scope}:cover:{}/api/voice-comic/covers/{ID}", server.base);
+        let key = Sha256::digest(&old).into();
+        let mut jpeg = Cursor::new(Vec::new());
+        image::RgbImage::new(3, 1)
+            .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+            .unwrap();
+        let legacy = jpeg.into_inner();
+        assert!(
+            covers::save(
+                &core,
+                key,
+                legacy.clone().into(),
+                covers::TTL_MS,
+                covers::generation(&core)
+            )
+            .await
+        );
+        let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        core.events(move |topic, value| {
+            if topic == "mediaCache:imageChanged" {
+                let _ = tx.send(value);
+            }
+        });
+        let initial = server.requests().len();
+        let limit = Duration::from_secs(3);
+        if matches!(action, "removed" | "transient") {
+            let removed = action == "removed";
+            server.failure(if removed { 410 } else { 503 });
+            let response = core.http.get(url).send().await.unwrap();
+            assert_eq!(response.bytes().await.unwrap(), legacy);
+            if removed {
+                let event = timeout(limit, events.recv()).await.unwrap().unwrap();
+                assert!(url.contains(&format!("/image{}.", event["removed"].as_str().unwrap())));
+            }
+            let weak = Arc::downgrade(&core);
+            timeout(limit, async {
+                while server.requests().len() == initial {
+                    tokio::task::yield_now().await;
+                }
+                drop(core);
+                while weak.upgrade().is_some() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(covers::read(&open(&dir), key).await.is_none(), removed);
+            assert_eq!(server.requests().len(), initial + 1);
+            assert!(events.is_empty());
+            continue;
+        }
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let mut png = Cursor::new(Vec::new());
+        image::RgbaImage::new(4, 2)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let body = futures_util::stream::once(async move {
+            let _ = started.send(());
+            let _ = wait.await;
+            Ok::<_, std::io::Error>(png.into_inner())
+        });
+        server.reply(
+            Response::builder()
+                .header("content-type", "image/png")
+                .body(Body::from_stream(body))
+                .unwrap(),
+        );
+        timeout(limit, async {
+            let first = core.http.get(url).send().await.unwrap();
+            assert_eq!(first.headers()["content-type"], "image/jpeg");
+            assert_eq!(first.bytes().await.unwrap(), legacy);
+            ready.await.unwrap();
+            // Other libraries can share this lock stripe, including on disk hits.
+            let fresh = Sha256::digest(format!("comic-thumb:v2:{old}")).into();
+            drop(covers::lock(&core, &fresh).await);
+            let head = core.http.head(url).send().await.unwrap();
+            assert_eq!(head.headers()["content-length"], legacy.len().to_string());
+            assert_eq!(
+                core.http
+                    .get(url)
+                    .send()
+                    .await
+                    .unwrap()
+                    .bytes()
+                    .await
+                    .unwrap(),
+                legacy
+            );
+        })
+        .await
+        .expect("a slow replacement must not block local artwork");
+        assert!(events.is_empty());
+        assert_eq!(server.requests().len(), initial + 1);
+        if action == "clear" {
+            covers::clear(&core).await.unwrap();
+        }
+        if action == "switch" {
+            Server::new().await.comic(&core).await;
+        }
+        release.send(()).unwrap();
+        if action == "update" {
+            let id = timeout(limit, events.recv()).await.unwrap().unwrap();
+            assert!(url.contains(&format!("/image{}.", id.as_str().unwrap())));
+            let response = core.http.get(format!("{url}?rev=1")).send().await.unwrap();
+            assert_eq!(response.headers()["content-type"], "image/png");
+            let art = image::load_from_memory(&response.bytes().await.unwrap())
+                .unwrap()
+                .into_rgba8();
+            assert_eq!(art.get_pixel(0, 0)[3], 0);
+            assert!(covers::read(&core, key).await.is_none());
+            assert_eq!(server.requests().len(), initial + 1);
+        } else {
+            let weak = Arc::downgrade(&core);
+            drop(core);
+            timeout(limit, async {
+                while weak.upgrade().is_some() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            let reopened = open(&dir);
+            let fresh = Sha256::digest(format!("comic-thumb:v2:{old}")).into();
+            assert!(covers::read(&reopened, fresh).await.is_none());
+        }
+        assert!(events.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn comic_thumbnail_replaces_the_legacy_jpeg_and_keeps_webp_alpha_on_disk_hits() {
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    let core = open(&dir);
+    core.start_media().await.unwrap();
+    let server = Server::new().await;
+    server.comic(&core).await;
+    let work = server.catalog(&core).await;
+    let url = work["coverPath"].as_str().unwrap();
+    let scope = comic::session(&core).unwrap().scope();
+    let old = format!("{scope}:cover:{}/api/voice-comic/covers/{ID}", server.base);
+    let mut jpeg = Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(3, 1)
+        .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+        .unwrap();
+    let legacy = jpeg.into_inner();
+    assert!(
+        covers::save(
+            &core,
+            Sha256::digest(old).into(),
+            legacy.clone().into(),
+            covers::TTL_MS,
+            covers::generation(&core)
+        )
+        .await
+    );
+    let initial = server.requests().len();
+    server.failure(503);
+    let fallback = core.http.get(url).send().await.unwrap();
+    assert_eq!(fallback.headers()["content-type"], "image/jpeg");
+    assert_eq!(fallback.bytes().await.unwrap(), legacy);
+    assert_eq!(server.requests().len(), initial + 1);
+    // A disconnect after HTTP 200 is also temporary. Do not cache the partial body.
+    let partial = Bytes::copy_from_slice(&legacy[..legacy.len() / 2]);
+    let interrupted = async_stream::stream! {
+        yield Ok::<_, std::io::Error>(partial);
+        tokio::task::yield_now().await;
+        yield Err(std::io::Error::other("connection interrupted"));
+    };
+    server.reply(
+        Response::builder()
+            .header("content-type", "image/jpeg")
+            .body(Body::from_stream(interrupted))
+            .unwrap(),
+    );
+    let fallback = core.http.get(url).send().await.unwrap();
+    assert_eq!(fallback.status(), 200);
+    assert_eq!(fallback.bytes().await.unwrap(), legacy);
+    // A removed image must stay gone even during a subsequent outage.
+    for status in [404, 503] {
+        server.failure(status);
+        let reply = core.http.get(url).send().await.unwrap();
+        assert!(!reply.status().is_success(), "upstream {status}");
+    }
+
+    let image = image::RgbaImage::from_raw(
+        3,
+        1,
+        vec![15, 32, 80, 0, 100, 150, 200, 128, 128, 64, 0, 255],
+    )
+    .unwrap();
+    let mut source = Cursor::new(Vec::new());
+    image
+        .write_to(&mut source, image::ImageFormat::WebP)
+        .unwrap();
+    server.reply(
+        Response::builder()
+            .status(200)
+            .header("content-type", "image/webp")
+            .body(Body::from(source.into_inner()))
+            .unwrap(),
+    );
+    for _ in 0..2 {
+        let reply = core.http.get(url).send().await.unwrap();
+        assert_eq!(reply.headers()["content-type"], "image/png");
+        let bytes = reply.bytes().await.unwrap();
+        let decoded = image::load_from_memory(&bytes).unwrap().into_rgba8();
+        assert_eq!(decoded.get_pixel(0, 0)[3], 0);
+        assert_eq!(decoded.get_pixel(1, 0), image.get_pixel(1, 0));
+        assert_eq!(decoded.get_pixel(2, 0), image.get_pixel(2, 0));
+        let head = core.http.head(url).send().await.unwrap();
+        assert_eq!(head.headers()["content-type"], "image/png");
+        assert_eq!(head.headers()["content-length"], bytes.len().to_string());
+    }
+    assert_eq!(server.requests().len(), initial + 5);
+}
+
+#[tokio::test]
 async fn comic_proxy_covers_range_and_offline_edition_resume() {
     let dir = tempfile::tempdir().unwrap();
     let core = open(&dir);
@@ -855,6 +1105,314 @@ async fn comic_same_size_replacement_updates_routes_and_history_without_losing_p
 }
 
 #[tokio::test]
+async fn comic_late_page_or_index_cannot_restore_an_older_media_revision() {
+    for slow in ["index", "page", "legacy"] {
+        let dir = tempfile::tempdir().unwrap();
+        let core = open(&dir);
+        core.start_media().await.unwrap();
+        let server = Server::new().await;
+        let source = server.comic(&core).await["sourceId"].clone();
+        let first = server.catalog(&core).await;
+        let file = &first["mediaFiles"][0];
+        call(
+            &core,
+            "voiceComic:rememberWork",
+            json!({"workId":first["id"],"mediaId":file["id"]}),
+        )
+        .await;
+        call(
+            &core,
+            "playback:saveState",
+            json!({"filePath":file["path"],"positionMs":19000,"durationMs":100000}),
+        )
+        .await;
+
+        let list = |params| call(&core, "voiceComic:listWorks", params);
+        let page = json!({"sourceId":source,"mode":"page","limit":12,"cursor":null});
+        let index = json!({"sourceId":source,"mode":"index"});
+        let selection = json!({"sourceId":source,"mode":"selection","ids":[first["id"]]});
+        let mut old = work();
+        old["mediaFiles"][0]["mediaVersion"] = json!("a".repeat(24));
+        let mut new = work();
+        new["title"] = json!("新版");
+        new["mediaFiles"][0]["mediaVersion"] = json!("b".repeat(24));
+
+        // Pause an old page in transit, or an index with the old row already
+        // staged. A second query must be able to commit before we release it.
+        server.json(json!({"libraryKind":SUMMARY}));
+        let delayed = if slow == "page" {
+            json!({"items":[old],"nextCursor":"browse"})
+        } else {
+            server.json(json!({"items":[old],"nextCursor":"index"}));
+            json!({"items":[],"nextCursor":null})
+        };
+        let (ready, release) = server.delayed_json(delayed);
+        let older = list(match slow {
+            "index" => index.clone(),
+            "page" => page.clone(),
+            _ => Value::Null,
+        });
+        let newer = async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), ready)
+                .await
+                .unwrap()
+                .unwrap();
+            server.json(json!({"libraryKind":SUMMARY}));
+            server.json(json!({"items":[new],"nextCursor":null}));
+            list(if slow == "page" { index } else { page }).await;
+            let expected = list(selection.clone()).await;
+            assert_eq!(expected[0]["title"], "新版");
+            assert_ne!(file["url"], expected[0]["mediaFiles"][0]["url"]);
+            release.send(()).unwrap();
+            expected
+        };
+        let (response, expected) = tokio::join!(older, newer);
+        assert_eq!(list(selection).await, expected, "{slow}");
+        assert_eq!(
+            call(&core, "voiceComic:recentWorks", Value::Null).await,
+            expected,
+            "{slow}"
+        );
+        assert_eq!(expected[0]["progress"], 0.19);
+        if slow == "page" {
+            assert_eq!(response["nextCursor"], "browse");
+            assert_eq!(response["items"], expected);
+        } else {
+            assert_eq!(response[0]["title"], "新版");
+        }
+    }
+}
+
+#[tokio::test]
+async fn comic_unchanged_index_survives_an_older_page_committing_mid_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open(&dir);
+    core.start_media().await.unwrap();
+    let server = Server::new().await;
+    let source = server.comic(&core).await["sourceId"].clone();
+    let first = server.catalog(&core).await;
+    let mut old = work();
+    old["title"] = json!("旧版");
+    old["mediaFiles"][0]["mediaVersion"] = json!("a".repeat(24));
+
+    server.json(json!({"libraryKind":SUMMARY}));
+    let (page_ready, release_page) = server.delayed_json(json!({"items":[old],"nextCursor":null}));
+    server.json(json!({"libraryKind":SUMMARY}));
+    server.json(json!({"items":[work()],"nextCursor":"second"}));
+    let (index_ready, release_index) = server.delayed_json(json!({"items":[],"nextCursor":null}));
+    let list = |params| call(&core, "voiceComic:listWorks", params);
+    let page = async {
+        list(json!({"sourceId":source,"mode":"page","limit":12,"cursor":null})).await;
+        release_index.send(()).unwrap();
+    };
+    let index = async {
+        page_ready.await.unwrap();
+        list(json!({"sourceId":source,"mode":"index"})).await
+    };
+    let release = async {
+        index_ready.await.unwrap();
+        release_page.send(()).unwrap();
+    };
+    let (_, results, _) = tokio::join!(page, index, release);
+    assert_eq!(results[0]["title"], first["title"]);
+    let selected = list(json!({"sourceId":source,"mode":"selection","ids":[first["id"]]})).await;
+    assert_eq!(selected[0]["title"], first["title"]);
+    assert_eq!(selected[0]["mediaFiles"], first["mediaFiles"]);
+}
+
+#[tokio::test]
+async fn comic_read_only_history_uses_current_routes_and_retries_unchanged_snapshots() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open(&dir);
+    core.start_media().await.unwrap();
+    let server = Server::new().await;
+    let source = server.comic(&core).await["sourceId"].clone();
+    let first = server.catalog(&core).await;
+    let file = &first["mediaFiles"][1];
+    call(
+        &core,
+        "voiceComic:rememberWork",
+        json!({"workId":first["id"],"mediaId":file["id"]}),
+    )
+    .await;
+    let mut new = work();
+    new["title"] = json!("新版");
+    new["mediaFiles"][1]["mediaVersion"] = json!("b".repeat(24));
+    let refresh = || {
+        server.json(json!({"libraryKind":SUMMARY}));
+        server.json(json!({"items":[new],"nextCursor":null}));
+        call(
+            &core,
+            "voiceComic:listWorks",
+            json!({"sourceId":source,"mode":"index"}),
+        )
+    };
+
+    core.db
+        .lock()
+        .unwrap()
+        .pragma_update(None, "query_only", true)
+        .unwrap();
+    refresh().await;
+    let selected = call(
+        &core,
+        "voiceComic:listWorks",
+        json!({"sourceId":source,"mode":"selection","ids":[first["id"]]}),
+    )
+    .await;
+    let recent = call(&core, "voiceComic:recentWorks", Value::Null).await;
+    assert_ne!(selected[0]["mediaFiles"][1]["url"], file["url"]);
+    core.db
+        .lock()
+        .unwrap()
+        .pragma_update(None, "query_only", false)
+        .unwrap();
+    refresh().await;
+    drop(core);
+
+    // The second index is unchanged. Its successful retry still has to repair
+    // the snapshot, so offline history can use the new route after a restart.
+    let core = open(&dir);
+    core.start_media().await.unwrap();
+    let persisted = call(&core, "voiceComic:recentWorks", Value::Null).await;
+    assert_eq!(
+        (recent[0]["title"].as_str(), persisted[0]["title"].as_str()),
+        (Some("新版"), Some("新版"))
+    );
+    assert_eq!(
+        persisted[0]["metadataJson"]["voiceComicLastPlayedMediaId"],
+        file["id"]
+    );
+    assert_eq!(recent, selected);
+    server.reply(([("content-type", "video/mp4")], "updated"));
+    let url = persisted[0]["mediaFiles"][1]["url"].as_str().unwrap();
+    let reply = core.http.get(url).send().await.unwrap();
+    assert_eq!(reply.bytes().await.unwrap(), "updated");
+    assert_eq!(
+        server.requests().last().unwrap()["path"],
+        format!(
+            "/prefix{}?v={}",
+            new["mediaFiles"][1]["url"].as_str().unwrap(),
+            "b".repeat(24)
+        )
+    );
+}
+
+#[tokio::test]
+async fn comic_bad_history_row_cannot_hide_the_rest_of_a_page_or_offline_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open(&dir);
+    let server = Server::new().await;
+    let source = server.comic(&core).await["sourceId"].clone();
+    server.json(json!({"libraryKind":SUMMARY}));
+    server.json(json!({"items":[work(),comic_work("RJ01234568",'c')],"nextCursor":null}));
+    let works = call(&core, "voiceComic:listWorks", Value::Null).await;
+    for work in works.as_array().unwrap() {
+        call(
+            &core,
+            "voiceComic:rememberWork",
+            json!({"workId":work["id"],"mediaId":work["mediaFiles"][0]["id"]}),
+        )
+        .await;
+    }
+    let second = works[1]["id"].as_str().unwrap();
+    core.db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE voice_comic_history SET last_media_id=X'FF' WHERE work_id=?",
+            [second],
+        )
+        .unwrap();
+    let selection = core
+        .dispatch(
+            "voiceComic:listWorks",
+            json!({
+                "sourceId":source,"mode":"selection","ids":[works[0]["id"],second]
+            }),
+        )
+        .await;
+    let broken_id = core.dispatch("voiceComic:recentWorks", Value::Null).await;
+
+    // Reload with an empty catalog. A syntactically valid old snapshot
+    // may contain duplicate editions or obsolete resource paths.
+    core.db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE voice_comic_history SET last_media_id=?1,
+            snapshot_json=json_insert(snapshot_json,'$.mediaFiles[#]',json_extract(snapshot_json,'$.mediaFiles[0]'))
+         WHERE work_id=?2",
+            [works[1]["mediaFiles"][0]["id"].as_str().unwrap(), second],
+        )
+        .unwrap();
+    drop(core);
+    let core = open(&dir);
+    let duplicate = core.dispatch("voiceComic:recentWorks", Value::Null).await;
+    core.db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE voice_comic_history SET snapshot_json=json_set(
+            json_remove(snapshot_json,'$.mediaFiles[#-1]'),'$.mediaFiles[0].url','/obsolete')
+         WHERE work_id=?",
+            [second],
+        )
+        .unwrap();
+    let broken_url = core.dispatch("voiceComic:recentWorks", Value::Null).await;
+    core.db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE voice_comic_history SET snapshot_json=X'FF' WHERE work_id=?",
+            [second],
+        )
+        .unwrap();
+    let broken_json = core.dispatch("voiceComic:recentWorks", Value::Null).await;
+    let page = selection.unwrap();
+    assert_eq!(page[0]["id"], works[0]["id"]);
+    assert_eq!(page[1]["id"], second);
+    assert!(page[1]["lastPlayedAt"].is_null());
+    for result in [broken_id, duplicate, broken_url, broken_json] {
+        let readable = result.unwrap();
+        assert_eq!(readable.as_array().unwrap().len(), 1);
+        assert_eq!(readable[0]["id"], works[0]["id"]);
+    }
+}
+
+#[tokio::test]
+async fn comic_bad_position_keeps_the_selected_edition_and_uses_valid_progress_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open(&dir);
+    let server = Server::new().await;
+    let source = server.comic(&core).await["sourceId"].clone();
+    let work = server.catalog(&core).await;
+    let edition = &work["mediaFiles"][1];
+    call(
+        &core,
+        "voiceComic:rememberWork",
+        json!({"workId":work["id"],"mediaId":edition["id"]}),
+    )
+    .await;
+    let selection = json!({"sourceId":source,"mode":"selection","ids":[work["id"]]});
+    for (position, duration, expected) in [(-1, 100_000, 0.0), (19_000, -1, 0.19)] {
+        core.db.lock().unwrap().execute(
+            "INSERT OR REPLACE INTO playback_positions(file_path,position_ms,duration_ms,updated_at)
+             VALUES(?1,?2,?3,'2026-12-01')",
+            rusqlite::params![edition["path"].as_str().unwrap(), position, duration],
+        ).unwrap();
+        let page = call(&core, "voiceComic:listWorks", selection.clone()).await;
+        let recent = call(&core, "voiceComic:recentWorks", Value::Null).await;
+        assert_eq!(page, recent);
+        assert_eq!(page[0]["progress"], expected);
+        assert_eq!(
+            page[0]["metadataJson"]["voiceComicLastPlayedMediaId"],
+            edition["id"]
+        );
+    }
+}
+
+#[tokio::test]
 async fn comic_tags_match_product_and_genre_ids_and_keep_expired_labels_offline() {
     let dir = tempfile::tempdir().unwrap();
     // Make a refresh fail locally even on a machine with a working connection.
@@ -1094,6 +1652,12 @@ async fn comic_bad_page_or_index_preserves_previous_cursor_and_works_for_retry()
     assert!(list(json!({"sourceId":source,"mode":"index"}))
         .await
         .is_err());
+    // A truncated response cannot establish that unseen works were removed.
+    server.json(json!({"libraryKind":SUMMARY,"workCount":2}));
+    server.json(json!({"items":[third]}));
+    assert!(list(json!({"sourceId":source,"mode":"index"}))
+        .await
+        .is_err());
     let id = format!(
         "voice-comic:{}:work:{}",
         source.as_str().unwrap(),
@@ -1104,6 +1668,168 @@ async fn comic_bad_page_or_index_preserves_previous_cursor_and_works_for_retry()
     server.json(json!({"items":[third],"nextCursor":null}));
     let retry = list(page(json!("b"))).await.unwrap();
     assert_eq!(retry["items"][0]["id"], id);
+}
+
+#[tokio::test]
+async fn comic_oversized_index_reduces_the_batch_and_preserves_both_cursors() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open(&dir);
+    let server = Server::new().await;
+    let source = server.comic(&core).await["sourceId"].clone();
+    let list = |params| call(&core, "voiceComic:listWorks", params);
+    let page = |cursor| json!({"sourceId":source,"mode":"page","limit":12,"cursor":cursor});
+    let (second, third) = (comic_work("RJ01234568", 'c'), comic_work("RJ01234569", 'd'));
+    server.json(json!({"libraryKind":SUMMARY,"workCount":3}));
+    server.json(json!({"items":[work()],"nextCursor":"browse"}));
+    list(page(Value::Null)).await;
+
+    // Exercise both a known Content-Length and a streamed body crossing the
+    // same limit. Neither attempt should consume a cursor or count twice.
+    let large = Bytes::from(vec![b' '; MAX_JSON + 1]);
+    server.json(json!({"libraryKind":SUMMARY,"workCount":3}));
+    server.reply(large.clone());
+    server.json(json!({"items":[work()],"nextCursor":"index&2"}));
+    let stream = futures_util::stream::once(async move { Ok::<_, std::io::Error>(large) });
+    server.reply(Response::new(Body::from_stream(stream)));
+    server.json(json!({"items":[second],"nextCursor":"index&3"}));
+    server.json(json!({"items":[third],"nextCursor":null}));
+    let index = list(json!({"sourceId":source,"mode":"index"})).await;
+    assert_eq!(index.as_array().unwrap().len(), 3);
+    server.json(json!({"items":[second,third],"nextCursor":null}));
+    let next = list(page(json!("browse"))).await;
+    assert_eq!(next["items"][0]["id"], index[1]["id"]);
+    assert_eq!(next["items"][1]["id"], index[2]["id"]);
+    let hits = server.requests();
+    let paths: Vec<_> = hits[4..]
+        .iter()
+        .map(|r| r["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            "/prefix/api/works?limit=200",
+            "/prefix/api/works?limit=100",
+            "/prefix/api/works?limit=100&cursor=index%262",
+            "/prefix/api/works?limit=50&cursor=index%262",
+            "/prefix/api/works?limit=50&cursor=index%263",
+            "/prefix/api/works?limit=12&cursor=browse",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn comic_oversized_single_work_stops_at_one_and_normal_errors_do_not_shrink() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open(&dir);
+    let server = Server::new().await;
+    let source = server.comic(&core).await["sourceId"].clone();
+    let page = |cursor| {
+        core.dispatch(
+            "voiceComic:listWorks",
+            json!({"sourceId":source,"mode":"page","limit":12,"cursor":cursor}),
+        )
+    };
+    server.json(json!({"libraryKind":SUMMARY}));
+    server.json(json!({"items":[work()],"nextCursor":"next"}));
+    page(Value::Null).await.unwrap();
+
+    let large = Bytes::from(vec![b' '; MAX_JSON + 1]);
+    for _ in 0..4 {
+        server.reply(large.clone());
+    }
+    let error = page(json!("next")).await.unwrap_err();
+    assert!(error.contains("8 MiB"), "{error}");
+    let hits = server.requests();
+    assert_eq!(hits.len(), 7);
+    for (request, limit) in hits[3..].iter().zip([12, 6, 3, 1]) {
+        assert_eq!(
+            request["path"],
+            format!("/prefix/api/works?limit={limit}&cursor=next")
+        );
+    }
+    server.reply("{");
+    assert!(page(json!("next")).await.is_err());
+    server.failure(413);
+    assert!(page(json!("next")).await.is_err());
+    assert_eq!(server.requests().len(), 9);
+
+    server.reply(large);
+    server.json(json!({"items":[comic_work("RJ01234568",'c')],"nextCursor":null}));
+    let retry = page(json!("next")).await.unwrap();
+    assert_eq!(retry["items"][0]["rjCode"], "RJ01234568");
+    assert_eq!(
+        server.requests()[10]["path"],
+        "/prefix/api/works?limit=6&cursor=next"
+    );
+}
+
+#[tokio::test]
+async fn comic_completed_index_removes_older_browse_items_but_keeps_history_and_cursor() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open(&dir);
+    let server = Server::new().await;
+    let source = server.comic(&core).await["sourceId"].clone();
+    let list = |params| call(&core, "voiceComic:listWorks", params);
+    let page = |cursor| json!({"sourceId":source,"mode":"page","limit":12,"cursor":cursor});
+    server.json(json!({"libraryKind":SUMMARY,"workCount":2}));
+    server.json(json!({"items":[work()],"nextCursor":"next"}));
+    let first = list(page(Value::Null)).await;
+    let removed = &first["items"][0];
+    call(
+        &core,
+        "voiceComic:rememberWork",
+        json!({"workId":removed["id"],"mediaId":removed["mediaFiles"][1]["id"]}),
+    )
+    .await;
+
+    let kept = comic_work("RJ01234568", 'c');
+    server.json(json!({"libraryKind":SUMMARY,"workCount":1}));
+    server.json(json!({"items":[kept],"nextCursor":null}));
+    let indexed = list(json!({"sourceId":source,"mode":"index"})).await;
+    let selection =
+        list(json!({"sourceId":source,"mode":"selection","ids":[removed["id"],indexed[0]["id"]]}))
+            .await;
+    assert_eq!(selection.as_array().unwrap().len(), 1);
+    assert_eq!(selection[0]["id"], indexed[0]["id"]);
+    let recent = call(&core, "voiceComic:recentWorks", Value::Null).await;
+    assert_eq!(recent[0]["id"], removed["id"]);
+    server.json(json!({"items":[kept],"nextCursor":null}));
+    assert_eq!(list(page(json!("next"))).await["items"], selection);
+}
+
+#[tokio::test]
+async fn comic_removal_respects_page_and_index_start_order() {
+    for older_page in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let core = open(&dir);
+        let server = Server::new().await;
+        let source = server.comic(&core).await["sourceId"].clone();
+        let list = |params| call(&core, "voiceComic:listWorks", params);
+        let page = json!({"sourceId":source,"mode":"page","limit":12,"cursor":null});
+        let index = json!({"sourceId":source,"mode":"index"});
+        let (first, second) = if older_page {
+            (page, index)
+        } else {
+            (index, page)
+        };
+        let items = |is_page: bool| if is_page { json!([work()]) } else { json!([]) };
+        server.json(json!({"libraryKind":SUMMARY}));
+        let (ready, release) =
+            server.delayed_json(json!({"items":items(older_page),"nextCursor":null}));
+        let newer = async {
+            ready.await.unwrap();
+            server.json(json!({"libraryKind":SUMMARY}));
+            server.json(json!({"items":items(!older_page),"nextCursor":null}));
+            let result = list(second).await;
+            release.send(()).unwrap();
+            result
+        };
+        let (a, b) = tokio::join!(list(first), newer);
+        let page = if older_page { a } else { b };
+        let id = page["items"][0]["id"].as_str().unwrap();
+        let result = list(json!({"sourceId":source,"mode":"selection","ids":[id]})).await;
+        assert_eq!(result.as_array().unwrap().is_empty(), older_page);
+    }
 }
 
 #[tokio::test]
@@ -1230,6 +1956,30 @@ async fn comic_history_merges_only_the_requested_page_and_recovers_a_removed_edi
         page["items"][1]["metadataJson"]["voiceComicLastPlayedMediaId"],
         selected["mediaFiles"][0]["id"]
     );
+
+    // After both old editions disappear, an accompanying audio file may
+    // sort ahead of the only playable video. Never mark it as the edition.
+    let mut mixed = comic_work(ID, 'c');
+    let files = mixed["mediaFiles"].as_array_mut().unwrap();
+    files[1]["type"] = json!("audio");
+    files[1]["relativePath"] = json!("bonus.mp3");
+    files.swap(0, 1);
+    server.json(json!({"libraryKind":SUMMARY}));
+    server.json(json!({"items":[mixed],"nextCursor":null}));
+    let refreshed = call(&core, "voiceComic:listWorks", Value::Null).await;
+    let item = &refreshed[0];
+    assert_eq!(
+        item["metadataJson"]["voiceComicLastPlayedMediaId"],
+        item["mediaFiles"][1]["id"]
+    );
+    assert_eq!(item["mediaFiles"][0]["type"], "audio");
+    assert!(core
+        .dispatch(
+            "voiceComic:rememberWork",
+            json!({"workId":item["id"],"mediaId":item["mediaFiles"][0]["id"]})
+        )
+        .await
+        .is_err());
 }
 
 #[tokio::test]

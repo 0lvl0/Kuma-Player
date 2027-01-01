@@ -57,6 +57,7 @@ plutil -replace CFBundleName -string Probe "$plist"
 plutil -replace CFBundleDisplayName -string 'Kuma AV Probe' "$plist"
 plutil -replace CFBundleVersion -string 1 "$plist"
 plutil -replace CFBundleShortVersionString -string 1.0 "$plist"
+plutil -insert UIApplicationSceneManifest -json '{"UIApplicationSupportsMultipleScenes":false,"UISceneConfigurations":{}}' "$plist"
 xcrun --sdk iphonesimulator swiftc -swift-version 5 -target arm64-apple-ios16.0-simulator \
     -parse-as-library "$dir/Probe.swift" "$target/aarch64-apple-ios-sim/debug/libavplayer_probe.a" \
     -framework Security -framework SystemConfiguration -o "$app/Probe"

@@ -19,6 +19,7 @@ enum Stroke {
         y: f64,
     },
     Horizontal(f64),
+    Pull(f64),
 }
 
 impl Stroke {
@@ -30,7 +31,8 @@ impl Stroke {
         dy: f64,
         modified: bool,
     ) -> Option<(f64, &'static str)> {
-        if phase.contains(Phase::Began) {
+        let began = phase.contains(Phase::Began);
+        if began {
             *self = Self::Pending { x: 0., y: 0. };
         }
         let cancelled = modified || phase.contains(Phase::Cancelled);
@@ -38,6 +40,8 @@ impl Stroke {
             return match std::mem::take(self) {
                 Self::Horizontal(x) if cancelled => Some((x, "cancel")),
                 Self::Horizontal(x) => Some((x + dx, "end")),
+                Self::Pull(y) if !cancelled => Some((y - dy, "end")),
+                Self::Pull(_) | Self::Pending { .. } if !began => Some((0., "cancel")),
                 _ => None,
             };
         }
@@ -50,17 +54,27 @@ impl Stroke {
                 // Allow a few diagonal points before committing to vertical scroll.
                 if x.abs() >= 2. && x.abs() > y.abs() * 1.55 {
                     *self = Self::Horizontal(x);
-                    return Some((x, "start"));
+                    Some((x, "start"))
                 } else if y.abs() < 5. {
+                    // Snapshot the list before WebKit can scroll it to the top.
+                    // No visual movement until the initial axis is known.
                     *self = Self::Pending { x, y };
+                    began.then_some((0., "pull"))
+                } else if -y > x.abs() * 1.3 {
+                    *self = Self::Pull(-y);
+                    Some((-y, if began { "pull" } else { "move" }))
                 } else {
                     *self = Self::Idle;
+                    (!began).then_some((0., "cancel"))
                 }
-                None
             }
             Self::Horizontal(x) if dx != 0. => {
                 *self = Self::Horizontal(x + dx);
                 Some((x + dx, "move"))
+            }
+            Self::Pull(y) if dy != 0. => {
+                *self = Self::Pull(y - dy);
+                Some((y - dy, "move"))
             }
             _ => None,
         }
@@ -97,13 +111,25 @@ pub fn observe(window: WebviewWindow) -> Option<impl FnOnce()> {
             let dy = -event.scrollingDeltaY();
             let modified = event
                 .modifierFlags()
-                .intersects(Keys::Control | Keys::Option | Keys::Command);
+                .intersects(Keys::Control | Keys::Option | Keys::Command | Keys::Shift);
             if phase.is_empty() {
                 // A conventional mouse has no phases. Preserve pixel/line units.
                 if !modified && dx.abs() > dy.abs() {
                     let point = event.locationInWindow();
                     let mode = u8::from(!event.hasPreciseScrollingDeltas());
                     let _ = window.emit_to("main", "gallery:swipe", (point.x, point.y, dx, mode));
+                } else if !modified && dy.abs() > dx.abs() * 1.3 {
+                    let point = event.locationInWindow();
+                    let pixels = if event.hasPreciseScrollingDeltas() {
+                        dy
+                    } else {
+                        dy * 16.
+                    };
+                    let _ = window.emit_to(
+                        "main",
+                        "gallery:swipe",
+                        (point.x, point.y, pixels, "wheel-y"),
+                    );
                 }
             } else {
                 // Routing must use the pointer at contact, even if deciding
@@ -141,7 +167,7 @@ mod tests {
     #[test]
     fn ambiguous_first_points_do_not_discard_a_horizontal_swipe() {
         let mut stroke = Stroke::default();
-        assert_eq!(stroke.push(Phase::Began, 1., 2., false), None);
+        assert_eq!(stroke.push(Phase::Began, 1., 2., false), Some((0., "pull")));
         assert_eq!(stroke.push(Phase::Changed, 2., 1., false), None);
         assert_eq!(
             stroke.push(Phase::Changed, 7., 0., false),
@@ -152,7 +178,7 @@ mod tests {
     #[test]
     fn horizontal_stroke_tracks_the_full_distance_even_after_reversing() {
         let mut stroke = Stroke::default();
-        assert_eq!(stroke.push(Phase::Began, 1., 0., false), None);
+        assert_eq!(stroke.push(Phase::Began, 1., 0., false), Some((0., "pull")));
         assert_eq!(
             stroke.push(Phase::Changed, 1., 1., false),
             Some((2., "start"))
@@ -173,13 +199,48 @@ mod tests {
     }
 
     #[test]
-    fn vertical_or_modified_strokes_stay_silent_until_the_next_begin() {
+    fn upward_or_modified_strokes_stay_silent_until_the_next_begin() {
         let mut stroke = Stroke::default();
         for (x, y, modified) in [(1., 5., false), (12., 10., false), (90., 1., true)] {
             assert_eq!(stroke.push(Phase::Began, x, y, modified), None);
             assert_eq!(stroke.push(Phase::Changed, 100., 0., false), None);
             assert_eq!(stroke.push(Phase::Ended, 0., 0., false), None);
         }
+    }
+
+    #[test]
+    fn a_pull_keeps_its_axis_through_pauses_reversals_and_the_next_contact() {
+        let mut stroke = Stroke::default();
+        assert_eq!(
+            stroke.push(Phase::Began, 0., -1., false),
+            Some((0., "pull"))
+        );
+        assert_eq!(
+            stroke.push(Phase::Changed, 1., -4., false),
+            Some((5., "move"))
+        );
+        assert_eq!(stroke.push(Phase::Changed, 9., 0., false), None);
+        assert_eq!(
+            stroke.push(Phase::Changed, 0., -120., false),
+            Some((125., "move"))
+        );
+        assert_eq!(
+            stroke.push(Phase::Changed, 0., 48., false),
+            Some((77., "move"))
+        );
+        assert_eq!(
+            stroke.push(Phase::Ended, 0., -2., false),
+            Some((79., "end"))
+        );
+        assert_eq!(stroke.push(Phase::Changed, 0., -88., false), None);
+        assert_eq!(
+            stroke.push(Phase::Began, 0., -12., false),
+            Some((12., "pull"))
+        );
+        assert_eq!(
+            stroke.push(Phase::Cancelled, 0., 0., false),
+            Some((0., "cancel"))
+        );
     }
 
     #[test]

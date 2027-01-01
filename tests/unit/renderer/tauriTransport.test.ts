@@ -7,9 +7,10 @@ import { nativeTransport, request } from "../../../src/renderer/tauri/transport"
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
-vi.mock("../../../src/renderer/tauri/mediaRecovery", () => ({
+vi.mock(import("../../../src/renderer/tauri/mediaRecovery"), async importOriginal => ({
+  ...await importOriginal(),
   markTransientFailure: vi.fn(),
-  watchGateway: () => ({ resume: vi.fn(), deviceEvent: vi.fn() }),
+  watchGateway: () => ({ resume: vi.fn(), deviceEvent: vi.fn(), dispose: vi.fn() }),
 }));
 beforeEach(() => vi.resetAllMocks());
 
@@ -56,6 +57,20 @@ it.each([
     await import("../../../src/renderer/tauri/main");
     expect(window.dlsitePlayer).toMatchObject({ platform: expected, isMobile: mobile });
     expect(Boolean(window.dlsitePlayer.nativeAudio)).toBe(mobile);
+    expect(Boolean(window.dlsitePlayer.setVideoStatusBarHidden)).toBe(mobile);
+    if (mobile) {
+      const status = () => vi.mocked(invoke).mock.calls.flatMap(([, args]) =>
+        args && "channel" in args && args.channel === "window:videoStatusBarHidden" ? [args.payload] : []);
+      expect(status()).toEqual([false]);
+      let finish!: () => void;
+      vi.mocked(invoke).mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve; }));
+      window.dlsitePlayer.setVideoStatusBarHidden!(true);
+      window.dlsitePlayer.setVideoStatusBarHidden!(false);
+      await Promise.resolve();
+      expect(status()).toEqual([false, true]);
+      finish();
+      await vi.waitFor(() => expect(status()).toEqual([false, true, false]));
+    }
     document.dispatchEvent(new Event("visibilitychange"));
     const commands = vi.mocked(invoke).mock.calls.filter(([, args]) =>
       args && "channel" in args && args.channel === "audio:command");

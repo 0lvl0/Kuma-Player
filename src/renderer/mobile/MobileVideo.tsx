@@ -39,6 +39,14 @@ export function MobileVideo(player: MobilePlayerProps) {
     }
   }, [docked, mediaUrl, panels.close]);
 
+  // Manual rotation turns only the video stage, leaving the system UI upright.
+  useEffect(() => {
+    const setHidden = window.dlsitePlayer?.setVideoStatusBarHidden;
+    if (!turn || docked || !setHidden) return;
+    setHidden(true);
+    return () => setHidden(false);
+  }, [turn, docked]);
+
   useEffect(() => {
     if (docked || !visible || touching || keyboardActive || !playing || panels.sheet || player.buffering || playbackError) return;
     const timeout = window.setTimeout(() => setVisible(false), 3000);

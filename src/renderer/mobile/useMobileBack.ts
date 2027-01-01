@@ -1,15 +1,15 @@
 import { useCallback, useEffect, useEffectEvent, useRef } from "react";
 import { flushSync } from "react-dom";
-import { detailTurn, type TabTurn } from "../hooks/useDetailPager";
+import { clickedDetailTurn, detailTabClick, detailTurn, type TabTurn } from "../hooks/useDetailPager";
 import { consumePanWheel, macTrackpad, trackpadBlocked, workspacePan, type WorkspacePan } from "../hooks/reelGesture";
 import { watchWorkspaceWheel } from "../hooks/workspaceWheel";
-import { releaseEasing, releaseProgress, releaseSlope } from "../hooks/gestureMotion";
+import { detailCurve, releaseEasing, releaseProgress, releaseSlope } from "../hooks/gestureMotion";
 import { watchDetailPress } from "./detailPress";
 
 type Phase = "start" | "cancel" | "commit";
 type Dismiss = (close?: () => void) => void;
 type Direction = 1 | -1;
-type Turn = TabTurn | (Omit<TabTurn, "marker" | "markerStyle"> & { marker?: never });
+type Turn = TabTurn | (Omit<TabTurn, "marker" | "markerStyle" | "destination"> & { marker?: never });
 type Action = "back" | Turn | Pick<Turn, "select" | "valid">;
 
 interface Layer {
@@ -49,6 +49,19 @@ function dragOffset(layer: Layer, distance: number) {
   if (distance <= 0 || distance >= layer.width || t >= 1) return distance;
   const gain = .2 + .8 * t * t * (3 - 2 * t);
   return layer.offset + delta * gain;
+}
+
+function detailMotion(distance: number, speed?: number) {
+  const curve = detailCurve(distance, speed);
+  let elapsed = 0, last = 0;
+  return (time: number) => {
+    // Follow the frame clock, but don't skip most of the page in a single
+    // paint if WebKit was stalled laying out the incoming content.
+    elapsed += Math.min(34, Math.max(0, time - last));
+    last = Math.max(last, time);
+    const remaining = curve.remaining(Math.min(1, elapsed / curve.duration));
+    return distance * remaining < .25 ? 1 : 1 - remaining;
+  };
 }
 
 const playerSelector = ".workspace > .mobile-player, .workspace > .mobile-video.video-immersive";
@@ -156,8 +169,12 @@ function ownsGesture(target: Element, panel: HTMLElement) {
 
 // Snapshot the range at contact. A native scroller may already have
 // reached the edge when the first touchmove arrives in the WebView.
-function startSwipe(panel: HTMLElement, origin: Element, id: Swipe["id"], x: number, y: number, time: number): Swipe | undefined {
-  if (ownsGesture(origin, panel)) return;
+function startSwipe(panel: HTMLElement, target: Element, id: Swipe["id"], x: number, y: number, time: number): Swipe | undefined {
+  // WebViews can snap a touch in a narrow gap to a nearby switch label.
+  // Use the actual contact for gestures but keep native taps on their target.
+  const settingsTouch = id !== "trackpad" && (panel.dataset.page === "settings" || panel.dataset.page === "preference");
+  const origin = settingsTouch ? document.elementFromPoint?.(x, y) ?? target : target;
+  if ((settingsTouch && !panel.contains(origin)) || ownsGesture(origin, panel)) return;
   let scrollLeft = false, scrollRight = false;
   for (let node: Element | null = origin; node; node = node.parentElement) {
     const range = node.scrollWidth - node.clientWidth;
@@ -254,7 +271,9 @@ export function useMobileBack(mobile: boolean, onBack: () => boolean, preview?: 
       if (dialog && !panel.matches(".dialog-box:not(.mobile-art-viewer)")) return;
       const player = panel.matches(playerSelector);
       if (player && (panel.matches("[data-pulling]") || panel.querySelector(".mobile-reading-queue:not([inert])"))) return;
-      const under = panel.previousElementSibling;
+      // The reusable iOS scroll surface is empty when Settings covers a catalog.
+      const sibling = panel.previousElementSibling;
+      const under = sibling?.matches("[data-detail-viewport]:empty") ? sibling.previousElementSibling : sibling;
       const width = dialog ? window.innerWidth : panel.offsetWidth;
       const previous = !player && !dialog && under instanceof HTMLElement &&
         under.matches(".mobile-page, .workspace > .detail-stack") ? under : undefined;
@@ -266,10 +285,10 @@ export function useMobileBack(mobile: boolean, onBack: () => boolean, preview?: 
     const style = (layer: Layer, x: number) => ({
       translate: `${-.21 * layer.direction * (layer.width - x)}px 0px`, opacity: String(.74 + .26 * x / layer.width),
     });
-    const paint = (layer: Layer, distance: number) => {
+    const paint = (layer: Layer, distance: number, markerShift = 0) => {
       const x = layer.offset = Math.min(layer.width, Math.max(0, distance));
       layer.panel.style.translate = `${layer.direction * x}px 0px`;
-      if (layer.tab?.marker) Object.assign(layer.tab.marker.style, layer.tab.markerStyle(x / layer.width));
+      if (layer.tab?.marker) Object.assign(layer.tab.marker.style, layer.tab.markerStyle(x / layer.width, markerShift));
       if (layer.under) Object.assign(layer.under.style, style(layer, x));
     };
     const reset = (layer: Layer) => {
@@ -293,7 +312,7 @@ export function useMobileBack(mobile: boolean, onBack: () => boolean, preview?: 
         layer.under.style.removeProperty("opacity");
       }
     };
-    const settle = (layer: Layer, speed: number | undefined, close?: () => void) => {
+    const settle = (layer: Layer, speed: number | undefined, close?: () => void, markerLeft?: number) => {
       settling = layer;
       layer.returning = !close;
       if (!close && !layer.tab && !layer.player) layer.panel.dataset.departing = "returning";
@@ -320,29 +339,44 @@ export function useMobileBack(mobile: boolean, onBack: () => boolean, preview?: 
       const distance = Math.abs(to - layer.offset);
       if (distance < 1 || reduced?.matches) return finish();
       layer.finish = finish;
+      const detail = layer.tab?.marker && (speed === undefined || macTrackpad()) ? detailMotion(distance, speed) : undefined;
       const duration = Math.min(290, 115 + distance / (2.3 + Math.max(0, speed ?? 0)));
-      if (macTrackpad() && speed !== undefined) {
+      if (detail || (macTrackpad() && speed !== undefined)) {
         // WebKit can hold the first composited keyframe when switching from
         // direct manipulation to Web Animations. Paint all layers together.
         const from = layer.offset;
+        let shift = 0;
+        if (markerLeft !== undefined && layer.tab?.marker) {
+          // Rebase the underline when a third click changes the marker's parent.
+          paint(layer, from);
+          shift = markerLeft - layer.tab.marker.getBoundingClientRect().left;
+          if (shift) paint(layer, from, shift);
+        }
         const start = performance.now();
         const slope = releaseSlope(distance, duration, speed);
-        const tick = () => {
-          const t = (performance.now() - start) / duration;
-          if (t >= 1) return finish();
-          const progress = releaseProgress(t, slope);
-          paint(layer, from + (to - from) * progress);
+        const tick = (now: number) => {
+          const progress = detail ? detail(now - start)
+            : releaseProgress(Math.min(1, (performance.now() - start) / duration), slope);
+          if (progress >= 1 || (detail && !layer.tab?.valid())) return finish();
+          paint(layer, from + (to - from) * progress, shift * (1 - progress));
           layer.frame = requestAnimationFrame(tick);
         };
         layer.frame = requestAnimationFrame(tick);
         return;
       }
-      const easing = speed === undefined ? "cubic-bezier(.19,.76,.25,1)" : releaseEasing(distance, duration, speed);
-      const timing = { duration, easing, fill: "both" as const };
-      const motion = layer.panel.animate([layer.offset, to].map(x => ({translate: `${layer.direction * x}px 0px`})), timing);
-      layer.animations.push(motion);
       const tab = layer.tab;
-      if (tab?.marker) layer.animations.push(tab.marker.animate([layer.offset, to].map(x => tab.markerStyle(x / layer.width)), timing));
+      const curve = mobile && tab?.marker ? detailCurve(distance, speed) : undefined;
+      const easing = speed === undefined ? "cubic-bezier(.19,.76,.25,1)" : releaseEasing(distance, duration, speed);
+      const timing = { duration: curve?.duration ?? duration, easing: curve ? "linear" : easing, fill: "both" as const };
+      // Move the strip and underline on a shared timeline, including when
+      // the display changes refresh rate in the middle of a swipe.
+      const stops = curve?.keyframes();
+      const frames = (styleAt: (x: number) => Keyframe) => stops?.map(({ progress, easing }) => ({
+        ...styleAt(layer.offset + (to - layer.offset) * progress), easing,
+      })) ?? [styleAt(layer.offset), styleAt(to)];
+      const motion = layer.panel.animate(frames(x => ({ translate: `${layer.direction * x}px 0px` })), timing);
+      layer.animations.push(motion);
+      if (tab?.marker) layer.animations.push(tab.marker.animate(frames(x => tab.markerStyle(x / layer.width)), timing));
       if (layer.under) layer.animations.push(layer.under.animate([style(layer, layer.offset), style(layer, to)], timing));
       // Count from release so the next frame advances all layers together.
       if (speed !== undefined) {
@@ -359,6 +393,43 @@ export function useMobileBack(mobile: boolean, onBack: () => boolean, preview?: 
       layer?.tab?.preview(false);
       if (layer) reset(layer);
     };
+    document.addEventListener(detailTabClick, event => {
+      const button = event.target;
+      if (!(button instanceof HTMLElement) || reduced?.matches) return;
+      const snap = settling;
+      const previous = snap?.tab?.marker?.getBoundingClientRect().left;
+      let offset = 0;
+      if (snap?.tab?.marker && snap.frame !== undefined && snap.tab.valid()) {
+        const returning = button === snap.tab.marker.parentElement;
+        if (returning || button === snap.tab.destination) {
+          event.preventDefault();
+          if (returning === snap.returning) return;
+          // Reverse the existing pair in place, even partway through a click.
+          cancelAnimationFrame(snap.frame);
+          settle(snap, undefined, returning ? undefined : snap.tab.select, previous);
+          return;
+        }
+        // Keep the more visible pane in place if the new destination is
+        // on the same side as the pane being replaced.
+        if (snap.returning || snap.offset < snap.width / 2) {
+          offset = snap.direction * snap.offset;
+          flushSync(cancel);
+        } else {
+          offset = snap.direction * (snap.offset - snap.width);
+        }
+      }
+      if (settling?.tab?.marker) settling.finish?.();
+      if (swipe?.layer?.tab?.marker) cancel();
+      const panel = topPanel();
+      if (settling || swipe || !panel?.contains(button)) return;
+      const turn = clickedDetailTurn(button);
+      if (!turn) return;
+      const layer = prepare(panel, turn.direction, turn.tab);
+      if (!layer) return;
+      event.preventDefault();
+      layer.offset = Math.max(0, offset * layer.direction);
+      settle(layer, undefined, turn.tab.select, previous);
+    }, options);
     const exit = (close?: () => void) => {
       if (committing) { close?.(); return true; }
       // System Back is independent of a tab change. Finish that change first,
@@ -476,7 +547,10 @@ export function useMobileBack(mobile: boolean, onBack: () => boolean, preview?: 
         contact.lastTime = time;
       }
       const dx = (x - contact.x) * contact.direction;
-      if (contact.layer) paint(contact.layer, contact.id === "trackpad" ? dx : dragOffset(contact.layer, dx));
+      if (contact.layer) {
+        const direct = contact.id === "trackpad" || (mobile && contact.layer.tab?.marker);
+        paint(contact.layer, direct ? dx : dragOffset(contact.layer, dx));
+      }
     }
     function finish(x: number, y: number, time: number, cancelled: boolean) {
       stopTracking();

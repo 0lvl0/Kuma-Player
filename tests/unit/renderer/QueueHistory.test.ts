@@ -81,6 +81,58 @@ it("原生队列只传重复项的序号，临时队列重载后仍不记入作�
   expect(read).not.toHaveBeenCalled();
 });
 
+it("文件夹点播只更新当前曲目，保留同名文件序号，不写混合队列", async () => {
+  const {save}=setup();
+  await loadPlayback(work);
+  const folder: PlaybackSession = {...queue, queueMode:"selection", fromFileTree:true, repeatMode:"off"};
+  await rememberWebPlayback(folder, false);
+  expect(save.mock.calls[0]).toEqual([work.id,"demo",{track:"1:audio:a.wav",repeatMode:"off",trackOnly:true},undefined]);
+  const owners = new Map(files.map(row => [row,work] as const));
+  await rememberWebPlayback({...folder, owners}, true);
+  expect(save).toHaveBeenCalledTimes(2);
+  owners.set(files[2],{...work,id:"other"});
+  await rememberWebPlayback({...folder, owners}, false);
+  expect(nativeHistory({...folder, owners},false)).toEqual({kind:"selection"});
+  expect(save).toHaveBeenCalledTimes(2);
+});
+
+it("继续文件夹点播的另一格式时保留同章节的随机槽位、还原顺序与循环", () => {
+  const versions = ["MP3/A/01.mp3","WAV/B/01.wav","WAV/A/01.wav","WAV/A/02.wav"].map((relativePath,i) =>
+    ({...files[0],relativePath,id:String(i)}));
+  const [mp3,other,wav,last] = versions;
+  const keys = versions.map(row=>"0:audio:"+row.relativePath);
+  const saved: SavedQueue = {track:keys[0],repeatMode:"all",manual:keys,shuffled:[keys[1],keys[2],keys[3]]};
+  const album = {...work,mediaFiles:versions};
+  expect(resumeTarget(album,null,undefined,saved)?.track).toBe(mp3);
+  const restored = restorePlayback(album,mp3,saved);
+  expect(restored).toMatchObject({queue:[other,mp3,last],queueIndex:1,repeatMode:"all",queueMode:"manual"});
+  expect(restored?.beforeShuffle).toEqual([mp3,other,wav,last]);
+});
+
+it("重复路径的另一格式沿用同序号的打乱位置", () => {
+  const versions = ["MP3/01.mp3","MP3/01.mp3","WAV/01.wav","WAV/01.wav"].map((relativePath,i) =>
+    ({...files[0],relativePath,id:String(i)}));
+  const saved: SavedQueue = {track:"1:audio:MP3/01.mp3",repeatMode:"all",shuffled:["0:audio:WAV/01.wav","1:audio:WAV/01.wav"]};
+  const restored = restorePlayback({...work,mediaFiles:versions},versions[1],saved);
+  expect(restored).toMatchObject({queue:[versions[2],versions[1]],queueIndex:1});
+});
+
+it("原生重连保留一次性续播标记，后台已切走时移除该项", async () => {
+  const {read} = setup();
+  const manual = ["0:audio:b.wav","0:audio:a.wav"];
+  read.mockResolvedValue({scope:"demo", saved:{track:"1:audio:a.wav",repeatMode:"all",manual}});
+  const state: Parameters<typeof liveSession>[0] = {index:0,revision:1,repeatMode:"all",oneOffIndex:0,
+    sequence:1,serial:1,id:1,queueLength:3,phase:"playing",autoplay:true,positionMs:0,durationMs:1000,
+    volume:1,canNext:true,canPrevious:true,catalog:[[work.id,"a.wav","audio","1"],[work.id,"b.wav","audio","2"],[work.id,"a.wav","audio","0"]]};
+  const resumed = await liveSession(state);
+  expect(resumed?.retireOnSkip).toBe(files[1]);
+  expect(nativeHistory(resumed!,false)).toEqual({kind:"oneOff",index:0});
+  read.mockResolvedValue({scope:"demo",saved:{track:manual[0],repeatMode:"all",manual}});
+  const skipped = await liveSession({...state,index:1});
+  expect(skipped).toMatchObject({track:files[2],queue:[files[2],files[0]],queueIndex:0,retained:[1,2]});
+  expect(nativeHistory(skipped!,false)).toEqual({kind:"manual"});
+});
+
 it("完整读取失败时保留已有排序，恢复后重新启用保存", async () => {
   const {read,save} = setup();
   const other = { ...work, mediaFiles: [...files] };

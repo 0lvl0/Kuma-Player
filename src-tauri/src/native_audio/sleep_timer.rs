@@ -65,12 +65,16 @@ impl SleepTimer {
                     self.deadline = None;
                     return Err(deadline);
                 }
-                match tokio::time::timeout(Duration::from_millis(remaining), inbox.recv(engine))
-                    .await
-                {
-                    Ok(message) => message,
-                    Err(_) => continue,
-                }
+                let Some(message) = inbox.pop(engine) else {
+                    // A timeout can return a ready message even after the deadline.
+                    // Wait only for notification, then recheck the wall clock before
+                    // letting a late track change or timer replacement through.
+                    let _ =
+                        tokio::time::timeout(Duration::from_millis(remaining), inbox.notified())
+                            .await;
+                    continue;
+                };
+                message
             } else {
                 inbox.recv(engine).await
             };
@@ -110,6 +114,46 @@ mod tests {
         assert_ne!(next["deadline"], first["deadline"]);
         assert!(update(json!({"minutes":null})).unwrap().is_null());
         assert!(update(json!({})).unwrap().is_null());
+    }
+
+    #[tokio::test]
+    async fn expiry_precedes_messages_ready_on_wake_without_losing_a_request() {
+        use std::{
+            future::Future,
+            task::{Context, Waker},
+        };
+
+        let inbox = Inbox::new();
+        let mut engine = Engine::default();
+        let deadline = now_ms() + 100;
+        let mut timer = SleepTimer {
+            deadline: Some(deadline),
+            ..Default::default()
+        };
+        let (tx, mut reply) = oneshot::channel();
+        {
+            // Suspend the actor while it is waiting for the next command.
+            // On wake both the deadline and a new timer are ready.
+            let mut waiting = std::pin::pin!(timer.recv(&inbox, &mut engine));
+            assert!(waiting
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending());
+            tokio::time::sleep(Duration::from_millis(110)).await;
+            inbox
+                .request(json!({"op":"sleepTimer","minutes":2}), true, tx)
+                .await
+                .unwrap();
+            inbox
+                .request(json!({"op":"snapshot"}), true, oneshot::channel().0)
+                .await
+                .unwrap();
+            assert!(matches!(waiting.await, Err(d) if d == deadline));
+        }
+        assert_eq!(reply.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        assert!(matches!(timer.recv(&inbox, &mut engine).await,
+            Ok(Message::Request { action, .. }) if action["op"] == "snapshot"));
+        assert_eq!(reply.await.unwrap().unwrap()["minutes"], 2);
     }
 
     #[tokio::test]

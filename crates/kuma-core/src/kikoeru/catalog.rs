@@ -610,10 +610,9 @@ fn flatten(
             hash: component(hash),
             url,
             millis: duration(&node["duration"])?,
-            size: node["sizeBytes"]
-                .as_u64()
-                .or_else(|| node["size"].as_u64())
-                .filter(|n| *n <= 9_007_199_254_740_991),
+            size: ["sizeBytes", "size", "fileSize", "file_size", "bytes"]
+                .iter()
+                .find_map(|key| count(&node[*key]).filter(|n| *n > 0)),
         });
     }
     Ok(())
@@ -911,6 +910,7 @@ mod tests {
             id: 1,
             base: MIRRORS[0].to_owned(),
             username: None,
+            revision: 0,
         };
         let mut tracks = vec![];
         let nodes = vec![json!({"type":"folder","title":"a"})];

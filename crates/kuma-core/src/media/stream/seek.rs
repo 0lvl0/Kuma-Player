@@ -8,10 +8,9 @@ pub(super) struct Tail {
     end: u64,
     total: u64,
     tag: String,
-    // A decoder checking the file footer still needs its opening bytes.
-    // Keep that same reader only until the footer headers arrive, or this
-    // request is dropped. Ordinary seeks don't extend the handoff window.
-    _intro: Option<Reader>,
+    // Hold only the key while waiting for a transfer slot. Otherwise the
+    // abandoned first block can occupy the very slot its footer needs.
+    intro: Option<download::Key>,
 }
 
 pub(super) async fn tail(
@@ -35,7 +34,8 @@ pub(super) async fn tail(
     }
     // An in-flight first block already has authoritative response headers.
     // This also serves an initial probe into the WAV footer on a cold start.
-    let intro = core.media.downloads.current(&(key.0.clone(), 0, key.2));
+    let intro_key = (key.0.clone(), 0, key.2);
+    let intro = core.media.downloads.current(&intro_key);
     let info = match &intro {
         Some(reader) => reader.header.clone(),
         None => core.media.cache.info(key.0.clone()).await?,
@@ -50,7 +50,8 @@ pub(super) async fn tail(
         end,
         total: info.total,
         tag: info.tag,
-        _intro: intro.filter(|_| end == info.total - 1 && info.total - start <= 64 * 1024),
+        intro: (intro.is_some() && end == info.total - 1 && info.total - start <= 64 * 1024)
+            .then_some(intro_key),
     })
 }
 
@@ -64,6 +65,12 @@ impl Tail {
         core: &Arc<Core>,
         source: &Remote,
     ) -> Result<Option<Upstream>, StatusCode> {
+        // Once this request owns a slot, preserve a live intro until the
+        // footer headers arrive so a slow probe can still return to it.
+        let _intro = self
+            .intro
+            .as_ref()
+            .and_then(|key| core.media.downloads.current(key));
         let range = format!("bytes={}-{}", self.start, self.end);
         let mut response = fetch(core, source, Some(&range), Method::GET).await?;
         let status = response.status();
@@ -77,13 +84,8 @@ impl Tail {
             // Never replay a transport or authentication error.
             return Ok(Some(response));
         }
-        let expected = format!("bytes {}-{}/{}", self.start, self.end, self.total);
         if response.content_length() != Some(self.end - self.start + 1)
-            || response
-                .headers()
-                .get(header::CONTENT_RANGE)
-                .and_then(|v| v.to_str().ok())
-                != Some(&expected)
+            || bounds(&response) != Some((self.start, self.end, self.total))
             || validator(&response) != self.tag
         {
             return Ok(None);

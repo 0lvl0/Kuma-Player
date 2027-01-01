@@ -322,6 +322,29 @@ export function useKikoeruLibrary({
     },
   });
 
+  const removeMutation = useMutation({
+    networkMode: "always",
+    mutationFn: (serverUrl: string) => api.invoke<LibraryRootSummary[]>(channels.kikoeruRemoveConnection, { serverUrl }),
+    onSuccess: async (_, serverUrl) => {
+      // Don't let an older account read put a forgotten address back. Leave
+      // the other service's accounts intact even if a subsequent read fails.
+      await queryClient.cancelQueries({ queryKey: accountsQueryKey });
+      queryClient.setQueryData<KikoeruAccountSummary[]>(accountsQueryKey,
+        saved => saved?.filter(account => account.serverUrl !== serverUrl));
+      void queryClient.invalidateQueries({ queryKey: accountsQueryKey });
+      connectMutation.reset();
+      if (root?.path === serverUrl) {
+        stopAppend();
+        accountGeneration.current++;
+        denied.current = undefined;
+        setFailure(undefined);
+        setTracksTarget(null);
+      }
+      queryClient.removeQueries({ predicate: ({ queryKey }) =>
+        queryKey[0] === "kikoeru" && queryKey[2] === serverUrl });
+    },
+  });
+
   async function ensureTracks(work: LibraryWorkSummary, options: { force?: boolean } = {}): Promise<KikoeruTrackResult> {
     if (!enabled) throw new Error("远程资料库已关闭。");
     if (!root || root.status === "removed") throw new Error("Kikoeru 来源未连接。");
@@ -366,7 +389,8 @@ export function useKikoeruLibrary({
     summarizeWork,
     connect: connectMutation.mutateAsync,
     connectError: connectMutation.error,
-    isConnecting: connectMutation.isPending,
+    isConnecting: connectMutation.isPending || removeMutation.isPending,
+    removeConnection: removeMutation.mutateAsync,
     // Pick the public fields instead of spreading the TanStack observer and
     // subscribing the application to every internal state transition.
     listQuery: {

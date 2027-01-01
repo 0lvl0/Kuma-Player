@@ -244,7 +244,7 @@ describe("WorkDetail", () => {
     expect(link).toHaveAttribute("target", "_blank");
     fireEvent.click(copyButton);
     expect(writeText).toHaveBeenCalledWith(code);
-    expect(await screen.findByRole("status")).toHaveTextContent("已复制");
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("已复制"));
   });
 
   it("reports clipboard failure and allows copying again", async () => {

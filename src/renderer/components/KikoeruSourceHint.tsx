@@ -6,7 +6,7 @@ import { nasInventoryNotice, normalizeNasWorkId, type NasWorkInventory } from ".
 import { isAsmrServerUrl } from "../../shared/kikoeruProvider";
 import { api } from "../api/client";
 import { readNasDownloadPreference } from "../nasDownloadPreference";
-import { getNasDownloadSource } from "./NasSaveButton";
+import { getNasDownloadSource, useNasConnectionRevision } from "./NasSaveButton";
 import { getWorkDisplayCode } from "./workMetadata";
 import { isWorkFromKikoeruRoot } from "../hooks/useKikoeruLibrary";
 
@@ -17,9 +17,10 @@ type Inventory = NasWorkInventory & {
 export function useKikoeruSource(work: LibraryWorkSummary | null, root: LibraryRootSummary | null) {
   const source = work && root && !isAsmrServerUrl(root.path) && getNasDownloadSource(work);
   const includeDownloader = !!source && !!window.dlsitePlayer?.supportsNasDownload && readNasDownloadPreference() !== false;
+  const revision = useNasConnectionRevision(includeDownloader);
   const client = useQueryClient();
   const options = {
-    queryKey: ["kikoeru", root?.id, root?.path, "inventory", source ? source.workId : null, includeDownloader],
+    queryKey: ["kikoeru", root?.id, root?.path, "inventory", source ? source.workId : null, includeDownloader, revision],
     queryFn: () => {
       if (!source || !root) throw new Error("来源已切换");
       return api.invoke<Inventory>(channels.nasDownloadInventory, {

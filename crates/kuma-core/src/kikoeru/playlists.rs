@@ -172,18 +172,13 @@ async fn directory(core: &Arc<Core>, root: &Root) -> Result<Vec<Summary>, String
     Ok(result)
 }
 
-fn versions(core: &Core) -> Result<MutexGuard<'_, HashMap<String, u64>>, String> {
-    core.kikoeru
+fn sync_version(core: &Core, key: &str) -> Result<Arc<AsyncMutex<u64>>, String> {
+    let mut versions = core
+        .kikoeru
         .sync_versions
         .lock()
-        .map_err(|_| invalid("同步状态不可用。"))
-}
-
-fn next_version(core: &Core, key: &str) -> Result<u64, String> {
-    let mut versions = versions(core)?;
-    let version = versions.entry(key.into()).or_default();
-    *version += 1;
-    Ok(*version)
+        .map_err(|_| invalid("同步状态不可用。"))?;
+    Ok(versions.entry(key.to_owned()).or_default().clone())
 }
 
 async fn authenticate(core: &Arc<Core>, root: &Root, username: &str) -> Result<(), String> {
@@ -208,6 +203,10 @@ async fn edit(
     id: &str,
     included: bool,
 ) -> Result<Value, String> {
+    // The membership API can omit works_count. A directory sync must not
+    // publish the post-edit count between the POST and our local +/-1, or
+    // the same change would be counted twice. Keep other accounts independent.
+    let mut version = sync_version(core, key)?.lock_owned().await;
     let mut choices = rows(core, root, "", Some(work)).await?;
     let row =
         find_row(&choices, id).ok_or_else(|| invalid("该播放列表已删除或无法编辑，请刷新。"))?;
@@ -236,8 +235,7 @@ async fn edit(
         id.to_owned(),
     );
     core.blocking(move |core| {
-        let mut versions = versions(core)?;
-        *versions.entry(key.clone()).or_default() += 1;
+        *version += 1;
         let db = database(core)?;
         root.check(&db)?;
         if let Some(mut snapshot) = read_cached(core, &key, &username) {
@@ -294,16 +292,19 @@ async fn run(core: &Arc<Core>, root: &Root, channel: &str, p: &Value) -> Result<
             .await
         }
         "asmrPlaylists:sync" => {
-            let request_key = key.clone();
-            let version = core
-                .blocking(move |core| next_version(core, &request_key))
-                .await?;
+            let version = sync_version(core, &key)?;
+            let requested = {
+                let mut current = version.lock().await;
+                *current += 1;
+                *current
+            };
+            // A slow directory read must never block a newer edit.
             authenticate(core, root, username).await?;
             let playlists = directory(core, root).await?;
             let (username, root) = (username.to_owned(), root.clone());
+            let current = version.lock_owned().await;
             core.blocking(move |core| {
-                let versions = versions(core)?;
-                if versions.get(&key) != Some(&version) {
+                if *current != requested {
                     return Err(invalid("已有更新的播放列表同步请求，请等待完成。"));
                 }
                 let db = database(core)?;
@@ -383,6 +384,81 @@ mod tests {
         }
         assert!(membership(&json!({"id":7,"name":"通勤","exist":"false"})).is_err());
         assert!(playlist_id(&json!("../test")).is_err());
+    }
+
+    #[tokio::test]
+    async fn opening_the_directory_during_a_background_add_does_not_count_it_twice() {
+        let added = AtomicBool::new(false);
+        let confirming = Arc::new(tokio::sync::Notify::new());
+        let signal = confirming.clone();
+        let site = Site::new(move |req| match req.path.as_str() {
+            "/api/health" => "OK".into_response(),
+            "/api/auth/me" if req.method == Method::POST => Json(json!({"token":"test"})).into_response(),
+            "/api/works?page=1&pageSize=1" => Json(json!({"works":[]})).into_response(),
+            "/api/auth/me" => Json(json!({"user":{"loggedIn":true,"name":"Alice"}})).into_response(),
+            "/api/playlist/add-works-to-playlist" => {
+                assert!(!added.swap(true, Ordering::SeqCst));
+                StatusCode::NO_CONTENT.into_response()
+            }
+            path if path.starts_with("/api/playlist/get-work-exist-status-in-my-playlists?") => {
+                let included = added.load(Ordering::SeqCst);
+                // Membership can omit works_count even when the directory has it.
+                let rows = json!({
+                    "playlists":[{"id":72,"name":"通勤","exist":included}],
+                    "pagination":{"page":1,"pageSize":96,"totalCount":1}
+                });
+                if !included {
+                    return Json(rows).into_response();
+                }
+                let signal = signal.clone();
+                axum::body::Body::from_stream(futures_util::stream::once(async move {
+                    signal.notify_one();
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    Ok::<_, std::convert::Infallible>(rows.to_string())
+                }))
+                .into_response()
+            }
+            path if path.ends_with("filterBy=owned") => Json(json!({
+                "playlists":[{"id":72,"name":"通勤","works_count":u8::from(added.load(Ordering::SeqCst))}],
+                "pagination":{"page":1,"pageSize":96,"totalCount":1}
+            })).into_response(),
+            path if path.ends_with("filterBy=liked") => Json(json!({
+                "playlists":[], "pagination":{"page":1,"pageSize":96,"totalCount":0}
+            })).into_response(),
+            _ => StatusCode::NOT_FOUND.into_response(),
+        })
+        .await;
+        let temp = tempfile::tempdir().unwrap();
+        let core = Core::open(temp.path().into()).unwrap();
+        let result = core
+            .dispatch(
+                "kikoeru:connect",
+                json!({
+                    "serverUrl":site.base,"username":"Alice","password":"fake"
+                }),
+            )
+            .await
+            .unwrap();
+        let id = result["root"]["id"].as_u64().unwrap();
+        let root = Root::from_db(&database(&core).unwrap(), id).unwrap();
+        let args =
+            json!({"rootId":id,"username":"Alice","playlistId":"72","workId":42,"included":true});
+        let (edited, synced) = tokio::join!(
+            run(&core, &root, "asmrPlaylists:setMembership", &args),
+            async {
+                tokio::time::timeout(Duration::from_secs(5), confirming.notified())
+                    .await
+                    .unwrap();
+                run(&core, &root, "asmrPlaylists:sync", &args).await
+            }
+        );
+        assert_eq!(edited.unwrap()[0]["included"], true);
+        let directory = synced.unwrap();
+        assert_eq!(directory["playlists"][0]["workCount"], 1);
+        assert_eq!(
+            run(&core, &root, "asmrPlaylists:get", &args).await.unwrap(),
+            directory
+        );
     }
 
     #[tokio::test]

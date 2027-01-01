@@ -171,6 +171,7 @@ impl Track {
             && self.kind == other.kind
             && self.relative_path == other.relative_path
             && self.media_id == other.media_id
+            && self.occurrence == other.occurrence
     }
 
     fn media(&self) -> Value {
@@ -190,10 +191,11 @@ pub(super) struct Queue {
     pending_history: Option<History>,
     pub(super) temporary: bool,
     pub(super) from_file_tree: bool,
+    pub(super) one_off_index: Option<u32>,
 }
 
 impl Queue {
-    pub fn parse(core: &Core, mut input: Value, current: Option<&Track>) -> Result<Self, String> {
+    pub fn parse(core: &Core, mut input: Value, previous: Option<&Self>) -> Result<Self, String> {
         const INVALID: &str = "播放队列参数无效。";
         let index = u32::deserialize(&input["index"]).map_err(|_| INVALID)?;
         let repeat_mode = Repeat::deserialize(&input["repeatMode"]).map_err(|_| INVALID)?;
@@ -249,16 +251,100 @@ impl Queue {
         }
         // Background advancement may have beaten an edit sent by the WebView.
         // Retain the actual track and clock even if its URL was refreshed.
-        if let Some(old) = current {
-            if !queue.current().is_some_and(|track| track.same_track(old)) {
+        if let Some(previous) = previous {
+            let old = previous.current().ok_or(INVALID)?;
+            // A repeated URL at the old ordinal can belong to another row
+            // after a directory move. Only the first occurrence has no
+            // earlier namesakes that can shift its rank.
+            let unchanged = queue
+                .current()
+                .is_some_and(|track| track.same_track(old) && track.url == old.url);
+            if !unchanged || (old.media_id.is_some() && old.occurrence > 0) {
                 queue.index = queue
-                    .tracks
-                    .iter()
-                    .position(|t| t.same_track(old))
+                    .remapped_index(previous, old)
                     .ok_or("当前音轨已不在更新后的队列中。")? as u32;
             }
         }
         Ok(queue)
+    }
+
+    // A directory refresh can remove an earlier namesake, changing the
+    // ordinal of the playing row. Never use the requested index as evidence:
+    // the host may already have advanced. Require a unique match on both sides.
+    fn remapped_index(&self, previous: &Self, old: &Track) -> Option<usize> {
+        let ordinal = || self.tracks.iter().position(|t| t.same_track(old));
+        if old.media_id.is_none() {
+            return ordinal();
+        }
+        let same_media = |t: &Track| {
+            t.work.work_id == old.work.work_id && t.kind == old.kind && t.media_id == old.media_id
+        };
+        let unique = |matches: &dyn Fn(&Track) -> bool| {
+            if previous
+                .tracks
+                .iter()
+                .filter(|t| matches(t))
+                .nth(1)
+                .is_some()
+            {
+                return None;
+            }
+            let mut indices = self.tracks.iter().enumerate().filter(|(_, t)| matches(t));
+            let (index, _) = indices.next()?;
+            indices.next().is_none().then_some(index)
+        };
+        let namesake = |t: &Track| same_media(t) && t.relative_path == old.relative_path;
+        if let Some(index) = unique(&|t| namesake(t) && t.url == old.url) {
+            return Some(index);
+        }
+        let before = previous.tracks.iter().filter(|t| namesake(t));
+        if before.clone().nth(1).is_none() {
+            return ordinal()
+                .or_else(|| unique(&namesake))
+                .or_else(|| unique(&same_media));
+        }
+
+        // A sibling may have moved into the old ordinal while only this
+        // track's URL changed. Reserve unambiguous matches on both sides.
+        #[derive(Default)]
+        struct Link {
+            old_count: u32,
+            new_count: u32,
+            from: u32,
+            to: u32,
+        }
+        let mut fixed = HashMap::<&str, Link>::new();
+        for t in before.clone() {
+            let link = fixed.entry(&t.url).or_default();
+            link.old_count += 1;
+            link.from = t.occurrence;
+        }
+        for t in self.tracks.iter().filter(|t| namesake(t)) {
+            if let Some(link) = fixed.get_mut(t.url.as_ref()) {
+                link.new_count += 1;
+                link.to = t.occurrence;
+            }
+        }
+        fixed.retain(|_, link| link.old_count == 1 && link.new_count == 1);
+        // A selection can have gaps. With no proven move, keep the ordinal.
+        if fixed.values().all(|link| link.from == link.to) {
+            return ordinal();
+        }
+
+        // Pair the remainder in directory order, independent of queue moves.
+        let free = |t: &Track| !fixed.contains_key(t.url.as_ref());
+        let rank = before
+            .filter(|t| t.occurrence < old.occurrence && free(t))
+            .count();
+        let mut choices: Vec<_> = self
+            .tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| namesake(t) && free(t))
+            .map(|(i, t)| (t.occurrence, i))
+            .collect();
+        choices.sort_unstable();
+        choices.get(rank).map(|&(_, i)| i)
     }
 
     pub async fn bind(&mut self, core: &Arc<Core>, previous: Option<&Self>) {
@@ -283,9 +369,10 @@ impl Queue {
                 .tracks
                 .iter()
                 .zip(&old.tracks)
-                .all(|(a, b)| a.same_track(b) && a.occurrence == b.occurrence);
+                .all(|(a, b)| a.same_track(b));
         self.persistent = same_order && old.persistent;
         if same_order {
+            self.one_off_index = old.one_off_index;
             self.pending_history = old.pending_history.take();
         }
     }
@@ -320,7 +407,19 @@ impl Queue {
     }
 
     pub fn plan(&self) -> Plan {
-        decide(self.tracks.len() as u32, self.index, self.repeat_mode)
+        let len = self.tracks.len() as u32;
+        let Some(skip) = self.one_off_index.filter(|i| *i < len && *i != self.index) else {
+            return decide(len, self.index, self.repeat_mode);
+        };
+        // Keep WebView positions stable while asleep. After leaving the
+        // extra row, compute skips and repeat on the original order alone.
+        let index = self.index - u32::from(self.index > skip);
+        let mut plan = decide(len - 1, index, self.repeat_mode);
+        let expand = |i: u32| i + u32::from(i >= skip);
+        plan.previous = plan.previous.map(expand);
+        plan.next = plan.next.map(expand);
+        plan.advance = plan.advance.map(expand);
+        plan
     }
 
     /// Validate the entire permutation before moving rows along its cycles.

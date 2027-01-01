@@ -9,13 +9,15 @@ import { SubtitleTimingControls } from "../components/SubtitleTimingControls";
 import { SubtitleStatus } from "../components/SubtitleStatus";
 import type { MobilePlayerProps } from "./MobilePlayer";
 import type { QueueActions } from "../hooks/usePlaybackSession";
-import { formatTime } from "../components/PlaybackControls";
+import { formatTime, formatTrackDuration } from "../components/PlaybackControls";
 import { defaultPlaybackSeekSeconds } from "../playbackPreferences";
 import { isVoiceComicWork } from "../voiceComicAppCatalog";
 import { useScrubGesture } from "../hooks/usePlaybackScrub";
+import { queueRowKey } from "../queueRowKey";
 import { trackLabel } from "./trackLabel";
 import { usePlayerRows } from "./usePlayerRows";
 import { useAudioTime } from "./audioClock";
+import { useBufferedRanges } from "../hooks/useBufferedRanges";
 import { createScrubPosition } from "./scrubPosition";
 
 const labels = { options: "播放设置", queue: "播放队列", info: "正在播放" };
@@ -99,46 +101,60 @@ function SheetFrame({ name, action, inline, close, children }: {
   </ModalDialog>;
 }
 
-type QueuePlayer = Pick<MobilePlayerProps, "queue" | "queueIndex" | "queueActions" | "playing">
+type QueueRows = Pick<MobilePlayerProps, "queue" | "queueIndex" | "queueActions">
   & Partial<Pick<MobilePlayerProps, "onPlayQueueItem" | "durationSeconds">>;
+type QueuePlayer = QueueRows & Pick<MobilePlayerProps, "playing" | "buffering" | "reconnecting" | "retryMedia" | "playbackPhase">
+  & Partial<Pick<MobilePlayerProps, "mediaUrl">>;
+
+function queueStatus(player: QueuePlayer) {
+  if (player.retryMedia) return "连接失败，点播放重试";
+  if (player.reconnecting) return "正在重新连接";
+  if (player.playbackPhase === "error") return "播放失败";
+  if (player.playbackPhase === "ended") return "已结束";
+  if (player.buffering || player.playbackPhase === "loading" || player.playbackPhase === "waiting") return "正在缓冲";
+  if (player.mediaUrl === null) return "正在连接";
+  return player.playing ? "正在播放" : "已暂停";
+}
 
 export function MobileQueueSheet({ player, close, inline }: {
   player: QueuePlayer;
   close: () => void;
   inline?: boolean;
 }) {
-  const { queue, queueIndex, queueActions, durationSeconds, playing, onPlayQueueItem } = player;
-  return <QueueContents {...{ queue, queueIndex, queueActions, durationSeconds, playing, onPlayQueueItem, close, inline }} />;
+  const { queue, queueIndex, queueActions, durationSeconds, onPlayQueueItem } = player;
+  return <QueueContents status={queueStatus(player)} {...{ queue, queueIndex, queueActions, durationSeconds, onPlayQueueItem, close, inline }} />;
 }
 
 // Measuring newly visible rows moves the absolute <li> wrappers frequently.
 // Leave formatting, icons and accessibility labels alone for unchanged tracks.
-const QueueTrack = memo(function QueueTrack({ item, workLabel, index, status, inline, duration, select, navigate }: {
+const QueueTrack = memo(function QueueTrack({ item, workLabel, index, status, inline, durationSeconds, select, navigate }: {
   item: QueuePlayer["queue"][number];
   workLabel?: string;
   index: number;
   status?: string;
   inline?: boolean;
-  duration?: number;
+  durationSeconds?: number;
   select: (index: number) => void;
   navigate: (event: KeyboardEvent<HTMLButtonElement>, index: number) => void;
 }) {
   const path = item.relativePath;
+  const duration = formatTrackDuration(item.durationMs || undefined, durationSeconds);
   const parts = path.split(/[\\/]/);
   const filename = parts.pop() || "未命名媒体";
   const format = filename.match(/\.([a-z0-9]{2,5})$/i)?.[1].toUpperCase();
   const chapter = parts.at(-1);
-  const detail = [workLabel, status, format, inline && item.matchedSubtitle ? "有字幕" : null,
+  const detail = [status, workLabel, format, inline && item.matchedSubtitle ? "有字幕" : null,
     chapter?.toUpperCase() === format ? null : chapter].filter(Boolean).join(" · ");
   return <button className="mobile-sheet-row" type="button" aria-pressed={!!status}
     data-queue-item={status ? undefined : item.path} data-queue-name={filename}
-    aria-label={`播放队列第 ${index + 1} 项：${workLabel ? workLabel + "，" : ""}${filename}`} aria-description={path}
+    aria-label={`播放队列第 ${index + 1} 项：${workLabel ? workLabel + "，" : ""}${filename}`}
+    aria-description={status ? status + "，" + path : path}
     onKeyDown={event => navigate(event, index)} onClick={() => select(index)}>
     {status ? <Waveform size={21} /> : <small>{String(index + 1).padStart(2, "0")}</small>}
     <span title={workLabel ? workLabel + "\n" + path : path}><span>{trackLabel(filename, index + 1)}</span>
       {detail && <small data-queue-work={workLabel ? true : undefined}>{detail}</small>}
     </span>
-    {!!duration && <time>{formatTime(duration)}</time>}
+    {duration && <time>{duration}</time>}
   </button>;
 });
 
@@ -151,9 +167,22 @@ type QueuePress = {
   timer?: number;
 };
 
+// A smooth jump can be interrupted by rotation while the target is still at
+// the edge of the old viewport. Follow it until it reaches its actual center.
+function queueAnchor(box: HTMLElement, locating?: HTMLElement | null) {
+  const { scrollTop, scrollHeight, clientHeight } = box;
+  if (locating !== undefined) {
+    if (!locating) return "current";
+    const center = locating.offsetTop + (locating.offsetHeight - clientHeight) / 2;
+    const target = Math.max(0, Math.min(scrollHeight - clientHeight, center));
+    if (Math.abs(scrollTop - target) > 2) return "current";
+  }
+  return scrollTop > 0 && scrollHeight - clientHeight - scrollTop <= 2 ? "end" : "center";
+}
+
 // Do not rebuild the queue when the media clock advances.
-const QueueContents = memo(function QueueContents({ queue, queueIndex, queueActions: actions, durationSeconds, playing,
-  onPlayQueueItem, close, inline }: QueuePlayer & { close: () => void; inline?: boolean }) {
+const QueueContents = memo(function QueueContents({ queue, queueIndex, queueActions: actions, durationSeconds, status,
+  onPlayQueueItem, close, inline }: QueueRows & { status: string; close: () => void; inline?: boolean }) {
   const { shuffle, restore, workFor } = actions ?? {};
   const list = useRef<HTMLOListElement>(null);
   const [editing, setEditing] = useState<string | null>(null);
@@ -164,16 +193,14 @@ const QueueContents = memo(function QueueContents({ queue, queueIndex, queueActi
   const drop = useRef<number | null>(null);
   const pendingScroll = useRef<number | "active" | null>("active");
   const pendingFocus = useRef(false);
-  const getItemKey = useCallback((i: number) => {
-    const item = queue[i];
-    const work = workFor?.(item);
-    return work ? work.id + "\0" + item.path : item.path;
-  }, [queue, workFor]);
+  const rotation = useRef<"end" | "center" | "current" | null>(null);
+  const endOffset = useRef<number | null>(null);
+  const getItemKey = useCallback((i: number) => queueRowKey(queue[i]), [queue]);
   const rows = usePlayerRows(list, {
     count: queue.length, current: queueIndex, dragging: drag?.from, estimate: 66, padding: 2,
     getItemKey,
   });
-  const { reveal } = rows;
+  const { reveal, rowAt } = rows;
 
   // Follow explicit changes without jumping back to the current track during a manual sort.
   useLayoutEffect(() => {
@@ -189,13 +216,41 @@ const QueueContents = memo(function QueueContents({ queue, queueIndex, queueActi
   // listener was looking at, including when browsing far from the active one.
   useLayoutEffect(() => {
     const box = list.current;
-    if (!inline || !box?.closest(".mobile-player[data-tablet]") || typeof ResizeObserver === "undefined") return;
+    if (!inline || !box || typeof ResizeObserver === "undefined") return;
     let height = box.clientHeight;
+    let width = box.clientWidth;
+    let measuredTop = box.scrollTop;
+    let beforeResize: { top: number; remaining: number } | undefined;
+    // Android and WebKit can adjust scrollTop before resize is delivered.
+    // Track the position only while the list has its measured dimensions.
+    const remember = () => {
+      if (height !== box.clientHeight || width !== box.clientWidth) return;
+      measuredTop = box.scrollTop;
+      rotation.current = queueAnchor(box, rotation.current === "current" ? rowAt(queueIndex) : undefined);
+    };
+    const release = () => { rotation.current = null; endOffset.current = null; };
+    const capture = () => {
+      beforeResize = height === box.clientHeight ? undefined
+        : { top: box.scrollTop, remaining: box.scrollHeight - box.scrollTop };
+    };
+    remember();
     const resize = new ResizeObserver(() => {
       const previous = height;
       height = box.clientHeight;
-      if (!previous || !height || previous === height || drop.current !== null) return;
-      const center = box.scrollTop + previous / 2;
+      width = box.clientWidth;
+      const moved = beforeResize && box.scrollTop < beforeResize.top - 2
+        && box.scrollHeight - box.scrollTop > beforeResize.remaining + 2;
+      beforeResize = undefined;
+      if (!previous || !height || previous === height || press.current || editing !== null || !rotation.current) return;
+      if (moved && rotation.current !== "current") return remember();
+      if (rotation.current === "end") {
+        box.scrollTop = box.scrollHeight;
+        endOffset.current = box.scrollTop;
+        return;
+      }
+      if (rotation.current === "current") return reveal(queueIndex, "center");
+      if (box.scrollTop <= 2 || !box.closest(".mobile-player[data-tablet]")) return;
+      const center = measuredTop + previous / 2;
       const row = Array.from(box.children).find(child => {
         const item = child as HTMLElement;
         return item.offsetTop <= center && item.offsetTop + item.offsetHeight >= center;
@@ -203,8 +258,28 @@ const QueueContents = memo(function QueueContents({ queue, queueIndex, queueActi
       if (row) reveal(Number(row.getAttribute("data-index")), "center");
     });
     resize.observe(box);
-    return () => resize.disconnect();
-  }, [inline, reveal]);
+    const events = new AbortController();
+    const options = { signal: events.signal, passive: true };
+    window.addEventListener("resize", capture, { ...options, capture: true });
+    box.addEventListener("scroll", remember, options);
+    box.addEventListener("pointerdown", release, options);
+    box.addEventListener("wheel", release, options);
+    box.addEventListener("focusin", remember, options);
+    box.addEventListener("pointerup", remember, options);
+    return () => { events.abort(); resize.disconnect(); endOffset.current = null; };
+  }, [inline, reveal, rowAt, queueIndex, editing]);
+
+  // Wrapped titles can increase the virtual height on a later commit. Only
+  // follow the bottom if the user has not moved since the resize.
+  useLayoutEffect(() => {
+    const box = list.current;
+    if (!box || endOffset.current === null || rotation.current !== "end") return;
+    if (box.scrollTop !== endOffset.current) endOffset.current = null;
+    else if (box.scrollHeight - box.clientHeight - box.scrollTop > 2) {
+      box.scrollTop = box.scrollHeight;
+      endOffset.current = box.scrollTop;
+    }
+  });
 
   function reorder(action: () => void) {
     setEditing(null);
@@ -230,12 +305,18 @@ const QueueContents = memo(function QueueContents({ queue, queueIndex, queueActi
       : event.key === "ArrowUp" ? index - 1 : event.key === "ArrowDown" ? index + 1 : null;
     if (next === null) return;
     event.preventDefault();
+    // Keyboard navigation supersedes even a still-settling locate jump.
+    rotation.current = null;
+    endOffset.current = null;
     if (event.altKey) move(index, next, true);
-    else reveal(next, "auto", true);
+    else reveal(next, event.key === "End" ? "center" : "auto", true);
   }, [move, queue.length, reveal]);
 
   function locatePlaying() {
     rows.reveal(queueIndex, "center", true, true);
+    // If the row was already centered, no scroll event will clear the jump.
+    endOffset.current = null;
+    if (list.current) rotation.current = queueAnchor(list.current, rowAt(queueIndex));
   }
 
   function cancelEdgeScroll() {
@@ -320,7 +401,6 @@ const QueueContents = memo(function QueueContents({ queue, queueIndex, queueActi
       {rows.map((i, top) => {
         const item = queue[i];
         const active = i === queueIndex;
-        const duration = item.durationMs ? item.durationMs / 1000 : active ? durationSeconds : undefined;
         const key = getItemKey(i);
         const workLabel = workFor?.(item)?.label;
         const expanded = editing === key;
@@ -330,8 +410,8 @@ const QueueContents = memo(function QueueContents({ queue, queueIndex, queueActi
           ref={rows.measure} style={top === undefined ? undefined : { top }}
           aria-posinset={i + 1} aria-setsize={queue.length}
           data-drop={!held && drag?.to === i ? (drag.from < i ? "after" : "before") : undefined}>
-          <QueueTrack item={item} workLabel={workLabel} index={i} duration={duration} inline={inline}
-            status={active ? (playing ? "正在播放" : "已暂停") : undefined} select={select} navigate={navigate} />
+          <QueueTrack item={item} workLabel={workLabel} index={i} durationSeconds={active ? durationSeconds : undefined} inline={inline}
+            status={active ? status : undefined} select={select} navigate={navigate} />
           {actions && last > 0 && <button className="mobile-queue-handle" type="button" ref={handleRef}
             aria-label={`调整第 ${i + 1} 项顺序${workLabel ? "，" + workLabel : ""}`} aria-expanded={expanded}
             data-held={held || undefined} title="点按展开排序操作，触屏长按后拖动，鼠标可直接拖动"
@@ -534,6 +614,7 @@ function MobileScrub({ player, onScrubbingChange }: { player: MobilePlayerProps;
   const scrubbing = drag !== null;
   const [rate, setRate] = useState(1);
   const currentTimeSeconds = useAudioTime(scrubbing ? undefined : player.nativeClock, player.currentTimeSeconds);
+  const buffered = useBufferedRanges(duration, player.nativeClock);
   const elapsed = Number.isFinite(currentTimeSeconds) ? Math.max(0, currentTimeSeconds) : 0;
   const time = drag ?? (duration ? Math.min(duration, elapsed) : elapsed);
   const label = formatTime(time);
@@ -558,7 +639,7 @@ function MobileScrub({ player, onScrubbingChange }: { player: MobilePlayerProps;
       {rate !== 1 && <span>{rate < 1 ? "精调" : "拖动"} {rate}×</span>}
     </span>}
     <input key={inputRevision} aria-label="播放进度" aria-valuetext={label} aria-description="从当前进度左右拖动，上移加速，下移精调，轻点松手定位"
-      type="range" min={0} max={duration}
+      type="range" min={0} max={duration} style={buffered}
       step="0.1" disabled={!duration || !mediaUrl} value={time}
       onChange={event => change(event.currentTarget.valueAsNumber)} />
     <time>{label}</time><time>{formatTime(duration)}</time>

@@ -1,8 +1,9 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { channels } from "../../../src/main/ipc/channels";
 import App from "../../../src/renderer/App";
 import { serviceAddress } from "../../../src/renderer/components/ServiceAddress";
+import { useRecentPlayback } from "../../../src/renderer/hooks/useRecentPlayback";
 
 const root = { id: 13, type: "kikoeru", path: "http://192.168.10.8:12345", name: "NAS",
   workDirectoryDepth: 1, status: "available", workCount: 0 };
@@ -38,6 +39,104 @@ beforeEach(() => {
   vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
 });
 afterEach(() => { localStorage.clear(); vi.restoreAllMocks(); });
+
+const checkbox = (title: string) => screen.getByRole("checkbox", { name: "选择作品 " + title });
+
+it.each([false, true])("批量移除后重启仍生效，自建列表保留全部作品，移动端 %s", async mobile => {
+  const works = [card, { ...card, title: "海风", id: "local:2", lastPlayedAt: null },
+    { ...card, title: "晚霞", id: "kikoeru:root-13:18", sourceType: "kikoeru" }];
+  const overrides = {
+    [channels.libraryListWorks]: () => structuredClone(works),
+    [channels.collectionList]: () => [{ id: 1, name: "睡前", workIds: works.map(row => row.id) }],
+  };
+  start(overrides, mobile);
+  const manage = await button("管理");
+  const toolbar = screen.getByRole("searchbox").closest(".library-header-toolbar");
+  expect(toolbar).toContainElement(manage);
+  fireEvent.click(manage);
+  expect(toolbar).toContainElement(await button("取消"));
+  expect(toolbar).toContainElement(await button("移除"));
+  expect(await button("移除")).toBeDisabled();
+  expect(screen.queryByRole("button", { name: /加入我喜欢的|管理列表|打开作品/ })).toBeNull();
+  fireEvent.click(checkbox("海风"));
+  fireEvent.click(checkbox("海风"));
+  expect(checkbox("海风")).not.toBeChecked();
+  fireEvent.click(screen.getByText("晚霞"));
+  fireEvent.click(checkbox("海风"));
+  expect(screen.getByText("已选 2 部")).toBeVisible();
+  fireEvent.click(await button("移除"));
+  expect(screen.queryByRole("checkbox")).toBeNull();
+  expect(await button("打开作品 夜雨")).toHaveAccessibleDescription("播放进度 45%");
+  cleanup();
+
+  start(overrides, mobile);
+  await button("打开作品 夜雨");
+  expect(screen.queryByText("海风")).toBeNull();
+  expect(screen.queryByText("晚霞")).toBeNull();
+  if (mobile) fireEvent.click(await button("Kuma 播放列表"));
+  fireEvent.click(await screen.findByRole("button", { name: /^睡前/ }));
+  for (const work of works) expect(await button("打开作品 " + work.title)).toBeVisible();
+});
+
+it("取消或改变搜索范围会取消勾选，移除漫画后刷新和搜索都不会再显示", async () => {
+  const comic = { ...card, id: "voice-comic:test:1", title: "夜空", sourceType: "manual", videoCount: 1, audioCount: 0,
+    mediaFiles: [{ id: "one", type: "video", path: "one", url: "one", relativePath: "夜空.mp4" }] };
+  start({
+    [channels.libraryListWorks]: () => [card],
+    [channels.settingsGet]: key => key === "voiceComic.enabled",
+    [channels.voiceComicRecentWorks]: () => [comic],
+  });
+  await button("打开作品 夜空");
+  fireEvent.click(await button("管理"));
+  fireEvent.click(checkbox("夜空"));
+  fireEvent.keyDown(checkbox("夜空"), { key: "Escape" });
+  fireEvent.click(await button("管理"));
+  expect(checkbox("夜空")).not.toBeChecked();
+  fireEvent.click(checkbox("夜雨"));
+  fireEvent.change(screen.getByRole("searchbox"), { target: { value: "夜空" } });
+  expect(await button("移除")).toBeDisabled();
+  fireEvent.click(checkbox("夜空"));
+  fireEvent.click(await button("移除"));
+  await act(async () => { fireEvent.click(await button("最近播放")); });
+  expect(screen.getByText("没有匹配的作品。")).toBeVisible();
+  fireEvent.click(await button("清除筛选"));
+  expect(await button("打开作品 夜雨")).toBeVisible();
+  expect(screen.queryByText("夜空")).toBeNull();
+});
+
+it("保存失败时保留选中项，重试移除最后一部后退出管理", async () => {
+  start({ [channels.libraryListWorks]: () => [card] });
+  fireEvent.click(await button("管理"));
+  fireEvent.click(checkbox("夜雨"));
+  vi.spyOn(Storage.prototype, "setItem").mockImplementationOnce(() => { throw new Error("storage full"); });
+  fireEvent.click(await button("移除"));
+  expect(await screen.findByText(/未能保存最近播放/)).toBeVisible();
+  expect(checkbox("夜雨")).toBeChecked();
+  fireEvent.click(await button("移除"));
+  expect(screen.queryByText(/未能保存最近播放/)).toBeNull();
+  expect(screen.queryByRole("button", { name: "管理" })).toBeNull();
+  expect(screen.getByText(/暂无最近播放/)).toBeVisible();
+});
+
+it("当前播放写入进度不撤销移除，重新播放或切换音轨才恢复对应的作品", () => {
+  const local = { ...card, sourceType: "local" as const, workKind: "folder" as const,
+    creator: null, rjCode: null, externalId: null, coverPath: null, hasSubtitles: false, metadataJson: null };
+  const other = { ...local, id: "local:2" };
+  const initialProps: { id?: string; track: string } = { id: local.id, track: "1" };
+  const { result, rerender } = renderHook(({ id, track }) =>
+    useRecentPlayback([{ ...local, lastPlayedAt: new Date().toISOString() }, other], true, id, track, vi.fn()),
+  { initialProps });
+  act(() => result.current.manager!.remove(new Set([local.id, other.id])));
+  rerender({ id: local.id, track: "1" });
+  expect(result.current.works).toEqual([]);
+  rerender({ id: local.id, track: "2" });
+  expect(result.current.works.map(work => work.id)).toEqual([local.id]);
+  act(() => result.current.manager!.remove(new Set([local.id])));
+  rerender({ track: "2" });
+  expect(result.current.works).toEqual([]);
+  rerender({ id: local.id, track: "2" });
+  expect(result.current.works.map(work => work.id)).toEqual([local.id]);
+});
 
 it.each([false, true])("播放记录读取失败可原地重试，成功后不再显示旧错误，移动端 %s", async mobile => {
   let complete!: (items: unknown[]) => void;

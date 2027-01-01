@@ -94,3 +94,21 @@ it("点播 C 的地址解析失败时，详情保留上次成功的 B", async ()
   expect(play).not.toHaveBeenCalled();
   expect(save).not.toHaveBeenCalled();
 });
+
+it.each([false, true])("从文件点播后停止，详情只在成功起播时更新续播轨，地址失败 %s", async fail => {
+  const { detail, save, read, finishHead, finishQueue } = await openDetail(false, fail);
+  await act(async () => { finishHead(); finishQueue(); });
+  fireEvent.click(detail.getByRole("tab", {name:/文件/}));
+  fireEvent.click(detail.getByRole("button",{name:"播放音轨 C.wav"}));
+  if (fail) {
+    await screen.findByText(/无法获取播放地址/);
+    expect(save).not.toHaveBeenCalled();
+    expect(detail.getByRole("button",{name:"从第 2 轨继续 B.wav"})).toBeEnabled();
+    return;
+  }
+  await waitFor(() => expect(save).toHaveBeenCalledWith(album.id, "coast",
+    expect.objectContaining({track:"0:audio:C.wav",trackOnly:true}), undefined));
+  read.mockResolvedValue({ scope: "coast", saved: { track: save.mock.calls[0][2].track, repeatMode: "off" } });
+  fireEvent.click(screen.getByRole("button",{name:"停止播放"}));
+  await detail.findByRole("button", {name:"从第 3 轨继续 C.wav"});
+});

@@ -351,6 +351,42 @@ describe("移动端资料库导航", () => {
     expect(await screen.findByRole("region", { name: "ASMR.ONE 作品库" })).toBeVisible();
   });
 
+  it("Android 队列跟随原生缓冲、网络失败、重试和暂停状态", async () => {
+    const { nasWork } = installBridge();
+    nasWork.mediaFiles[0].durationMs = 1_473_000;
+    const command = vi.fn<NativeAudio["command"]>(async () => null);
+    let publish!: (state: NativeAudioState) => void;
+    const nativeAudio: NativeAudio = { command, onState(fn) { publish = fn; return () => {}; } };
+    Object.assign(window.dlsitePlayer, { platform: "android", isMobile: true, isTauri: true, nativeAudio });
+    render(<App />);
+    fireEvent.click(tabs().getByRole("button", { name: "Kikoeru" }));
+    fireEvent.click(await screen.findByRole("button", { name: "播放作品 NAS 作品" }));
+    fireEvent.click(await screen.findByRole("button", { name: "打开正在播放详情" }));
+    fireEvent.click(await screen.findByRole("button", { name: "播放队列" }));
+    const current = await screen.findByRole("button", { name: /^播放队列第 1 项/ });
+    const load = command.mock.calls.find(([action]) => action.op === "set")![0];
+    if (load.op !== "set") throw new Error("未启动系统播放器");
+    const state = { revision: load.revision, serial: 1, id: 1, index: 0, queueLength: 1, volume: 1,
+      positionMs: 0, durationMs: null, canNext: false, canPrevious: false, autoplay: true };
+    await act(async () => publish({ ...state, sequence: 1, phase: "waiting" }));
+    expect(current).toHaveTextContent("正在缓冲");
+    expect(current).toHaveTextContent("24:33");
+    await act(async () => publish({ ...state, sequence: 2, phase: "error", code: "network", autoplay: false }));
+    expect(current).toHaveTextContent("连接失败，点播放重试");
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "播放" })); });
+    expect(command).toHaveBeenCalledWith({ op: "toggle", revision: load.revision });
+    const measured = { ...state, durationMs: 1_472_998 };
+    await act(async () => publish({ ...measured, sequence: 3, phase: "playing" }));
+    expect(current).toHaveTextContent("正在播放");
+    await act(async () => publish({ ...measured, sequence: 4, phase: "paused", autoplay: false }));
+    expect(current).toHaveTextContent("已暂停");
+    expect(current).toHaveTextContent("24:32");
+    expect(screen.getByRole("slider", { name: "播放进度" })).toHaveAttribute("max", "1472.998");
+    fireEvent.click(screen.getByRole("button", { name: "定位当前音轨" }));
+    expect(await screen.findByRole("button", { name: "播放音轨 NAS 作品.mp3" })).toHaveTextContent("24:32");
+    expect(nasWork.mediaFiles[0].durationMs).toBe(1_473_000);
+  });
+
   it.each(["ios", "android"])("%s 只有收到明确交接才由网页通过网关续播，下一首沿用原队列回到系统播放器", async platform => {
     const { invoke, nasWork } = installBridge();
     const first = nasWork.mediaFiles[0];
@@ -567,7 +603,7 @@ describe("desktop multi-library integration", () => {
   });
 });
 
-function renderOfflineApp(mobile: boolean, withSavedAlbums = false) {
+function renderOfflineApp(mobile: boolean, withSavedAlbums = false, initialIndex?: Promise<void>) {
   const { invoke, nasWork } = installBridge();
   const id = "local:offline:album";
   const sourceFile = nasWork.mediaFiles[0];
@@ -596,6 +632,11 @@ function renderOfflineApp(mobile: boolean, withSavedAlbums = false) {
     download, remove, progress: vi.fn(async () => null), cancel: vi.fn(),
   };
   const bridge = vi.fn(async (channel: string, payload?: unknown) => {
+    if (channel === channels.libraryListWorks && initialIndex) {
+      const snapshot = albums.map(album => album.work);
+      await initialIndex;
+      return snapshot;
+    }
     if (channel === channels.librarySearchMedia) return [];
     if (channel === channels.libraryWorkFiles && payload === id) return {
       mediaFiles: [{ ...file, path: "/offline/file.mp3", url: "http://127.0.0.1:4554/offline.mp3" }], subtitleFiles: [],
@@ -707,6 +748,22 @@ it.each([false, true])("离线下载从详情、文件管理返回保留搜索�
   expect(store.remove).not.toHaveBeenCalled();
   fireEvent.click(returned.getByRole("button", { name: "清空搜索" }));
   expect(await returned.findByRole("button", { name: "打开作品 雨夜" })).toBeVisible();
+});
+
+it("启动索引晚到不会在本地文件夹中恢复刚删除的离线副本", async () => {
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  renderOfflineApp(false, true, pending);
+  const page = await openOfflinePage(false);
+  fireEvent.click(await page.findByRole("button", { name: "管理离线文件 离线副本" }));
+  fireEvent.click(await screen.findByRole("checkbox", { name: /NAS 作品/ }));
+  fireEvent.click(await screen.findByRole("button", { name: /移除所选/ }));
+  fireEvent.click(await screen.findByRole("button", { name: /确认移除/ }));
+  await screen.findByText("已移除所选本机文件");
+  await act(async () => { release(); await pending; });
+  fireEvent.click(screen.getByRole("button", { name: "本地文件夹" }));
+  expect(await screen.findByRole("button", { name: "打开作品 雨夜" })).toBeVisible();
+  expect(screen.queryByRole("button", { name: "打开作品 离线副本" })).toBeNull();
 });
 
 it.each([false, true])("在另一作品播放时仅在成功移除离线副本后清理下一首，移除失败 %s", async failed => {

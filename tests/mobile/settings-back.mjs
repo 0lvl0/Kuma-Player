@@ -16,10 +16,10 @@ const bundle = await build({
   ` },
 });
 
-async function exercise(browser, platform, width, height) {
+async function exercise(browser, platform, width, height, deviceScaleFactor = 1) {
   const mobile = platform === "ios" || platform === "android";
   const mac = platform === "darwin";
-  const page = await browser.newPage({ viewport: { width, height }, hasTouch: !mac, isMobile: mobile });
+  const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor, hasTouch: !mac, isMobile: mobile });
   const errors = [];
   page.setDefaultTimeout(4000);
   page.on("pageerror", e => errors.push(e.message));
@@ -38,7 +38,8 @@ async function exercise(browser, platform, width, height) {
     const url = URL.createObjectURL(new Blob([header, new Uint8Array(size)], { type: "audio/wav" }));
     const work = { id: "test", title: "潮声", sourceType: "local", workKind: "folder",
       language: "zh", audioCount: 1, imageCount: 0, videoCount: 0, lastPlayedAt: new Date().toISOString(),
-      mediaFiles: [{ type: "audio", path: "海岸.wav", relativePath: "海岸.wav", durationMs: seconds * 1000, url }], subtitleFiles: [] };
+      mediaFiles: [{ type: "audio", path: "海岸.wav", relativePath: "海岸.wav", durationMs: seconds * 1000, url }],
+      subtitleFiles: Array.from({ length: 32 }, (_, i) => ({ path: i + ".lrc", relativePath: i + ".lrc", url })) };
     localStorage.setItem("mobile.showLocalLibrary", "true");
     window.dlsitePlayer = { isTauri: true, isMobile: mobile, platform, supportsNasDownload: mobile, supportsMediaCache: mobile,
       on: () => () => {},
@@ -111,10 +112,10 @@ async function exercise(browser, platform, width, height) {
   };
   const wheel = () => page.locator(".workspace").evaluate(el =>
     !el.dispatchEvent(new WheelEvent("wheel", { bubbles: true, cancelable: true, deltaX: -20 })));
-  const drag = async (title, commit, edge = false) => {
+  const drag = async (title, commit, point) => {
     const distance = commit ? 175 : 38;
     const start = await settings.boundingBox();
-    const end = await stroke(await blank(edge), distance);
+    const end = await stroke(point ?? await blank(), distance);
     const front = page.locator("[data-departing]");
     const back = page.locator("[data-revealed]");
     assert.ok(await front.isVisible(), platform + " " + width + " missed settings swipe");
@@ -145,9 +146,48 @@ async function exercise(browser, platform, width, height) {
     else assert.equal(await page.locator(".workspace h1:visible").innerText(), title);
   };
 
+  // Settings should expose the same mounted detail during a cancelled drag
+  // and after a committed return, including its active tab and scroll offset.
+  await page.locator(".work-card-main").click();
+  const captions = page.getByRole("tab", { name: /字幕/ });
+  await captions.click();
+  await page.getByRole("tab", { name: /字幕/, selected: true }).waitFor();
+  await rest();
+  const detail = await page.locator(".detail-stack:visible").last().elementHandle();
+  const offset = await detail.evaluate(el => { el.scrollTop = 280; return el.scrollTop; });
+  assert.ok(offset > 0);
+  await open();
+  assert.ok(await detail.evaluate(el => el.isConnected && !!el.closest("[inert]")));
+  if (mobile) {
+    await settings.getByRole("button", { name: "Kikoeru" }).click();
+    await rest();
+    await drag("设置", true);
+  }
+  await drag("潮声", false);
+  await drag("潮声", true);
+  assert.ok(await detail.evaluate(el => el.isConnected && !el.closest("[inert]")));
+  assert.equal(await detail.evaluate(el => el.scrollTop), offset);
+  assert.equal(await captions.getAttribute("aria-selected"), "true");
+  await page.locator(".work-detail-back:visible").click();
+  await page.locator(".work-card-main").waitFor();
+  await rest();
+
   await open();
   await protectedArea(player);
-  if (mobile) await protectedArea(nav);
+  if (mobile) {
+    await protectedArea(nav);
+    const toggle = settings.locator(".mobile-settings-local label");
+    await protectedArea(toggle);
+    // A touch just outside the switch can still be dispatched to its label.
+    const gap = await toggle.evaluate(el => {
+      const x = innerWidth * 192 / 1080, y = el.getBoundingClientRect().bottom + 4;
+      if (!document.elementFromPoint(x, y)?.matches(".settings-page-shell")) throw Error("Missing gap below switch");
+      return { x, y };
+    });
+    await drag("最近播放", true, gap);
+    await open();
+    assert.ok(await toggle.locator("input").isChecked());
+  }
   await protectedArea(settings.locator("input[type=number]").first());
   if (width < 500) {
     const { x, y } = await blank(true);
@@ -193,11 +233,15 @@ async function exercise(browser, platform, width, height) {
     await drag("设置", true);
     assert.ok(await settings.isVisible());
   }
-  await drag("最近播放", true, true);
+  await drag("最近播放", true, await blank(true));
   await navigate(mobile ? "本机" : "本地文件夹");
   await open();
   await drag(mobile ? "本机文件" : "本地文件夹", true);
   await page.emulateMedia({ reducedMotion: "reduce" });
+  if (mobile) {
+    await page.locator(".work-card-main:visible").first().click();
+    await page.locator(".work-detail-back:visible").waitFor();
+  }
   await open();
   if (mobile) await settings.locator(".mobile-settings-local label").click();
   const release = await stroke(await blank(), 175);
@@ -206,14 +250,15 @@ async function exercise(browser, platform, width, height) {
   await settings.waitFor({ state: "hidden" });
   await rest();
   assert.equal(await page.locator(".workspace h1:visible").innerText(), mobile ? "最近播放" : "本地文件夹");
+  assert.equal(await page.locator(".work-detail").count(), 0);
   assert.ok(await audio.evaluate(el => el.currentTime) > time);
   await page.close();
   console.log("Passed settings gestures on", platform, width);
 }
 const browser = await chromium.launch({ headless: true, executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH });
 try {
-  for (const [platform, width, height] of [["ios", 393, 852], ["ios", 1024, 1024], ["android", 412, 915],
+  for (const [platform, width, height, scale] of [["android", 393, 873, 2.75], ["ios", 393, 852], ["ios", 1024, 1024], ["android", 412, 915],
     ["win32", 1280, 860], ["darwin", 1280, 860]]) {
-    await exercise(browser, platform, width, height);
+    await exercise(browser, platform, width, height, scale);
   }
 } finally { await browser.close(); }

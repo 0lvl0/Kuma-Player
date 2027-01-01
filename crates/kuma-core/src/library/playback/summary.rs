@@ -53,13 +53,15 @@ impl<'a> Checkpoint<'a> {
 
     /// The prior unique remote match is a primary-key hint only. Recheck all
     /// supplied fields and the root status. A different selector can introduce
-    /// ambiguity (e.g. dropping a media id), so it must do the two-row lookup.
+    /// ambiguity (e.g. dropping a media id). Multiple directory entries may
+    /// share a position, so check for a second distinct durable path.
     pub(super) fn indexed_path(
         &mut self,
         id: &str,
         relative: &str,
         media_id: Option<&str>,
         kind: Option<&str>,
+        current_path: Option<&str>,
     ) -> Fallible<Option<String>> {
         let selector = Selector {
             by_id: media_id.is_some(),
@@ -70,7 +72,7 @@ impl<'a> Checkpoint<'a> {
             .as_ref()
             .filter(|s| s.selector == Some(selector));
         let mut query = self.tx.prepare_cached(
-            "SELECT m.path FROM media_files m JOIN works w ON w.id=m.work_id
+            "SELECT DISTINCT m.path FROM media_files m JOIN works w ON w.id=m.work_id
               JOIN library_roots r ON r.id=w.root_id
               WHERE w.stable_id=?1 AND m.relative_path=?2 AND r.type='kikoeru' AND r.status!='removed'
                AND m.type IN ('audio','video') AND (?3 IS NULL OR m.remote_id=?3)
@@ -103,7 +105,17 @@ impl<'a> Checkpoint<'a> {
         };
         let path = row.get(0)?;
         if rows.next()?.is_some() {
-            return Ok(None);
+            // A shared name and media ID can identify multiple recordings.
+            // Accept only a single exact indexed path, never a selector hint
+            // for subsequent writes to a different recording.
+            let (Some(exact), Some(media), Some(kind)) = (current_path, media_id, kind) else {
+                return Ok(None);
+            };
+            let unique = self.tx.prepare_cached(
+                "SELECT count(*)=1 FROM media_files WHERE work_id=(SELECT id FROM works WHERE stable_id=?1)
+                 AND relative_path=?2 AND remote_id=?3 AND type=?4 AND path=?5",
+            )?.query_row(params![id,relative,media,kind,exact], |r| r.get::<_, bool>(0))?;
+            return Ok(unique.then(|| exact.to_owned()));
         }
         self.selector = Some(selector);
         Ok(Some(path))
@@ -125,11 +137,13 @@ impl<'a> Checkpoint<'a> {
         )?.execute(params![path, pos, duration, stamp])?;
         if duration.unwrap_or(0) > 0 {
             tx.prepare_cached(
-                "UPDATE media_files SET duration_ms=? WHERE path=? AND coalesce(duration_ms,0)=0",
+                "UPDATE media_files SET duration_ms=?1 WHERE path=?2 AND coalesce(duration_ms,0)=0
+                  AND (?3 IS NULL OR work_id=(SELECT id FROM works WHERE stable_id=?3))",
             )?
-            .execute(params![duration, path])?;
+            .execute(params![duration, path, work])?;
         }
         let played_at = (pos > 0).then_some(stamp.as_str());
+        let check_shared = work.is_some() && pos == 0;
         let next = if let Some(file) = unique_file(tx, path)? {
             let others = match previous {
                 Some(s) if (s.work, s.slot) == (file.work, file.slot) => s.others,
@@ -143,7 +157,7 @@ impl<'a> Checkpoint<'a> {
                 .checked_add(pos.min(length))
                 .ok_or("播放进度过大。")?;
             all.duration = all.duration.checked_add(length).ok_or("作品时长过大。")?;
-            all.update(tx, file.work, played_at, Some(file.slot))?;
+            all.update(tx, file.work, played_at, Some(file.slot), check_shared)?;
             Some(Summary {
                 changes: tx.total_changes(),
                 data_version: self.data_version,
@@ -153,13 +167,17 @@ impl<'a> Checkpoint<'a> {
                 others,
             })
         } else {
-            // The same path may occur multiple times or belong to more than
-            // one work. Each occurrence contributes its own effective length.
-            let mut q =
-                tx.prepare_cached("SELECT DISTINCT work_id FROM media_files WHERE path=?")?;
-            let mut rows = q.query([path])?;
+            // Each occurrence contributes to its work's duration. An indexed
+            // checkpoint belongs to the selected work even when others share
+            // its URL. Path-only writers still update all matching works.
+            let mut q = tx.prepare_cached(
+                "SELECT DISTINCT work_id FROM media_files WHERE path=?1
+                  AND (?2 IS NULL OR work_id=(SELECT id FROM works WHERE stable_id=?2))",
+            )?;
+            let mut rows = q.query(params![path, work])?;
             while let Some(row) = rows.next()? {
-                recompute(tx, row.get(0)?, played_at)?;
+                let id = row.get(0)?;
+                Totals::read(tx, id, None)?.update(tx, id, played_at, None, check_shared)?;
             }
             None
         };
@@ -241,7 +259,11 @@ impl Totals {
         work: u64,
         played_at: Option<&str>,
         current: Option<i64>,
+        check_shared: bool,
     ) -> Fallible<()> {
+        if check_shared && self.latest.is_some() && shared_positions_only(db, work)? {
+            return Ok(());
+        }
         // Compare the two candidates in SQLite with the same ordering as the
         // full query. Equal millisecond stamps and clock changes are valid.
         db.prepare_cached(
@@ -256,6 +278,28 @@ impl Totals {
     }
 }
 
+// Reindexing or saving zero for a queued work can encounter a position
+// from another work. An unshared path still restores a background play
+// saved before the renderer indexed the work.
+fn shared_positions_only(db: &Connection, work: u64) -> Fallible<bool> {
+    Ok(db.prepare_cached(
+        "WITH played AS (
+            SELECT DISTINCT f.path FROM media_files f JOIN playback_positions p ON p.file_path=f.path
+            WHERE f.work_id=?1 AND f.type IN ('audio','video') AND p.position_ms>0
+         )
+         SELECT EXISTS(
+            SELECT 1 FROM works WHERE id=?1 AND source_type='kikoeru'
+            AND last_played_at IS NULL AND last_track IS NULL AND progress=0
+            AND NOT EXISTS (
+                SELECT 1 FROM played p WHERE NOT EXISTS (
+                    SELECT 1 FROM media_files other WHERE other.path=p.path
+                    AND other.work_id!=?1 AND other.type IN ('audio','video')
+                )
+            )
+         )",
+    )?.query_row([work], |r| r.get(0))?)
+}
+
 pub(super) fn recompute(db: &Connection, work: u64, played_at: Option<&str>) -> Fallible<()> {
-    Totals::read(db, work, None)?.update(db, work, played_at, None)
+    Totals::read(db, work, None)?.update(db, work, played_at, None, played_at.is_none())
 }

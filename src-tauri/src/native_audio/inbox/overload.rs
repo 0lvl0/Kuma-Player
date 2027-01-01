@@ -163,6 +163,45 @@ async fn unplug_is_ordered_after_network_failure_and_before_recovery() {
 }
 
 #[tokio::test]
+async fn detached_decoder_after_pause_or_seek_must_reload_at_the_latest_position() {
+    for (command, overflow) in [("pause", false), ("seek", false), ("pause", true)] {
+        let mut p = Player::new().await;
+        p.callback("playing", 1);
+        p.request(command).await;
+        p.consume(2).await;
+        if overflow {
+            p.fill(FULL, "waiting", 1);
+        }
+        // The native main loop failed and released this decoder before the
+        // serial-2 command reached it. It cannot handle a bare play anymore.
+        p.inbox.decoder(
+            serde_json::from_value(json!({
+                "id":1, "serial":1, "event":"error", "code":"network", "positionMs":8100
+            }))
+            .unwrap(),
+        );
+        let (mut state, _) = p.consume(LIMIT).await;
+        if overflow {
+            assert_eq!(state["phase"], "error");
+            assert_eq!(state["code"], "other");
+        }
+        if command == "pause" {
+            assert_eq!(state["autoplay"], false);
+            p.request("recover").await;
+            assert_eq!(p.consume(1).await.0["id"], 1);
+            p.request("play").await;
+            state = p.consume(1).await.0;
+        }
+        assert_eq!(state["id"], 2, "{command}, overflow={overflow}");
+        assert_eq!(state["phase"], "loading");
+        assert_eq!(
+            state["positionMs"],
+            if command == "pause" { 2500 } else { 1200 }
+        );
+    }
+}
+
+#[tokio::test]
 async fn stop_survives_seeks_a_later_callback_and_a_partly_drained_queue() {
     for (before, drain) in [(FULL - 1, 0), (FULL, 0), (FULL, 1), (FULL, 2)] {
         let mut p = Player::new().await;

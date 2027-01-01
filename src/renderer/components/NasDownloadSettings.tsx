@@ -6,6 +6,7 @@ import { api } from "../api/client";
 import { nasDownloadError, useNasDownloadJobs } from "../hooks/useNasDownloadJobs";
 import { readNasDownloadPreference, saveNasDownloadPreference } from "../nasDownloadPreference";
 import { formatNasBytes, NasDownloadJobs } from "./NasDownloadJobs";
+import { nasConnectionChanged, subscribeNasConnection } from "./NasSaveButton";
 import { ServiceConnectionForm } from "./ServiceConnectionForm";
 import { nasNextStep } from "./ServiceAddress";
 import { SettingsHelp } from "./SettingsHelp";
@@ -29,7 +30,8 @@ export function NasDownloadSettings({ onSaved, quickSetup, kikoeru }: {
   const mounted = useRef(false);
   const enabled = preference === true;
   const showJobs = enabled && config?.serviceUrl && config.hasToken;
-  const jobs = useNasDownloadJobs(Boolean(showJobs), config?.serviceUrl ?? "");
+  const [revision, setRevision] = useState(0);
+  const jobs = useNasDownloadJobs(Boolean(showJobs), `${config?.serviceUrl ?? ""}:${revision}`);
 
   useEffect(() => {
     if (disabled) return;
@@ -37,18 +39,28 @@ export function NasDownloadSettings({ onSaved, quickSetup, kikoeru }: {
     let cancelled = false;
     setBusy("load");
     setError(null);
-    void api.invoke<NasDownloadConfig>(channels.nasDownloadConfig).then((saved) => {
-      if (cancelled) return;
+    const apply = (saved: NasDownloadConfig) => {
       // A fresh, unconfigured profile disables this effect as soon as preference changes.
-      setBusy(null);
+      setBusy(current => current === "load" ? null : current);
       setConfig(saved);
       setPreference(current => current ?? Boolean(saved.serviceUrl && saved.hasToken));
+    };
+    // A save started on a previous visit may finish after this screen reopens.
+    const unsubscribe = subscribeNasConnection(saved => {
+      cancelled = true;
+      setRevision(value => value + 1);
+      setStatus(null);
+      setError(null);
+      apply(saved);
+    });
+    void api.invoke<NasDownloadConfig>(channels.nasDownloadConfig).then((saved) => {
+      if (!cancelled) apply(saved);
     }).catch((cause: unknown) => {
       if (cancelled) return;
       setBusy(null);
       setError(nasDownloadError("读取 NAS 配置失败", cause));
     });
-    return () => { cancelled = true; mounted.current = false; };
+    return () => { cancelled = true; mounted.current = false; unsubscribe(); };
   }, [attempt, disabled]);
 
   useEffect(() => {
@@ -79,10 +91,9 @@ export function NasDownloadSettings({ onSaved, quickSetup, kikoeru }: {
     setBusy("save"); setError(null); setStatus(null);
     try {
       const saved = await api.invoke<NasDownloadConfig & { status?: NasDownloadStatus }>(channels.nasDownloadConfigure, input);
+      nasConnectionChanged(saved);
       if (!mounted.current) return;
-      setConfig(saved);
       if (saved.serviceUrl && saved.hasToken && !enabled) toggle(true);
-      if (saved.serviceUrl && saved.serviceUrl === config?.serviceUrl) jobs.refresh();
       if (saved.status) setStatus(saved.status);
       else if (saved.serviceUrl && saved.hasToken) {
         await inspect().catch(cause => {

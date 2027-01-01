@@ -1,4 +1,6 @@
 use super::*;
+mod connections;
+pub(super) use connections::remove_connection;
 pub(crate) mod routing;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use reqwest::Response;
@@ -362,15 +364,33 @@ async fn renew_once(core: &Arc<Core>, base: &str, stale: Session) -> Result<Sess
     .await
 }
 
+async fn check_session(
+    core: &Arc<Core>,
+    root: Option<&Root>,
+    saved: Option<&Session>,
+) -> Result<(), String> {
+    if let Some(root) = root {
+        root.check_current(core).await?;
+        if root.username.as_deref() != saved.map(|s| s.username.as_str()) {
+            return Err(auth("账号已切换，请重新打开作品。"));
+        }
+    }
+    Ok(())
+}
+
 async fn fresh(
     core: &Arc<Core>,
     base: &str,
     requested: Instant,
+    root: Option<&Root>,
 ) -> Result<(Option<Session>, bool), String> {
     let saved = Session::read(core, base).await?;
+    check_session(core, root, saved.as_ref()).await?;
     match saved {
         Some(s) if s.expired() && !s.password.is_empty() => {
-            Ok((Some(renew_since(core, base, s, requested).await?), true))
+            let renewed = renew_since(core, base, s, requested).await?;
+            check_session(core, root, Some(&renewed)).await?;
+            Ok((Some(renewed), true))
         }
         _ => Ok((saved, false)),
     }
@@ -398,11 +418,7 @@ pub(super) async fn read_access_at(
     requested: Instant,
     base: String,
 ) -> Result<ReadAccess, String> {
-    let (saved, renewed) = fresh(core, &base, requested).await?;
-    root.check_current(core).await?;
-    if root.username.as_deref() != saved.as_ref().map(|s| s.username.as_str()) {
-        return Err(auth("账号已切换，请重新打开作品。"));
-    }
+    let (saved, renewed) = fresh(core, &base, requested, Some(&root)).await?;
     let retry = saved
         .as_ref()
         .filter(|s| !renewed && !s.password.is_empty())
@@ -446,21 +462,15 @@ async fn authenticated(
     body: Option<&Value>,
 ) -> Result<Value, String> {
     let requested = Instant::now();
-    let (saved, renewed) = fresh(core, base, requested).await?;
-    let check = || async {
-        if let Some(root) = root {
-            root.check_current(core).await?;
-            if root.username.as_deref() != saved.as_ref().map(|s| s.username.as_str()) {
-                return Err(auth("账号已切换，请重新打开作品。"));
-            }
-        }
-        Ok(())
-    };
-    check().await?;
+    let (saved, renewed) = fresh(core, base, requested, root).await?;
+    let check = || check_session(core, root, saved.as_ref());
     let token = saved.as_ref().map(|s| s.token.as_str());
     let response = match send(core, base, path, token, body, false).await {
         // A write might have succeeded despite the response. Never replay it.
         Err(e) if !renewed && body.is_none() && requires_auth(&e) && saved.is_some() => {
+            // Switching sources keeps the old credentials for later. A late
+            // rejection must not trigger another login on that old route.
+            check().await?;
             let renewed = renew_since(core, base, saved.clone().unwrap(), requested).await?;
             check().await?;
             send(core, base, path, Some(&renewed.token), None, false).await?
@@ -523,16 +533,19 @@ pub(super) async fn get_json(core: &Arc<Core>, base: &str, path: &str) -> Result
 // from JSON null. Never replay writes or follow redirects with a credential.
 pub(crate) async fn inventory_response(
     core: &Arc<Core>,
+    sources: &InventorySources,
     base: &str,
     path: &str,
 ) -> Result<Response, String> {
-    let Some(plan) = routing::route_for(core, base).await? else {
-        return inventory_at(core, base, path).await;
+    let Some(root) = sources.0.iter().find(|r| r.base == base) else {
+        return inventory_at(core, base, path, None).await;
     };
+    // Re-evaluate the network route, never the identity, on search fallback.
+    let plan = routing::plan(core, root).await?;
     plan.run(
         core,
         true,
-        |address| inventory_at(core, address, path),
+        |address| inventory_at(core, address, path, Some(root)),
         |r| match r {
             Ok(reply) => matches!(reply.status().as_u16(), 408 | 429 | 502..=599),
             Err(e) => e.starts_with("KIKOERU_ERROR:offline:"),
@@ -541,13 +554,18 @@ pub(crate) async fn inventory_response(
     .await
 }
 
-async fn inventory_at(core: &Arc<Core>, base: &str, path: &str) -> Result<Response, String> {
+async fn inventory_at(
+    core: &Arc<Core>,
+    base: &str,
+    path: &str,
+    root: Option<&Root>,
+) -> Result<Response, String> {
     let url = format!("{base}{path}");
     if !api_resource(base, &url) {
         return Err(invalid("仓检地址不属于当前服务。"));
     }
     let requested = Instant::now();
-    let (saved, renewed) = fresh(core, base, requested).await?;
+    let (saved, renewed) = fresh(core, base, requested, root).await?;
     let get = |session: Option<&Session>| {
         let request = core
             .http
@@ -562,10 +580,12 @@ async fn inventory_at(core: &Arc<Core>, base: &str, path: &str) -> Result<Respon
         .send()
     };
     let response = get(saved.as_ref()).await.map_err(network_error)?;
-    if !renewed && response.status() == 401 {
+    if !renewed && matches!(response.status().as_u16(), 401 | 403) {
         if let Some(stale) = saved {
             drop(response);
+            check_session(core, root, Some(&stale)).await?;
             let session = renew_since(core, base, stale, requested).await?;
+            check_session(core, root, Some(&session)).await?;
             return get(Some(&session)).await.map_err(network_error);
         }
     }
@@ -724,15 +744,15 @@ pub(super) async fn connect(core: &Arc<Core>, p: &Value) -> Result<Value, String
     };
     let id = p.get("rootId").map(positive).transpose()?;
     let target = requested.clone();
-    let (prior, auto, mirror) = core
+    let (prior, auto, mirror, revision) = core
         .blocking(move |core| {
             let requested = target;
-            let prior = id
-                .map(|id| Root::from_db(&*database(core)?, id))
-                .transpose()?;
+            let db = database(core)?;
+            let prior = id.map(|id| Root::from_db(&db, id)).transpose()?;
+            let revision = connections::revision(&db, &requested)?;
             let auto = is_asmr(&requested) && core.setting("asmr.autoSelectLowestLatency") == true;
             let mirror = if is_asmr(&requested) {
-                library::remote_roots(&*database(core)?)?
+                library::remote_roots(&db)?
                     .into_iter()
                     .find_map(|r| {
                         if r["status"] == "removed" || r["type"] != "kikoeru" {
@@ -747,7 +767,7 @@ pub(super) async fn connect(core: &Arc<Core>, p: &Value) -> Result<Value, String
             } else {
                 None
             };
-            Ok((prior, auto, mirror))
+            Ok((prior, auto, mirror, revision))
         })
         .await?;
     let candidates = connection_candidates(core, requested, auto, p).await;
@@ -778,9 +798,15 @@ pub(super) async fn connect(core: &Arc<Core>, p: &Value) -> Result<Value, String
                 if let Some(old) = &prior {
                     old.check(&tx)?;
                 }
+                if !is_asmr(&base) && connections::revision(&tx, &base)? != revision {
+                    return Err(invalid("该连接已移除，请重新连接。"));
+                }
+                let restored =
+                    !is_asmr(&base) && connections::restore(&tx, &base, prepared.as_ref())?;
                 let root = match &prior {
                     Some(old)
-                        if is_asmr(&old.base) == is_asmr(&base)
+                        if !restored
+                            && is_asmr(&old.base) == is_asmr(&base)
                             && (is_asmr(&base) || !switch_source) =>
                     {
                         library::update_remote(&tx, old.id, &base)?
@@ -814,7 +840,7 @@ mod tests {
         }
         .save(&core, &database(&core).unwrap(), base)
         .unwrap();
-        assert!(fresh(&core, base, Instant::now())
+        assert!(fresh(&core, base, Instant::now(), None)
             .await
             .is_err_and(|e| e.contains("HTTPS")));
         assert!(token_for(&core, base).is_none());
@@ -921,6 +947,10 @@ mod tests {
             .renew(&core, "rejected")
             .await
             .is_err());
+        assert_eq!(count(), 2);
+        // A pending read for Alice must not renew Bob's expired session.
+        save("Bob", "header.eyJleHAiOjF9.signature");
+        assert!(access().await.is_err());
         assert_eq!(count(), 2);
     }
 

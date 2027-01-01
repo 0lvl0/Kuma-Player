@@ -15,7 +15,7 @@ import type { KikoeruFeed } from "../hooks/useKikoeruFeed";
 import { useDebouncedSearch } from "../hooks/useKikoeruLibrary";
 import { watchPageVisibility } from "../hooks/watchPageVisibility";
 import { LibraryPageHeader, LibrarySearch, useLibraryRefresh } from "./LibraryPageHeader";
-import { asmrPlaylistKey } from "./AsmrPlaylistEditor";
+import { asmrPlaylistKey, refreshPlaylistReads } from "./AsmrPlaylistEditor";
 import { KikoeruLibraryView, type KikoeruLibraryViewProps } from "./KikoeruLibraryView";
 import "./asmr-playlists.css";
 
@@ -115,17 +115,26 @@ function ConnectedPlaylists({ root, username, onLogin, onBack, libraryProps }: A
       const latest = await api.invoke<AsmrPlaylistsSnapshot>(channels.asmrPlaylistsSync, payload);
       if (context.signal.aborted) throw new DOMException("已取消同步", "AbortError");
       if (latest.username !== username) throw new Error("账号已变更，请重新登录。");
-      // A membership edit may already have refreshed the directory while
-      // this request was in flight. Don't overwrite the newer user change.
-      if (queryClient.getQueryData(snapshotKey) !== previous) return true;
-      queryClient.setQueryData(snapshotKey, latest);
+      const local = queryClient.getQueryState<AsmrPlaylistsSnapshot>(snapshotKey);
+      const edited = local?.data !== previous;
+      // Edits preserve syncedAt. A local read with this sync's stamp already
+      // includes the commit and may contain later edits. Otherwise replace any
+      // outstanding read with a fresh look at the committed local directory.
+      if (local?.fetchStatus === "fetching" || (edited && local?.data?.syncedAt !== latest.syncedAt)) {
+        await refreshPlaylistReads(queryClient, { queryKey: snapshotKey, type: "all" });
+        if (context.signal.aborted) throw new DOMException("已取消同步", "AbortError");
+      } else if (!edited) queryClient.setQueryData(snapshotKey, latest);
+      const committed = queryClient.getQueryState<AsmrPlaylistsSnapshot>(snapshotKey);
+      if (committed?.error) throw committed.error;
+      const directory = committed?.data;
+      if (directory?.username !== username) throw new Error("账号已变更，请重新登录。");
       const counts = new Map(previous?.playlists.map(row => [row.id, row.workCount]));
-      const changed = new Set(latest.playlists.filter(row => row.id === requested || counts.get(row.id) !== row.workCount)
+      const changed = new Set(directory.playlists.filter(row => row.id === requested || counts.get(row.id) !== row.workCount)
         .map(row => row.id));
-      if (changed.size) await queryClient.invalidateQueries({
+      if (changed.size) await refreshPlaylistReads(queryClient, {
         queryKey: [...cacheKey, "works"],
         predicate: ({ queryKey }) => changed.has(String(queryKey[cacheKey.length + 1])),
-      }, { cancelRefetch: false });
+      });
       return true;
     },
   });
@@ -274,6 +283,12 @@ function ConnectedPlaylists({ root, username, onLogin, onBack, libraryProps }: A
         requestedPlaylist.current = selected?.id ?? null;
         try {
           const result = await sync.refetch({ cancelRefetch: false });
+          // A manual sync can reveal edits from another device. Don't
+          // reopen an idle dialog with its pre-sync checkbox values.
+          if (result.isSuccess) queryClient.removeQueries({
+            queryKey: [...cacheKey, "memberships"], type: "inactive",
+            predicate: query => !queryClient.isMutating({ mutationKey: query.queryKey }),
+          });
           return result.isSuccess && (!selected || queryClient.getQueryState(worksKey)?.status === "success");
         } finally {
           requestedPlaylist.current = null;

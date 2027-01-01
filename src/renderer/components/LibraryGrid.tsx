@@ -5,6 +5,7 @@ import { librarySearchKey, type SearchMatches } from "../hooks/useLibrarySearch"
 import { readPreference, rememberPreference } from "../uiPreferences";
 import { type ReactNode, startTransition, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { useWorkAction } from "../hooks/useWorkAction";
+import type { RecentManager } from "../hooks/useRecentPlayback";
 import { catalogSelection, useCatalogSnapshot, type CatalogPosition } from "../hooks/useCatalogSnapshot";
 import { ScrollFeedEnd } from "../hooks/useScrollFeed";
 import libraryArt from "../assets/kuma-cloud-library.webp";
@@ -99,6 +100,7 @@ interface LibraryGridProps {
   mode?: LibraryMode;
   recentEmpty?: ReactNode;
   recentActions?: ReactNode;
+  recentManager?: RecentManager;
   loading?: boolean;
   isScanning?: boolean;
   canControlScan?: boolean;
@@ -142,6 +144,7 @@ export function LibraryGrid({
   mode = "library",
   recentEmpty,
   recentActions,
+  recentManager,
   loading = false,
   isScanning = false,
   canControlScan = isScanning,
@@ -264,6 +267,21 @@ export function LibraryGrid({
     return map;
   }, [collections]);
 
+  const editing = recentManager?.editing;
+  const [checked, setChecked] = useState(() => new Set<string>());
+  useEffect(() => setChecked(current => current.size ? new Set() : current), [editing, searchQuery]);
+  const selection = useMemo(() => {
+    if (!editing) return undefined;
+    if (!checked.size) return checked;
+    return new Set(works.filter(work => checked.has(work.id)).map(work => work.id));
+  }, [editing, checked, works]);
+  const toggle = useWorkAction(work => {
+    setChecked(current => {
+      const next = new Set(current);
+      if (!next.delete(work.id)) next.add(work.id);
+      return next;
+    });
+  });
   const feedKey = useMemo(() => JSON.stringify([mode, source, activeCollectionId, selectedPath, metadataFilter,
     librarySearchKey(searchQuery), isTimeline ? null : order, pageSize]),
     [mode, source, activeCollectionId, selectedPath, metadataFilter, searchQuery, isTimeline, order, pageSize]);
@@ -313,7 +331,8 @@ export function LibraryGrid({
         onAddToCollection={onAddToCollection}
         onMetadataFilter={onSearchQueryChange}
         onRemoveFromCollection={onRemoveFromCollection}
-        onSelect={selectWork}
+        onSelect={selection ? toggle : selectWork}
+        checked={selection?.has(work.id)}
         recent={mode === "recent"}
         showProgress={mode === "recent" || mode === "offline"}
         footer={footer?.(work, () => manageOffline(work))}
@@ -336,7 +355,7 @@ export function LibraryGrid({
           <div className="work-grid">{visibleWorks.map(renderCard)}</div>
         </div>;
   }, [activeCollectionId, collectionIdsByWorkId, collections, compactTrack, continuous, gridKey, mobile, mode, onAddToCollection,
-    onRemoveFromCollection, onSearchQueryChange, restore, selectWork, visibleWorks, searchMatches, footer, manageOffline]);
+    onRemoveFromCollection, onSearchQueryChange, restore, selectWork, selection, toggle, visibleWorks, searchMatches, footer, manageOffline]);
 
   const handlePageChange = (page: number) => {
     setPage(page);
@@ -374,13 +393,19 @@ export function LibraryGrid({
   else if (activeCollection) emptyMessage = collectionMessage ?? "这个列表还没有作品。";
 
   return (
-    <section aria-label={isTimeline ? title : "作品库"} className="local-library-page catalog-page">
+    <section aria-label={isTimeline ? title : "作品库"} className="local-library-page catalog-page" data-library-mode={mode}
+      onKeyDown={event => {
+        if (editing && event.key === "Escape" && !event.nativeEvent.isComposing && !event.defaultPrevented) {
+          event.preventDefault();
+          recentManager?.setEditing(false);
+        }
+      }}>
       <LibraryPageHeader
         key={`${mode}:${activeCollectionId}`}
         title={title}
         searchList={viewportRef}
         onBack={onBack}
-        meta={!showStart && !pending && (
+        meta={selection ? <span role="status">已选 {selection.size} 部</span> : !showStart && !pending && (
           <>
             <span>{displayedWorks.length} {hasFilter ? "部匹配作品" : "部作品"}{offline && !hasFilter && offline.summary}</span>
             {searchingFiles ? <span role="status">正在搜索文件…</span>
@@ -389,7 +414,7 @@ export function LibraryGrid({
           </>
         )}
         notice={offline?.status}
-        actions={mode === "recent" ? recentActions : favorites || offline ? (
+        actions={mode === "recent" ? !editing && recentActions : favorites || offline ? (
           <button className="library-header-action" disabled={refreshingCollection} onClick={onRescan} type="button">
             <ArrowsClockwise aria-hidden="true" className={refreshingCollection ? "fs-spin" : undefined} size={16} />
             刷新
@@ -457,14 +482,21 @@ export function LibraryGrid({
             ) : null}
           </>
         )}
-        search={!firstImport && !showStart && (!offline || hasFilter || works.length > 0) && (
+        search={!firstImport && !showStart && (!offline || hasFilter || works.length > 0) && <>
           <LibrarySearch
             label="搜索作品"
             placeholder="搜作品、声优、标签或音轨，空格分词"
             value={searchQuery}
             onChange={onSearchQueryChange}
           />
-        )}
+          {recentManager && (editing || works.length > 0) &&
+            <div className="library-header-actions recent-actions">
+              {selection && <button type="button" className="library-header-action recent-remove"
+                disabled={!selection.size} onClick={() => recentManager.remove(selection)}>移除</button>}
+              <button type="button" className="library-header-action recent-manage"
+                onClick={() => recentManager.setEditing(!editing)}>{editing ? "取消" : "管理"}</button>
+            </div>}
+        </>}
         controls={!firstImport && !isTimeline && (
           <select
             aria-label="排序"

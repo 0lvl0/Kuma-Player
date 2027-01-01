@@ -56,11 +56,18 @@ async function exercise(server, report, playerRounds) {
         document.querySelector('.mobile-mini[data-engine="system"]') && !document.querySelector('audio') && s
     })
     if (!sessionStorage.stage) {
+      // Exercise the simulator's Keychain with a disposable local connection.
+      // This does not enable the comic library or contact any external host.
+      const token = Array.from(crypto.getRandomValues(new Uint8Array(20)), n => n.toString(16).padStart(2, '0')).join('')
+      const saved = await api.invoke('voiceComic:setup', { firstSetup: true, serviceUrl: server, token })
+      ensure(saved.connection?.configured, saved.error || 'Simulator could not save the test connection')
       await api.invoke('kikoeru:connect', { serverUrl: server })
       sessionStorage.stage = 'connected'
       return location.reload()
     }
     if (sessionStorage.stage === 'connected') {
+      const connection = await api.invoke('voiceComic:getConnection', { firstSetup: true })
+      ensure(connection.configured, 'Simulator connection not available after reload')
       await tap('Kikoeru')
       for (const selector of ['.fs-work-card-button', '.work-detail-track-row']) {
         const row = await until(selector, () => document.querySelector(selector))
@@ -203,6 +210,7 @@ const tracks = files.map((_, i) => ({
 const cover = readFileSync('src/renderer/assets/kuma-dusk.jpg')
 const routes = {
   '/api/version': '1.0',
+  '/api/library/summary': { libraryKind: 'voice-comic', workCount: 0 },
   '/api/works': { works: [work, extra], pagination: { currentPage: 1, totalCount: 2, pageSize: 40 } },
   '/api/work/15': work,
   '/api/tracks/15': tracks.slice(0, 3),
@@ -274,8 +282,10 @@ try {
   execFileSync('xcodebuild', ['-quiet', '-project', join(dir, 'src-tauri/ios/KumaPlayer.xcodeproj'),
     '-scheme', 'KumaPlayer', '-configuration', 'Debug', '-derivedDataPath', join(dir, 'xcode'),
     '-destination', 'platform=iOS Simulator,id=' + sim, 'PRODUCT_BUNDLE_IDENTIFIER=' + id,
-    'ARCHS=arm64', 'CODE_SIGNING_ALLOWED=NO', 'build'], { stdio: 'inherit' })
+    'ARCHS=arm64', 'CODE_SIGN_STYLE=Manual', 'DEVELOPMENT_TEAM=', 'CODE_SIGN_IDENTITY=-',
+    'CODE_SIGNING_ALLOWED=YES', 'CODE_SIGNING_REQUIRED=YES', 'build'], { stdio: 'inherit' })
   const app = join(dir, 'xcode/Build/Products/Debug-iphonesimulator/KumaPlayer.app')
+  execFileSync('codesign', ['--verify', app])
   assert.equal(execFileSync('plutil', ['-extract', 'CFBundleIdentifier', 'raw', join(app, 'Info.plist')],
     { encoding: 'utf8' }).trim(), id)
   ctl('install', sim, app)
@@ -287,6 +297,7 @@ try {
     assert.equal(events.shift(), stage)
   }
   await expect('online')
+  console.log('PASS iOS simulator connection saved and restored after WebView reload')
   assert(failedReads >= 2 && failedReads <= 4, 'Unexpected number of requests during outage')
   await expect('background')
   assert(crossed, 'No upstream read beyond 32 MiB')

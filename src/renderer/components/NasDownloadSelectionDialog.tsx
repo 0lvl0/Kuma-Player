@@ -37,11 +37,12 @@ export function bytesLabel(bytes: number) {
 interface TreeProps {
   node: EntryNode; selected: Set<string>; toggle: (paths: string[], checked: boolean) => void; depth: number;
   unavailable?: ReadonlyMap<string, string>;
+  checking?: ReadonlySet<string>;
 }
 
 const pageSize = 100;
 
-export function EntryList({ node, selected, toggle, depth, unavailable }: TreeProps) {
+export function EntryList({ node, selected, toggle, depth, unavailable, checking }: TreeProps) {
   const [page, setPage] = useState(0);
   const children = useMemo(() => [...node.children.values()], [node]);
   const pageCount = Math.ceil(children.length / pageSize);
@@ -56,11 +57,11 @@ export function EntryList({ node, selected, toggle, depth, unavailable }: TreePr
       </label>
     </li> : null}
     {children.slice(page * pageSize, (page + 1) * pageSize).map((child) =>
-      <EntryRow key={child.path} node={child} selected={selected} toggle={toggle} depth={depth} unavailable={unavailable} />)}
+      <EntryRow key={child.path} node={child} selected={selected} toggle={toggle} depth={depth} unavailable={unavailable} checking={checking} />)}
   </ul>;
 }
 
-function EntryRow({ node, selected, toggle, depth, unavailable }: TreeProps) {
+function EntryRow({ node, selected, toggle, depth, unavailable, checking }: TreeProps) {
   const [expanded, setExpanded] = useState(depth === 0 && node.leaves.length <= pageSize);
   const checkbox = useRef<HTMLInputElement>(null);
   const leaves = unavailable ? node.leaves.filter(path => !unavailable.has(path)) : node.leaves;
@@ -82,9 +83,10 @@ function EntryRow({ node, selected, toggle, depth, unavailable }: TreeProps) {
         <span className="nas-selection-name">{node.name}</span>
       </label>
       <span className="nas-selection-size">{directory ? (leaves.length ? `${count}/${leaves.length} 项` : "无可选项")
-        : unavailable?.get(node.path) ?? (node.entry?.size == null ? "大小未知" : bytesLabel(node.entry.size))}</span>
+        : unavailable?.get(node.path) ?? (checking?.has(node.path) ? "查询中…"
+          : node.entry?.size == null ? "大小未知" : bytesLabel(node.entry.size))}</span>
     </div>
-    {expanded && node.children.size ? <EntryList node={node} selected={selected} toggle={toggle} depth={depth + 1} unavailable={unavailable} /> : null}
+    {expanded && node.children.size ? <EntryList node={node} selected={selected} toggle={toggle} depth={depth + 1} unavailable={unavailable} checking={checking} /> : null}
   </li>;
 }
 

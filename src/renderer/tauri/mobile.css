@@ -383,3 +383,54 @@
 @media (prefers-reduced-motion: reduce) {
   .mobile-app :is(.fs-work-skeleton, .dialog-box) { animation: none; }
 }
+
+/* Android resizes the WebView above the landscape keyboard. On a short
+   phone that can leave room for just the search toolbar and one result.
+   Focus moves from input to result before click. Keep the compact layout
+   throughout this handoff so the tap still lands on the selected result. */
+@media (orientation: landscape) and (max-height: 260px) {
+  .mobile-app .app-shell[data-tauri-shell]:has(.catalog-page:focus-within .library-header-search) > :is(.mobile-tabs, .player-bar.mobile-mini) {
+    display: none;
+  }
+  .mobile-app .catalog-page:focus-within:has(.library-header-search)
+    :is(.library-header-heading, .library-header-notice, .library-header-controls, .mobile-filter) {
+    display: none;
+  }
+  .mobile-app .catalog-page:focus-within:has(.library-header-search) .library-header-toolbar {
+    padding-block: 3px;
+    flex-wrap: nowrap;
+  }
+  .mobile-app .catalog-page:focus-within:has(.library-header-search) .library-header-search {
+    max-width: none;
+  }
+  .mobile-app .catalog-page:focus-within:has(.library-header-search)
+    :is(.fs-library-results, .local-library-body, .voice-comic-library) {
+    padding-block: 4px;
+  }
+  .mobile-app .catalog-page:focus-within:has(.library-header-search)
+    :is(.fs-work-card-button, .voice-comic-card, .work-card) {
+    display: grid;
+    grid-template-columns: 48px minmax(0, 1fr);
+    align-items: center;
+    gap: 8px;
+  }
+  .mobile-app .catalog-page:focus-within:has(.library-header-search)
+    :is(.cover, .fs-cover-frame, .voice-comic-cover) {
+    width: 48px;
+    height: 48px;
+  }
+  .mobile-app .app-shell .catalog-page:focus-within:has(.library-header-search)
+    :is(.fs-work-card-copy, .work-card-body, .voice-comic-card-title) {
+    display: block;
+    height: auto;
+    min-height: 0;
+    padding: 0;
+    margin: 0;
+  }
+  .mobile-app .app-shell .catalog-page:focus-within:has(.library-header-search)
+    .fs-work-card:has(.fs-quick-play) .fs-work-card-copy { padding-right: 48px; }
+  .mobile-app .catalog-page:focus-within:has(.library-header-search)
+    :is(.fs-work-card-copy small, .work-card-body > :not(.work-card-title-row), .voice-comic-card-facts,
+      .voice-comic-card-circle, .voice-comic-card-editions, .work-cover-facts, .asmr-card-add, .fs-caption-badge,
+      .recent-media-badge) { display: none; }
+}

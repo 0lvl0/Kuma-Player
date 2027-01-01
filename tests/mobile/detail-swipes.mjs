@@ -30,7 +30,7 @@ const bundle = await build({
     const mobile = document.documentElement.classList.contains("mobile-app");
     const mac = location.pathname.endsWith("/mac");
     window.dlsitePlayer = { isTauri: true, isMobile: mobile,
-      platform: mac ? "darwin" : !mobile ? "win32" : location.pathname.endsWith("/android") ? "android" : "ios" };
+      platform: mac ? "darwin" : !mobile ? "win32" : location.pathname.includes("/android") ? "android" : "ios" };
     if (mac) window.routeSwipe = gallerySwipeRouter();
     const file = (path, type, url = path) => ({ type, path, relativePath: path, url });
     const tracks = ["清晨的站台", "穿过松林", "海边的小路", "渔船归港", "屋檐下的雨声", "灯塔亮起时",
@@ -85,6 +85,35 @@ async function partiallyScroll(page) {
   assert.equal(start[0], 240);
   assert.ok(start[1] > 100, "The header must still be partially visible");
   return async () => assert.deepEqual(await position(), start, "Detail jumped while changing tabs");
+}
+
+async function clickTabs(page, check) {
+  // Jump across two intermediate tabs. Only the requested pane slides in,
+  // and the underline travels the entire gap on the same animation clock.
+  for (const label of ["文件", "音轨"]) {
+    const frames = await page.getByRole("tab", { name: new RegExp(label) }).evaluate(async button => {
+      const strip = document.querySelector(".work-detail-strip");
+      const marker = document.querySelector(".work-detail-tab-marker");
+      const start = strip.getBoundingClientRect().left;
+      const origin = marker.getBoundingClientRect().left;
+      const gap = button.getBoundingClientRect().left - marker.parentElement.getBoundingClientRect().left;
+      const frames = [];
+      button.click();
+      while (strip.hasAttribute("data-turning") && frames.length < 150) {
+        const pane = strip.querySelector("[inert]:not([hidden]).work-detail-tab-panel");
+        const offset = (start - strip.getBoundingClientRect().left) * Math.sign(gap);
+        frames.push([offset / strip.offsetWidth, (marker.getBoundingClientRect().left - origin) / gap,
+          (pane.getBoundingClientRect().left - start) * Math.sign(gap) / strip.offsetWidth]);
+        await new Promise(requestAnimationFrame);
+      }
+      return frames;
+    });
+    assert.ok(frames.some(([x]) => x > .1 && x < .9), "Missing click transition");
+    for (const [x, line, next] of frames) {
+      assert.ok(Math.abs(line - x) < .01 && Math.abs(next + x - 1) < .01, "Click transition out of sync");
+    }
+    await check(label);
+  }
 }
 
 async function trackpad(page, check, panel) {
@@ -151,7 +180,7 @@ async function trackpad(page, check, panel) {
     const now = performance.now();
     send(180, "end");
     const frames = [];
-    while (list.hasAttribute("data-turning") && performance.now() - now < 500) {
+    while (list.hasAttribute("data-turning") && performance.now() - now < 750) {
       await new Promise(requestAnimationFrame);
       if (!list.hasAttribute("data-turning")) break;
       frames.push([performance.now() - now, start - list.getBoundingClientRect().left,
@@ -160,6 +189,7 @@ async function trackpad(page, check, panel) {
     return frames;
   }, await point(".work-detail-tabs"));
   assert.ok(release.length >= 3);
+  assert.ok(release.some(([ms, x]) => ms > 340 && x < initial.width - 1), "Missing slow release tail");
   let previous = 180;
   for (const [elapsed, position, indicator] of release) {
     assert.ok(position >= previous - 0.5 && position <= initial.width + 1);
@@ -188,11 +218,87 @@ async function trackpad(page, check, panel) {
     await check("音轨");
   }
   const stable = await partiallyScroll(page);
+  await clickTabs(page, check);
+  await stable();
+  const retargets = await page.evaluate(async () => {
+    const tabs = document.querySelectorAll('[role="tab"]');
+    const position = () => [".work-detail-tab-marker", ".work-detail-strip"].map(selector =>
+      document.querySelector(selector).getBoundingClientRect().left);
+    const [, start] = position();
+    tabs[3].click();
+    while (start - position()[1] < 100 && document.querySelector("[data-turning]")) {
+      await new Promise(requestAnimationFrame);
+    }
+    // Repeat, reverse, resume, and finally choose a third tab.
+    return [3, 0, 3, 1].map(index => {
+      const before = position();
+      tabs[index].click();
+      return position().map((x, i) => Math.abs(x - before[i]));
+    });
+  });
+  assert.ok(retargets.flat().every(dx => dx < 1), "Interrupted click jumped to the wrong tab");
+  await check("图片");
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.getByRole("tab", { name: /音轨/ }).click();
+  assert.equal(await page.locator("[data-turning]").count(), 0);
+  await check("音轨");
+  await page.emulateMedia({ reducedMotion: "no-preference" });
   for (const [distance, label] of [[180, "图片"], [-180, "音轨"]]) {
     await pan(...stroke(await point(panel), distance));
     await check(label);
     await stable();
   }
+}
+
+async function touchMotion(page, send, point, check) {
+  const strip = page.locator(".work-detail-strip");
+  await send("touchStart", point);
+  // Slow changes and a reversal must not be damped after the axis locks.
+  for (const dx of [40, 41, 43, 42, 39, 80, 130, 180]) {
+    await send("touchMove", { ...point, x: point.x - dx });
+    const offset = await strip.evaluate(el => -parseFloat(el.style.translate));
+    assert.ok(Math.abs(offset - dx) < .1, "Tab lagged behind a small touch movement");
+  }
+  // Seek the WebView's actual animations on the same timeline. The display
+  // may sample them at any rate, independent of how many curve segments exist.
+  await page.evaluate(() => window.addEventListener("touchend", () => {
+    window.turnAnimations = [".work-detail-strip", ".work-detail-tab-marker"].map(selector => {
+      const animation = document.querySelector(selector).getAnimations()[0];
+      animation.pause();
+      return animation;
+    });
+  }, { once: true }));
+  await send("touchEnd");
+  const paths = await strip.evaluate(el => {
+    const [list, marker] = window.turnAnimations;
+    const duration = list.effect.getTiming().duration;
+    const tabs = document.querySelectorAll('[role="tab"]');
+    const step = tabs[1].getBoundingClientRect().left - tabs[0].getBoundingClientRect().left;
+    const paths = [60, 120, 160].map(hz => {
+      const positions = [];
+      let syncError = 0;
+      for (let i = 0; i <= Math.ceil(duration * hz / 1000); i++) {
+        list.currentTime = marker.currentTime = Math.min(duration, i * 1000 / hz);
+        const x = -parseFloat(getComputedStyle(el).translate);
+        const line = new DOMMatrix(getComputedStyle(marker.effect.target).transform).m41;
+        syncError = Math.max(syncError, Math.abs(line - step * x / el.offsetWidth));
+        positions.push(x);
+      }
+      return { duration, syncError, positions, width: el.offsetWidth, at100: positions[hz / 10] };
+    });
+    list.finish();
+    marker.finish();
+    delete window.turnAnimations;
+    return paths;
+  });
+  for (const { duration, syncError, positions, width, at100 } of paths) {
+    assert.ok(duration > 300 && syncError < .1);
+    assert.ok(Math.abs(positions[0] - 180) < .1 && Math.abs(positions.at(-1) - width) < .1);
+    assert.ok(positions.every((x, i) => !i || x >= positions[i - 1] - .01));
+    assert.ok(Math.abs(at100 - paths[0].at100) < .1);
+    assert.ok(width - positions[Math.floor(positions.length * .75)] < (width - 180) * .03);
+  }
+  await check("图片");
 }
 
 async function trackFeedback(page, session, send, check) {
@@ -323,6 +429,7 @@ async function exercise(browser, name, width, height) {
   const panel = '[role="tabpanel"]:visible';
   await page.locator(".work-detail-cover[data-ready]").waitFor();
   await check("音轨");
+  if (name === "phone") await clickTabs(page, check);
   if (name === "ipad") await resizeWithDraft(page, settle);
   if (name === "mac") {
     await trackpad(page, check, panel);
@@ -358,6 +465,11 @@ async function exercise(browser, name, width, height) {
     const { x, y, width } = el.getBoundingClientRect();
     return { x: x + width / 2, y: y + 35 };
   });
+  if (mobile) {
+    await touchMotion(page, send, point, check);
+    await swipe(panel, 170);
+    await check("音轨");
+  }
   if (name === "desktop") {
     // WebView2 delivers one continuous burst including momentum. It should
     // switch one tab even when the total distance spans multiple thresholds.
@@ -488,9 +600,13 @@ async function exercise(browser, name, width, height) {
     });
     await stack.evaluate(el => el.scrollTop = 1400);
     await check("音轨");
+    // The virtualizer can settle row heights between scrolling and tapping.
+    // Compare to the row under the finger at contact, before the turn begins.
+    const fileTab = await page.getByRole("tab", { name: /文件/ }).boundingBox();
+    await send("touchStart", { x: fileTab.x + fileTab.width / 2, y: fileTab.y + fileTab.height / 2 });
     const track = await firstVisible();
     assert.ok(track);
-    await page.getByRole("tab", { name: /文件/ }).tap();
+    await send("touchEnd");
     for (const folder of ["沿途", "原声"]) {
       await page.getByRole("button", { name: "展开文件夹 " + folder }).tap();
     }
@@ -573,6 +689,7 @@ try {
   await exercise(browser, "mac", 1280, 860);
   await exercise(browser, "phone", 393, 852);
   await exercise(browser, "android", 412, 915);
+  await exercise(browser, "android-tablet", 1024, 768);
 } finally {
   await browser.close();
 }

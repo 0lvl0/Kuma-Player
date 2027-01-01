@@ -242,7 +242,15 @@ try {
     await untouched("offline");
     await page.locator("#probe").evaluate(node => node.remove());
   }
+  // A change in motion preference intentionally cancels a drag in progress.
+  // Wait for that notification before starting the reduced-motion gesture.
+  await page.evaluate(() => {
+    const motion = matchMedia("(prefers-reduced-motion: reduce)");
+    window.reducedReady = motion.matches;
+    motion.addEventListener("change", event => { window.reducedReady = event.matches; }, { once: true });
+  });
   await page.emulateMedia({reducedMotion: "reduce"});
+  await page.waitForFunction(() => window.reducedReady);
   await go("detail");
   const reduced = await start(-1);
   await reduced(168);

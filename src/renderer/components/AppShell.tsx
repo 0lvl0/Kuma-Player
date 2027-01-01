@@ -160,6 +160,7 @@ export function AppShell({
     if (!document.startViewTransition || window.matchMedia?.("(prefers-reduced-motion: reduce)").matches
       || workspaceRef.current?.querySelector("video")) return toggle();
     const transition = document.startViewTransition(() => flushSync(toggle));
+    if (window.dlsitePlayer?.platform === "win32") transition.types?.add("sidebar");
     void transition.ready.catch(() => {}); // A second toggle can supersede the first.
   }, []);
 

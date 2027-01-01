@@ -1,5 +1,5 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useCallback, useMemo, useState } from "react";
+import { onlineManager, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useCallback, useMemo, useRef, useState } from "react";
 import { channels } from "../../main/ipc/channels";
 import type { LibraryWorkSummary } from "../../shared/types";
 import type { VoiceComicConnectionSettings, VoiceComicDlsiteTag, VoiceComicPublicConfig, VoiceComicSetupInput, VoiceComicSetupResult } from "../../shared/voiceComics";
@@ -24,6 +24,8 @@ export function useVoiceComicLibrary({ enabled, showCatalog, showRecent, showCon
 }) {
   const queryClient = useQueryClient();
   const [dismissedRecentError, setDismissedRecentError] = useState(0);
+  const pendingWrites = useRef(new Set<{ work: LibraryWorkSummary }>());
+  const changesDuringRead = useRef<Set<string> | null>(null);
   const recent = useQuery({
     queryKey: recentKey,
     networkMode: "always",
@@ -31,19 +33,33 @@ export function useVoiceComicLibrary({ enabled, showCatalog, showRecent, showCon
     retry: false,
     staleTime: 0,
     queryFn: async () => {
-      const works = await api.invoke<LibraryWorkSummary[]>(channels.voiceComicRecentWorks);
-      if (!Array.isArray(works)) throw new Error("音声漫画播放记录暂时无法读取。");
-      return mapServerWorks(works).libraryWorks;
+      // A read can have taken its snapshot before a play or progress write
+      // was acknowledged. Keep those rows and accept the rest of this read.
+      const changed = new Set<string>();
+      changesDuringRead.current = changed;
+      try {
+        const works = await api.invoke<LibraryWorkSummary[]>(channels.voiceComicRecentWorks);
+        if (!Array.isArray(works)) throw new Error("音声漫画播放记录暂时无法读取。");
+        const rows = mapServerWorks(works).libraryWorks;
+        if (!changed.size) return rows;
+        const current = queryClient.getQueryData<LibraryWorkSummary[]>(recentKey) ?? noWorks;
+        return [...current.filter(work => changed.has(work.id)), ...rows.filter(work => !changed.has(work.id))]
+          .sort((a, b) => (b.lastPlayedAt ?? "").localeCompare(a.lastPlayedAt ?? ""));
+      } finally {
+        if (changesDuringRead.current === changed) changesDuringRead.current = null;
+      }
     },
   });
   // Resolve saved comics from local history first, including when the NAS is offline.
   const missingInHistory = useMemo(() => {
+    if (!collectionIds.length) return collectionIds;
     const saved = new Set(recent.data?.map((work) => work.id));
     return collectionIds.filter((id) => !saved.has(id));
   }, [collectionIds, recent.data]);
   const needsCatalog = missingInHistory.length > 0 && recent.isFetched && !recent.isFetching;
-  const paged = usePagedVoiceComics(enabled, batchSize, needsCatalog ? missingInHistory : [],
-    !window.dlsitePlayer?.isMobile || showCatalog || needsCatalog, detail, showCatalog);
+  const paged = usePagedVoiceComics(enabled, batchSize, collectionIds,
+    !window.dlsitePlayer?.isMobile || showCatalog || needsCatalog, detail, showCatalog,
+    needsCatalog ? missingInHistory : []);
   const catalog = useQuery({
     queryKey: catalogKey,
     enabled: !batchSize && enabled && (showCatalog || needsCatalog),
@@ -78,6 +94,7 @@ export function useVoiceComicLibrary({ enabled, showCatalog, showRecent, showCon
     const result = await api.invoke<VoiceComicSetupResult>(channels.voiceComicSetup, payload).catch(() => null);
     if (!result) throw new Error("音声漫画设置暂不可用，请重新打开应用。");
     if ("error" in result) throw new Error(result.error);
+    pendingWrites.current.clear();
     await queryClient.cancelQueries({ queryKey: connectionKey });
     queryClient.setQueryData([...connectionKey, true], result.connection);
     if (batchSize) paged.reset();
@@ -99,10 +116,19 @@ export function useVoiceComicLibrary({ enabled, showCatalog, showRecent, showCon
   const pending = batchSize ? paged.pending || paged.resolving : catalog.isPending || catalog.isFetching;
   const failed = batchSize ? paged.failed : catalog.isError;
   const unconfigured = batchSize ? paged.unconfigured : catalog.data === null;
+  // A confirmed removal hides that list entry, without deleting its local
+  // history snapshot or the saved member ID. Recent playback stays available.
+  const recentWorks = useMemo(() => {
+    const history = recent.data ?? noWorks;
+    const removed = paged.removedMembers;
+    return removed ? history.filter(work => !removed.has(work.id)) : history;
+  }, [recent.data, paged.removedMembers]);
   const unresolved = useMemo(() => {
+    if (!collectionIds.length) return 0;
     const loaded = new Set(mapped.libraryWorks.map((work) => work.id));
-    return missingInHistory.filter((id) => !loaded.has(id)).length;
-  }, [mapped.libraryWorks, missingInHistory]);
+    for (const work of recentWorks) loaded.add(work.id);
+    return collectionIds.filter((id) => !loaded.has(id)).length;
+  }, [mapped.libraryWorks, recentWorks, collectionIds]);
   const collectionMessage = !enabled || !unresolved ? null
     : recent.isPending || recent.isFetching || pending
       ? "正在读取列表中的音声漫画…"
@@ -111,13 +137,25 @@ export function useVoiceComicLibrary({ enabled, showCatalog, showRecent, showCon
         : `有 ${unresolved} 部音声漫画不在当前资料库中，已保留列表记录。`;
   const remember = useCallback(async (work: LibraryWorkSummary, mediaId: string) => {
     if (!enabled) return;
-    const result = await api.invoke<{ lastPlayedAt: string }>(channels.voiceComicRememberWork, { workId: work.id, mediaId });
-    if (!result || typeof result.lastPlayedAt !== "string") throw new Error("音声漫画播放记录未能保存。");
-    const remembered = {
-      ...work,
-      lastPlayedAt: result.lastPlayedAt,
-      metadataJson: { ...work.metadataJson, voiceComicLastPlayedMediaId: mediaId },
+    // Only a successful newer write supersedes earlier editions of this work.
+    // Reconfiguration invalidates every outstanding receipt from the old source.
+    const pending = pendingWrites.current;
+    const earlier = [...pending].filter(write => write.work.id === work.id);
+    const write = {
+      work: { ...work, metadataJson: { ...work.metadataJson, voiceComicLastPlayedMediaId: mediaId } },
     };
+    pending.add(write);
+    let result;
+    try {
+      result = await api.invoke<{ lastPlayedAt: string }>(channels.voiceComicRememberWork, { workId: work.id, mediaId });
+      if (!pending.has(write)) return;
+    } finally {
+      pending.delete(write);
+    }
+    if (!result || typeof result.lastPlayedAt !== "string") throw new Error("音声漫画播放记录未能保存。");
+    for (const previous of earlier) pending.delete(previous);
+    changesDuringRead.current?.add(work.id);
+    const remembered = { ...write.work, lastPlayedAt: result.lastPlayedAt };
     const update = (current: LibraryWorkSummary[] | undefined) => [
       remembered, ...(current ?? []).filter((candidate) => candidate.id !== work.id),
     ];
@@ -126,20 +164,27 @@ export function useVoiceComicLibrary({ enabled, showCatalog, showRecent, showCon
     queryClient.setQueryData<LibraryWorkSummary[]>(recentKey, update);
   }, [enabled, queryClient]);
   const updateRecentProgress = useCallback((workId: string, path: string, positionMs: number, durationMs: number | null) => {
-    queryClient.setQueryData<LibraryWorkSummary[]>(recentKey, (current) => {
-      if (!current) return;
-      const work = current.find(item => item.id === workId);
-      if (!work) return;
-      // A late save from the previous edition must not change the selected edition.
+    const advance = (work: LibraryWorkSummary) => {
+      // A late pause from another edition must not change the selected one.
       const media = work.mediaFiles.find(file => file.id === work.metadataJson?.voiceComicLastPlayedMediaId);
-      if (!media || media.path !== path) return;
+      if (!media || media.path !== path) return work;
       const duration = durationMs || media.durationMs;
-      if (!duration || duration <= 0) return;
+      if (!duration || duration <= 0) return work;
       const progress = Math.min(1, positionMs / duration);
-      if (work.progress === progress) return;
-      return current.map(item => item === work ? {
-        ...work, progress, metadataJson: { ...work.metadataJson, voiceComicLastPositionMs: positionMs },
-      } : item);
+      if (work.progress === progress && work.metadataJson?.voiceComicLastPositionMs === positionMs) return work;
+      return { ...work, progress, metadataJson: { ...work.metadataJson, voiceComicLastPositionMs: positionMs } };
+    };
+    // A quick pause can beat the initial rememberWork response.
+    for (const pending of pendingWrites.current) {
+      if (pending.work.id === workId) pending.work = advance(pending.work);
+    }
+    queryClient.setQueryData<LibraryWorkSummary[]>(recentKey, current => {
+      const work = current?.find(item => item.id === workId);
+      if (!work) return;
+      const updated = advance(work);
+      if (updated === work) return;
+      changesDuringRead.current?.add(workId);
+      return current?.map(item => item === work ? updated : item);
     });
   }, [queryClient]);
   const refreshRecent = useCallback(async () => {
@@ -147,6 +192,13 @@ export function useVoiceComicLibrary({ enabled, showCatalog, showRecent, showCon
   }, [enabled, recent.refetch]);
   const refreshCollection = useCallback(async () => {
     if (!enabled || !collectionIds.length) return;
+    if (batchSize && onlineManager.isOnline()) {
+      // Explicit refresh includes played works, even off the first page.
+      // Read local history after the connector has updated its snapshots.
+      try { await paged.refreshCollection(collectionIds); }
+      finally { await recent.refetch({ cancelRefetch: false }); }
+      return;
+    }
     const saved = await recent.refetch({ cancelRefetch: false });
     const available = new Set(saved.data?.map((work) => work.id));
     if (saved.isError || collectionIds.some((id) => !available.has(id))) {
@@ -162,7 +214,7 @@ export function useVoiceComicLibrary({ enabled, showCatalog, showRecent, showCon
     paging: batchSize ? paged.paging : undefined,
     collectionMessage,
     recentPending: enabled && showRecent && recent.isPending,
-    recentWorks: recent.data ?? noWorks,
+    recentWorks,
     isPending: enabled && showCatalog && (batchSize ? paged.pending : catalog.isPending),
     isUnconfigured: unconfigured,
     error: !failed ? null : mapped.displayWorks.length ? "作品列表暂时未能更新，已保留上次读取的作品。"

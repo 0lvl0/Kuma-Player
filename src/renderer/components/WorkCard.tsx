@@ -3,7 +3,7 @@ import { audioExtensions, videoExtensions } from "../../shared/mediaTypes";
 import { FavoriteButton } from "./WorkFavorites";
 import { memo, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { ClosedCaptioning, FilmStrip, Headphones, MusicNotes, PlayCircle, Playlist } from "@phosphor-icons/react";
+import { Check, ClosedCaptioning, FilmStrip, Headphones, MusicNotes, PlayCircle, Playlist } from "@phosphor-icons/react";
 import type { WorkSummary } from "./types";
 import type { CollectionSummary } from "./types";
 import { isWorkMetadataPending, normalizeWorkMetadata } from "./workMetadata";
@@ -19,6 +19,7 @@ interface WorkCardProps {
   compactTrack?: boolean;
   distinguishSource?: boolean;
   recent?: boolean;
+  checked?: boolean;
   showProgress?: boolean;
   eagerCover?: boolean;
   keepCover?: boolean;
@@ -70,6 +71,7 @@ export const WorkCard = memo(function WorkCard({
   compactTrack,
   distinguishSource,
   recent,
+  checked,
   showProgress = false,
   eagerCover = false,
   keepCover = false,
@@ -102,7 +104,8 @@ export const WorkCard = memo(function WorkCard({
   const recycle = mac && !keepCover;
   // Keep the current page lightweight even with hundreds of saved lists.
   const availableCollections = anchor ? collections.filter(c => !collectionIds.includes(c.id)) : [];
-  const hasCollections = collections.length > 0;
+  const selecting = checked !== undefined;
+  const hasCollections = !selecting && collections.length > 0;
   const closeMenu = () => {
     setAnchor(null);
     anchor?.focus({ preventScroll: true });
@@ -155,7 +158,9 @@ export const WorkCard = memo(function WorkCard({
         }
       }}
     >
-      <button aria-label={`打开作品 ${actionTitle}`} aria-description={description} className="work-card-main" data-context-action="details" onClick={() => onSelect(work)} type="button">
+      <button aria-label={`${selecting ? "选择" : "打开"}作品 ${actionTitle}`} aria-description={description}
+        role={selecting ? "checkbox" : undefined} aria-checked={checked}
+        className="work-card-main" data-context-action={selecting ? undefined : "details"} onClick={() => onSelect(work)} type="button">
         <div className="cover">
           {voiceComic && work.coverPath ? <ComicCover key={work.coverPath} url={work.coverPath} title={title} layout="fill" fit="cover" recycle={recycle} />
             : work.coverPath
@@ -165,17 +170,20 @@ export const WorkCard = memo(function WorkCard({
             <ClosedCaptioning aria-hidden="true" size={17} weight="fill" />
           </span>}
           <WorkCoverBadges work={work} />
+          {selecting && <span className="recent-check" aria-hidden="true">
+            {checked && <Check size={17} weight="bold" />}
+          </span>}
           {progressLine}
         </div>
       </button>
       {badge && <span className="recent-media-badge" data-caption={work.hasSubtitles || undefined}>
         <MediaIcon size={14} weight="bold" aria-hidden="true" />{badge.label}
       </span>}
-      <FavoriteButton work={work} label={actionTitle} />
+      {!selecting && <FavoriteButton work={work} label={actionTitle} />}
       <div className="work-card-body">
         <div className="work-card-title-row">
           <strong title={title}>{title}</strong>
-          {collections.length > 0 && (
+          {hasCollections && (
             <button type="button" className="work-collection-trigger" data-context-action="lists"
               aria-controls={anchor ? popupId : undefined} aria-expanded={!!anchor} aria-haspopup="dialog"
               onClick={event => setAnchor(anchor ? null : event.currentTarget)}
@@ -197,7 +205,7 @@ export const WorkCard = memo(function WorkCard({
         ) : null}
         {visibleGenres.length > 0 ? (
           <div className="work-tag-list" aria-label="作品标签">
-            {visibleGenres.map((genre) => (
+            {visibleGenres.map((genre) => selecting ? <span className="work-tag-chip" key={genre}>{genre}</span> : (
               <button
                 aria-label={`按标签筛选 ${genre}`}
                 className="work-tag-chip"

@@ -3,13 +3,15 @@ import path from "node:path";
 import type { Dirent } from "node:fs";
 import { audioExtensions, imageExtensions, subtitleExtensions, videoExtensions } from "../src/shared/mediaTypes.js";
 import type { MediaType } from "../src/shared/mediaTypes.js";
+import { mediaVersion } from "./mediaVersion.js";
 import type { LibraryIndex, ServerMediaFile, ServerWork } from "./types.js";
 
 const rjPattern = /RJ\d{6,9}(?!\d)/i;
 
 export async function scanMediaLibrary(libraryRoot: string): Promise<LibraryIndex> {
   const root = path.resolve(libraryRoot);
-  const entries = await safeReadDir(root);
+  // A disconnected root must fail the scan instead of replacing the index with an empty one.
+  const entries = await fs.readdir(root, { withFileTypes: true });
   const workDirs = entries.filter((entry) => entry.isDirectory());
   const rootFiles = entries.filter((entry) => entry.isFile());
   const works: ServerWork[] = [];
@@ -102,7 +104,7 @@ async function createMediaFile(
   type: MediaType,
   workId: string,
 ): Promise<ServerMediaFile> {
-  const stats = await fs.stat(filePath);
+  const stats = await fs.stat(filePath, { bigint: true });
   const relativePath = normalizeRelativePath(path.relative(libraryRoot, filePath));
   return {
     id: mediaFileId(workId, relativePath),
@@ -110,8 +112,9 @@ async function createMediaFile(
     type,
     absolutePath: path.resolve(filePath),
     relativePath,
-    sizeBytes: stats.size,
+    sizeBytes: Number(stats.size),
     modifiedAt: stats.mtime.toISOString(),
+    mediaVersion: mediaVersion(stats),
   };
 }
 

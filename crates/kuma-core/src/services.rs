@@ -347,7 +347,15 @@ pub fn import_nas(core: &Core, input: &Value) -> Result<(), String> {
     {
         return Err("NAS 下载服务配置无效。".into());
     }
+    let mut state = core
+        .services
+        .downloads
+        .lock()
+        .map_err(|_| "无法读取 NAS 下载状态。")?;
     let mut profiles = Service::Nas.read(core)?;
     profiles.select(Service::Nas, input)?;
-    profiles.save(Service::Nas, core)
+    profiles.save(Service::Nas, core)?;
+    state.revision += 1;
+    state.did_save();
+    Ok(())
 }

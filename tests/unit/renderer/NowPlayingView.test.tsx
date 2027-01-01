@@ -256,6 +256,52 @@ describe("NowPlayingView", () => {
     clock.previewing = true;
     rerender(view(1.5));
     expect(scrollTo).toHaveBeenCalledWith(expect.objectContaining({ behavior: "instant" }));
+
+    // Natural progress within a line must not take over from the reader,
+    // but a deliberate scrub within that same line must do so immediately.
+    clock.previewing = false;
+    fireEvent.wheel(lyrics);
+    scrollTo.mockClear();
+    rerender(view(1.6));
+    expect(scrollTo).not.toHaveBeenCalled();
+    clock.previewing = true;
+    rerender(view(1.7));
+    expect(scrollTo).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ behavior: "instant" }));
+    rerender(view(1.8));
+    expect(scrollTo).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([true, false])("防剧透回退后仅在键盘焦点行被移除时恢复跟随，移除 %s", removed => {
+    vi.useFakeTimers();
+    const timing = { delayMs: 0, hideFuture: true, saved: true, setDelayMs: vi.fn(), setHideFuture: vi.fn() };
+    const onSeekBy = vi.fn();
+    const view = (time: number) => <NowPlayingView {...subtitleProps} subtitleTiming={timing}
+      mediaType="audio" mediaUrl="track.wav" cues={cues} work={work} currentTimeSeconds={time}
+      durationSeconds={125} trackName="track.wav" playing volume={1} canNext={false} canPrevious={false}
+      queueIndex={0} queueLength={1} videoRef={createRef<HTMLVideoElement>()} onBack={vi.fn()}
+      onNext={vi.fn()} onPrevious={vi.fn()} onSeekBy={onSeekBy} onSeekTo={vi.fn()}
+      onTogglePlay={vi.fn()} onVolumeChange={vi.fn()} />;
+    const { rerender } = render(view(1.5));
+    const lyrics = screen.getByRole("region", { name: "同步字幕" });
+    const scrollTo = vi.fn();
+    Object.defineProperty(lyrics, "scrollTo", { value: scrollTo });
+    const button = screen.getByText(removed ? "第二句" : "第一句").closest("button")!;
+    // WebKit can remove a focused button without dispatching focusout.
+    if (removed) button.addEventListener("focusout", event => event.stopPropagation(), { once: true });
+    act(() => button.focus());
+    expect(button).toHaveFocus();
+    scrollTo.mockClear();
+    fireEvent.keyDown(button, { key: "ArrowLeft" });
+    expect(onSeekBy).toHaveBeenCalledWith(-15);
+    rerender(view(0));
+    expect(button.isConnected).toBe(!removed);
+    act(() => vi.advanceTimersByTime(2999));
+    expect(scrollTo).not.toHaveBeenCalled();
+    act(() => vi.advanceTimersByTime(1));
+    expect(scrollTo).toHaveBeenCalledTimes(removed ? 1 : 0);
+    rerender(view(1.5));
+    expect(scrollTo).toHaveBeenCalledTimes(removed ? 2 : 0);
+    if (!removed) expect(button).toHaveFocus();
   });
 
   it("waits three seconds after manual scrolling and follows the latest cue, including after a drag", () => {
@@ -1195,6 +1241,32 @@ describe("Tauri 移动播放页", () => {
     fireEvent.keyDown(document, { key: "Escape" });
     expect(props.onBack).toHaveBeenCalledOnce();
     expect(stage).not.toHaveAttribute("tabindex");
+  });
+
+  it.each(["voice-comic:1", work.id])("手动旋转 %s 时隐藏状态栏，退出旋转时恢复", id => {
+    const props = mobile(false);
+    const setHidden = vi.fn();
+    const orientation = new EventTarget();
+    vi.stubGlobal("matchMedia", () => orientation);
+    vi.stubGlobal("dlsitePlayer", { isTauri: true, isMobile: true, setVideoStatusBarHidden: setHidden });
+    const view = (mediaUrl: string, docked = false) => <NowPlayingView {...props} work={{ ...work, id }}
+      mediaType="video" mediaUrl={mediaUrl} videoDocked={docked} />;
+    const { rerender, unmount } = render(view("1.mp4"));
+    const rotate = () => fireEvent.click(screen.getByLabelText("旋转视频"));
+    expect(setHidden).not.toHaveBeenCalled();
+    rotate();
+    expect(setHidden).toHaveBeenCalledExactlyOnceWith(true);
+    fireEvent.click(screen.getByLabelText("恢复屏幕方向"));
+    rotate();
+    act(() => { orientation.dispatchEvent(new Event("change")); });
+    rotate();
+    rerender(view("2.mp4"));
+    rotate();
+    rerender(view("2.mp4", true));
+    rerender(view("2.mp4"));
+    rotate();
+    unmount();
+    expect(setHidden.mock.calls.flat()).toEqual([true, false, true, false, true, false, true, false, true, false]);
   });
 
   it("视频收起时保留同一个解码元素，双击画面两侧采用用户的跳转间隔", () => {

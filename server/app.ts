@@ -103,15 +103,10 @@ export function createNasServer(options: NasServerOptions): http.Server {
         return;
       }
 
-      const assetMatch = /^\/api\/assets\/([^/]+)$/.exec(requestUrl.pathname);
-      if (read && assetMatch) {
-        await sendFileById(response, store, decodeURIComponent(assetMatch[1] ?? ""), libraryRoot, request.headers.range ?? null);
-        return;
-      }
-
-      const mediaMatch = /^\/api\/media\/([^/]+)$/.exec(requestUrl.pathname);
-      if (read && mediaMatch) {
-        await sendFileById(response, store, decodeURIComponent(mediaMatch[1] ?? ""), libraryRoot, request.headers.range ?? null);
+      const fileMatch = /^\/api\/(?:assets|media)\/([^/]+)$/.exec(requestUrl.pathname);
+      if (read && fileMatch) {
+        await sendFileById(response, store, decodeURIComponent(fileMatch[1] ?? ""), libraryRoot,
+          request.headers.range ?? null, requestUrl.searchParams.get("v"));
         return;
       }
 
@@ -243,19 +238,25 @@ async function sendFileById(
   fileId: string,
   libraryRoot: string,
   rangeHeader: string | string[] | null,
+  version: string | null,
 ): Promise<void> {
   const file = store.getFile(fileId);
-  if (!file || !await isRealPathInsideRoot(libraryRoot, file.absolutePath)) {
+  // A migrated index can lack media_version. Still check the requested revision on the open file.
+  const revision = version && /^[0-9a-f]{24}$/.test(version) ? version : undefined;
+  if (!file || (revision && file.mediaVersion && revision !== file.mediaVersion)
+    || !await isRealPathInsideRoot(libraryRoot, file.absolutePath)) {
     sendJson(response, 404, { error: "media_not_found" });
     return;
   }
 
   await sendStaticFile(response, file.absolutePath, contentTypeForPath(file.absolutePath),
-    Array.isArray(rangeHeader) ? rangeHeader[0] ?? null : rangeHeader);
+    Array.isArray(rangeHeader) ? rangeHeader[0] ?? null : rangeHeader, revision);
 }
 
-async function sendStaticFile(response: http.ServerResponse, filePath: string, contentType: string, range: string | null = null): Promise<void> {
-  const fileResponse = await createRangeResponse(filePath, range, response.req.method === "HEAD");
+async function sendStaticFile(
+  response: http.ServerResponse, filePath: string, contentType: string, range: string | null = null, revision?: string,
+): Promise<void> {
+  const fileResponse = await createRangeResponse(filePath, range, response.req.method === "HEAD", revision);
   if (response.destroyed) {
     fileResponse.stream.destroy();
     return;
@@ -273,7 +274,14 @@ async function sendStaticFile(response: http.ServerResponse, filePath: string, c
   }
 }
 
+// A POSIX filename may contain controls that make clients reject the entire
+// comic page. Use Unicode control pictures only in the client-facing label.
+function controlPicture(character: string): string {
+  return String.fromCharCode(character === "\u007f" ? 0x2421 : 0x2400 + character.charCodeAt(0));
+}
+
 function workToSummary(work: ServerWork, baseUrl: string) {
+  const comic = work.id.startsWith("voice-comic:");
   const normalizedBaseUrl = baseUrl.replace(/\/$/, "");
   return {
     id: work.id,
@@ -300,7 +308,7 @@ function workToSummary(work: ServerWork, baseUrl: string) {
       type: file.type,
       ...(file.mediaVersion ? { sizeBytes: file.sizeBytes, mediaVersion: file.mediaVersion } : {}),
       path: file.relativePath,
-      relativePath: file.relativePath,
+      relativePath: comic ? file.relativePath.replace(/[\u0000-\u001f\u007f]/g, controlPicture) : file.relativePath,
       url: `${normalizedBaseUrl}/api/media/${encodeURIComponent(file.id)}`,
       streamUrl: file.type === "audio" || file.type === "video" ? `${normalizedBaseUrl}/api/stream/${encodeURIComponent(file.id)}/master.m3u8` : null,
     })),
@@ -329,7 +337,7 @@ function comparePlayableMedia(a: ServerMediaFile, b: ServerMediaFile): number {
 
 function isInsideRoot(root: string, targetPath: string): boolean {
   const relative = path.relative(root, path.resolve(targetPath));
-  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+  return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
 }
 
 async function isRealPathInsideRoot(root: string, targetPath: string): Promise<boolean> {

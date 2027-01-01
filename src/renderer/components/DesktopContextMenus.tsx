@@ -32,7 +32,9 @@ function groupItems(group: HTMLElement) {
     if (!key || !Object.hasOwn(commands, key) || button.disabled || button.closest("[data-context-menu]") !== group) continue;
     const [label, icon] = commands[key];
     items.push({ label, icon, run() {
-      if (button.isConnected && button.dataset.contextAction === key && !button.disabled) button.click();
+      // A pending search can make the old grid inert while its menu is open.
+      if (!button.isConnected || button.closest("[inert]")) return;
+      if (button.dataset.contextAction === key && !button.disabled) button.click();
     } });
   }
   const text = group.dataset.contextCopy;

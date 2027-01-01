@@ -14,33 +14,52 @@ const works = Array.from({ length: 61 }, (_, i) => ({
 
 type Request = { mode: string; cursor: string | null; limit: number; ids: string[] };
 
-async function setup(beforePage?: (cursor: string | null) => Promise<void>, beforeSelection?: (ids: string[]) => Promise<void>) {
+async function setup(
+  beforePage?: (cursor: string | null) => Promise<void>,
+  beforeSelection?: (ids: string[]) => Promise<void>,
+  { collection = [], pageLimit = Infinity, initial = works }: {
+    collection?: string[]; pageLimit?: number; initial?: typeof works;
+  } = {},
+) {
   const calls: Request[] = [];
-  let rows = works;
+  let rows = initial;
+  let indexOffline = false;
+  let nextCursor: string | null = null;
   const client = new QueryClient();
   vi.spyOn(api, "invoke").mockImplementation(async (channel, payload) => {
     if (channel === channels.voiceComicGetConfig) return { configured: true, sourceId: "test" } as never;
     if (channel !== channels.voiceComicListWorks) throw new Error("Unexpected IPC");
     const request = payload as Request;
     calls.push(request);
-    if (request.mode === "index") return rows as never;
+    if (request.mode === "index") {
+      if (indexOffline) throw new Error("索引暂不可用");
+      return rows as never;
+    }
     if (request.mode === "selection") {
+      const selected = request.ids.flatMap(id => rows.filter(w => w.id === id));
       await beforeSelection?.(request.ids);
-      return request.ids.flatMap(id => rows.filter(w => w.id === id)) as never;
+      return selected as never;
     }
     if (request.mode !== "page") throw new Error("Unexpected full read");
+    if (request.cursor !== null && request.cursor !== nextCursor) throw new Error("游标已失效");
     await beforePage?.(request.cursor);
     const start = Number(request.cursor);
-    const end = start + request.limit;
-    return { items: rows.slice(start, end), nextCursor: end < rows.length ? String(end) : null } as never;
+    const end = start + Math.min(request.limit, pageLimit);
+    nextCursor = end < rows.length ? String(end) : null;
+    return { items: rows.slice(start, end), nextCursor } as never;
   });
   const wrapper = ({ children }: PropsWithChildren) => <QueryClientProvider client={client}>{children}</QueryClientProvider>;
-  const { result, rerender } = renderHook((detail: LibraryWorkSummary | null) =>
-    usePagedVoiceComics(true, 12, [], true, detail), { wrapper, initialProps: null as LibraryWorkSummary | null });
-  await waitFor(() => expect(result.current.displayWorks).toHaveLength(12));
+  const initialProps = { size: 12, detail: null as LibraryWorkSummary | null, members: collection, showCatalog: true };
+  const { result, rerender } = renderHook(({ size, detail, members, showCatalog }) =>
+    usePagedVoiceComics(true, size, members, true, detail, showCatalog), { wrapper, initialProps });
+  const setMembers = (members: string[], showCatalog = true) => rerender({ ...initialProps, members, showCatalog });
+  const open = (detail: LibraryWorkSummary | null) => rerender({ ...initialProps, detail });
+  const setSize = (size: number) => rerender({ ...initialProps, size });
+  await waitFor(() => expect(result.current.displayWorks).toHaveLength(Math.min(initial.length, 12)));
   const feed = () => result.current.paging.scrollFeed;
   const cursors = () => calls.filter(r => r.mode === "page").map(r => r.cursor);
-  return { result, feed, cursors, calls, client, open: rerender, replace: (updated: typeof rows) => { rows = updated; } };
+  const replace = (updated: typeof rows, failIndex = false) => { rows = updated; indexOffline = failIndex; };
+  return { result, feed, cursors, calls, client, open, setSize, setMembers, replace };
 }
 
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
@@ -285,4 +304,224 @@ it("漫画合并传输后按用户所选的每批数量显示，末批不漏项"
   }
   expect(calls.map(r=>r.cursor)).toEqual([null,"12","32","52"]);
   expect(feed().hasMore).toBe(false);
+});
+
+it("刷新播放列表时页内和页外的漫画一起更新，不重置浏览游标", async () => {
+  const ids = [works[0].id, works[50].id];
+  const { result, calls, cursors, feed, replace, setMembers } = await setup(undefined, undefined, { collection: ids });
+  const titles = () => ids.map(id => result.current.libraryWorks.find(work => work.id === id)?.title);
+  await waitFor(() => expect(titles()).toEqual(["作品0", "作品50"]));
+  replace(works.map(row => ({ ...row, title: row.title + " 已更新" })));
+  const previous = calls.length;
+  await act(async () => { await result.current.refreshCollection(ids); });
+  await waitFor(() => expect(titles()).toEqual(["作品0 已更新", "作品50 已更新"]));
+  expect(calls.slice(previous).map(request => request.mode)).toEqual(["index", "selection"]);
+  setMembers([]); // 播放后改由历史提供，不再订阅补齐列表的查询。
+  expect(titles()).toEqual(["作品0 已更新", undefined]);
+  expect(result.current.displayWorks[0]?.title).toBe("作品0 已更新");
+  act(() => feed().loadMore());
+  await waitFor(() => expect(result.current.displayWorks).toHaveLength(24));
+  expect(cursors()).toEqual([null, "12"]);
+});
+
+it("替换列表作品后切回已缓存筛选、普通页和预读页均保留新版", async () => {
+  const ids = [works[0].id, works[14].id];
+  const { result, feed, replace, setMembers, client, cursors } = await setup();
+  act(() => feed().prepare!(1));
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  act(() => result.current.paging.change({ tag: "偶数" }));
+  await waitFor(() => expect(result.current.displayWorks[1]?.id).toBe(works[2].id));
+  setMembers(ids);
+  replace(works.map(row => ({ ...row, title: row.title + " 已更新" })));
+  await act(async () => { await result.current.refreshCollection(ids); });
+  await waitFor(() => expect(result.current.displayWorks[0]?.title).toBe("作品0 已更新"));
+  setMembers([]);
+  act(() => result.current.paging.change({ tag: null }));
+  expect(result.current.displayWorks[0]?.title).toBe("作品0 已更新");
+  act(() => feed().loadMore());
+  expect(result.current.displayWorks[14]?.title).toBe("作品14 已更新");
+  expect(cursors()).toEqual([null, "12"]);
+});
+
+it("索引刷新失败时保留新浏览页的作品，不被旧选择结果覆盖", async () => {
+  const ids = [works[0].id, works[50].id];
+  const { result, replace, client } = await setup(undefined, undefined, { collection: ids });
+  await waitFor(() => expect(result.current.libraryWorks.at(-1)?.title).toBe("作品50"));
+  replace(works.map(row => ({ ...row, title: row.title + " 已更新" })), true);
+  act(() => result.current.refresh());
+  await waitFor(() => expect(result.current.displayWorks[0]?.title).toBe("作品0 已更新"));
+  expect(client.isFetching()).toBe(0);
+  expect(result.current.libraryWorks[0]?.title).toBe("作品0 已更新");
+  expect(result.current.libraryWorks.at(-1)?.title).toBe("作品50");
+});
+
+it("较早取出的列表选集迟到时不能覆盖更新的浏览页", async () => {
+  const ids = [works[0].id, works[50].id];
+  let release!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  const { result, replace, calls, client } = await setup(undefined, () => blocked, { collection: ids });
+  await waitFor(() => expect(calls.at(-1)?.mode).toBe("selection"));
+  replace(works.map(row => ({ ...row, title: row.title + " 已更新" })), true);
+  act(() => result.current.refresh());
+  await waitFor(() => expect(result.current.displayWorks[0]?.title).toBe("作品0 已更新"));
+  release();
+  await waitFor(() => expect(result.current.libraryWorks.at(-1)?.title).toBe("作品50"));
+  expect(client.isFetching()).toBe(0);
+  expect(result.current.libraryWorks[0]?.title).toBe("作品0 已更新");
+});
+
+it("列表刷新确认被移除的作品不从旧浏览页复原，原游标仍可继续补齐", async () => {
+  const ids = [works[0].id];
+  const { result, replace, cursors, feed, setMembers } = await setup(undefined, undefined, { collection: ids });
+  replace(works.slice(1));
+  await act(async () => { await result.current.refreshCollection(ids); });
+  await waitFor(() => expect(result.current.libraryWorks.some(work => work.id === ids[0])).toBe(false));
+  setMembers([]);
+  await waitFor(() => expect(result.current.displayWorks).toHaveLength(12));
+  expect(result.current.displayWorks[0]?.id).toBe(works[1].id);
+  expect(cursors()).toEqual([null, "12"]);
+  expect(feed().error).toBeNull();
+});
+
+it.each([[false, 0], [true, 0], [false, 4]] as const)("换版补读时只在无作品可浏览时提示等待（断网返回 %s，保留 %i 项）", async (offline, kept) => {
+  let release!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  const ids = [works[0].id];
+  const next = works.slice(5 - kept, 10 - kept);
+  let pages = 0;
+  const { result, replace, cursors, feed, setMembers } = await setup(async () => {
+    if (++pages === 2) await blocked;
+  }, undefined, { collection: ids, initial: works.slice(0, 5) });
+  try {
+    if (offline) setMembers(ids, false);
+    replace(next);
+    await act(async () => { await result.current.refreshCollection(ids); });
+    await waitFor(() => expect(result.current.displayWorks).toHaveLength(kept));
+    if (offline) {
+      act(() => onlineManager.setOnline(false));
+      setMembers(ids);
+      expect(result.current.paging).toMatchObject({ waitingForNetwork: true, pending: false });
+      expect(cursors()).toEqual([null]);
+      act(() => onlineManager.setOnline(true));
+    }
+    await waitFor(() => expect(cursors()).toEqual([null, null]));
+    expect(result.current.paging).toMatchObject({ waitingForNetwork: false, pending: !kept, total: 5 });
+  } finally {
+    release();
+    act(() => onlineManager.setOnline(true));
+  }
+  await waitFor(() => expect(result.current.displayWorks.map(row => row.id)).toEqual(next.map(row => row.id)));
+  expect(result.current.pending).toBe(false);
+  expect(cursors()).toEqual([null, null]);
+  expect(feed().hasMore).toBe(false);
+});
+
+it.each([[5, false], [20, false], [5, true]] as const)("换版补读失败可重试（旧目录 %i 项，断网 %s）", async (count, offline) => {
+  let pages = 0;
+  const ids = [works[0].id];
+  const { result, replace, cursors } = await setup(async () => {
+    if (++pages !== 2) return;
+    if (offline) onlineManager.setOnline(false);
+    throw new Error("断线");
+  }, undefined, { collection: ids, initial: works.slice(0, count) });
+  try {
+    replace(works.slice(20, 25));
+    await act(async () => { await result.current.refreshCollection(ids); });
+    await waitFor(() => expect(result.current).toMatchObject({ failed: !offline, pending: false,
+      paging: { waitingForNetwork: offline } }));
+    expect(cursors()).toEqual([null, count > 12 ? "12" : null]);
+  } finally {
+    act(() => onlineManager.setOnline(true));
+  }
+  if (!offline) await act(async () => { await result.current.reconnect(); });
+  await waitFor(() => expect(result.current.displayWorks).toHaveLength(5));
+  expect(result.current.failed).toBe(false);
+  expect(cursors()).toHaveLength(3);
+});
+
+it("新索引确认空库时不再补读", async () => {
+  const ids = [works[0].id];
+  const { result, replace, cursors } = await setup(undefined, undefined, { collection: ids, initial: works.slice(0, 5) });
+  replace([]);
+  await act(async () => { await result.current.refreshCollection(ids); });
+  await waitFor(() => expect(result.current.displayWorks).toHaveLength(0));
+  expect(result.current.paging).toMatchObject({ waitingForNetwork: false, pending: false, total: 0 });
+  expect(cursors()).toEqual([null]);
+});
+
+it("第一次筛选已取得新版，清空筛选时不恢复旧版", async () => {
+  const { result, replace, cursors } = await setup();
+  replace(works.map(row => ({ ...row, title: row.title + " 已更新" })));
+  act(() => result.current.paging.change({ tag: "偶数" }));
+  await waitFor(() => expect(result.current.displayWorks[0]?.title).toBe("作品0 已更新"));
+  act(() => result.current.paging.change({ tag: null }));
+  expect(result.current.displayWorks[0]?.title).toBe("作品0 已更新");
+  expect(result.current.libraryWorks[0]?.title).toBe("作品0 已更新");
+  expect(cursors()).toEqual([null]);
+});
+
+it("输入筛选词时离开漫画页，保留的旧网格不能覆盖列表的更新或移除", async () => {
+  const ids = [works[0].id, works[1].id];
+  const { result, replace, setMembers } = await setup();
+  act(() => result.current.paging.change({ query: "还在输入" }));
+  expect(result.current.paging.retainingGrid).toBe(true);
+  setMembers(ids, false);
+  replace(works.slice(1).map(row => ({ ...row, title: row.title + " 已更新" })));
+  await act(async () => { await result.current.refreshCollection(ids); });
+  await waitFor(() => expect(result.current.libraryWorks.find(row => row.id === ids[1])?.title).toBe("作品1 已更新"));
+  expect(result.current.libraryWorks.some(row => row.id === ids[0])).toBe(false);
+});
+
+it("索引失败后重试期间，已更新的预读页不会被旧筛选和详情覆盖", async () => {
+  let release!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  let reads = 0;
+  const { result, replace, feed, open, cursors } = await setup(undefined, async () => {
+    if (++reads === 2) await blocked;
+  });
+  act(() => feed().prepare!(1));
+  await waitFor(() => expect(cursors()).toEqual([null, "12"]));
+  act(() => result.current.paging.change({ tag: "偶数" }));
+  await waitFor(() => expect(result.current.displayWorks[7]?.id).toBe(works[14].id));
+  open(result.current.libraryWorks.find(row => row.id === works[14].id)!);
+  const updated = works.map(row => ({ ...row, title: row.title + " 已更新" }));
+  replace(updated, true);
+  act(() => result.current.refresh());
+  await waitFor(() => expect(result.current.detail?.title).toBe("作品14 已更新"));
+  expect(result.current.displayWorks[7]?.title).toBe("作品14 已更新");
+  expect(cursors()).toEqual([null, "12", null, "12"]);
+  replace(updated);
+  act(() => result.current.refresh());
+  try {
+    await waitFor(() => expect(reads).toBe(2));
+    expect(result.current.detail?.title).toBe("作品14 已更新");
+    expect(result.current.displayWorks[0]?.title).toBe("作品0 已更新");
+  } finally {
+    release();
+  }
+  await waitFor(() => expect(result.current.updating).toBe(false));
+});
+
+it("同一毫秒内连续收到短页也会补齐当前批次并继续预读", async () => {
+  vi.spyOn(Date, "now").mockReturnValue(Date.now());
+  const { result, feed, cursors } = await setup(undefined, undefined, { pageLimit: 4 });
+  expect(cursors()).toEqual([null, "4", "8"]);
+  act(() => feed().prepare!(1));
+  await waitFor(() => expect(cursors()).toEqual([null, "4", "8", "12", "16", "20"]));
+  expect(result.current.displayWorks).toHaveLength(12);
+  act(() => feed().loadMore());
+  await waitFor(() => expect(result.current.displayWorks.map(row => row.id)).toEqual(works.slice(0, 24).map(row => row.id)));
+  expect(feed().loading).toBe(false);
+});
+
+it("快速切回原页长时重新取得浏览游标，不能使用中途失效的旧游标", async () => {
+  const { result, feed, calls, setSize } = await setup();
+  setSize(40);
+  setSize(12);
+  await waitFor(() => expect(result.current.displayWorks).toHaveLength(12));
+  act(() => feed().loadMore());
+  await waitFor(() => expect(feed().loading).toBe(false));
+  expect(feed().error).toBeNull();
+  expect(result.current.displayWorks).toHaveLength(24);
+  expect(calls.map(({ cursor, limit }) => [cursor, limit])).toEqual([[null, 12], [null, 40], [null, 12], ["12", 20]]);
 });

@@ -16,6 +16,9 @@ pub(super) struct Updates {
     // None means queued or in flight. Drop completed checks before new work.
     checks: Mutex<HashMap<String, (u64, Option<Instant>)>>,
     permits: Semaphore,
+    // A legacy upgrade must leave room for an uncached visible comic
+    // even on mobile, where the image decoder has just two slots.
+    comic: Arc<Semaphore>,
     transfers: Mutex<VecDeque<Transfer>>,
 }
 
@@ -33,6 +36,7 @@ impl Default for Updates {
         Self {
             checks: Default::default(),
             permits: Semaphore::new(2),
+            comic: Arc::new(Semaphore::new(1)),
             transfers: Default::default(),
         }
     }
@@ -128,6 +132,51 @@ impl Updates {
         self.reserve(key, epoch, false);
     }
 
+    pub fn queue_comic(&self, core: &Arc<Core>, source: &Remote, epoch: u64) {
+        if !self.reserve(&source.key, epoch, true) {
+            return;
+        }
+        let weak = Arc::downgrade(core);
+        let slot = self.comic.clone();
+        let source = source.clone();
+        tokio::spawn(async move {
+            let Ok(_slot) = slot.acquire().await else {
+                return;
+            };
+            let Some(core) = weak.upgrade() else { return };
+            let Some(updates) = core.media.updates.get() else {
+                return;
+            };
+            let success = async {
+                if covers::generation(&core) != epoch {
+                    return None;
+                }
+                let token = source.token(&core).await.ok()?;
+                let image = covers::load_comic(
+                    &core,
+                    &source.url,
+                    token.as_deref(),
+                    &source.scope,
+                    Some(epoch),
+                )
+                .await
+                .ok()?;
+                if !source.active(&core).await || covers::generation(&core) != epoch {
+                    return None;
+                }
+                let change = match image {
+                    Some(_) => json!(source.key),
+                    None => json!({ "removed": source.key }),
+                };
+                core.emit("mediaCache:imageChanged", change);
+                Some(())
+            }
+            .await
+            .is_some();
+            updates.finish(&source.key, epoch, success);
+        });
+    }
+
     pub fn queue(&self, core: &Arc<Core>, source: &Remote, bytes: &[u8], epoch: u64) {
         if !self.reserve(&source.key, epoch, true) {
             return;
@@ -167,22 +216,26 @@ impl Updates {
                     core.emit("mediaCache:imageChanged", json!(source.key));
                 }
             }
-            let mut checks = updates
-                .checks
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some((g, until)) = checks.get_mut(&source.key) {
-                if *g == epoch {
-                    *until = Some(
-                        Instant::now()
-                            + if success {
-                                RECHECK
-                            } else {
-                                Duration::from_secs(8)
-                            },
-                    );
-                }
-            }
+            updates.finish(&source.key, epoch, success);
         });
+    }
+
+    fn finish(&self, key: &str, epoch: u64, success: bool) {
+        let mut checks = self
+            .checks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((g, until)) = checks.get_mut(key) {
+            if *g == epoch {
+                *until = Some(
+                    Instant::now()
+                        + if success {
+                            RECHECK
+                        } else {
+                            Duration::from_secs(8)
+                        },
+                );
+            }
+        }
     }
 }

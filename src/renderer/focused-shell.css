@@ -45,6 +45,8 @@ button {
 
 /* The desktop sidebar swaps two complete layouts without animating grid tracks. */
 ::view-transition-group(root) { animation-duration: 160ms; }
+/* Keep native wheel scrolling available during the sidebar crossfade. */
+:root:active-view-transition-type(sidebar)::view-transition { pointer-events: none; }
 
 /* WKWebView can start a selection outside a captured pointer's element. */
 [data-tauri-shell], .now-playing-gallery {
@@ -1419,8 +1421,7 @@ button {
   margin-inline: calc(-1 * var(--detail-inset)) calc(-1 * var(--detail-inset-end));
   padding: 10px var(--detail-inset-end) 10px var(--detail-inset);
   border-bottom: 1px solid var(--fs-border);
-  background: color-mix(in srgb, var(--fs-bg) 94%, transparent);
-  backdrop-filter: blur(14px);
+  background: var(--fs-bg);
 }
 
 .app-shell .work-detail-back,

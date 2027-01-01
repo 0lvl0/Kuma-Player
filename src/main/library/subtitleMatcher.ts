@@ -44,7 +44,7 @@ export function findMatchingSubtitle(
     const subPath = normalize(sub.relativePath);
     const subDir = subPath.substring(0, subPath.lastIndexOf("/"));
     const subName = subPath.substring(subPath.lastIndexOf("/") + 1).replace(/\.[^.]+$/, "");
-    return subDir === audioDir && (subName.includes(audioName) || audioName.includes(subName))
+    return subDir === audioDir && (containsStem(subName, audioName) || containsStem(audioName, subName))
       && (audioTrackNum === null || extractTrackNumber(subName) === null);
   });
   if (partialMatch) return partialMatch;
@@ -56,6 +56,19 @@ export function findMatchingSubtitle(
     return subName === audioName;
   });
   return nameOnlyMatch;
+}
+
+// 语言标识可能挡住开头的轨号。数字前只允许补零，避免把 101 中的 01 当成第一轨。
+function containsStem(name: string, stem: string): boolean {
+  if (!stem) return false;
+  for (let at = name.indexOf(stem); at >= 0; at = name.indexOf(stem, at + stem.length)) {
+    const right = name.slice(at + stem.length);
+    // 第 0 轨可以写成 00，其它轨号末尾补数字会改变轨号。
+    if (/\d$/.test(stem) && /^\d/.test(right) && (/[1-9]0*$/.test(stem) || /^0*[1-9]/.test(right))) continue;
+    if (/^\d/.test(stem) && /[1-9]0*$/.test(name.slice(0, at))) continue;
+    return true;
+  }
+  return false;
 }
 
 /**

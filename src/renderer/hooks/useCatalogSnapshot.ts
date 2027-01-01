@@ -9,19 +9,21 @@ export interface CatalogPosition {
   path?: string | null;
   loadedCount?: number;
   offset?: number;
-  origin?: { list: RefObject<HTMLElement | null>; index: number };
+  origin?: { list: RefObject<HTMLElement | null>; index: number; width?: number };
 }
 
-// Leave even a partly visible selection alone. Otherwise align the nearest
-// edge, including when the card is taller than a phone in landscape.
-export function selectionShift(start: number, end: number, height: number) {
-  if (!height || end <= start || (end > 0 && start < height)) return 0;
+// Keep partial cards in place on an ordinary return. A rotated phone may
+// show only a sliver of the card, so reveal as much as fits in that case.
+export function selectionShift(start: number, end: number, height: number, rotated = false) {
+  if (!height || end <= start) return 0;
+  const visible = Math.min(end, height) - Math.max(start, 0);
+  if (rotated ? visible >= Math.min(end - start, height) - 1 : visible > 0) return 0;
   return Math.abs(start) < Math.abs(end - height) ? start : end - height;
 }
 
-export function revealCard(list: HTMLElement, rect: Pick<DOMRect, "top" | "bottom">) {
+export function revealCard(list: HTMLElement, rect: Pick<DOMRect, "top" | "bottom">, rotated = false) {
   const viewport = list.getBoundingClientRect();
-  const shift = selectionShift(rect.top - viewport.top, rect.bottom - viewport.top, viewport.height);
+  const shift = selectionShift(rect.top - viewport.top, rect.bottom - viewport.top, viewport.height, rotated);
   if (shift) list.scrollTop += shift;
 }
 
@@ -32,14 +34,16 @@ export function catalogSelection(list: RefObject<HTMLElement | null>, id: string
   const box = list.current;
   const local = box?.querySelector(".work-grid-viewport .work-grid")?.children[index]?.getBoundingClientRect();
   const offset = local?.height && box ? local.top - box.getBoundingClientRect().top : undefined;
-  return { id, top: box?.scrollTop ?? 0, offset, origin: { list, index } };
+  return { id, top: box?.scrollTop ?? 0, offset, origin: { list, index, width: box?.clientWidth } };
 }
 
-// Media queries can rerender an inert page while the user is still in
-// details. Only a genuinely remounted catalog should consume this snapshot.
-export function remountPosition(position?: RefObject<CatalogPosition | null>) {
+// A covered catalog may rerender on rotation. A replacement, however, must
+// seed its virtual rows before React detaches the old ref in the same commit.
+export function remountPosition(list: RefObject<HTMLElement | null>, position?: RefObject<CatalogPosition | null>) {
   const target = position?.current;
-  return target?.origin?.list.current ? null : target;
+  // Other retained pages (e.g. Recent) also rerender at layout breakpoints.
+  // They must not consume a selection while its original catalog is mounted.
+  return list.current && target?.origin?.list.current ? null : target;
 }
 
 export function revealRetainedCatalog(position: RefObject<CatalogPosition | null>) {
@@ -47,19 +51,20 @@ export function revealRetainedCatalog(position: RefObject<CatalogPosition | null
   position.current = null;
   const view = target?.origin?.list.current;
   if (!view || !target?.origin) return;
-  const { index } = target.origin;
+  const { index, width } = target.origin;
+  const rotated = window.dlsitePlayer?.isMobile && width !== undefined && width !== view.clientWidth;
   const extent = view.querySelector<HTMLElement>(".catalog-extent");
   const card = extent
     ? extent.querySelector(`[data-work-index="${index}"]`) ??
       Array.from(extent.querySelectorAll<HTMLElement>("[data-work-id]")).find(node => node.dataset.workId === target.id)
     : view.querySelector(".work-grid")?.children[index];
-  if (card) return revealCard(view, card.getBoundingClientRect());
+  if (card) return revealCard(view, card.getBoundingClientRect(), rotated);
   const pitch = Number(extent?.dataset.rowPitch);
   const columns = Number(extent?.dataset.columns);
   if (extent && columns && pitch && index >= 0) {
     const top = extent.getBoundingClientRect().top + Math.floor(index / columns) * pitch;
     const gap = parseFloat(getComputedStyle(extent.firstElementChild!).rowGap) || 0;
-    revealCard(view, { top, bottom: top + pitch - gap });
+    revealCard(view, { top, bottom: top + pitch - gap }, rotated);
   }
 }
 

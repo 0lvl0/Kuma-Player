@@ -2,9 +2,10 @@ import { act, fireEvent, render, renderHook, screen } from "@testing-library/rea
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { LibraryMediaItem, LibraryWorkSummary } from "../../../src/shared/types";
-import { rememberPlayback, resumeTarget } from "../../../src/renderer/playbackHistory";
+import { matchingPlaybackEntry, rememberPlayback, resumeTarget } from "../../../src/renderer/playbackHistory";
 import { usePlaybackSession } from "../../../src/renderer/hooks/usePlaybackSession";
 import { PlaybackQueue } from "../../../src/renderer/components/PlaybackControls";
+import { audioIdentity } from "../../../src/renderer/mobile/nativeQueue";
 import { MobileQueueSheet } from "../../../src/renderer/mobile/MobileTransport";
 
 function media(id: string, type: LibraryMediaItem["type"] = "audio"): LibraryMediaItem {
@@ -44,6 +45,72 @@ describe("usePlaybackSession", () => {
   afterEach(() => {
     localStorage.clear();
     vi.unstubAllGlobals();
+  });
+
+  it("同编号重名行优先定位准确地址，加入新目录中的第二行时保留原始序号", () => {
+    const first = media("01.wav");
+    const second = { ...first, path: "/other/01.wav", url: "file:///other/01.wav" };
+    expect(resumeTarget(work([first, second]), { ...second })?.track).toBe(second);
+    const album = { ...work([first, { ...first }]), sourceType: "kikoeru" as const };
+    const fresh = { ...album, mediaFiles: album.mediaFiles.map(row => ({ ...row })) };
+    const { result } = renderHook(() => usePlaybackSession());
+    act(() => result.current.start({ work: album, track: first }));
+    act(() => result.current.enqueue(fresh, fresh.mediaFiles[1], "next"));
+    act(() => result.current.enqueue(fresh, fresh.mediaFiles[1], "next"));
+    expect(result.current.session?.queue).toHaveLength(2);
+    act(() => result.current.playAt(1));
+    expect(result.current.session?.track).toBe(result.current.session?.work.mediaFiles[1]);
+  });
+
+  it.each([false, true])("重名同编号的音轨换序后，混合队列不会替换另一首，网关换链 %s", renewed => {
+    const a = media("01.wav");
+    const b = { ...a, path: "/other/01.wav", url: "file:///other/01.wav" };
+    const c = media("03.wav");
+    const album = { ...work([a, b]), sourceType: "kikoeru" as const };
+    const next = { ...b, url: renewed ? b.url + "?new" : b.url };
+    const detail = { ...album, mediaFiles: [next, { ...a }] };
+    const { result } = renderHook(() => usePlaybackSession());
+    act(() => result.current.start({ work: album, track: a }));
+    act(() => result.current.enqueue({ ...work([c]), id: "other" }, c, "end"));
+    const before = result.current.session;
+    act(() => result.current.enqueue(detail, detail.mediaFiles[1], "next"));
+    expect(result.current.session).toBe(before);
+    act(() => result.current.enqueue(detail, detail.mediaFiles[0], "end"));
+    const after = result.current.session!;
+    expect(after.queue).toEqual([a, c, next]);
+    expect(after.webSource ?? after.track).toBe(a);
+    expect(audioIdentity(after, 0)).not.toBe(audioIdentity(after, 2));
+  });
+
+  it.each(["A", "B"])("混合队列换序时只更新部分链接，保留正在播放的 %s", current => {
+    const index = current === "A" ? 0 : 1;
+    const a = media("01.wav");
+    const b = { ...a, path: "/other/01.wav", url: "file:///other/01.wav" };
+    const c = media("03.wav");
+    const album = { ...work([a, b]), sourceType: "kikoeru" as const };
+    const fresh = { ...album, mediaFiles: [{ ...b, path: b.path + "?2", url: b.url + "?2" }, { ...a }] };
+    const { result } = renderHook(() => usePlaybackSession());
+    const playing = album.mediaFiles[index];
+    act(() => result.current.start({ work: album, track: playing }));
+    act(() => result.current.enqueue({ ...work([c]), id: "other" }, c, "end"));
+    expect(matchingPlaybackEntry(album, playing, fresh)).toBe(fresh.mediaFiles[1 - index]);
+    const before = result.current.session;
+    act(() => result.current.enqueue(fresh, fresh.mediaFiles[1 - index], "end"));
+    expect(result.current.session).toBe(before);
+    act(() => result.current.reconcileWorks([fresh], playing));
+    const updated = result.current.session!;
+    expect(updated.queue).toEqual([fresh.mediaFiles[1], fresh.mediaFiles[0], c]);
+    expect(updated.track).toBe(fresh.mediaFiles[1 - index]);
+    expect(updated.webSource).toBe(playing);
+  });
+
+  it("只有一份目录里的地址唯一时，同名同编号的两轨仍按原序号区分", () => {
+    const a = media("01.wav");
+    const b = { ...a, path: "/other/01.wav" };
+    const original = { ...work([a, { ...a }]), sourceType: "kikoeru" as const };
+    const other = { ...original, mediaFiles: [b, { ...a }] };
+    expect(matchingPlaybackEntry(original, a, other)).toBe(b);
+    expect(matchingPlaybackEntry(other, other.mediaFiles[1], original)).toBe(original.mediaFiles[1]);
   });
 
   it.each(["桌面", "移动"])("%s混合队列重排后能看到并读出所属作品，同名同路径也能区分", (device) => {
@@ -146,7 +213,7 @@ describe("usePlaybackSession", () => {
     expect(result.current.session?.queue).toEqual([fresh[0], fresh[2]]);
     expect(result.current.canNext).toBe(false);
     rememberPlayback(result.current.session!);
-    expect(resumeTarget(updated)?.track).toBe(fresh[1]);
+    expect(resumeTarget(updated)?.track).toBe(fresh[2]);
     act(() => result.current.start({ work: updated, track: fresh[0] }));
     expect(result.current.session?.queue).toEqual([fresh[1], fresh[0], fresh[2]]);
   });
@@ -161,6 +228,47 @@ describe("usePlaybackSession", () => {
     expect(result.current.session?.queue).toEqual([a]);
     act(() => result.current.queueActions.restore!());
     expect(result.current.session).toMatchObject({ queue:[b,a], queueIndex:1, track:a });
+  });
+
+  it("从文件夹续播原手动队列排除的音轨，目录刷新和切歌后仍保留原顺序", () => {
+    const [a,b,c] = ["a.wav","b.wav","c.wav"].map(name => media(name));
+    const album = work([a,b,c]);
+    const { result } = renderHook(() => usePlaybackSession());
+    act(() => result.current.start({work:album,track:c,saved:{
+      track:"0:audio:c.wav",repeatMode:"all",manual:["0:audio:b.wav","0:audio:a.wav"],
+    }}));
+    expect(result.current.session).toMatchObject({track:c,queue:[c,b,a],repeatMode:"all"});
+    const fresh = album.mediaFiles.map(row => ({...row,url:row.url+"?renewed"}));
+    act(() => result.current.reconcileWorks([work(fresh)]));
+    act(() => result.current.next());
+    expect(result.current.session).toMatchObject({track:fresh[1],queue:[fresh[1],fresh[0]],queueIndex:0});
+  });
+
+  it.each([false,true])("临时续播时还原打乱，接着按原手动顺序播放，预先打乱 %s", preShuffled => {
+    const [a,b,c] = ["a.wav","b.wav","c.wav"].map(name => media(name));
+    const album = work([a,b,c]);
+    const { result } = renderHook(() => usePlaybackSession());
+    act(() => result.current.start({work:album,track:c,saved:{
+      track:"0:audio:c.wav",repeatMode:"all",manual:["0:audio:b.wav","0:audio:a.wav"],
+      shuffled:preShuffled ? ["0:audio:a.wav","0:audio:b.wav"] : undefined,
+    }}));
+    if (!preShuffled) act(() => result.current.queueActions.shuffle!());
+    expect(result.current.session?.beforeShuffle).toEqual([b,a]);
+    act(() => result.current.queueActions.restore!());
+    expect(result.current.session).toMatchObject({track:c,queue:[c,b,a],retireOnSkip:c});
+    act(() => result.current.next());
+    expect(result.current.session).toMatchObject({track:b,queue:[b,a],queueIndex:0});
+  });
+
+  it("打乱隐藏的视频续播时还原顺序，切歌后仍保留原有视频", () => {
+    const a = media("a.wav"), v = media("v.mp4","video");
+    const { result } = renderHook(() => usePlaybackSession());
+    act(() => result.current.start({work:work([v,a]),track:v,saved:{
+      track:"0:video:v.mp4",repeatMode:"all",shuffled:["0:audio:a.wav"],
+    }}));
+    act(() => result.current.queueActions.restore!());
+    act(() => result.current.next());
+    expect(result.current.session).toMatchObject({track:a,queue:[v,a],queueIndex:1});
   });
 
   it("混合队列换签时刷新非当前作品，移除、切歌再还原仍有有效的当前项", () => {
@@ -195,6 +303,26 @@ describe("usePlaybackSession", () => {
     expect(restored.queue[restored.queueIndex]).toBe(last[1]);
   });
 
+  it.each(["kikoeru", "generic_folder"] as const)("混合队列中从 %s 的新目录点播，保留顺序且不再使用旧地址", (sourceType) => {
+    const files = (version: number) => ["a.wav", "b.wav"].map(name => {
+      const path = sourceType === "kikoeru" ? `https://audio.test/${name}?v=${version}` : `/Volumes/NAS ${version}/${name}`;
+      return { ...media(name), type: "audio" as const, path, url: sourceType === "kikoeru" ? path : "file://" + path };
+    });
+    const local = media("a.wav");
+    const old = { ...work(files(1)), id: "other", sourceType };
+    const fresh = { ...old, mediaFiles: files(2) };
+    const { result } = renderHook(() => usePlaybackSession());
+    act(() => result.current.start({ work: work([local]), track: local }));
+    act(() => result.current.enqueue(old, old.mediaFiles[1], "end"));
+    act(() => result.current.enqueue(old, old.mediaFiles[0], "end"));
+    act(() => result.current.start({ work: fresh, track: fresh.mediaFiles[1] }));
+    expect(result.current.session?.track).toBe(fresh.mediaFiles[1]);
+    expect(result.current.session?.work).toBe(fresh);
+    expect(result.current.session?.queue).toEqual([local, fresh.mediaFiles[1], fresh.mediaFiles[0]]);
+    act(() => result.current.next());
+    expect(result.current.session?.track).toBe(fresh.mediaFiles[0]);
+  });
+
   it("损坏的还原队列不会产生负索引，越界与小数索引也不会替换当前项", () => {
     const [a,b] = ["a.wav","b.wav"].map(name => ({ ...media(name), type:"audio" as const }));
     const { result } = renderHook(() => usePlaybackSession());
@@ -204,6 +332,21 @@ describe("usePlaybackSession", () => {
     act(() => result.current.queueActions.restore!());
     act(() => result.current.playAt(0.5));
     expect(result.current.session).toMatchObject({queueIndex:1,track:b,queue:[a,b]});
+    expect(result.current.queueActions.restore).toBeUndefined();
+  });
+
+  it("移除随机队列的全部可见来源时，其他作品被随机隐藏的视频仍在原队列中待播", () => {
+    const audio = { ...work([media("1.mp3"), media("2.mp3")]), sourceType: "kikoeru" as const };
+    const video = { ...work([media("film.mp4", "video")]), id: "video" };
+    const { result } = renderHook(() => usePlaybackSession());
+    act(() => result.current.start({ work: audio, track: audio.mediaFiles[0] }));
+    act(() => result.current.enqueue(video, video.mediaFiles[0], "end"));
+    act(() => result.current.queueActions.shuffle!());
+    expect(result.current.session?.queue).toEqual(audio.mediaFiles);
+    act(() => result.current.detachSource(owner => owner.id === audio.id));
+    expect(result.current.session).toMatchObject({
+      queue: video.mediaFiles, work: video, track: video.mediaFiles[0], queueIndex: 0, waitingForPlay: true,
+    });
     expect(result.current.queueActions.restore).toBeUndefined();
   });
 
@@ -613,13 +756,27 @@ describe("usePlaybackSession", () => {
     expect(result.current.session?.track).toBe(result.current.session?.queue[1]);
   });
 
-  it("prefers exact queue identity when duplicate external ids are encountered", () => {
+  it("混合队列里相同链接和编号分属多个目录时，点播保留指定目录", () => {
+    const first = { ...media("rain.mp3"), relativePath: "A/rain.mp3" };
+    const second = { ...first, relativePath: "B/rain.mp3" };
+    const album = { ...work([first, second]), sourceType: "kikoeru" as const };
+    const other = { ...work([media("local.mp3")]), id: "other" };
+    const { result } = renderHook(() => usePlaybackSession());
+    act(() => result.current.start({ work: album, track: first }));
+    act(() => result.current.enqueue(other, other.mediaFiles[0], "end"));
+    act(() => result.current.playAt(2));
+    act(() => result.current.start({ work: album, track: second }));
+    expect(result.current.session?.track).toBe(second);
+    expect(result.current.session?.queueIndex).toBe(1);
+  });
+
+  it.each([true, false])("同一外部编号有多个文件时按实际路径点播（复制条目 %s）", cloned => {
     const first = media("duplicate.mp3");
     const second = { ...media("duplicate.mp3"), path: "/other/duplicate.mp3", url: "file:///other/duplicate.mp3" };
     const currentWork = work([first, second]);
     const { result } = renderHook(() => usePlaybackSession());
 
-    act(() => result.current.start({ work: currentWork, track: second }));
+    act(() => result.current.start({ work: currentWork, track: cloned ? { ...second } : second }));
 
     expect(result.current.session?.queueIndex).toBe(1);
     expect(result.current.session?.track).toBe(second);

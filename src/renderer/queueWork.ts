@@ -2,6 +2,26 @@ import { isAsmrServerUrl } from "../shared/kikoeruProvider";
 import type { LibraryMediaItem, LibraryWorkSummary } from "../shared/types";
 import { getWorkDisplayCode } from "./components/workMetadata";
 
+// A shared Kikoeru link isn't enough to identify the row a menu opened on.
+// Keep the ordinary path for unique files, and qualify only repeated URLs.
+const menuKeys = new WeakMap<LibraryMediaItem[], Map<LibraryMediaItem, string>>();
+export function queueMenuKeys(work: LibraryWorkSummary) {
+  if (work.sourceType !== "kikoeru") return;
+  const files = work.mediaFiles;
+  let keys = menuKeys.get(files);
+  if (!keys) {
+    keys = new Map();
+    const seen = new Set<string>();
+    for (const [index, file] of files.entries()) {
+      if (file.type === "image") continue;
+      if (seen.has(file.path)) keys.set(file, JSON.stringify([file.path, file.relativePath, index]));
+      seen.add(file.path);
+    }
+    menuKeys.set(files, keys);
+  }
+  return keys;
+}
+
 interface QueueWork {
   id: string;
   label: string;

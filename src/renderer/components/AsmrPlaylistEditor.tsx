@@ -1,5 +1,5 @@
 import { ListPlus, SpinnerGap } from "@phosphor-icons/react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient, type QueryClient, type QueryFilters } from "@tanstack/react-query";
 import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { channels } from "../../main/ipc/channels";
 import type { AsmrPlaylistMembership } from "../../shared/asmrPlaylists";
@@ -12,10 +12,29 @@ export function asmrPlaylistKey(root: LibraryRootSummary, username: string) {
   return ["asmr-playlists", root.id, root.path, username] as const;
 }
 
+// First pages and inactive reads can otherwise return stale data after an edit.
+// Cancellation settles a previous refresh early, so a manual sync must follow
+// any replacement for the same query until the latest edit has been read.
+const refreshes = new WeakMap<object, Promise<void>>();
+export function refreshPlaylistReads(client: QueryClient, filters: QueryFilters) {
+  const reads = new Set(client.getQueryCache().findAll(filters));
+  const task: Promise<void> = client.cancelQueries(filters)
+    .then(() => client.invalidateQueries({ ...filters, predicate: query => reads.has(query) }))
+    .then(async () => {
+      for (const read of reads) {
+        const latest = refreshes.get(read);
+        if (latest === task) refreshes.delete(read);
+        else if (latest) await latest;
+      }
+    });
+  for (const read of reads) refreshes.set(read, task);
+  return task;
+}
+
 type Target = { workId: number; title: string };
 const Editor = createContext<{ rootId: number; open: (target: Target) => void } | null>(null);
 
-type Edit = { playlistId: string; name: string; included: boolean; checking?: boolean };
+type Edit = { playlistId: string; name: string; included: boolean; checking?: boolean; unconfirmed?: boolean };
 type EditState = {
   pending: Map<string, Edit>;
   failures: Map<string, { name: string; error: unknown }>;
@@ -133,7 +152,8 @@ function MembershipDialog({ root, username, target, isCurrent, onBackgroundError
     const pending = new Map(state.pending);
     const failures = new Map(state.failures);
     // A reversal made during this write stays queued behind earlier edits.
-    if (pending.get(playlistId)?.included === included) {
+    const queued = pending.get(playlistId);
+    if (queued?.included === included) {
       pending.delete(playlistId);
       if (error) {
         failures.set(playlistId, { name, error });
@@ -142,6 +162,8 @@ function MembershipDialog({ root, username, target, isCurrent, onBackgroundError
           ? `ASMR.ONE 未能确认是否已${action}，请重新打开播放列表核对。`
           : `ASMR.ONE 同步失败，未能${action}。${errorMessage(error)}`);
       }
+    } else if (queued && error && timedOut(error)) {
+      pending.set(playlistId, { ...queued, unconfirmed: true });
     }
     // A later successful row also updates this shared query. Unresolved
     // changes still require a fresh read the next time the dialog opens.
@@ -159,7 +181,8 @@ function MembershipDialog({ root, username, target, isCurrent, onBackgroundError
     const rows = await readRows().catch(() => undefined);
     if (!isCurrent() || draft.read().pending.get(playlistId) !== check) return;
     const latest = client.getQueryData<AsmrPlaylistMembership[]>(membershipKey)?.find(row => String(row.id) === playlistId);
-    const result = latest !== before ? latest : rows?.find(row => String(row.id) === playlistId);
+    // A changed count or name alone does not supersede a membership check.
+    const result = latest?.included !== before?.included ? latest : rows?.find(row => String(row.id) === playlistId);
     if (result && result !== latest) client.setQueryData<AsmrPlaylistMembership[]>(membershipKey, previous =>
       previous?.map(row => String(row.id) === playlistId ? result : row));
     settle(check, result?.included === edit.included ? undefined : error);
@@ -180,11 +203,23 @@ function MembershipDialog({ root, username, target, isCurrent, onBackgroundError
           draft.update({ writing: playlistId });
           changed.add(playlistId);
           try {
+            const before = client.getQueryData<AsmrPlaylistMembership[]>(membershipKey);
             const rows = await api.invoke<AsmrPlaylistMembership[]>(channels.asmrPlaylistsSetMembership, {
               ...payload, playlistId, included,
             });
             if (!isCurrent()) return;
-            client.setQueryData(membershipKey, rows);
+            client.setQueryData<AsmrPlaylistMembership[]>(membershipKey, current => {
+              if (!current || current === before) return rows;
+              // A timeout check may have confirmed another row while this
+              // write was in flight. Its older snapshot must not undo that.
+              const initial = new Map(before?.map(row => [String(row.id), row.included]));
+              const confirmed = new Map<string, AsmrPlaylistMembership>();
+              for (const row of current) {
+                const id = String(row.id);
+                if (id !== playlistId && initial.get(id) !== row.included) confirmed.set(id, row);
+              }
+              return rows.map(row => confirmed.get(String(row.id)) ?? row);
+            });
             settle(edit);
           } catch (error) {
             if (!isCurrent()) return;
@@ -200,8 +235,8 @@ function MembershipDialog({ root, username, target, isCurrent, onBackgroundError
           scope.active.delete(workId);
         }
         if (isCurrent() && changed.size) {
-          void client.invalidateQueries({ queryKey: [...key, "snapshot"] });
-          for (const id of changed) void client.invalidateQueries({ queryKey: [...key, "works", id] });
+          void refreshPlaylistReads(client, { queryKey: [...key, "snapshot"] });
+          for (const id of changed) void refreshPlaylistReads(client, { queryKey: [...key, "works", id] });
         }
       }
     },
@@ -215,8 +250,11 @@ function MembershipDialog({ root, username, target, isCurrent, onBackgroundError
     failures.delete(playlistId);
     // A queued edit can be cancelled locally. A write already sent to the
     // server needs a subsequent absolute choice to undo it.
-    if (current.writing === playlistId || current.pending.get(playlistId)?.checking || included !== row.included) {
-      pending.set(playlistId, { playlistId, name: row.name, included });
+    // After a timeout the cached value cannot prove a reversal is redundant.
+    const previous = current.pending.get(playlistId);
+    const unconfirmed = previous?.checking || previous?.unconfirmed;
+    if (current.writing === playlistId || unconfirmed || included !== row.included) {
+      pending.set(playlistId, { playlistId, name: row.name, included, unconfirmed });
     }
     draft.update({ pending, failures, saved: undefined });
     if (pending.size && !draft.sending) {

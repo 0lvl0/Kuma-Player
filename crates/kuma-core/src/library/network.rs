@@ -675,11 +675,14 @@ mod smb {
         });
         assert!(Arc::ptr_eq(&a, &b));
         assert_eq!(*sim.probes.lock().unwrap(), 1);
-        let next = discovery.since(Instant::now(), false).await;
+        // Equal clock samples count as overlapping. Model strictly later
+        // requests explicitly, even when a release build fits in one tick.
+        let later = || Instant::now() + Duration::from_nanos(1);
+        let next = discovery.since(later(), false).await;
         assert!(!Arc::ptr_eq(&a, &next));
         assert_eq!(*sim.probes.lock().unwrap(), 2);
-        let (background, forced) = tokio::join!(biased; discovery.since(Instant::now(), false), async {
-            discovery.since(Instant::now(), true).await
+        let (background, forced) = tokio::join!(biased; discovery.since(later(), false), async {
+            discovery.since(later(), true).await
         });
         assert!(!Arc::ptr_eq(&background, &forced));
         assert_eq!(*sim.probes.lock().unwrap(), 4);

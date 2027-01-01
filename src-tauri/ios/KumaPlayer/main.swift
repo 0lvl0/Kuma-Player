@@ -15,6 +15,9 @@ private func registerAudio(_ callback: @convention(c) (UnsafePointer<CChar>) -> 
 @_silgen_name("kuma_register_appearance")
 private func registerAppearance(_ callback: @convention(c) (UnsafeMutableRawPointer?, Int32) -> Void)
 
+@_silgen_name("kuma_register_video_status_bar")
+private func registerVideoStatusBar(_ callback: @convention(c) (UnsafeMutableRawPointer?, Bool) -> Void)
+
 private enum AppEvent: Int32 {
     case interrupted = 1, resumeAllowed, resumeDenied, headphonesRemoved, audioReset, memoryWarning
     case offline = 10, unmetered, metered
@@ -86,6 +89,15 @@ registerAppearance { pointer, style in
         guard window.overrideUserInterfaceStyle != appearance else { return }
         window.overrideUserInterfaceStyle = appearance
         window.rootViewController?.setNeedsStatusBarAppearanceUpdate()
+    }
+}
+registerVideoStatusBar { pointer, hidden in
+    guard let pointer, Thread.isMainThread else { return }
+    MainActor.assumeIsolated {
+        let controller = Unmanaged<UIViewController>.fromOpaque(pointer).takeUnretainedValue()
+        // Tao's controller adds this setter and requests a UIKit appearance update.
+        guard controller.responds(to: NSSelectorFromString("setPrefersStatusBarHidden:")) else { return }
+        controller.setValue(hidden, forKey: "prefersStatusBarHidden")
     }
 }
 registerAudio(nativeAudioCommand)

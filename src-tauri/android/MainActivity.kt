@@ -7,11 +7,32 @@ import android.webkit.WebView
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.enableEdgeToEdge
+import androidx.annotation.Keep
 import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import java.util.concurrent.CompletableFuture
 
 class MainActivity : TauriActivity() {
+    private var previousBarBehavior: Int? = null
+
+    @Keep
+    fun setVideoStatusBarHidden(hidden: Boolean) {
+        val bars = WindowCompat.getInsetsController(window, window.decorView)
+        val status = WindowInsetsCompat.Type.statusBars()
+        if (hidden) {
+            if (previousBarBehavior == null) previousBarBehavior = bars.systemBarsBehavior
+            bars.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            bars.hide(status)
+        } else {
+            val previous = previousBarBehavior ?: return
+            bars.show(status)
+            bars.systemBarsBehavior = previous
+            previousBarBehavior = null
+        }
+    }
+
     // Keep our callback separate from the file picker's permission listener.
     private var networkResult: CompletableFuture<Boolean>? = null
     private val networkPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {

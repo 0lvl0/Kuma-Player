@@ -1,10 +1,16 @@
 //! Per-work queue state. The hot row never contains an ordering blob.
 //! File keys identify occurrences inside a work, never granted URLs.
 use crate::{kikoeru, playback_plan::Repeat, Core};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{
+    params, types::ValueRef, Connection, OptionalExtension, Transaction, TransactionBehavior,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::sync::Arc;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::Arc,
+};
 
 const INVALID: &str = "队列记录无效。";
 const FAILED: &str = "无法访问播放队列记录。";
@@ -21,7 +27,16 @@ pub(crate) fn init(db: &Connection) -> Result<(), String> {
           scope TEXT NOT NULL, work TEXT NOT NULL, manual TEXT, shuffled TEXT,
           PRIMARY KEY(scope,work),
           FOREIGN KEY(scope,work) REFERENCES queue_heads(scope,work) ON DELETE CASCADE
-        ) WITHOUT ROWID;",
+        ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS queue_renames (
+          work TEXT PRIMARY KEY, scope TEXT NOT NULL DEFAULT '' CHECK(scope=''),
+          root INTEGER NOT NULL, expected BLOB NOT NULL, mapping TEXT NOT NULL,
+          FOREIGN KEY(scope,work) REFERENCES queue_heads(scope,work) ON DELETE CASCADE
+        ) WITHOUT ROWID;
+        -- An explicit selection wins, even a no-op upsert of the same name.
+        CREATE TRIGGER IF NOT EXISTS cancel_queue_rename BEFORE INSERT ON queue_heads
+          WHEN NEW.scope='' AND EXISTS(SELECT 1 FROM queue_renames WHERE work=NEW.work)
+          BEGIN DELETE FROM queue_renames WHERE work=NEW.work; END;",
     )
     .map_err(|_| FAILED.to_owned())
 }
@@ -89,6 +104,230 @@ pub(crate) fn encode(items: impl IntoIterator<Item = String>) -> Result<String, 
     String::from_utf8(bytes).map_err(|_| INVALID.into())
 }
 
+// Only current local directory rows can prove that two relative names
+// identify one file. Never apply these translations to a later selection.
+#[derive(Default)]
+pub(crate) struct LocalRenames(HashMap<String, String>);
+
+impl LocalRenames {
+    pub(crate) fn record(&mut self, kind: &str, old: &str, new: &str) {
+        let key = format!("0:{kind}:{new}");
+        if valid_key(&key) {
+            self.0.insert(format!("0:{kind}:{old}"), key);
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    // Leave an unreadable field untouched. A removed or unknown entry is
+    // not evidence of a rename, and may become available again.
+    fn order<'a>(
+        &'a self,
+        text: &str,
+        used: &mut BTreeMap<&'a String, &'a String>,
+    ) -> Option<String> {
+        if text.len() > MAX_BYTES {
+            return None;
+        }
+        let keys: Vec<String> = serde_json::from_str(text).ok()?;
+        if keys.len() > LIMIT || !keys.iter().any(|k| self.0.contains_key(k)) {
+            return None;
+        }
+        // A previously unavailable destination may already have its own
+        // slot. Keep that slot. A swap moves both keys in one pass.
+        let fixed: HashSet<_> = keys.iter().filter(|k| !self.0.contains_key(*k)).collect();
+        let result = encode(keys.iter().filter_map(|key| match self.0.get(key) {
+            Some(next) if fixed.contains(next) => None,
+            Some(next) => Some(next.clone()),
+            None => Some(key.clone()),
+        }))
+        .ok()?;
+        used.extend(keys.iter().filter_map(|key| self.0.get_key_value(key)));
+        Some(result)
+    }
+
+    // The catalog and queue use separate WAL files. Commit a short intent
+    // before publishing the catalog. Removing it and changing the queue then
+    // always commit together. A new selection can cancel it in between.
+    pub(crate) fn stage<'a>(
+        &self,
+        catalog: &Connection,
+        store: &'a Connection,
+        work: &str,
+        retry: Option<&[u8]>,
+    ) -> rusqlite::Result<Transaction<'a>> {
+        let mut db = store.unchecked_transaction()?;
+        let claim = |db: &Connection, stamp: &[u8]| {
+            db.execute(
+                "DELETE FROM queue_renames WHERE work=? AND expected=?",
+                params![work, stamp],
+            )
+        };
+        if let Some(expected) = retry {
+            if claim(&db, expected)? == 0 {
+                return Ok(db);
+            }
+        }
+
+        let mut hash = Sha256::new();
+        let mut used = BTreeMap::new();
+        let saved = db
+            .query_row(
+                "SELECT h.track,o.manual,o.shuffled,h.repeat_mode
+             FROM queue_heads h LEFT JOIN queue_orders o USING(scope,work)
+             WHERE h.scope='' AND h.work=?",
+                [work],
+                |r| {
+                    let head = r
+                        .get_ref(0)?
+                        .as_str()
+                        .ok()
+                        .and_then(|k| self.0.get_key_value(k));
+                    used.extend(head);
+                    let mut order = |value: ValueRef<'_>| {
+                        value
+                            .as_str()
+                            .ok()
+                            .and_then(|text| self.order(text, &mut used))
+                    };
+                    let manual = order(r.get_ref(1)?);
+                    let shuffled = order(r.get_ref(2)?);
+                    if head.is_none() && manual.is_none() && shuffled.is_none() {
+                        return Ok(None);
+                    }
+                    hash.update([
+                        head.is_some() as u8,
+                        manual.is_some() as u8,
+                        shuffled.is_some() as u8,
+                    ]);
+                    // Hash the exact old fields without copying either large order.
+                    for i in 0..4 {
+                        let value = r.get_ref(i)?;
+                        hash.update([value.data_type() as u8]);
+                        if let Some(bytes) = value.as_bytes_or_null()? {
+                            hash.update((bytes.len() as u64).to_le_bytes());
+                            hash.update(bytes);
+                        }
+                    }
+                    Ok(Some((head, manual, shuffled)))
+                },
+            )
+            .optional()?;
+        let Some((head, manual, shuffled)) = saved.flatten() else {
+            return Ok(db);
+        };
+
+        // Only the exact post-scan catalog is evidence of a successful first
+        // commit. A rolled-back swap can have the very same paths and sizes.
+        let mapping = serde_json::to_string(&used)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        hash.update((mapping.len() as u64).to_le_bytes());
+        hash.update(&mapping);
+        let root = catalog
+            .query_row(
+                "SELECT w.id,w.root_id,i.tracks FROM works w JOIN local_work_identity i
+             ON i.work_id=w.id WHERE w.stable_id=?",
+                [work],
+                |r| {
+                    hash.update(r.get::<_, u64>(0)?.to_le_bytes());
+                    let root = r.get::<_, u64>(1)?;
+                    hash.update(root.to_le_bytes());
+                    hash.update(r.get_ref(2)?.as_str()?);
+                    Ok(root)
+                },
+            )
+            .optional()?;
+        let Some(root) = root else {
+            return Ok(db);
+        };
+        let stamp: [u8; 32] = hash.finalize().into();
+        if let Some(expected) = retry {
+            if expected != stamp {
+                return Ok(db);
+            }
+        } else {
+            db.execute(
+                "INSERT INTO queue_renames(work,root,expected,mapping) VALUES(?,?,?,?)",
+                params![work, root, stamp, mapping],
+            )?;
+            db.commit()?;
+            db = store.unchecked_transaction()?;
+            if claim(&db, &stamp)? == 0 {
+                return Ok(db);
+            }
+        }
+        if let Some((old, new)) = head {
+            db.execute(
+                "UPDATE queue_heads SET track=? WHERE scope='' AND work=? AND track=?",
+                params![new, work, old],
+            )?;
+        }
+        if manual.is_some() || shuffled.is_some() {
+            db.execute(
+                "UPDATE queue_orders SET manual=coalesce(?,manual),shuffled=coalesce(?,shuffled)
+                 WHERE scope='' AND work=?",
+                params![manual, shuffled, work],
+            )?;
+        }
+        Ok(db)
+    }
+}
+
+pub(crate) fn recover(
+    catalog: &Connection,
+    store: &Connection,
+    root: Option<u64>,
+) -> rusqlite::Result<()> {
+    let mut stmt = store.prepare("SELECT work FROM queue_renames WHERE ?1 IS NULL OR root=?1")?;
+    let pending = stmt
+        .query_map([root], |r| r.get::<_, String>(0))?
+        .collect::<Vec<_>>();
+    if pending.is_empty() {
+        return Ok(());
+    }
+    // Another process may still be between intent and catalog commit.
+    let fence = Transaction::new_unchecked(catalog, TransactionBehavior::Immediate)?;
+    let mut status = Ok(());
+    for work in pending {
+        if let Err(error) = work.and_then(|work| recover_one(&fence, store, &work)) {
+            status = Err(error);
+        }
+    }
+    status
+}
+
+fn recover_one(catalog: &Connection, store: &Connection, work: &str) -> rusqlite::Result<()> {
+    let row = store
+        .query_row(
+            "SELECT expected,mapping FROM queue_renames WHERE work=?",
+            [work],
+            |r| {
+                let expected = r.get::<_, [u8; 32]>(0).ok();
+                let mapping = r
+                    .get_ref(1)?
+                    .as_str()
+                    .ok()
+                    .and_then(|s| serde_json::from_str(s).ok());
+                Ok(expected.zip(mapping))
+            },
+        )
+        .optional()?;
+    match row {
+        None => Ok(()), // A more recent selection already cancelled this move.
+        Some(Some((expected, mapping))) => LocalRenames(mapping)
+            .stage(catalog, store, work, Some(&expected))?
+            .commit(),
+        Some(None) => {
+            // Drop only the malformed intent. Never alter the user's queue.
+            store.execute("DELETE FROM queue_renames WHERE work=?", [work])?;
+            eprintln!("无法读取待恢复的改名记录，已保留原播放队列。");
+            Ok(())
+        }
+    }
+}
+
 fn repeat_name(mode: Repeat) -> &'static str {
     match mode {
         Repeat::All => "all",
@@ -104,9 +343,28 @@ pub(crate) struct Head<'a> {
     pub repeat: Repeat,
 }
 
+// A file-tree queue owns neither repeat nor order. Keep both in place even
+// when the folder was opened without first reading the album's saved state.
+pub(crate) fn write_track(core: &Core, scope: &str, work: &str, track: &str) -> Result<(), String> {
+    if !valid_work(work) || !valid_key(track) {
+        return Err(INVALID.into());
+    }
+    let db = core.store.lock().map_err(|_| FAILED)?;
+    db.prepare_cached(
+        "INSERT INTO queue_heads(scope,work,track,repeat_mode) VALUES(?,?,?,'off')
+         ON CONFLICT(scope,work) DO UPDATE SET track=excluded.track WHERE track<>excluded.track",
+    )
+    .and_then(|mut stmt| stmt.execute(params![scope, work, track]))
+    .map_err(|_| FAILED)?;
+    Ok(())
+}
+
 fn put_head(db: &Connection, h: &Head<'_>, import: bool) -> rusqlite::Result<bool> {
     let sql = if import {
-        "INSERT OR IGNORE INTO queue_heads(scope,work,track,repeat_mode) VALUES(?,?,?,?)"
+        // A skipped legacy import is not a selection. Do not fire BEFORE INSERT.
+        "INSERT OR IGNORE INTO queue_heads(scope,work,track,repeat_mode)
+         SELECT ?1,?2,?3,?4 WHERE NOT EXISTS(
+           SELECT 1 FROM queue_heads WHERE scope=?1 AND work=?2)"
     } else {
         "INSERT INTO queue_heads(scope,work,track,repeat_mode) VALUES(?,?,?,?)
           ON CONFLICT(scope,work) DO UPDATE SET track=excluded.track,repeat_mode=excluded.repeat_mode
@@ -174,6 +432,8 @@ enum Action {
         track: String,
         repeat_mode: Repeat,
         order: Option<Order>,
+        #[serde(default)]
+        track_only: bool,
         #[serde(default)]
         import: bool,
     },
@@ -253,9 +513,17 @@ pub(crate) async fn dispatch(core: &Arc<Core>, mut input: Value) -> Result<Value
                 scope: expected,
                 track,
                 repeat_mode,
+                track_only,
                 order,
                 import,
             } if expected == scope && (!import || order.is_some()) => {
+                if track_only {
+                    if order.is_some() {
+                        return Err(INVALID.into());
+                    }
+                    write_track(&owner, &scope, &work, &track)?;
+                    return Ok(Value::Bool(true));
+                }
                 if import && !scope.is_empty() {
                     // Legacy renderer keys did not include the account. Only
                     // claim a remote record when its saved grants identify

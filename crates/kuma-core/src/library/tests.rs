@@ -5,6 +5,7 @@ use tempfile::{tempdir, TempDir};
 mod catalog;
 mod identity;
 mod local_roots;
+mod queue_rename;
 mod read_only;
 
 fn fixture() -> (TempDir, Arc<Core>, PathBuf) {

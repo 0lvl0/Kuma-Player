@@ -69,7 +69,7 @@ async fn remount_moves_the_cached_manifest_and_keeps_the_newest_position_per_tra
     let track = |base: &str, name: &str| Path::new(base).join("album").join(name);
     for (base, name, pos, date) in [
         (old, "a.mp3", 4000, "2026-07-20"),
-        (next, "a.mp3", 1000, "2026-07-21"),
+        (next, "a.mp3", 1000, "2026-07-22"),
         (old, "b.mp3", 2000, "2026-07-21"),
         (next, "b.mp3", 3000, "2026-07-20"),
     ] {
@@ -80,11 +80,23 @@ async fn remount_moves_the_cached_manifest_and_keeps_the_newest_position_per_tra
         )
         .unwrap();
     }
+    let row = db
+        .query_row("SELECT id FROM works WHERE stable_id=?", [stable], |r| {
+            r.get::<_, u64>(0)
+        })
+        .unwrap();
+    playback::progress(&db, row).unwrap();
+    let before = files::single(&core, &db, row).unwrap();
+    assert_eq!(before["progress"], 0.6);
+    assert_eq!(before["lastPlayedRelativePath"], "b.mp3");
     let tx = db.unchecked_transaction().unwrap();
     rebind(&tx, id, old, next, false).unwrap();
     tx.commit().unwrap();
 
     assert_eq!(by_id(&db, id).unwrap()["path"], next);
+    let after = files::single(&core, &db, row).unwrap();
+    assert_eq!(after["progress"], 0.3);
+    assert_eq!(after["lastPlayedRelativePath"], "a.mp3");
     let (base, cover): (String, String) = db
         .query_row(
             "SELECT work_path,cover_path FROM works WHERE stable_id=?",
@@ -114,5 +126,96 @@ async fn remount_moves_the_cached_manifest_and_keeps_the_newest_position_per_tra
             playback::native_position(&core, &db, &json!(track(old, name))),
             None
         );
+    }
+}
+
+#[tokio::test]
+async fn remount_refreshes_a_nested_roots_card_only_for_the_same_track() {
+    use std::fs;
+    for depth in [0, 1] {
+        let tmp = tempfile::tempdir().unwrap();
+        let core = Core::open(tmp.path().join("state")).unwrap();
+        let base = scan::canonical(tmp.path()).unwrap();
+        let old = base.join("original");
+        let next = base.join("current");
+        let child = next.join("album");
+        let sibling = base.join("other/album");
+        let scan = |path: &Path, depth: u8| {
+            allow_scan(&core, path).unwrap();
+            dispatch(
+                &core,
+                "library:scan",
+                json!({"rootPath":path,"workDirectoryDepth":depth}),
+            )
+        };
+        let save = |track: &Path, position: u64| {
+            dispatch(
+                &core,
+                "playback:saveState",
+                json!({"filePath":track,"positionMs":position,"durationMs":10000}),
+            )
+        };
+        for folder in [&child, &sibling] {
+            fs::create_dir_all(folder).unwrap();
+            fs::write(folder.join("track.wav"), b"audio").unwrap();
+        }
+        let nested = scan(&child, 0).await.unwrap()["works"][0]["id"].clone();
+        let other = scan(&sibling, 0).await.unwrap()["works"][0]["id"].clone();
+        assert_eq!(
+            save(&child.join("track.wav"), 1000).await.unwrap()["ok"],
+            true
+        );
+        assert_eq!(
+            save(&sibling.join("track.wav"), 2000).await.unwrap()["ok"],
+            true
+        );
+
+        fs::rename(&next, &old).unwrap();
+        let parent = scan(&old, depth).await.unwrap()["works"][0]["id"].clone();
+        assert_eq!(
+            save(&old.join("album/track.wav"), 9000).await.unwrap()["ok"],
+            true
+        );
+        fs::rename(&old, &next).unwrap();
+        {
+            let db = core.db.lock().unwrap();
+            let id = db
+                .query_row(
+                    "SELECT id FROM library_roots WHERE path=?",
+                    [old.to_str()],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let tx = db.unchecked_transaction().unwrap();
+            rebind(
+                &tx,
+                id,
+                old.to_str().unwrap(),
+                next.to_str().unwrap(),
+                false,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        let saved = dispatch(&core, "playback:getState", json!(child.join("track.wav")))
+            .await
+            .unwrap();
+        assert_eq!(saved["positionMs"], 9000);
+        let cards = dispatch(&core, "library:listWorks", Value::Null)
+            .await
+            .unwrap();
+        let progress = |id: &Value| {
+            cards
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|card| &card["id"] == id)
+                .unwrap()["progress"]
+                .clone()
+        };
+        assert_eq!(progress(&parent), 0.9);
+        assert_eq!(progress(&other), 0.2);
+        assert_eq!(progress(&nested), 0.9);
+        assert_eq!(scan(&child, 0).await.unwrap()["works"][0]["progress"], 0.9);
     }
 }

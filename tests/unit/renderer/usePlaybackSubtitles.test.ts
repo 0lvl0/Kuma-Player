@@ -501,6 +501,90 @@ it("手选慢读取时来回切轨合并同一请求，低内存不会把成功�
   expect(result.current.selection).toBeUndefined();
 });
 
+async function resumePendingSwitch() {
+  const work = onlineAlbum();
+  work.mediaFiles[1].matchedSubtitle = null;
+  invoke.mockReset().mockImplementation(async (_channel, { path }) => [cue(path)]);
+  const { result, rerender } = play(work);
+  await act(async () => result.current.select(remoteFile("手选")));
+  act(() => result.current.timing.setDelayMs(500));
+  const previous = result.current.cues;
+  let reject!: (reason: Error) => void;
+  const pending = new Promise((_resolve, fail) => { reject = fail; });
+  invoke.mockReturnValueOnce(pending);
+  act(() => { void result.current.select(remoteFile("B")); });
+  await act(async () => rerender({ work, index: 1 }));
+  await act(async () => rerender({ work, index: 0 }));
+  return { result, rerender, work, previous, pending, fail: () => act(async () => reject(new Error("网络连接失败。"))) };
+}
+
+it.each(["原地址", "切回后换签", "切回后文件被移除"])("手选字幕加载中切走又切回，失败时恢复原字幕和校准（%s）", async scenario => {
+  const { result, rerender, work, previous, pending, fail } = await resumePendingSwitch();
+  const removed = scenario === "切回后文件被移除";
+  const target = remoteFile("B", scenario === "切回后换签" ? 2 : 1);
+  if (scenario !== "原地址") {
+    if (!removed) invoke.mockReturnValueOnce(pending);
+    const subtitleFiles = [remoteFile("A"), remoteFile("手选"), ...(removed ? [] : [target])];
+    await act(async () => rerender({ work: { ...work, subtitleFiles }, index: 0 }));
+  }
+  await fail();
+  expect(result.current.path).toBe(remoteFile("手选").path);
+  expect(result.current.cues).toBe(previous);
+  expect(result.current.timing.delayMs).toBe(500);
+  if (removed) {
+    expect(result.current.selection?.error).toContain("不在当前文件列表");
+    expect(result.current.selection?.retry).toBeUndefined();
+  } else {
+    expect(result.current.selection?.error).toBe("网络连接失败。");
+    expect(result.current.detailSelection?.failed?.path).toBe(target.path);
+    await act(async () => result.current.selection?.retry?.());
+    expect(result.current.path).toBe(target.path);
+    expect(result.current.selection).toBeUndefined();
+  }
+});
+
+it.each([true, false])("回退前重新核对旧字幕，不能用上次的地址或已移除的文件，仍在清单 %s", async available => {
+  const { result, rerender, fail } = await resumePendingSwitch();
+  act(() => trimSubtitleCache());
+  await act(async () => rerender({ work: onlineAlbum(2, available), index: 0 }));
+  invoke.mockClear();
+  await fail();
+  expect(result.current.path).toBe(available ? remoteFile("手选", 2).path : null);
+  if (available) expect(invoke).toHaveBeenCalledExactlyOnceWith("subtitle:parse", { path: remoteFile("手选", 2).url });
+  else expect(invoke).not.toHaveBeenCalled();
+});
+
+it("首次自动匹配还在读取时改选失败，沿用自动结果，换签后仍标示失败行并用新地址重试", async () => {
+  let finish!: (value: unknown) => void;
+  invoke.mockReset().mockReturnValueOnce(new Promise(resolve => { finish = resolve; }))
+    .mockRejectedValueOnce(new Error("网络连接失败。")).mockResolvedValue([cue("手选")]);
+  const { result, rerender } = play();
+  act(() => { void result.current.select(remoteFile("手选")); });
+  await act(async () => finish([cue("自动")]));
+  expect(result.current.cues).toEqual([cue("自动")]);
+  expect(invoke).toHaveBeenCalledTimes(2);
+  await act(async () => rerender({ work: onlineAlbum(2), index: 0 }));
+  expect(result.current.detailSelection?.failed?.path).toBe(remoteFile("手选", 2).path);
+  await act(async () => result.current.selection?.retry?.());
+  expect(result.current.path).toBe(remoteFile("手选", 2).path);
+});
+
+it("播放前手选与自动匹配均因断网失败，恢复网络后重试仍以手选文件为准", async () => {
+  const work = onlineAlbum();
+  let reject!: (reason: Error) => void;
+  invoke.mockReset().mockReturnValueOnce(new Promise((_resolve, fail) => { reject = fail; }))
+    .mockRejectedValueOnce(new Error("自动匹配失败")).mockResolvedValue([cue("手选")]);
+  const { result, rerender } = renderHook((playing: boolean) => usePlaybackSubtitles(
+    playing ? work.id : undefined, playing ? work.mediaFiles[0] : null, work.id, playing ? work : null,
+  ), { initialProps: false });
+  act(() => { void result.current.selectForDetail(remoteFile("手选")); });
+  await act(async () => rerender(true));
+  await act(async () => reject(new Error("网络连接失败。")));
+  expect(result.current.detailSelection?.failed?.path).toBe(remoteFile("手选").path);
+  await act(async () => result.current.selection?.retry?.());
+  expect(result.current.path).toBe(remoteFile("手选").path);
+});
+
 it("切换失败保留旧字幕和原选择，重试或改选会压过迟到的结果", async () => {
   const work = onlineAlbum();
   invoke.mockReset().mockResolvedValue([cue("自动")]);

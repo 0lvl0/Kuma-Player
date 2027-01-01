@@ -20,7 +20,16 @@ const BUSY: &str = "无法读取 NAS 下载状态，请重新打开应用。";
 #[derive(Default)]
 pub(super) struct Downloads {
     pub(super) revision: u64,
+    // A failed verification does not change the source of an ongoing lookup.
+    committed: u64,
     previews: VecDeque<Manifest>,
+}
+
+impl Downloads {
+    pub(super) fn did_save(&mut self) {
+        self.committed += 1;
+        self.previews.clear();
+    }
 }
 
 struct Manifest {
@@ -55,34 +64,37 @@ pub(super) async fn dispatch(
                     return Err("NAS 配置已在其他操作中变更，请重新检查设置。".into());
                 }
                 profiles.save(service, core)?;
-                state.previews.clear();
+                state.did_save();
                 Ok(result)
             })
             .await;
     }
-    if action == "inventory" && input.get("kikoeruRootId").is_some() {
+    if action == "inventory" {
         let work = work_id(&input["workId"])?;
-        let root = input["kikoeruRootId"].as_u64().ok_or(INVALID)?;
-        let downloader = if input["includeDownloader"] == true {
-            Some(core.blocking(move |core| service.read(core)).await?)
-        } else {
-            None
-        };
-        return super::inventory::lookup(
-            core,
-            &work,
-            downloader.as_ref().and_then(|p| p.current()),
-            Some(root),
-        )
-        .await;
+        let root = input
+            .get("kikoeruRootId")
+            .map(|v| v.as_u64().ok_or(INVALID))
+            .transpose()?;
+        if root.is_some() && input["includeDownloader"] != true {
+            return super::inventory::lookup(core, &work, None, root).await;
+        }
+        // The downloader can answer before a slower catalog. Compare the
+        // committed configuration even when the request started without one.
+        let (profiles, revision) = core
+            .blocking(move |core| {
+                let state = core.services.downloads.lock().map_err(|_| BUSY)?;
+                Ok((service.read(core)?, state.committed))
+            })
+            .await?;
+        let result = super::inventory::lookup(core, &work, profiles.current(), root).await?;
+        if core.services.downloads.lock().map_err(|_| BUSY)?.committed != revision {
+            return Err("NAS 配置已变更，请重新检查库存。".into());
+        }
+        return Ok(result);
     }
     let profiles = core.blocking(move |core| service.read(core)).await?;
     if action == "config" {
         return Ok(profiles.public(service));
-    }
-    if action == "inventory" {
-        let work = work_id(&input["workId"])?;
-        return super::inventory::lookup(core, &work, profiles.current(), None).await;
     }
     let p = profiles.current().ok_or("请先配置 NAS 下载服务。")?;
     match action {

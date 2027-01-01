@@ -119,7 +119,8 @@ describe("createNasServer", () => {
   });
 
   it.each([undefined, "http://127.0.0.1"])("serves relative assets, range media and HLS for the default or legacy base (%s)", async publicBaseUrl => {
-    const workDir = path.join(tempDir, "RJ01000001");
+    // A title beginning with an ellipsis is still an ordinary child of the library.
+    const workDir = path.join(tempDir, "... RJ01000001");
     await fs.mkdir(workDir, { recursive: true });
     await fs.writeFile(path.join(workDir, "track.mp3"), "0123456789");
     await fs.writeFile(path.join(workDir, "cover.jpg"), "image");

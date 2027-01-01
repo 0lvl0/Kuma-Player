@@ -2,7 +2,7 @@
 
 Kuma Player 桌面版使用 Tauri 2 和 React。应用标识为 `org.kumaplayer.next`。Mac 使用本地临时签名，安装前请核对来源和校验值，具体步骤见[安装指南](../web/guide/articles/install.md)。
 
-本文对应尚未发布的 0.3.0 开发分支。Build 11 及之后的改动见[更新日志](../CHANGELOG.md)。
+本文对应 0.3.2 Build 1。macOS 和 Windows 共用桌面构建号，详见[更新日志](../CHANGELOG.md)。
 
 ## 资料库与连接
 
@@ -156,13 +156,14 @@ node --test tests/desktop-update-release.test.mjs
 python3 -B -m unittest discover -s tests -p test_publish_player_updates.py
 ```
 
-安装 Playwright Chromium 后，可单独运行搜索、图片、导航和字幕回归测试。使用已有浏览器时可通过 `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` 指定可执行文件。`tests/mobile/` 下列出的脚本也包含桌面场景。
+安装 Playwright Chromium 后，可单独运行搜索、图片、队列、导航和字幕回归测试。使用已有浏览器时可通过 `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` 指定可执行文件。`tests/mobile/` 下列出的脚本也包含桌面场景。
 
 ```sh
 node tests/desktop/catalog-scroll.mjs
 node tests/desktop/image-refresh.mjs
 node tests/desktop/image-zoom.mjs
 node tests/desktop/work-images.mjs
+node tests/desktop/queue-refresh.mjs
 node tests/desktop/trackpad-player.mjs
 node tests/mobile/catalog-search.mjs
 node tests/mobile/comic-back.mjs

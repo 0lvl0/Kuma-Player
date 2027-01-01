@@ -165,11 +165,12 @@ button:focus-visible { outline: 2px solid var(--fs-blue); outline-offset: 2px; }
 .voice-comic-web-recent-info span { color: var(--fs-text-muted); font-size: 13px; overflow-wrap: anywhere; }
 
 .voice-comic-web-player {
+  --player-height: calc(100dvh - max(12px, env(safe-area-inset-top, 0px)) - max(12px, env(safe-area-inset-bottom, 0px)));
   position: fixed;
   inset: 0;
   width: min(1120px, calc(100% - max(12px, env(safe-area-inset-left, 0px)) - max(12px, env(safe-area-inset-right, 0px))));
   max-width: none;
-  max-height: calc(100dvh - max(12px, env(safe-area-inset-top, 0px)) - max(12px, env(safe-area-inset-bottom, 0px)));
+  max-height: var(--player-height);
   margin: auto;
   padding: 0;
   overflow: auto;
@@ -180,6 +181,14 @@ button:focus-visible { outline: 2px solid var(--fs-blue); outline-offset: 2px; }
   color: var(--fs-text);
 }
 .voice-comic-web-player::backdrop { background: #000d; }
+.voice-comic-web-player-content {
+  display: flex;
+  flex-direction: column;
+  /* In landscape the video yields space to the header and a multiline retry prompt. */
+  max-height: calc(var(--player-height) - 2px);
+}
+.voice-comic-web-player-content > :not(video),
+.voice-comic-web-player-error button { flex-shrink: 0; }
 .voice-comic-web-player-heading {
   display: flex;
   align-items: center;
@@ -200,6 +209,7 @@ button:focus-visible { outline: 2px solid var(--fs-blue); outline-offset: 2px; }
   display: block;
   width: 100%;
   height: auto;
+  min-height: 80px;
   aspect-ratio: 16 / 9;
   max-height: calc(100dvh - 125px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
   background: #000;

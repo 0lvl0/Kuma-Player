@@ -1,8 +1,10 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { useNasDownloadJobs } from "../../../src/renderer/hooks/useNasDownloadJobs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { channels } from "../../../src/main/ipc/channels";
 import { normalizeNasWorkId, type NasDownloadConfig, type NasDownloadJob, type NasDownloadStatus, type NasDownloadPreview, type NasWorkInventory } from "../../../src/shared/nasDownload";
+import { useKikoeruSource } from "../../../src/renderer/components/KikoeruSourceHint";
 import { NasDownloadSettings } from "../../../src/renderer/components/NasDownloadSettings";
 import { DetailCollectionButton } from "../../../src/renderer/components/DetailCollectionButton";
 import { getNasDownloadSource, NasSaveButton } from "../../../src/renderer/components/NasSaveButton";
@@ -652,6 +654,92 @@ describe("NAS download settings and jobs", () => {
     expect(list).toHaveBeenCalledTimes(2);
     expect(screen.queryByText(job.title)).toBeNull();
     expect(screen.getByText(/还没有下载任务/)).toBeVisible();
+  });
+
+  it.each(["已缓存", "正在读取", "先离开设置", "无自建库时先离开设置"])("切换下载服务后重查同一作品，不复用旧 NAS 的仓检结果（%s）", async timing => {
+    const client = new QueryClient();
+    const root = { id: 1, type: "kikoeru", path: "http://127.0.0.1:8081", name: "自建库", workDirectoryDepth: 1,
+      status: "available", lastScannedAt: null, lastSeenAt: null, lastError: null, workCount: 0 } as const;
+    const next = "https://backup.example.test";
+    const standalone = timing === "无自建库时先离开设置";
+    const leaveEarly = standalone || timing === "先离开设置";
+    const old = deferred<void>();
+    const save = deferred<void>();
+    let switched = false;
+    const check = vi.fn(async () => {
+      const exists = !switched;
+      if (exists && timing === "正在读取") await old.promise;
+      return { ...inventory, kikoeru: { state: "missing" }, ...(exists ? { state: "exists", inLibrary: true, mediaStatus: "present" } : {}) };
+    });
+    const active = () => switched ? { serviceUrl: next, hasToken: true } : { ...config, otherServiceUrls: [next] };
+    install({
+      [channels.nasDownloadConfig]: active,
+      [channels.nasDownloadInventory]: check,
+      [channels.nasDownloadJobs]: () => !switched && leaveEarly ? [job] : [],
+      [channels.nasDownloadConfigure]: async () => {
+        if (leaveEarly) await save.promise;
+        switched = true;
+        return { ...active(), status };
+      },
+    });
+    function Page({ settings }: { settings: boolean }) {
+      const lookup = useKikoeruSource(settings ? null : work, standalone ? null : root);
+      return settings ? <NasDownloadSettings /> : <NasSaveButton key={lookup?.key} work={work} lookup={lookup} />;
+    }
+    const page = (settings: boolean) => <QueryClientProvider client={client}><Page settings={settings} /></QueryClientProvider>;
+    const view = render(page(false));
+    await screen.findByRole("button", { name: timing === "正在读取" ? "正在检查 NAS 库存…" : "NAS 已有文件" });
+    view.rerender(page(true));
+    fireEvent.change(await screen.findByLabelText("已保存的NAS 下载服务"), { target: { value: next } });
+    if (!leaveEarly) await screen.findByText("NAS 下载设置已保存。");
+    view.rerender(page(false));
+    if (leaveEarly) await screen.findByRole("button", { name: "NAS 已有文件" });
+    await act(async () => { save.resolve(); old.resolve(); });
+    expect(await screen.findByRole("button", { name: "保存到 NAS" })).toBeEnabled();
+    expect(check).toHaveBeenCalledTimes(standalone ? 3 : 2);
+  });
+
+  it("切换服务时离开再回到设置，成功后同步更新服务地址和任务", async () => {
+    const next = "https://backup.example.test";
+    const save = deferred<void>();
+    let switched = false;
+    const active = () => switched ? { serviceUrl: next, hasToken: true } : { ...config, otherServiceUrls: [next] };
+    const list = vi.fn(() => switched ? [] : [job]);
+    install({
+      [channels.nasDownloadConfig]: active,
+      [channels.nasDownloadJobs]: list,
+      [channels.nasDownloadConfigure]: async () => {
+        await save.promise;
+        switched = true;
+        return { ...active(), status };
+      },
+    });
+    const view = render(<NasDownloadSettings />);
+    fireEvent.change(await screen.findByLabelText("已保存的NAS 下载服务"), { target: { value: next } });
+    view.unmount();
+    render(<NasDownloadSettings />);
+    await screen.findByText(job.title);
+    await act(async () => { save.resolve(); });
+    expect(screen.getByLabelText("已保存的NAS 下载服务")).toHaveValue(next);
+    expect(screen.queryByRole("button", { name: "暂停 " + job.workId })).toBeNull();
+    expect(screen.getByText(/还没有下载任务/)).toBeVisible();
+  });
+
+  it("换令牌后新列表加载失败时立即丢弃旧令牌下的可操作任务", async () => {
+    const list = vi.fn().mockResolvedValueOnce([job]).mockRejectedValue(new Error("读取超时"));
+    install({
+      [channels.nasDownloadConfig]: () => config,
+      [channels.nasDownloadJobs]: list,
+      [channels.nasDownloadConfigure]: () => ({ ...config, status }),
+    });
+    render(<NasDownloadSettings />);
+    await screen.findByText(job.title);
+    fireEvent.click(screen.getByRole("button", { name: "编辑NAS 下载服务" }));
+    fireEvent.change(screen.getByLabelText("下载服务 API 令牌"), { target: { value: "new-test-token" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存 NAS 设置" }));
+    await screen.findByText(/读取 NAS 下载任务失败/);
+    expect(screen.queryByRole("button", { name: "暂停 " + job.workId })).toBeNull();
+    expect(screen.queryByText(job.title)).toBeNull();
   });
 
   it("requires an explicit confirmation to remove a NAS connection", async () => {

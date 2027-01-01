@@ -52,7 +52,9 @@ interface DetailProps {
 
 // Keep the lower viewport mounted. The adjacent sibling is also the page
 // revealed under an interactive back swipe, before the user commits to it.
-export function DetailPages({ detail, playerOpen, stacked = false, mobile }: DetailProps & { mobile?: boolean }) {
+function DetailPages({ detail, covered, stacked = false, mobile }: {
+  detail: ReactNode; covered: boolean; stacked?: boolean; mobile?: boolean;
+}) {
   const layer = (covered: boolean) => {
     if (!mobile) return <DesktopDetail covered={covered}>{detail}</DesktopDetail>;
     if (window.dlsitePlayer?.platform === "ios") {
@@ -61,8 +63,8 @@ export function DetailPages({ detail, playerOpen, stacked = false, mobile }: Det
     return detail && <MobilePage name="detail" covered={covered}><div className="detail-stack">{detail}</div></MobilePage>;
   };
   return <>
-    {layer(stacked || (!!detail && playerOpen))}
-    {stacked && layer(playerOpen)}
+    {layer(stacked || (!!detail && covered))}
+    {stacked && layer(covered)}
   </>;
 }
 
@@ -73,13 +75,14 @@ export function keepDesktopCatalog() {
 }
 
 export function DesktopPages({ catalog, settings, ...props }: DetailProps & { catalog: ReactNode; settings?: ReactNode }) {
-  const covered = !!props.detail || props.playerOpen;
+  const keep = keepDesktopCatalog();
+  const covered = !!settings || props.playerOpen;
   return <>
-    {keepDesktopCatalog() ? <>
-      <MobilePage name="index" covered={covered || !!settings}>{catalog}</MobilePage>
-      {settings && <MobilePage name="settings" covered={covered}>{settings}</MobilePage>}
-    </> : !covered && (settings ?? catalog)}
-    {props.detail && <DetailPages {...props} />}
+    {keep ? <MobilePage name="index" covered={covered || !!props.detail}>{catalog}</MobilePage>
+      : !covered && !props.detail && catalog}
+    {props.detail && <DetailPages detail={props.detail} stacked={props.stacked} covered={covered} />}
+    {settings && (keep ? <MobilePage name="settings" covered={props.playerOpen}>{settings}</MobilePage>
+      : !props.playerOpen && settings)}
   </>;
 }
 
@@ -93,7 +96,7 @@ export function MobilePages({ view, catalog, settings, asmr, detail, stacked, pl
     {(view === "asmr" || view === "asmr-playlists") &&
       <MobilePage name="asmr" covered={view === "asmr-playlists" || covered}>{asmr}</MobilePage>}
     {!home && view !== "asmr" && <MobilePage key={view} name={view} covered={covered}>{catalog}</MobilePage>}
+    <DetailPages mobile detail={detail} stacked={stacked && !!detail} covered={playerOpen || !!settings} />
     {settings && <MobilePage name="settings" covered={playerOpen}>{settings}</MobilePage>}
-    <DetailPages mobile detail={detail} stacked={stacked} playerOpen={playerOpen} />
   </div>;
 }

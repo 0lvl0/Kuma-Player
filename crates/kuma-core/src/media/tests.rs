@@ -986,6 +986,46 @@ async fn head_and_range_requests_to_a_non_seekable_server() {
 }
 
 #[tokio::test]
+async fn media_names_keep_catalog_punctuation_and_ignore_url_parameters() {
+    let dir = tempdir().unwrap();
+    let core = Core::open(dir.path().into()).unwrap();
+    core.start_media().await.unwrap();
+    for (name, path, ext, mime) in [
+        (
+            Some("音声 #1/第一话 试音.mp3"),
+            "opaque",
+            "mp3",
+            Some("audio/mpeg"),
+        ),
+        (
+            Some("中文目录/这是？ #2 ? 试听.wav"),
+            "opaque",
+            "wav",
+            Some("audio/wav"),
+        ),
+        (Some("目录 #1/无扩展名 ? 正片"), "opaque", "bin", None),
+        (None, "original.flac", "flac", Some("audio/flac")),
+        (None, "opaque", "bin", None),
+        (
+            Some("https://example.invalid/mix?name=preview.mp3"),
+            "opaque",
+            "bin",
+            None,
+        ),
+    ] {
+        let raw = format!("http://127.0.0.1:12345/{path}?variant=other.ogg#part.mp3");
+        let track = json!({"relativePath":name});
+        let address = core.media.named_remote(&raw, None, "fixture", true, &track);
+        assert!(address.ends_with(&format!("/file.{ext}")), "{name:?}");
+        let Some(Source::Remote(source)) = core.media.lookup(&address) else {
+            panic!("missing route")
+        };
+        assert_eq!(source.mime, mime, "{name:?}");
+        assert_eq!(source.url, raw);
+    }
+}
+
+#[tokio::test]
 async fn opaque_media_urls_keep_their_type_and_changed_size_is_not_an_offline_hit() {
     let dir = tempdir().unwrap();
     let core = Core::open(dir.path().into()).unwrap();

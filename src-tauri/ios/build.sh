@@ -33,20 +33,26 @@ npm run build:tauri-ui
 cargo build --locked -p kuma-tauri --lib --target "$target" "$@"
 if [ "$mode" = sim ]; then
     work="$PWD/target/ios-simulator"
+    # An unsigned simulator process cannot save a server connection in
+    # Keychain. Use an ad hoc identity without selecting a developer team.
+    set -- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= CODE_SIGN_IDENTITY=- \
+      CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED=YES
 else
     work=$(mktemp -d)
     trap 'echo "打包未完成，临时目录已保留 $work" >&2' EXIT
+    set -- CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
 fi
 xcodebuild -project "$project" -scheme KumaPlayer -configuration "$config" \
   -destination "$destination" -derivedDataPath "$work/xcode" ARCHS=arm64 \
   CURRENT_PROJECT_VERSION="$KUMA_MOBILE_BUILD" MARKETING_VERSION="$version" \
-  CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+  "$@" build
 bundle="$work/xcode/Build/Products/$config-$sdk/KumaPlayer.app"
 test "$(plutil -extract CFBundleShortVersionString raw "$bundle/Info.plist")" = "$version"
 test "$(plutil -extract CFBundleVersion raw "$bundle/Info.plist")" = "$KUMA_MOBILE_BUILD"
 test "$(plutil -extract CFBundleIdentifier raw "$bundle/Info.plist")" = "org.kumaplayer.mobile"
 xcrun lipo "$bundle/KumaPlayer" -verify_arch arm64
 if [ "$mode" = sim ]; then
+    codesign --verify "$bundle"
     echo "$bundle"
     exit 0
 fi

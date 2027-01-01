@@ -22,6 +22,9 @@ deploy/*/data/
 *.pem
 *.key
 *.p12
+*.pkcs12
+*.jks
+*.keystore
 *.pfx
 *.mobileprovision
 .npmrc

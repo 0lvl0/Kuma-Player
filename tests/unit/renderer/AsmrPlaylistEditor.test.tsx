@@ -50,7 +50,7 @@ describe("AsmrPlaylistEditor", () => {
       await act(async () => complete[index](message));
     };
     open();
-    return { client, requests, read, snapshot, check, open, close, finish, onBackgroundError, view, rerender };
+    return { client, rows, requests, read, snapshot, check, open, close, finish, onBackgroundError, view, rerender };
   }
 
   it.each([false, true])("多选立即反馈、关窗重开保持队列，撤销一项只保存最终意图，移动端 %s", async mobile => {
@@ -147,6 +147,31 @@ describe("AsmrPlaylistEditor", () => {
     expect(requests.map(row => row.playlistId)).toEqual(["1", "2"]);
   });
 
+  it.each([[true, true], [true, false], [false, true], [false, false]])(
+    "交错回执中，单独的数量变化不能覆盖已确认的勾选，核对先返回 %s，核对已勾选 %s", async (first, verified) => {
+      const { rows, read, snapshot, check, finish, requests } = batch(true);
+      fireEvent.click(await screen.findByRole("checkbox", { name: "通勤" }));
+      fireEvent.click(check("睡前"));
+      let resolve!: (rows: AsmrPlaylistMembership[]) => void;
+      read.mockImplementationOnce(() => new Promise(done => { resolve = done; }));
+      await finish(0, "请求超时");
+      await waitFor(() => expect(requests).toHaveLength(2));
+      const result = snapshot();
+      result[0].included = verified;
+      result[0].workCount = 1;
+      // One snapshot confirms membership. The other only sees an updated count.
+      rows[0].included = !verified;
+      rows[0].workCount = 2;
+      if (first) await act(async () => resolve(result));
+      await finish(1);
+      if (!first) await act(async () => resolve(result));
+      expect(check("通勤")).toHaveAttribute("aria-busy", "false");
+      expect(check("睡前")).toHaveAttribute("aria-busy", "false");
+      expect(check("通勤")).toBeChecked();
+      expect(check("睡前")).toBeChecked();
+      expect(requests).toHaveLength(2);
+    });
+
   it("超时核对尚未结束时允许撤回同一行，较晚返回的旧结果不能重新勾上", async () => {
     const { read, snapshot, check, finish, requests } = batch(false);
     fireEvent.click(await screen.findByRole("checkbox", { name: "通勤" }));
@@ -162,6 +187,31 @@ describe("AsmrPlaylistEditor", () => {
     expect(check("通勤")).not.toBeChecked();
     expect(screen.queryByRole("alert")).toBeNull();
     expect(requests.map(row => row.included)).toEqual([true, false]);
+  });
+
+  it.each([true, false])("超时行排队期间多次改选，仍保存最后的撤回，首次撤回在超时前 %s", async before => {
+    const { rows, read, snapshot, check, finish, requests } = batch(true);
+    fireEvent.click(await screen.findByRole("checkbox", { name: "通勤" }));
+    fireEvent.click(check("睡前"));
+    await waitFor(() => expect(requests).toHaveLength(1));
+    if (before) fireEvent.click(check("通勤"));
+    let resolve: ((rows: AsmrPlaylistMembership[]) => void) | undefined;
+    read.mockImplementationOnce(() => new Promise(done => { resolve = done; }));
+    await finish(0, "请求超时");
+    await waitFor(() => expect(requests).toHaveLength(2));
+    rows[0].included = true;
+    rows[0].workCount = 1;
+    const stale = snapshot();
+    if (!before) fireEvent.click(check("通勤"));
+    fireEvent.click(check("通勤"));
+    fireEvent.click(check("通勤"));
+    await finish(1);
+    await act(async () => resolve?.(stale));
+    await finish(2);
+    expect(requests.map(row => [row.playlistId, row.included])).toEqual([
+      ["1", true], ["2", true], ["1", false],
+    ]);
+    expect(check("通勤")).not.toBeChecked();
   });
 
   it("只保留最近的作品，打开其他作品不会先显示上一部的私人列表", async () => {

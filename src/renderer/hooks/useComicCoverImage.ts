@@ -56,24 +56,28 @@ export function useComicCoverImage(url: string | null, immediate: boolean,
     transition("loading");
   }, [transition]);
   const fail = useCallback((element: HTMLImageElement) => {
-    if (!mounted.current || image.current !== element || phaseRef.current !== "loading") return;
+    if (!mounted.current || image.current !== element) return;
+    // A host refresh replaces src on an already displayed image.
+    if (phaseRef.current === "ready" && element.dataset.artworkOrigin === url) retries.current = 0;
+    else if (phaseRef.current !== "loading") return;
     generation.current += 1;
     if (retries.current < retryDelays.length) {
       retries.current += 1;
       transition("retrying");
     } else transition("failed");
-  }, [transition, retryDelays]);
+  }, [transition, retryDelays, url]);
   const decode = useCallback(async (element: HTMLImageElement) => {
     if (!mounted.current || image.current !== element || phaseRef.current !== "loading") return;
     const load = ++generation.current;
+    const src = element.src;
     try {
       if (typeof element.decode === "function") await decodeCover(element);
-      if (mounted.current && generation.current === load && image.current === element) {
+      if (mounted.current && generation.current === load && image.current === element && element.src === src) {
         transition("ready");
         if (url) reportSuccess(url);
       }
     } catch {
-      if (generation.current === load) fail(element);
+      if (generation.current === load && element.src === src) fail(element);
     }
   }, [fail, transition, url]);
 
@@ -115,7 +119,7 @@ export function useComicCoverImage(url: string | null, immediate: boolean,
       image.current = null;
       node.onload = node.onerror = null;
       node.remove();
-      if (node.dataset.artwork === "ready" || node.dataset.ready === "true") {
+      if (phaseRef.current === "ready" && (node.dataset.artwork === "ready" || node.dataset.ready === "true")) {
         retainCover(url, node, epoch, slide, !slide || viewed.current);
       } else if (!slide && !prepare && foreground.current && phaseRef.current === "loading") {
         holdPendingCover(url, node, epoch);
@@ -142,6 +146,16 @@ export function useComicCoverImage(url: string | null, immediate: boolean,
       else node.dataset.artwork = shown ? "ready" : "loading";
     }
   }, [pooled, shouldRequest, url, immediate, attempt, alt, className, fit, ready, slide, current]);
+  useLayoutEffect(() => {
+    const element = image.current;
+    if (!element || !shouldRequest || !isGatewayUrl(url)) return;
+    const removed = () => {
+      generation.current++;
+      transition("failed");
+    };
+    element.addEventListener("kuma:cover-removed", removed);
+    return () => element.removeEventListener("kuma:cover-removed", removed);
+  }, [url, attempt, pooled, shouldRequest, transition]);
   useEffect(() => {
     if (pooled) return;
     const element = image.current;

@@ -8,7 +8,9 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use tokio_util::sync::CancellationToken;
 
+mod artwork;
 mod catalog;
+mod sizes;
 #[cfg(test)]
 mod tests;
 pub(crate) use catalog::recover;
@@ -30,6 +32,23 @@ struct Job {
 pub(crate) struct State {
     operation: tokio::sync::Mutex<()>,
     job: Mutex<Option<Job>>,
+    sizes: Mutex<sizes::Check>,
+}
+
+impl State {
+    pub(crate) fn cancel_source(&self, root: u64) {
+        if let Ok(check) = self.sizes.lock() {
+            check.cancel_source(root);
+        }
+        if let Ok(job) = self.job.lock() {
+            if let Some(job) = job
+                .as_ref()
+                .filter(|job| job.work_id.starts_with(&format!("kikoeru:root-{root}:")))
+            {
+                job.cancel.cancel();
+            }
+        }
+    }
 }
 
 struct Reset<'a>(&'a State);
@@ -75,6 +94,7 @@ pub(super) async fn dispatch(core: &Arc<Core>, p: Value) -> Fallible<Value> {
             let core = core.clone();
             tokio::task::spawn_blocking(move || catalog::list(&core, filter, summary)).await?
         }
+        Some("sizes" | "cancelSizes") => sizes::dispatch(core, &p).await,
         Some("progress") => Ok(json!(*lock(&state.job)?)),
         Some("cancel") => {
             if let Some(job) = lock(&state.job)?.as_ref() {
@@ -99,7 +119,14 @@ pub(super) async fn dispatch(core: &Arc<Core>, p: Value) -> Fallible<Value> {
     }
 }
 
-async fn download(core: &Arc<Core>, p: Value) -> Fallible<Value> {
+struct Selection<'a> {
+    work: &'a str,
+    upstream: &'a str,
+    root: u64,
+    wanted: HashMap<&'a str, &'a str>,
+}
+
+fn selection(p: &Value, cover_only: bool, limit: usize) -> Fallible<Selection<'_>> {
     let work = required(&p["workId"], 512)?;
     let upstream = required(&p["upstreamId"], 128)?;
     let root = work
@@ -108,11 +135,9 @@ async fn download(core: &Arc<Core>, p: Value) -> Fallible<Value> {
         .filter(|(_, id)| *id == upstream)
         .and_then(|(root, _)| root.parse::<u64>().ok())
         .ok_or("无效的在线作品。")?;
-    let scope = kikoeru::queue_scope(core, work)?;
-    let stable = local_id(&scope, work);
     let selected = p["selected"]
         .as_array()
-        .filter(|a| !a.is_empty() && a.len() <= 10000)
+        .filter(|a| a.is_empty() == cover_only && a.len() <= limit)
         .ok_or("请先选择需要下载的文件。")?;
     let mut wanted = HashMap::new();
     for item in selected {
@@ -124,31 +149,31 @@ async fn download(core: &Arc<Core>, p: Value) -> Fallible<Value> {
             return Err("所选文件路径重复，请刷新文件后重试。".into());
         }
     }
-    let title = required(&p["title"], 8192)?;
-    let cancel = CancellationToken::new();
-    *lock(&core.offline.job)? = Some(Job {
-        work_id: work.into(),
-        title: title.into(),
-        total: wanted.len(),
-        cancel: cancel.clone(),
-        ..Default::default()
-    });
-    let cancelled = |added: usize| json!({"id": stable, "added":added,"cancelled":true});
-    let mut manifest = tokio::select! {
-        _ = cancel.cancelled() => return Ok(cancelled(0)),
-        value = kikoeru::dispatch(core,"kikoeru:getTracks",json!({"rootId":root,"workId":upstream,"download":true})) => value?,
-    };
-    let (dir, mut saved) = tokio::task::spawn_blocking({
-        let (core, key, cancel) = (core.clone(), stable.clone(), cancel.clone());
-        move || catalog::prepare(&core, &key, &cancel)
+    Ok(Selection {
+        work,
+        upstream,
+        root,
+        wanted,
     })
-    .await??;
-    if cancel.is_cancelled() {
-        return Ok(cancelled(0));
-    }
+}
+
+struct Plan {
+    files: Vec<Value>,
+    order: HashMap<String, usize>,
+    expected: u64,
+}
+
+// Estimates and transfers must select the same original files. Never accept
+// renderer-provided links, stale IDs or ambiguous paths for either operation.
+fn plan(
+    mut manifest: Value,
+    wanted: &HashMap<&str, &str>,
+    saved: &[IndexedFile],
+    missing: &HashSet<String>,
+) -> Fallible<Plan> {
     let mut plan = vec![];
     let mut order = HashMap::new();
-    let existing: HashSet<_> = saved.iter().map(|f| f.relative.as_str()).collect();
+    let indexed: HashSet<_> = saved.iter().map(|f| f.relative.as_str()).collect();
     let mut seen = HashSet::new();
     let mut expected = 0u64;
     for key in ["mediaFiles", "subtitleFiles"] {
@@ -159,7 +184,7 @@ async fn download(core: &Arc<Core>, p: Value) -> Fallible<Value> {
             .drain(..)
         {
             let relative = required(&item["relativePath"], 32768)?;
-            if wanted.contains_key(relative) || existing.contains(relative) {
+            if wanted.contains_key(relative) || indexed.contains(relative) {
                 order.insert(relative.to_owned(), order.len());
             }
             let Some(id) = wanted.get(relative) else {
@@ -176,7 +201,7 @@ async fn download(core: &Arc<Core>, p: Value) -> Fallible<Value> {
             {
                 return Err("文件目录已变化或存在同名文件，请重新选择。".into());
             }
-            if existing.contains(relative) {
+            if indexed.contains(relative) && !missing.contains(relative) {
                 continue;
             }
             expected = expected.saturating_add(item["sizeBytes"].as_u64().unwrap_or_default());
@@ -187,9 +212,64 @@ async fn download(core: &Arc<Core>, p: Value) -> Fallible<Value> {
     if seen.len() != wanted.len() {
         return Err("文件目录已变化，请刷新文件后重试。".into());
     }
-    if !saved
+    Ok(Plan {
+        files: plan,
+        order,
+        expected,
+    })
+}
+
+async fn download(core: &Arc<Core>, p: Value) -> Fallible<Value> {
+    let cover_only = p["coverOnly"] == true;
+    let Selection {
+        work,
+        upstream,
+        root,
+        wanted,
+    } = selection(&p, cover_only, 10_000)?;
+    let scope = kikoeru::queue_scope(core, work)?;
+    let stable = local_id(&scope, work);
+    let title = required(&p["title"], 8192)?;
+    let cancel = CancellationToken::new();
+    *lock(&core.offline.job)? = Some(Job {
+        work_id: work.into(),
+        title: title.into(),
+        total: wanted.len().max(1),
+        cancel: cancel.clone(),
+        ..Default::default()
+    });
+    let cancelled = || json!({"id":stable, "added":0, "cancelled":true, "coverSaved":false});
+    let cover = artwork::fetch(core, &p, root, &stable, &scope, &cancel);
+    if cover_only {
+        // An explicit retry never asks for the track manifest or transfers media.
+        let pending = cover.await;
+        if cancel.is_cancelled() {
+            return Ok(cancelled());
+        }
+        let saved = artwork::publish(core, &stable, pending, Some(&cancel)).await?;
+        return Ok(json!({"id":stable,"added":0,"cancelled":false,"coverSaved":saved}));
+    }
+    let manifest = tokio::select! {
+        _ = cancel.cancelled() => return Ok(cancelled()),
+        value = kikoeru::dispatch(core,"kikoeru:getTracks",json!({"rootId":root,"workId":upstream,"download":true})) => value?,
+    };
+    let (dir, mut saved, missing) = tokio::task::spawn_blocking({
+        let (core, key, cancel) = (core.clone(), stable.clone(), cancel.clone());
+        move || catalog::prepare(&core, &key, &cancel)
+    })
+    .await??;
+    if cancel.is_cancelled() {
+        return Ok(cancelled());
+    }
+    let Plan {
+        files: mut plan,
+        order,
+        expected,
+    } = plan(manifest, &wanted, &saved, &missing)?;
+    let has_media = saved
         .iter()
-        .any(|f| matches!(f.kind.as_str(), "audio" | "video"))
+        .any(|f| matches!(f.kind.as_str(), "audio" | "video") && !missing.contains(&f.relative));
+    if !has_media
         && !plan
             .iter()
             .any(|f| f["type"] == "audio" || f["type"] == "video")
@@ -199,59 +279,76 @@ async fn download(core: &Arc<Core>, p: Value) -> Fallible<Value> {
     transfer::check_space(&dir, expected)?;
     plan.sort_by_key(|f| f["type"] != "audio" && f["type"] != "video");
     let order = Arc::new(order);
-    // Publish each completed file before fetching the next. If downloads are
-    // interrupted, a retry skips already published entries.
-    let mut total = 0u64;
     let mut added = 0;
-    for track in &plan {
-        let relative = required(&track["relativePath"], 8192)?.to_owned();
-        if let Some(job) = lock(&core.offline.job)?.as_mut() {
-            job.relative_path.clone_from(&relative);
-            job.completed = added;
-            job.total = plan.len();
-        }
-        let progress = |n| {
-            if let Ok(mut job) = core.offline.job.lock() {
-                if let Some(job) = job.as_mut() {
-                    job.bytes = total + n;
+    let files = async {
+        // Publish each completed file before fetching the next. If downloads are
+        // interrupted, a retry skips already published entries.
+        let mut total = 0u64;
+        for track in &plan {
+            let relative = required(&track["relativePath"], 8192)?.to_owned();
+            if let Some(job) = lock(&core.offline.job)?.as_mut() {
+                job.relative_path.clone_from(&relative);
+                job.completed = added;
+                job.total = plan.len();
+            }
+            let progress = |n| {
+                if let Ok(mut job) = core.offline.job.lock() {
+                    if let Some(job) = job.as_mut() {
+                        job.bytes = total + n;
+                    }
                 }
-            }
-        };
-        let (temp, size) = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Ok(cancelled(added)),
-            value = transfer::save(core, &scope, track, &dir, progress) => value?,
-        };
-        let file = IndexedFile {
-            relative,
-            kind: required(&track["type"], 16)?.to_owned(),
-            duration: track["durationMs"].as_u64(),
-            size,
-            ..Default::default()
-        };
-        let (key, body, account, link) = (
-            stable.clone(),
-            json!({"title":title, "creator":p["creator"],"append":added>0,
-            "rjCode":p["rjCode"],"workId":work}),
-            scope.clone(),
-            track["path"].clone(),
-        );
-        let order = order.clone();
-        saved = with_catalog(core, move |core, db| {
-            if !kikoeru::playback_grant(
-                db,
-                required(&link, 32768)?,
-                required(&body["workId"], 512)?,
-                &account,
-            ) {
-                return Err("账号或来源已变更，请重新打开作品。".into());
-            }
-            let pending = catalog::PendingFile { file, temp };
-            catalog::commit(core, db, &key, &body, saved, pending, &order)
-        })
-        .await?;
-        total += size;
-        added += 1;
-    }
-    Ok(json!({"id":stable, "added":added, "cancelled":false}))
+            };
+            let (temp, size) = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                value = transfer::save(core, &scope, track, &dir, progress) => value?,
+            };
+            let file = IndexedFile {
+                relative,
+                kind: required(&track["type"], 16)?.to_owned(),
+                duration: track["durationMs"].as_u64(),
+                size,
+                ..Default::default()
+            };
+            let (key, body, account, link) = (
+                stable.clone(),
+                json!({"title":title, "creator":p["creator"],"append":added>0,
+                "rjCode":p["rjCode"],"workId":work}),
+                scope.clone(),
+                track["path"].clone(),
+            );
+            let order = order.clone();
+            saved = with_catalog(core, move |core, db| {
+                if !kikoeru::playback_grant(
+                    db,
+                    required(&link, 32768)?,
+                    required(&body["workId"], 512)?,
+                    &account,
+                ) {
+                    return Err("账号或来源已变更，请重新打开作品。".into());
+                }
+                let pending = catalog::PendingFile { file, temp };
+                catalog::commit(core, db, &key, &body, saved, pending, &order)
+            })
+            .await?;
+            total += size;
+            added += 1;
+        }
+        Fallible::Ok(())
+    };
+    // Fetch concurrently, but reserve disk space for all requested media first.
+    let (result, pending) = tokio::join!(files, cover);
+    // Cancelling stops network I/O, but a complete thumbnail belongs to the
+    // files already committed. Finish that local write before reporting errors.
+    let cover_saved = if pending.is_some() && (added > 0 || has_media) {
+        artwork::publish(core, &stable, pending, (added == 0).then_some(&cancel))
+            .await
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    result?;
+    Ok(
+        json!({"id":stable, "added":added, "cancelled":cancel.is_cancelled(), "coverSaved":cover_saved}),
+    )
 }

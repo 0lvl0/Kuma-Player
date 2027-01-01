@@ -23,7 +23,7 @@ from nas_downloader.remote import Kikoeru, Remote
 from nas_downloader.safety import SafeTree, flatten_tree, media_url, rename_noreplace, source_url, work_id
 from nas_downloader.server import Server
 from nas_downloader.store import Store, public_job
-from nas_downloader.worker import Worker, redacted_metadata
+from nas_downloader.worker import Worker, part_path, redacted_metadata
 
 API = "https://api.asmr-200.com"
 CDN = "https://raw.kiko-play-niptan.one"
@@ -565,6 +565,328 @@ class WorkerTests(Base):
         self.assertEqual(job["state"], "failed")
         self.assertEqual(self.remote.requests, [])
 
+    def test_pause_as_file_finishes_preserves_the_completed_file_across_restart(self):
+        job = self.job()
+        url = CDN + "/readme"
+        self.remote.scripted[url] = [Response(b"hello", callback=lambda: self.store.pause(job["id"]))]
+        paused = self.process(job)
+        self.assertEqual(paused["state"], "paused")
+        self.assertEqual((paused["completedFiles"], paused["downloadedBytes"]), (2, 9))
+        self.assertFalse((self.config.library / job["workId"]).exists())
+        self.store.close()
+        self.store = self.worker.store = Store(self.config.data / "jobs.sqlite3")
+        self.assertIsNone(self.store.take())
+        self.store.retry(job["id"])
+        self.assertEqual(self.process(self.store.take())["state"], "completed")
+        self.assertEqual([u for u, _ in self.remote.requests].count(url), 1)
+
+    def interrupt_staged_move(self, *, after=True):
+        self.remote.nodes = self.remote.nodes[:1]
+        job = self.job()
+        move = SafeTree.move
+
+        def interrupt(tree, src, dst):
+            if after:
+                move(tree, src, dst)
+            raise SystemExit("interrupted before the completed-file checkpoint")
+
+        with patch.object(SafeTree, "move", interrupt), self.assertRaises(SystemExit):
+            self.worker.process(job["id"])
+        self.store.close()
+        self.store = self.worker.store = Store(self.config.data / "jobs.sqlite3")
+        self.assertEqual(self.store.get(job["id"])["completedFiles"], 0)
+        return self.config.staging / job["id"] / "payload/音频/01.wav"
+
+    def test_restart_after_staged_move_verifies_file_without_another_download(self):
+        self.assertEqual(self.interrupt_staged_move().read_bytes(), b"abcd")
+        with patch.object(self.remote, "get", side_effect=requests.ConnectionError()):
+            restored = self.process(self.store.take())
+        self.assertEqual(restored["state"], "completed", restored["error"])
+        self.assertEqual((restored["completedFiles"], restored["downloadedBytes"]), (1, 4))
+        self.assertEqual((self.config.library / "RJ123456/音频/01.wav").read_bytes(), b"abcd")
+
+    def test_restart_uses_the_verified_length_for_a_lengthless_transfer(self):
+        del self.remote.nodes[0]["children"][0]["size"]
+        packet = Response(b"abcd")
+        del packet.headers["Content-Length"]
+        self.remote.scripted[CDN + "/audio"] = [packet]
+        self.interrupt_staged_move()
+        restored = self.process(self.store.take())
+        self.assertEqual((restored["state"], restored["totalBytes"]), ("completed", 4))
+        self.assertEqual(len(self.remote.requests), 1)
+
+    def test_recovered_file_still_obeys_the_current_storage_limit(self):
+        staged = self.interrupt_staged_move()
+        self.worker.config = replace(self.config, max_work_bytes=3)
+        result = self.process(self.store.take())
+        self.assertEqual(result["state"], "failed")
+        self.assertIn("容量", result["error"])
+        self.assertEqual(staged.read_bytes(), b"abcd")
+        self.assertFalse((self.config.library / "RJ123456").exists())
+
+    def test_restart_with_a_complete_part_needs_no_second_copy_of_the_file(self):
+        track = self.remote.nodes[0]["children"][0]
+        del track["sha256"]
+        track["md5"] = hashlib.md5(b"abcd").hexdigest()
+        self.assertFalse(self.interrupt_staged_move(after=False).exists())
+        job = self.store.find_work("RJ123456")
+        self.store.pause(job["id"])
+        self.store.retry(job["id"])
+        capacity = shutil.disk_usage(self.config.staging)._replace(free=1)
+        with patch("shutil.disk_usage", return_value=capacity):
+            restored = self.process(self.store.take())
+        self.assertEqual(restored["state"], "completed", restored["error"])
+        self.assertEqual(self.remote.requests, [(CDN + "/audio", {})])
+
+    def test_offline_retry_finds_the_staged_middle_file_even_after_current_file_is_cleared(self):
+        self.remote.nodes[1]["sha256"] = hashlib.sha256(b"hello").hexdigest()
+        job = self.job()
+        move = SafeTree.move
+
+        def interrupt(tree, src, dst):
+            move(tree, src, dst)
+            if dst == "payload/说明.txt":
+                raise SystemExit("completed the second file before the job checkpoint")
+
+        with patch.object(SafeTree, "move", interrupt), self.assertRaises(SystemExit):
+            self.worker.process(job["id"])
+        self.store.close()
+        self.store = self.worker.store = Store(self.config.data / "jobs.sqlite3")
+        with patch.object(self.kikoeru, "contains", side_effect=RetryableDownloadError("暂时离线。")):
+            failed = self.process(self.store.take())
+        self.assertEqual(failed["state"], "failed")
+        self.assertIsNone(failed["currentFile"])
+        self.store.retry(job["id"])
+        # The first two files are already on disk. Only the last three bytes need space.
+        capacity = shutil.disk_usage(self.config.staging)._replace(free=3)
+        with patch("shutil.disk_usage", return_value=capacity):
+            restored = self.process(self.store.take())
+        self.assertEqual(restored["state"], "completed", restored["error"])
+        self.assertEqual((restored["completedFiles"], restored["downloadedBytes"]), (3, 12))
+        self.assertEqual([url for url, _ in self.remote.requests], [CDN + path for path in ("/audio", "/readme", "/zip")])
+        self.assertEqual((self.config.library / "RJ123456/说明.txt").read_bytes(), b"hello")
+
+    def test_restart_does_not_trust_staged_file_size_alone(self):
+        self.interrupt_staged_move().write_bytes(b"oops")
+        self.assertEqual(self.process(self.store.take())["state"], "completed")
+        self.assertEqual(len(self.remote.requests), 2)
+        self.assertEqual((self.config.library / "RJ123456/音频/01.wav").read_bytes(), b"abcd")
+
+    def test_restart_counts_uncheckpointed_part_bytes_before_reserving_space(self):
+        self.remote.nodes = self.remote.nodes[:1]
+        job = self.job()
+        url = CDN + "/audio"
+
+        def interrupt():
+            raise SystemExit("three bytes reached disk before the periodic checkpoint")
+
+        self.remote.scripted[url] = [
+            Response(b"abc", headers={"Content-Length": "4", "ETag": '"v1"'}, callback=interrupt)
+        ]
+        with self.assertRaises(SystemExit):
+            self.worker.process(job["id"])
+        self.store.close()
+        self.store = self.worker.store = Store(self.config.data / "jobs.sqlite3")
+        self.assertEqual(self.store.get(job["id"])["downloadedBytes"], 0)
+        capacity = shutil.disk_usage(self.config.staging)._replace(free=1)
+        with patch("shutil.disk_usage", return_value=capacity):
+            restored = self.process(self.store.take())
+        self.assertEqual(restored["state"], "completed", restored["error"])
+        self.assertEqual(self.remote.requests[-1], (url, {"Range": "bytes=3-", "If-Range": '"v1"'}))
+        self.assertEqual((self.config.library / "RJ123456/音频/01.wav").read_bytes(), b"abcd")
+
+    def test_unverified_part_can_release_space_without_becoming_a_resume_point(self):
+        self.remote.nodes = self.remote.nodes[1:2]
+        job = self.job()
+        url = CDN + "/readme"
+
+        def interrupt():
+            raise SystemExit("no checksum was saved for this prefix")
+
+        self.remote.scripted[url] = [
+            Response(b"old", headers={"Content-Length": "5", "ETag": '"v1"'}, callback=interrupt)
+        ]
+        with self.assertRaises(SystemExit):
+            self.worker.process(job["id"])
+        self.store.close()
+        self.store = self.worker.store = Store(self.config.data / "jobs.sqlite3")
+        usage = shutil.disk_usage(self.config.staging)
+
+        def available(_):
+            used = sum(p.stat().st_size for p in self.config.staging.rglob("*") if p.is_file())
+            return usage._replace(free=5 - used)
+
+        self.assertEqual(available(None).free, 2)
+        with patch("shutil.disk_usage", side_effect=available):
+            restored = self.process(self.store.take())
+        self.assertEqual(restored["state"], "completed", restored["error"])
+        self.assertEqual(self.remote.requests, [(url, {}), (url, {})])
+        self.assertEqual((self.config.library / "RJ123456/说明.txt").read_bytes(), b"hello")
+
+    def test_oversize_part_is_released_before_reserving_space_for_the_next_file(self):
+        self.remote.nodes = self.remote.nodes[1:3]
+        job = self.worker.prepare(self.job())
+        part = self.config.staging / job["id"] / part_path("说明.txt")
+        part.parent.mkdir(parents=True)
+        part.write_bytes(b"ignore!")
+        usage = shutil.disk_usage(self.config.staging)
+
+        def available(_):
+            used = sum(p.stat().st_size for p in self.config.staging.rglob("*") if p.is_file())
+            return usage._replace(free=8 - used)
+
+        self.assertEqual(available(None).free, 1)
+        with patch("shutil.disk_usage", side_effect=available):
+            restored = self.process(job)
+        self.assertEqual(restored["state"], "completed", restored["error"])
+        self.assertEqual(self.remote.requests, [(CDN + "/readme", {}), (CDN + "/zip", {})])
+        self.assertEqual((self.config.library / "RJ123456/说明.txt").read_bytes(), b"hello")
+        self.assertEqual((self.config.library / "RJ123456/附赠.zip").read_bytes(), b"zip")
+
+    def test_restart_without_a_source_digest_refetches_unconfirmed_payload(self):
+        del self.remote.nodes[0]["children"][0]["sha256"]
+        self.assertEqual(self.interrupt_staged_move().read_bytes(), b"abcd")
+        self.remote.content[CDN + "/audio"] = b"next"
+        self.assertEqual(self.process(self.store.take())["state"], "completed")
+        self.assertEqual(len(self.remote.requests), 2)
+        self.assertEqual((self.config.library / "RJ123456/音频/01.wav").read_bytes(), b"next")
+
+    def test_resume_verifies_complete_part_before_requesting_a_range_past_eof(self):
+        self.remote.nodes = self.remote.nodes[:1]
+        job = self.job()
+        url = CDN + "/audio"
+        self.remote.scripted[url] = [
+            Response(b"abcd", callback=lambda: self.store.pause(job["id"])),
+            Response(status=416), Response(status=503), Response(status=503)]
+        paused = self.process(job)
+        self.assertEqual((paused["state"], paused["completedFiles"], paused["downloadedBytes"]), ("paused", 0, 4))
+        self.store.close()
+        self.store = self.worker.store = Store(self.config.data / "jobs.sqlite3")
+        self.store.retry(job["id"])
+        self.assertEqual(self.process(self.store.take())["state"], "completed")
+        self.assertEqual(self.remote.requests, [(url, {})])
+        self.assertEqual((self.config.library / job["workId"] / "音频/01.wav").read_bytes(), b"abcd")
+
+    def test_full_part_with_wrong_digest_is_replaced_from_the_start(self):
+        self.remote.nodes = self.remote.nodes[:1]
+        job = self.job()
+        url = CDN + "/audio"
+        self.remote.scripted[url] = [Response(b"oops", callback=lambda: self.store.pause(job["id"]))]
+        self.assertEqual(self.process(job)["state"], "paused")
+        self.store.retry(job["id"])
+        self.assertEqual(self.process(self.store.take())["state"], "completed")
+        self.assertEqual(self.remote.requests, [(url, {}), (url, {})])
+        self.assertEqual((self.config.library / job["workId"] / "音频/01.wav").read_bytes(), b"abcd")
+
+    def test_interruption_before_next_checkpoint_keeps_actual_byte_count(self):
+        url = CDN + "/audio"
+        self.remote.scripted[url] = [
+            Response(b"a", headers={"ETag": '"v1"', "Content-Length": "4"}, error=requests.ConnectionError()),
+            Response(b"b", status=206, headers={"ETag": '"v1"', "Content-Length": "3", "Content-Range": "bytes 1-3/4"},
+                     error=requests.ConnectionError()),
+            Response(b"c", status=206, headers={"ETag": '"v1"', "Content-Length": "2", "Content-Range": "bytes 2-3/4"},
+                     error=requests.ConnectionError())]
+        with patch("nas_downloader.worker.time.monotonic", return_value=0):
+            failed = self.process()
+        self.assertEqual((failed["state"], failed["autoRetry"]), ("failed", True))
+        self.assertEqual((failed["downloadedBytes"], failed["files"][0]["partialBytes"]), (3, 3))
+        self.store.close()
+        self.store = self.worker.store = Store(self.config.data / "jobs.sqlite3")
+        self.store.update(failed["id"], nextAttempt=0)
+        self.assertEqual(self.process(self.store.take())["state"], "completed")
+        self.assertEqual(self.remote.requests[3][1]["Range"], "bytes=3-")
+
+    def test_repair_reconciles_missing_or_changed_staging_before_network_access(self):
+        url = CDN + "/readme"
+        cases = [(b"hello", None, False), (b"hello", b"wrong", False), (b"hel", None, False),
+                 (b"hel", b"X", False), (b"hel", b"ZZZ", False), (b"hel", b"heXX", False), (b"hel", b"h", True)]
+        for number, (body, replacement, has_digest) in enumerate(cases, 123456):
+            with self.subTest(body=body, replacement=replacement, has_digest=has_digest):
+                self.remote.metadata["id"] = number
+                if has_digest:
+                    self.remote.nodes[1]["sha256"] = hashlib.sha256(b"hello").hexdigest()
+                job = self.store.create(f"RJ{number}", API)
+                key = job["id"]
+                self.remote.scripted[url] = [
+                    Response(body, headers={"Content-Length": "5", "ETag": '"v1"'}, callback=lambda: self.store.pause(key))]
+                self.assertEqual(self.process(job)["state"], "paused")
+                root = self.config.staging / key
+                target = root / "payload/说明.txt" if body == b"hello" else next((root / "parts").iterdir())
+                if replacement is None:
+                    target.unlink()
+                else:
+                    target.write_bytes(replacement)
+                seen = []
+
+                def offline(url, headers):
+                    current = self.store.get(key)
+                    seen.append((current["completedFiles"], current["downloadedBytes"], headers.get("Range")))
+                    return Response(status=503)
+
+                self.store.retry(key)
+                with patch.object(self.remote, "get", side_effect=offline):
+                    self.assertEqual(self.process(self.store.take())["state"], "failed")
+                total, expected_range = (5, "bytes=1-") if has_digest else (4, None)
+                self.assertEqual(seen, [(1, total, expected_range)] * 3)
+                self.store.close()
+                self.store = self.worker.store = Store(self.config.data / "jobs.sqlite3")
+                restored = self.store.get(key)
+                self.assertEqual((restored["completedFiles"], restored["downloadedBytes"]), (1, total))
+                self.store.retry(key)
+                self.assertEqual(self.process(self.store.take())["state"], "completed")
+                self.assertEqual((self.config.library / job["workId"] / "说明.txt").read_bytes(), b"hello")
+
+    def test_recheck_prefix_if_file_changes_during_range_request(self):
+        self.remote.nodes = [self.remote.nodes[1]]
+        job = self.job()
+        url = CDN + "/readme"
+        self.remote.scripted[url] = [
+            Response(b"hel", headers={"Content-Length": "5", "ETag": '"v1"'}, callback=lambda: self.store.pause(job["id"]))]
+        self.assertEqual(self.process(job)["state"], "paused")
+        part = next((self.config.staging / job["id"] / "parts").iterdir())
+        self.store.close()
+        self.store = self.worker.store = Store(self.config.data / "jobs.sqlite3")
+        self.store.retry(job["id"])
+        get = self.remote.get
+
+        def replace_while_fetching(url, headers):
+            if headers.get("Range"):
+                part.write_bytes(b"bad")
+            return get(url, headers)
+
+        with patch.object(self.remote, "get", side_effect=replace_while_fetching):
+            self.assertEqual(self.process(self.store.take())["state"], "completed")
+        self.assertEqual(self.remote.requests[1][1]["Range"], "bytes=3-")
+        self.assertEqual((self.config.library / job["workId"] / "说明.txt").read_bytes(), b"hello")
+
+    def test_stream_limit_retains_progress_of_chunks_already_saved(self):
+        self.remote.nodes = self.remote.nodes[:1]
+        self.remote.nodes[0]["children"][0].pop("size")
+        self.worker.config = replace(self.config, max_work_bytes=3)
+        response = Response()
+        response.headers.clear()
+        response.iter_content = lambda _: iter((b"ab", b"cd"))
+        self.remote.scripted[CDN + "/audio"] = [response, Response(status=503), Response(status=503)]
+        with patch("nas_downloader.worker.time.monotonic", return_value=0):
+            failed = self.process()
+        self.assertEqual((failed["state"], failed["downloadedBytes"]), ("failed", 2))
+        part = next((self.config.staging / failed["id"] / "parts").iterdir())
+        self.assertEqual(part.read_bytes(), b"ab")
+
+    def test_discarded_range_does_not_count_as_saved_progress_during_outage(self):
+        url = CDN + "/readme"
+        self.remote.nodes = [self.remote.nodes[1]]
+        self.remote.scripted[url] = [
+            Response(b"he", headers={"Content-Length": "5", "ETag": '"old"'}, error=requests.ConnectionError()),
+            Response(status=416), Response(status=503)]
+        with patch("nas_downloader.worker.time.monotonic", side_effect=range(100)):
+            failed = self.process()
+        self.assertEqual((failed["state"], failed["autoRetry"]), ("failed", True))
+        self.assertEqual(self.remote.requests[1][1]["Range"], "bytes=2-")
+        self.assertNotIn("Range", self.remote.requests[2][1])
+        self.assertEqual(failed["downloadedBytes"], 0)
+        self.assertIsNone(failed["files"][0]["validator"])
+
     def test_pause_keeps_partial_and_retry_completes(self):
         job = self.job()
         self.remote.scripted[CDN + "/readme"] = [Response(b"he", headers={"Content-Length": "5", "ETag": '"v1"'}, callback=lambda: self.store.pause(job["id"]))]
@@ -766,6 +1088,52 @@ class OriginalArchiveTests(Base):
         self.assertFalse((final / ".kuma-source").exists())
         self.assertFalse((final / ".kuma-import.json").exists())
         self.assertEqual((final / "音频/01.wav").read_bytes(), b"abcd")
+
+    def test_legacy_upgrade_verifies_a_staged_file_even_if_its_media_url_changed(self):
+        job, _ = self.legacy_staged_job()
+        track = self.remote.nodes[0]["children"][0]
+        track["mediaDownloadUrl"] += "?updated=1"
+        self.remote.content[track["mediaDownloadUrl"]] = b"abcd"
+        capacity = shutil.disk_usage(self.config.staging)._replace(free=0)
+        with patch("shutil.disk_usage", return_value=capacity):
+            result = self.process(job)
+        self.assertEqual(result["state"], "completed", result["error"])
+        self.assertEqual(result["layoutVersion"], 2)
+        self.assertEqual(self.remote.requests, [])
+        self.assertEqual((self.config.library / "RJ123456/音频/01.wav").read_bytes(), b"abcd")
+
+    def test_legacy_upgrade_with_all_urls_changed_refetches_only_unconfirmed_files(self):
+        self.remote.nodes[1]["md5"] = hashlib.md5(b"hello").hexdigest()
+        job, _ = self.legacy_staged_job()
+        for node in (self.remote.nodes[0]["children"][0], *self.remote.nodes[1:3]):
+            old = node["mediaDownloadUrl"]
+            new = node["mediaDownloadUrl"] = old + "?new=1"
+            self.remote.content[new] = self.remote.content[old]
+        self.remote.content[CDN + "/zip?new=1"] = b"new"
+        capacity = shutil.disk_usage(self.config.staging)._replace(free=3)
+        with patch("shutil.disk_usage", return_value=capacity):
+            result = self.process(job)
+        self.assertEqual(result["state"], "completed", result["error"])
+        self.assertEqual(self.remote.requests, [(CDN + "/zip?new=1", {})])
+        self.assertEqual((self.config.library / "RJ123456/附赠.zip").read_bytes(), b"new")
+
+    def test_legacy_pause_keeps_an_unrecorded_file_after_an_earlier_url_changes(self):
+        del self.remote.nodes[0]["children"][0]["sha256"]
+        self.remote.nodes[2]["sha256"] = hashlib.sha256(b"zip").hexdigest()
+        job, _ = self.legacy_staged_job()
+        job["files"][2].update(done=False, partialBytes=0, sha256=None)
+        self.store.update(job["id"], files=job["files"], currentFile="附赠.zip",
+                          completedFiles=3, downloadedBytes=12)
+        self.store.pause(job["id"])
+        self.store.retry(job["id"])
+        self.remote.nodes[0]["children"][0]["mediaDownloadUrl"] = CDN + "/new.wav"
+        self.remote.content[CDN + "/new.wav"] = b"next"
+        capacity = shutil.disk_usage(self.config.staging)._replace(free=4)
+        with patch("shutil.disk_usage", return_value=capacity):
+            result = self.process(self.store.take())
+        self.assertEqual(result["state"], "completed", result["error"])
+        self.assertEqual(self.remote.requests, [(CDN + "/new.wav", {})])
+        self.assertEqual((self.config.library / "RJ123456/音频/01.wav").read_bytes(), b"next")
 
     def test_legacy_cleanup_keeps_new_original_same_named_files(self):
         job, payload = self.legacy_staged_job()

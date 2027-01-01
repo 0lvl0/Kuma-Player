@@ -53,7 +53,7 @@ describe("voice comic test client", () => {
     expect(work.versions[1].mediaUrl).toBe(voiceComicTestPrefix + raw.mediaFiles[1].url);
   });
 
-  it("只读目录入口校验服务身份，不查询扫描状态", async () => {
+  it("旧服务未提供作品总数时仍可只读目录，不查询扫描状态", async () => {
     const fetcher = mockBackend();
     const works = await createVoiceComicTestClient(fetcher).loadWorks();
     expect(works.map((work) => work.id)).toEqual(["work-1"]);
@@ -63,8 +63,11 @@ describe("voice comic test client", () => {
   });
 
   it("先验证测试资料库身份，读取全部分页并将未标汉化的版本归为日文原版", async () => {
-    const fetcher = mockBackend((path) => path.includes("cursor=") ? { items: [rawWork("work-2")], nextCursor: null }
-      : path.startsWith("/api/works?") ? { items: [rawWork()], nextCursor: "page 2/+" } : undefined);
+    const fetcher = mockBackend((path) => {
+      if (path === "/api/library/summary") return { libraryKind: "voice-comic-test", workCount: 2, fileCount: 6 };
+      if (path.includes("cursor=")) return { items: [rawWork("work-2")], nextCursor: null };
+      if (path.startsWith("/api/works?")) return { items: [rawWork()], nextCursor: "page 2/+" };
+    });
     const result = await createVoiceComicTestClient(fetcher).loadLibrary();
     expect(String(fetcher.mock.calls[0][0])).toBe(`${voiceComicTestPrefix}/api/library/summary`);
     expect(fetcher.mock.calls.some(([url]) => String(url).includes("limit=200&cursor=page+2%2F%2B"))).toBe(true);
@@ -113,6 +116,25 @@ describe("voice comic test client", () => {
     expect(fetcher.mock.calls.every(([, init]) => init?.method === "GET")).toBe(true);
     expect((await client.startScan()).status.running).toBe(true);
     expect(fetcher.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+  });
+
+  it.each([
+    { name: "分页提前结束", workCount: 2, nextCursor: null },
+    { name: "末页缺失游标", workCount: 2, nextCursor: undefined },
+    { name: "空库在读取期间新增作品", workCount: 0, nextCursor: null },
+  ])("$name 时作品总数与摘要不符，两个入口均拒绝替换整库", async ({ workCount, nextCursor }) => {
+    const client = createVoiceComicTestClient(mockBackend((path) => {
+      if (path === "/api/library/summary") return { libraryKind: "voice-comic", workCount };
+      if (path.startsWith("/api/works?")) return { items: [rawWork()], nextCursor };
+    }));
+    await expect(client.loadWorks()).rejects.toThrow(/作品数量/);
+    await expect(client.loadLibrary()).rejects.toThrow(/作品数量/);
+  });
+
+  it("清空索引后，摘要和分页都没有作品时可正常返回空库", async () => {
+    const client = createVoiceComicTestClient(mockBackend((path) => path === "/api/library/summary"
+      ? { libraryKind: "voice-comic", workCount: 0 } : { items: [], nextCursor: null }));
+    await expect(client.loadWorks()).resolves.toEqual([]);
   });
 
   it("重复分页游标或作品编号会失败，不把部分目录当成完整资料库", async () => {

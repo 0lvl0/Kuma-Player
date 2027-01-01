@@ -76,9 +76,9 @@ const bundle = await build({
       const controller = useSleepTimer(pass, "active");
       return <SleepTimerContext.Provider value={controller}>{children}</SleepTimerContext.Provider>;
     }
-    window.tablet = () => {
+    window.tablet = (count = 10000, queueIndex = 6543) => {
       window.reads = { queue: 0, lyrics: 0 };
-      const queue = Array.from({ length: 10000 }, (_, i) => ({
+      const queue = Array.from({ length: count }, (_, i) => ({
         get relativePath() { window.reads.queue++; return "音乐集/章节 " + i + (i % 3 ? "" : " · 标题".repeat(10)) + ".wav"; },
         path: String(i), durationMs: 140000,
       }));
@@ -94,7 +94,7 @@ const bundle = await build({
           onLocate={() => window.located = true} onBack={() => window.collapsed = true}
           currentTimeSeconds={seconds} durationSeconds={20000} subtitleFontScale="large" cues={lines}
           subtitleTiming={{hideFuture, delayMs: 0, saved: true}}
-          availableSubtitles={[]} queue={queue} queueIndex={6543}
+          availableSubtitles={[]} queue={queue} queueIndex={queueIndex}
           queueActions={{ move: pass, shuffle: pass, restore: pass }} onStop={pass} onSeekTo={pass} /></SleepProvider>
       </section></main>);
       window.playAt(15552);
@@ -331,6 +331,26 @@ try {
   };
   const portrait = { width: 1024, height: 1366 };
   const landscape = { width: 1366, height: 1024 };
+  // Locating an already centered row can finish without a scroll event.
+  // That old request must not override later browsing in a short queue.
+  await page.setViewportSize(landscape);
+  await page.evaluate(() => window.tablet(35, 10));
+  await page.getByRole("button", { name: "播放队列", exact: true }).tap();
+  await centered(10);
+  await page.locator(".mobile-queue-position").tap();
+  await centered(10);
+  await row(25).evaluate(el => {
+    // scrollIntoView changes geometry before the native scroll event arrives.
+    el.parentElement.addEventListener("scroll", () => { el.browsed = true; }, { once: true });
+    el.scrollIntoView({ block: "center" });
+  });
+  await page.waitForFunction(() => document.querySelector('.mobile-queue [data-index="25"]')?.browsed);
+  await centered(25);
+  await page.setViewportSize(portrait);
+  await page.waitForFunction(() => document.querySelector(".mobile-queue")?.clientHeight < 500);
+  await centered(25);
+  await page.evaluate(() => window.mini(true));
+  await page.locator(".mobile-mini").waitFor();
   await page.setViewportSize(portrait);
   await page.evaluate(() => window.tablet());
   const checkHead = async () => {
@@ -413,14 +433,58 @@ try {
   await inspect("browsing", browsed);
   await page.locator(".mobile-queue-position").tap();
   await centered(6543);
-  await button(6543).press("End");
-  await page.waitForFunction(() => document.activeElement.closest("li")?.dataset.index === "9999");
-  await bounded();
-  await page.waitForFunction(() => {
+  // Wait for End to finish tracking the measured virtual height. Resizing
+  // while that jump is still in progress can hide a lost bottom anchor.
+  const atEnd = previous => page.waitForFunction(oldHeight => {
     const list = document.querySelector(".mobile-queue");
-    return list.scrollHeight - list.clientHeight - list.scrollTop < 4;
-  });
+    const height = list?.clientHeight;
+    if (!height || height === oldHeight) return false;
+    const geometry = [height, list.scrollHeight, list.scrollTop].join();
+    const stable = list.lastQueueGeometry === geometry;
+    list.lastQueueGeometry = geometry;
+    if (!stable) return false;
+    const last = list.querySelector('[data-index="9999"]')?.getBoundingClientRect();
+    if (!last || list.clientHeight !== height) return false;
+    const box = list.getBoundingClientRect();
+    if (last.top >= box.bottom || last.bottom > box.bottom + 2 || last.bottom <= box.top ||
+      list.scrollHeight - height - list.scrollTop > 2) return false;
+    // A later End keypress can reach the same offset in a different jump.
+    delete list.lastQueueGeometry;
+    return true;
+  }, previous);
+  const reachEnd = async () => {
+    await button(6543).press("End");
+    await page.waitForFunction(() => document.activeElement.closest("li")?.dataset.index === "9999");
+    await bounded();
+    await atEnd(0);
+  };
+  await reachEnd();
+  // At the end the last track must stay visible, even as the viewport shrinks.
+  const phone = { width: 411, height: 819 };
+  for (const size of [portrait, phone, { width: 843, height: 387 }, phone, landscape]) {
+    const height = await pane.evaluate(box => box.clientHeight);
+    await page.setViewportSize(size);
+    await atEnd(height);
+    await bounded();
+  }
+  // A newer scroll or locate request during rotation wins over the old anchor.
+  await pane.evaluate(list => window.addEventListener("resize", () => { list.scrollTop = 0; }, { once: true }));
+  await page.setViewportSize(portrait);
+  await page.waitForFunction(() => document.querySelector(".mobile-queue")?.scrollTop === 0);
+  await row(0).waitFor();
+  await page.locator(".mobile-queue-position").tap();
+  await centered(6543);
+  await reachEnd();
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await page.evaluate(() => window.addEventListener("resize", () => {
+    document.querySelector(".mobile-queue-position").click();
+  }, { once: true }));
+  await page.setViewportSize(landscape);
+  await centered(6543);
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await reachEnd();
   const [tx, ty] = await handleCenter(9993);
+  assert.ok(await handle(9993).evaluate((button, [x, y]) => button.contains(document.elementFromPoint(x, y)), [tx, ty]));
   const end = await pane.evaluate(el => el.scrollTop);
   await touch("touchStart", tx, ty);
   for (const offset of [35, 80, 130, 220]) await touch("touchMove", tx, ty + offset);

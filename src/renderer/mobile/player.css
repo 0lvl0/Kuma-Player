@@ -8,6 +8,7 @@
   --m-muted: #e4d6e9cc;
   --m-line: #fff1ff29;
   --m-accent: #ffc498;
+  --buffer-tint: rgb(255 209 172 / 48%);
   color: var(--m-text);
   min-height: 0;
   min-width: 0;
@@ -450,7 +451,6 @@
 /* Preserve the scroll extent while rows mount and unmount. The lyrics'
    half-viewport end insets are included in the measured height. */
 .mobile-lyrics-scroll[data-windowed]::after { display: none; }
-.mobile-queue[data-windowed] { position: relative; }
 :is(.mobile-lyrics-scroll, .mobile-queue)[data-windowed]::before {
   content: "";
   display: block;
@@ -561,7 +561,8 @@
 }
 .mobile-scrub input::-webkit-slider-runnable-track {
   height: 4px;
-  background: linear-gradient(to right, var(--m-accent) var(--position), #fff1ff42 var(--position));
+  background: linear-gradient(to right, var(--m-accent) var(--position), transparent var(--position)),
+    var(--buffered-ranges, none), #fff1ff42;
   border-radius: 10px;
 }
 .mobile-scrub input::-webkit-slider-thumb {
@@ -698,7 +699,8 @@
 }
 .mobile-queue-actions button:disabled { opacity: .32; }
 .mobile-queue-actions button[aria-pressed="true"] { color: var(--m-accent); background: #ffc69a14; }
-.mobile-queue { list-style: none; margin: 0; overflow-anchor: none; }
+/* Row offsets must be relative to the scrolling list in both queue layouts. */
+.mobile-queue { position: relative; list-style: none; margin: 0; overflow-anchor: none; }
 .mobile-queue li {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
@@ -1105,10 +1107,14 @@
   line-height: 1.4;
 }
 .mobile-mini-copy > span { font-size: 12px; color: var(--fs-text-muted); }
-.mobile-mini-progress {
+.mobile-mini-progress, .mobile-mini-buffer {
   position: absolute;
   inset: auto 0 0;
   height: 2px;
+  pointer-events: none;
+}
+.mobile-mini-buffer { background: var(--buffered-ranges, none); }
+.mobile-mini-progress {
   transform-origin: left;
   background: var(--fs-progress);
 }

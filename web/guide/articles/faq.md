@@ -8,9 +8,9 @@
 
 可以。电脑选择「添加文件夹」，手机先开启「在底栏显示『本机』」再导入文件。想在线听时可尝试匿名浏览 ASMR.ONE。见[快速开始](start.md)。
 
-### 为什么这里找不到下载按钮？ {#download}
+### 在哪里下载安装包？ {#download}
 
-本站暂未开放安装包下载。已有安装包时请按[安装指南](install.md)核对设备、架构和签名。也可以[复制安装模板请 Agent 协助](install.md#agent)。
+打开 [GitHub Releases](https://github.com/0lvl0/Kuma-Player/releases)，在所选版本的 Assets 中下载对应设备的安装包。按[安装指南](install.md)核对架构、校验值和签名，也可以[复制安装模板请 Agent 协助](install.md#agent)。
 
 ### 为什么「检查更新」没有显示新版本？ {#update-channel}
 

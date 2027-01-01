@@ -4,6 +4,7 @@ import type { PlaybackTransportState, PlayerBarProps } from "../components/Playe
 import { CardArtwork } from "../components/CardArtwork";
 import { trackLabel } from "./trackLabel";
 import { useAudioTime, type AudioClock } from "./audioClock";
+import { useBufferedRanges } from "../hooks/useBufferedRanges";
 
 type MiniProps = Pick<PlayerBarProps, "currentMediaType" | "currentMediaUrl" | "hideWorkInfo" | "workId"
   | "workTitle" | "creator" | "trackName" | "coverPath" | "onOpenNowPlaying" | "canNext" | "onNext" | "onStop">
@@ -12,8 +13,12 @@ type MiniProps = Pick<PlayerBarProps, "currentMediaType" | "currentMediaUrl" | "
 
 function MiniProgress({ nativeClock, currentTime, durationSeconds }: Pick<MiniProps, "nativeClock" | "currentTime" | "durationSeconds">) {
   const elapsed = useAudioTime(nativeClock, currentTime);
+  const buffered = useBufferedRanges(durationSeconds, nativeClock);
   const progress = durationSeconds > 0 ? Math.min(1, Math.max(0, elapsed / durationSeconds)) : 0;
-  return <span className="mobile-mini-progress" aria-hidden="true" style={{ transform: "scaleX(" + progress + ")" }} />;
+  return <>
+    <span className="mobile-mini-buffer" aria-hidden="true" style={buffered} />
+    <span className="mobile-mini-progress" aria-hidden="true" style={{ transform: "scaleX(" + progress + ")" }} />
+  </>;
 }
 
 export function MobileMini({ audioRef, currentMediaType, currentMediaUrl, hideWorkInfo, workId,

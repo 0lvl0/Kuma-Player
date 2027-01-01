@@ -66,7 +66,7 @@ export function useLibraryPositions({ positions, list, key, items, pageSize, con
   const anchor = useRef<{ key: string; width: number; position?: LibraryPosition } | null>(null);
   const totalPages = Math.max(1, Math.ceil(items.length / pageSize));
   const entering = cursor.key !== key;
-  const fromDetail = remountPosition(returnPosition);
+  const fromDetail = remountPosition(list, returnPosition);
   const target = fromDetail ?? (continuous && entering ? positions.pages.get(key) : undefined);
   const index = target ? items.findIndex(item => item.id === target.id) : -1;
   const waiting = !!target && pending && (index < 0 || (target.loadedCount ?? 0) > items.length);
@@ -140,7 +140,7 @@ export function useLibraryPositions({ positions, list, key, items, pageSize, con
     };
     const reflow = () => {
       const saved = anchor.current;
-      if (!saved || saved.key !== key || saved.width === box.clientWidth) return;
+      if (!saved || saved.key !== key || saved.width === box.clientWidth) return false;
       // Don't overwrite a newer user scroll, even before its event fires.
       const { position } = saved;
       if (position?.offset !== undefined && Math.abs(position.top - box.scrollTop) <= 1) {
@@ -149,6 +149,12 @@ export function useLibraryPositions({ positions, list, key, items, pageSize, con
         if (cell) box.scrollTop += cell.getBoundingClientRect().top - box.getBoundingClientRect().top - position.offset;
       }
       capture();
+      return true;
+    };
+    const onScroll = () => {
+      // A queued scroll may run after layout changes but before ResizeObserver.
+      // Reconcile the old anchor before recording a row from the new layout.
+      if (!reflow()) capture();
     };
     const observer = watch ? new ResizeObserver(reflow) : null;
     if (observer) {
@@ -158,11 +164,11 @@ export function useLibraryPositions({ positions, list, key, items, pageSize, con
       observer.observe(box);
       box.addEventListener("focusin", capture);
     } else anchor.current = null;
-    box.addEventListener("scroll", capture, { passive: true });
+    box.addEventListener("scroll", onScroll, { passive: true });
     return () => {
       observer?.disconnect();
       box.removeEventListener("focusin", capture);
-      box.removeEventListener("scroll", capture);
+      box.removeEventListener("scroll", onScroll);
     };
   }, [continuous, currentPage, gridKey, key, list, pageSize, positions, returnPosition, visibleWorks, waiting]);
 

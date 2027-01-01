@@ -5,7 +5,8 @@ export interface TabTurn {
   strip: HTMLElement;
   prepared?: boolean;
   marker: HTMLElement;
-  markerStyle(progress: number): { transform: string };
+  destination: Element;
+  markerStyle(progress: number, shift?: number): { transform: string };
   valid(): boolean;
   preview(show: boolean): void;
   select(): void;
@@ -14,6 +15,20 @@ export interface TabTurn {
 // A located work can sit above another work, with a different selection.
 // Resolve a gesture only against the library that was touched.
 const pagers = new WeakMap<HTMLElement, (step: number) => TabTurn | undefined>();
+
+export const detailTabClick = "kuma:detail-tab-click";
+
+// Resolve after interrupting a previous turn, when the selected tab may have changed.
+export function clickedDetailTurn(button: HTMLElement): { tab: TabTurn; direction: 1 | -1 } | undefined {
+  const library = button.closest<HTMLElement>(".work-detail-library");
+  if (!library || !button.parentElement) return;
+  const buttons = Array.from(button.parentElement.children);
+  const index = buttons.findIndex(tab => tab.getAttribute("aria-selected") === "true");
+  const delta = buttons.indexOf(button) - index;
+  if (index < 0 || !delta) return;
+  const tab = pagers.get(library)?.(delta);
+  if (tab) return { tab, direction: delta > 0 ? -1 : 1 };
+}
 
 export function detailTurn(library: HTMLElement, startY: number, direction: 1 | -1) {
   const tabs = library.querySelector<HTMLElement>('[role="tablist"]');
@@ -69,7 +84,10 @@ export function useDetailPager<T extends string>(
     const saved = pinned ? offsets.current.get(id) ?? 0 : 0;
     return { stack, hidden, saved, top: hidden - saved, height: Math.max(0, (area?.bottom ?? 0) - start) };
   };
-  const switchTab = (id: T) => {
+  const switchTab = (id: T, button?: HTMLElement) => {
+    // The gesture controller can animate a click. Keyboard navigation, media
+    // actions and standalone details keep their synchronous selection.
+    if (button && !button.dispatchEvent(new Event(detailTabClick, { bubbles: true, cancelable: true }))) return;
     select(id);
     if (!active || id === active) return;
     const bar = library.current?.querySelector<HTMLElement>('[role="tablist"]');
@@ -125,14 +143,16 @@ export function useDetailPager<T extends string>(
     if (pane) pane.style.top = preview.top + preview.saved - saved + "px";
   }, [library, preview]);
 
-  const turn = useEffectEvent((step: number): TabTurn | undefined => {
+  const turn = useEffectEvent((delta: number): TabTurn | undefined => {
     const index = tabs.findIndex(tab => tab.id === active);
-    const next = tabs[index + step];
+    // Skip intervening panes on click, while the marker covers the full gap.
+    const step = Math.sign(delta);
+    const next = tabs[index + delta];
     const strip = library.current?.querySelector<HTMLElement>(".work-detail-strip");
     const viewport = strip?.parentElement;
     const bar = library.current?.querySelector<HTMLElement>('[role="tablist"]');
     const from = bar?.children[index];
-    const to = bar?.children[index + step];
+    const to = bar?.children[index + delta];
     const marker = from?.querySelector<HTMLElement>(".work-detail-tab-marker");
     if (!next || !strip || !viewport || !bar || !from || !to || !marker) return;
     const origin = from.getBoundingClientRect();
@@ -143,10 +163,12 @@ export function useDetailPager<T extends string>(
     const keep = retain.includes(next.id);
     const pane = keep && strip.querySelector<HTMLElement>(`[data-detail-pane="${next.id}"]`);
     return {
-      strip, marker, prepared: !!pane,
-      markerStyle: progress => ({ transform: `translateX(${progress * distance}px) scaleX(${1 + progress * scale})` }),
+      strip, marker, destination: to, prepared: !!pane,
+      markerStyle: (progress, shift = 0) => ({
+        transform: `translateX(${progress * distance + shift}px) scaleX(${1 + progress * scale})`,
+      }),
       valid: () => strip.isConnected && from.getAttribute("aria-selected") === "true" &&
-        (step > 0 ? from.nextElementSibling : from.previousElementSibling) === to,
+        bar.children[index] === from && bar.children[index + delta] === to,
       preview: show => {
         if (!pane) {
           if (show && keep) setPrepared(ids => ids.includes(next.id) ? ids : [...ids, next.id]);

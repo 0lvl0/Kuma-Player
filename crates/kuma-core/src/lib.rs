@@ -85,6 +85,9 @@ impl Core {
         services::init(&db)?;
         diagnostics::init(&store)?;
         queue_history::init(&store)?;
+        if queue_history::recover(&db, &store, None).is_err() {
+            eprintln!("上次扫描的队列改名暂时无法恢复，下次扫描将重试。");
+        }
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(Duration::from_secs(35))

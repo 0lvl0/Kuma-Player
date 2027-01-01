@@ -37,6 +37,27 @@ describe("我喜欢的与列表刷新交错", () => {
     return { result, read, save, error, toggle };
   }
 
+  it("爱心保存重试成功只撤销同一作品的失败提示，并保留其他新通知", async () => {
+    const { error, save, toggle } = await setup();
+    let notice: string | null = null;
+    error.mockImplementation(next => { notice = typeof next === "function" ? next(notice) : next; });
+    const fail = async (id: string) => {
+      save.mockRejectedValueOnce(new Error("保存失败"));
+      await toggle(id, false);
+    };
+    await act(async () => {
+      await fail("甲");
+      await toggle("乙", false);
+      expect(notice).toContain("未能保存喜欢的作品");
+      await toggle("甲", false);
+      expect(notice).toBeNull();
+      await fail("丙");
+      notice = "新的同步提示";
+      await toggle("丙", false);
+      expect(notice).toBe("新的同步提示");
+    });
+  });
+
   it("刷新接纳其他新条目，按完成顺序合并成功的多次修改，保留保存失败的条目", async () => {
     const { read, save, result, error, toggle } = await setup();
     const delayed = deferred<FavoriteWork[]>();

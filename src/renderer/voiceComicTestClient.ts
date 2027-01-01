@@ -141,13 +141,15 @@ export function createVoiceComicTestClient(fetcher: typeof fetch = (...args) => 
     if (summary?.libraryKind !== "voice-comic" && summary?.libraryKind !== "voice-comic-test") {
       throw new Error("连接的服务不是音声漫画资料库，已停止读取。");
     }
+    const { workCount } = summary;
+    return typeof workCount === "number" && Number.isSafeInteger(workCount) && workCount >= 0 ? workCount : null;
   }
 
   async function readScanStatus(signal?: AbortSignal) {
     return parseScanStatus(await request("/api/admin/scan/status", signal));
   }
 
-  async function readAllWorks(signal?: AbortSignal): Promise<VoiceComicWork[]> {
+  async function readAllWorks(expectedCount: number | null, signal?: AbortSignal): Promise<VoiceComicWork[]> {
     const works: VoiceComicWork[] = [];
     const ids = new Set<string>();
     const cursors = new Set<string>();
@@ -163,7 +165,13 @@ export function createVoiceComicTestClient(fetcher: typeof fetch = (...args) => 
         ids.add(work.id);
         works.push(work);
       }
-      if (response.nextCursor == null) return works;
+      if (response.nextCursor == null) {
+        // Older servers can omit the count. A known total covers all unfiltered pages.
+        if (expectedCount !== null && works.length !== expectedCount) {
+          throw new Error("读取到的作品数量与漫画资料库不一致，请刷新后重试。");
+        }
+        return works;
+      }
       if (typeof response.nextCursor !== "string" || !response.nextCursor || response.nextCursor.length > 4096
         || !response.items.length || cursors.has(response.nextCursor)) throw new Error("漫画资料库分页信息异常，请刷新后重试。");
       cursor = response.nextCursor;
@@ -174,12 +182,12 @@ export function createVoiceComicTestClient(fetcher: typeof fetch = (...args) => 
 
   return {
     async loadWorks(signal?: AbortSignal): Promise<VoiceComicWork[]> {
-      await verifyTestLibrary(signal);
-      return readAllWorks(signal);
+      const expectedCount = await verifyTestLibrary(signal);
+      return readAllWorks(expectedCount, signal);
     },
     async loadLibrary(signal?: AbortSignal): Promise<VoiceComicTestLibrary> {
-      await verifyTestLibrary(signal);
-      const [works, scanStatus] = await Promise.all([readAllWorks(signal), readScanStatus(signal)]);
+      const expectedCount = await verifyTestLibrary(signal);
+      const [works, scanStatus] = await Promise.all([readAllWorks(expectedCount, signal), readScanStatus(signal)]);
       return { works, scanStatus };
     },
     async getScanStatus(signal?: AbortSignal): Promise<VoiceComicTestScanStatus> {

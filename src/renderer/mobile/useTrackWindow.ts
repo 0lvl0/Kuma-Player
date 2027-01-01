@@ -61,6 +61,9 @@ export function useTrackWindow<T extends Folder>(
       return observeElementOffset(instance, notify);
     },
     scrollToFn(offset, options, instance) {
+      // iOS can flush a deferred row-height correction after the tab tap.
+      // Don't move the departing list or save that drift as its reading position.
+      if (options.adjustments && host.current?.closest(".work-detail-strip[data-turning]")) return;
       if (previewTop === undefined) elementScroll(offset, options, instance);
     },
     // Measure the real viewport and hero in the same layout pass. Guessing a

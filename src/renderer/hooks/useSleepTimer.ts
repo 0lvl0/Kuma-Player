@@ -10,14 +10,21 @@ export function useSleepTimer(stopPlayback: () => void, trackKey: string | null 
   const [timer, setTimer] = useState<SleepTimer | null>(null);
   const [pending, setPending] = useState(!!host);
   const [error, setError] = useState("");
-  const active = useRef<SleepTimer | null>(null);
-  const webTrack = useRef<string | null>(null);
+  // A failed initial read leaves the native deadline unknown. Only null
+  // confirms there is no timer to clear before arming a WebView track.
+  const active = useRef<SleepTimer | null | undefined>(undefined);
+  const webTrack = useRef<{ key: string | null; clearedBefore: number } | null>(null);
   const clearedId = useRef(0);
   const stop = useEffectEvent(stopPlayback);
 
-  const apply = useCallback((next: SleepTimer | null) => {
-    // A native end or a skip may arrive before the set/read reply.
-    if (next?.track && next.id !== undefined && next.id <= clearedId.current) next = null;
+  const apply = useCallback((next: SleepTimer | null, requestedTrack?: string | null) => {
+    if (next?.track && next.id !== undefined) {
+      // Releasing the native queue clears its timer. A late read/set reply
+      // belongs to the WebView only if the timer survived until handoff.
+      const web = webTrack.current;
+      if (web && (!requestedTrack || requestedTrack === web.key) && next.id > web.clearedBefore) next = { track: true };
+      else if (next.id <= clearedId.current) next = null;
+    }
     active.current = next;
     setTimer(next);
     setError("");
@@ -32,13 +39,16 @@ export function useSleepTimer(stopPlayback: () => void, trackKey: string | null 
   // Keep the one-shot timer on the same audio file when the system
   // decoder hands it to the WebView, before releasing the native queue.
   const handoffWebTrack = useCallback(() => {
-    if (!active.current?.track || active.current.id === undefined || !trackKey) return;
-    webTrack.current = trackKey;
-    apply({ track: true });
+    if (!trackKey) return;
+    webTrack.current = { key: trackKey, clearedBefore: clearedId.current };
+    if (active.current?.track && active.current.id !== undefined) apply({ track: true });
   }, [apply, trackKey]);
 
   useEffect(() => {
-    if (webTrack.current !== trackKey) finishWebTrack();
+    if (webTrack.current?.key !== trackKey) {
+      webTrack.current = null;
+      finishWebTrack();
+    }
   }, [trackKey, timer, finishWebTrack]);
 
   useEffect(() => {
@@ -79,11 +89,12 @@ export function useSleepTimer(stopPlayback: () => void, trackKey: string | null 
       if (choice === "track" && (!native || !host)) {
         // Mobile video and decoder fallbacks end in the WebView. Replace
         // any native wall-clock timer before arming this renderer's track.
-        if (host && active.current) await host.set(null);
-        webTrack.current = trackKey;
+        if (host && active.current !== null) await host.set(null);
+        webTrack.current = { key: trackKey, clearedBefore: clearedId.current };
         apply({ track: true });
       } else if (host) {
-        apply(await host.set(choice));
+        if (choice === "track") webTrack.current = null;
+        apply(await host.set(choice), trackKey);
       } else {
         apply(typeof choice === "number" ? { minutes: choice, deadline: Date.now() + choice * 60_000 } : null);
       }

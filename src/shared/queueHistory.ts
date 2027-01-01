@@ -7,10 +7,11 @@ export interface SavedQueue {
 }
 export interface QueueHistory {
   read: (workId: string, headOnly: boolean) => Promise<{ scope: string; saved: SavedQueue | null }>;
-  save: (workId: string, scope: string, cursor: Pick<SavedQueue, "track" | "repeatMode">,
+  save: (workId: string, scope: string, cursor: Pick<SavedQueue, "track" | "repeatMode"> & { trackOnly?: true },
     order?: Pick<SavedQueue, "manual" | "shuffled">, migrate?: boolean) => Promise<boolean>;
   forget: (workId: string, scope: string) => Promise<void>;
 }
 export type NativeHistory =
   | { kind: "natural" | "manual" | "selection" | "fileTree" | "cursor" }
+  | { kind: "oneOff"; index: number }
   | { kind: "shuffled"; manual?: string[] };

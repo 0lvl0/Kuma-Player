@@ -12,6 +12,7 @@ function holdRead() {
 
 function install(asmr = false, failFirst = false, delayed?: {
   read: number; lists?: Promise<void>; works?: Promise<void>; nextWorks?: () => Promise<void>;
+  member?: boolean; removeFails?: boolean; remember?: Promise<void>;
 }) {
   const root = {
     id: 9, type: "kikoeru", workDirectoryDepth: 1, status: "available", workCount: 1,
@@ -24,7 +25,7 @@ function install(asmr = false, failFirst = false, delayed?: {
     progress: 0, mediaFiles: [], subtitleFiles: [],
     metadataJson: {provider:"kikoeru", kikoeruWorkId: "42", durationMs: 156000, voiceActors:["小林"], extra: "do-not-copy"},
   };
-  let lists: LibraryCollectionSummary[] = [{id: 2,name:"雨声",workIds:[]}];
+  let lists: LibraryCollectionSummary[] = [{id: 2,name:"雨声",workIds:delayed?.member ? [work.id] : []}];
   let listReads = 0;
   let workReads = 0;
   const invoke = vi.fn(async (channel: string, payload?: unknown) => {
@@ -32,14 +33,18 @@ function install(asmr = false, failFirst = false, delayed?: {
       case channels.libraryListRoots: return [root];
       case channels.collectionList: {
         const snapshot = lists;
-        if (++listReads === delayed?.read) await delayed.lists;
+        listReads++;
+        if (delayed?.member && listReads > delayed.read) throw new Error("列表暂时无法读取");
+        if (listReads === delayed?.read) await delayed.lists;
         return snapshot;
       }
       case channels.libraryListWorks:
         if (++workReads === delayed?.read) await delayed.works;
         else if (delayed && workReads === delayed.read + 1) await delayed.nextWorks?.();
-        return [];
-      case channels.playbackRememberWork: return {ok: true, lastPlayedAt: "2026-12-30T10:20:00Z"};
+        return delayed?.member ? [work] : [];
+      case channels.playbackRememberWork:
+        if (delayed?.remember) await delayed.remember;
+        return {ok: true, lastPlayedAt: "2026-12-30T10:20:00Z"};
       case channels.playbackSaveState: return {ok: true, progress: 0.75};
       case channels.collectionCreate: {
         const created = {id: 3, name: (payload as {name: string}).name, workIds: []};
@@ -53,6 +58,10 @@ function install(asmr = false, failFirst = false, delayed?: {
       }
       case channels.collectionDelete:
         lists = lists.filter(list => list.id !== (payload as {collectionId: number}).collectionId);
+        return {ok: true};
+      case channels.collectionRemoveWork:
+        if (delayed?.removeFails) throw new Error("无法移除作品");
+        lists = lists.map(list => ({...list, workIds: list.workIds.filter(id => id !== work.id)}));
         return {ok: true};
       case channels.favoriteList: case channels.kikoeruAccounts: return [];
       case channels.kikoeruListWorks: return {items:[work], currentPage:1, totalCount:1, pageSize:40, totalPages:1};
@@ -147,6 +156,20 @@ it.each(["lists", "works"] as const)("启动读取 %s 晚到时仍显示旧列�
   expect(invoke.mock.calls.filter(([c]) => c === channels.collectionList)).toHaveLength(1);
 });
 
+it.each([false, true])("移除作品只看写入结果，迟到的刷新不能改写列表，移除失败 %s", async removeFails => {
+  const gate = holdRead();
+  const {invoke, work} = install(false, false, {read: 2, lists: gate.promise, member: true, removeFails});
+  fireEvent.click(await screen.findByRole("button", {name: "雨声"}));
+  fireEvent.click(screen.getByTitle("刷新列表及作品资料"));
+  fireEvent.click(await screen.findByRole("button", {name: "管理列表 林间小路"}));
+  fireEvent.click(screen.getByRole("button", {name: "从当前列表移除 林间小路"}));
+  await screen.findByText(removeFails ? "无法移除作品" : "已从列表移除：林间小路");
+  expect(invoke).toHaveBeenCalledWith(channels.collectionRemoveWork, {collectionId: 2, workId: work.id});
+  await gate.release();
+  expect(!!screen.queryByRole("button", {name: "打开作品 林间小路"})).toBe(removeFails);
+  expect(invoke.mock.calls.filter(([c]) => c === channels.collectionList)).toHaveLength(2);
+});
+
 it("刷新过程中加入已有列表的未播放作品不会被旧列表或旧索引覆盖", async () => {
   const gate = holdRead();
   const {invoke} = install(false, false, {read: 2, lists: gate.promise, works: gate.promise});
@@ -217,15 +240,19 @@ it("启动时刷新最近播放失败会结束等待，后到的启动结果不�
   expect(screen.queryByText("索引读取失败")).toBeNull();
 });
 
-it("启动索引返回前新加入列表的作品已播放，保留刚保存的续播记录与进度", async () => {
+it.each(["新加入列表", "未收藏", "已在列表", "先存进度", "索引先到"])("播放与启动读取交错时保留续播记录和进度，%s", async state => {
   const initial = holdRead();
   const next = holdRead();
+  const remember = state === "先存进度" || state === "索引先到" ? holdRead() : null;
   vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
-  const {invoke} = install(false, false, {read: 1, works: initial.promise, nextWorks: () => next.promise});
+  const {invoke} = install(false, false, {read: 1, works: initial.promise, nextWorks: () => next.promise,
+    member: state === "已在列表", remember: remember?.promise});
   fireEvent.click(await screen.findByRole("button", {name: "选择作品 林间小路"}));
-  fireEvent.click(await screen.findByRole("button", {name: "添加到 Kuma 播放列表"}));
-  fireEvent.click(await screen.findByRole("button", {name: "加入 雨声"}));
-  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  if (state === "新加入列表") {
+    fireEvent.click(await screen.findByRole("button", {name: "添加到 Kuma 播放列表"}));
+    fireEvent.click(await screen.findByRole("button", {name: "加入 雨声"}));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  }
   fireEvent.click(await screen.findByRole("button", {name: "播放第一轨 01.wav"}));
   await waitFor(() => expect(invoke).toHaveBeenCalledWith(channels.playbackRememberWork, expect.anything()));
   const audio = document.querySelector("audio")!;
@@ -233,7 +260,9 @@ it("启动索引返回前新加入列表的作品已播放，保留刚保存的�
   audio.currentTime = 75;
   fireEvent.pause(audio);
   await waitFor(() => expect(invoke).toHaveBeenCalledWith(channels.playbackSaveState, expect.objectContaining({positionMs: 75000})));
+  if (state === "先存进度") await remember!.release();
   await initial.release();
+  if (state === "索引先到") await remember!.release();
   fireEvent.click(screen.getByRole("button", {name: "最近播放"}));
   expect(screen.getByRole("button", {name: "打开作品 林间小路"})).toHaveAccessibleDescription("播放进度 75%");
   await next.release();

@@ -13,6 +13,39 @@
 
 /* Keep the list's top scroll fade below the open menus. */
 .local-library-page > .library-page-header { z-index: 3; }
+[data-library-mode="recent"] .library-header-search { max-width: none; }
+[data-library-mode="recent"] .library-header-toolbar { flex-wrap: nowrap; }
+.library-header-actions.recent-actions { flex: none; flex-wrap: nowrap; }
+.mobile-app .recent-actions .library-header-action { min-width: 44px; }
+.library-page-header .library-header-action.recent-remove:not(:disabled) {
+  color: var(--fs-danger);
+  border-color: var(--fs-danger);
+}
+.recent-check {
+  position: absolute;
+  z-index: 1;
+  top: 9px;
+  left: 9px;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border: 2px solid white;
+  border-radius: 50%;
+  background: rgb(12 15 18 / 48%);
+  box-shadow: 0 1px 5px rgb(0 0 0 / 28%);
+}
+.work-card-main[aria-checked="true"] .recent-check { background: var(--fs-accent); color: var(--fs-on-accent); }
+.work-card-main[aria-checked="true"] .cover::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border: 3px solid var(--fs-accent);
+  border-radius: inherit;
+  background: var(--fs-accent-soft);
+  pointer-events: none;
+}
+
 .batch-collection-dropdown .dropdown-menu {
   overscroll-behavior: contain;
   padding-top: 0;

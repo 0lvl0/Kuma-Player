@@ -196,6 +196,15 @@ async fn player(
         "diagnostics:resources" => Ok(core.media_stats()),
         #[cfg(mobile)]
         "audio:command" => native_audio::command(p).await,
+        #[cfg(mobile)]
+        "window:videoStatusBarHidden" => {
+            let hidden = p.as_bool().ok_or("状态栏参数无效。")?;
+            #[cfg(target_os = "ios")]
+            ios::set_video_status_bar_hidden(&window, hidden)?;
+            #[cfg(target_os = "android")]
+            android::set_video_status_bar_hidden(&window, hidden)?;
+            Ok(Value::Null)
+        }
         #[cfg(target_os = "ios")]
         "window:appearance" => {
             ios::set_appearance(&window, p.as_str().unwrap_or_default())?;
@@ -203,6 +212,7 @@ async fn player(
         }
         #[cfg(mobile)]
         "kikoeru:connect"
+        | "kikoeru:removeConnection"
         | "library:clearRootIndex"
         | "library:clearPendingMetadataWorks"
         | "library:manageImport" => {

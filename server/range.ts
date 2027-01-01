@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import { Readable } from "node:stream";
+import { mediaVersion } from "./mediaVersion.js";
 
 export interface FileResponse {
   status: number;
@@ -8,11 +9,56 @@ export interface FileResponse {
   stream: Readable;
 }
 
-export async function createRangeResponse(filePath: string, rangeHeader: string | null, head = false): Promise<FileResponse> {
-  const stats = await fsp.stat(filePath);
-  if (!stats.isFile()) throw Object.assign(new Error("Not a regular file"), { code: "ENOENT" });
-  const size = stats.size;
+export async function createRangeResponse(
+  filePath: string, rangeHeader: string | null, head = false, revision?: string,
+): Promise<FileResponse> {
+  // A source can be replaced between scans. Validate and stream the same open
+  // file so a stale URL cannot fill part of an older cached video with new bytes.
+  const handle = revision && !head ? await fsp.open(filePath, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK) : null;
+  let streaming = false;
+  try {
+    const stats = handle ? await handle.stat({ bigint: true }) : await fsp.stat(filePath, { bigint: true });
+    if (!stats.isFile() || (revision && mediaVersion(stats) !== revision)) {
+      throw Object.assign(new Error("Media unavailable"), { code: "ENOENT" });
+    }
+    return rangeResponse(Number(stats.size), rangeHeader, (start, end) => {
+      if (head || end < start) return Readable.from([]);
+      if (!handle || !revision) return fs.createReadStream(filePath, { start, end });
+      const stream = versionedStream(handle, revision, start, end);
+      streaming = true;
+      return stream;
+    });
+  } finally {
+    if (handle && !streaming) await handle.close();
+  }
+}
 
+function versionedStream(handle: fsp.FileHandle, revision: string, start: number, end: number): Readable {
+  // An open descriptor survives renames, but writes in place can still reach
+  // it. Check each bounded read before handing any of its bytes to the client.
+  const chunkSize = 256 * 1024;
+  let offset = start;
+  return new Readable({
+    highWaterMark: chunkSize,
+    async read() {
+      if (offset > end) { this.push(null); return; }
+      try {
+        const length = Math.min(chunkSize, end - offset + 1);
+        const { buffer, bytesRead } = await handle.read(Buffer.allocUnsafe(length), 0, length, offset);
+        if (!bytesRead || mediaVersion(await handle.stat({ bigint: true })) !== revision) {
+          throw new Error("Media changed during read");
+        }
+        offset += bytesRead;
+        this.push(buffer.subarray(0, bytesRead));
+      } catch (error) { this.destroy(error as Error); }
+    },
+    destroy(error, done) {
+      void handle.close().then(() => done(error), done);
+    },
+  });
+}
+
+function rangeResponse(size: number, rangeHeader: string | null, read: (start: number, end: number) => Readable): FileResponse {
   if (!rangeHeader) {
     return {
       status: 200,
@@ -20,7 +66,7 @@ export async function createRangeResponse(filePath: string, rangeHeader: string 
         "accept-ranges": "bytes",
         "content-length": String(size),
       },
-      stream: head || !size ? Readable.from([]) : fs.createReadStream(filePath, { end: size - 1 }),
+      stream: read(0, size - 1),
     };
   }
 
@@ -42,7 +88,7 @@ export async function createRangeResponse(filePath: string, rangeHeader: string 
       "content-range": `bytes ${range.start}-${range.end}/${size}`,
       "content-length": String(range.end - range.start + 1),
     },
-    stream: head ? Readable.from([]) : fs.createReadStream(filePath, { start: range.start, end: range.end }),
+    stream: read(range.start, range.end),
   };
 }
 

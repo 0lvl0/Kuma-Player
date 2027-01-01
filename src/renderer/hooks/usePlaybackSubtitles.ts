@@ -99,7 +99,7 @@ export function usePlaybackSubtitles(
   const confirmed = useRef<PreparedSubtitle | null>(null);
   const choices = useRef(new Map<string, Choice>());
   const activeRequest = useRef(0);
-  const lastVisit = useRef<{ key: string; refresh?: boolean; hasMatch?: boolean } | null>(null);
+  const lastVisit = useRef<{ key: string; rows?: LibrarySubtitleItem[]; refresh?: boolean; hasMatch?: boolean } | null>(null);
   const current = active?.key === key ? active : null;
   const change = attempt?.key === key ? attempt : null;
   const rows = work?.subtitleFiles;
@@ -142,22 +142,30 @@ export function usePlaybackSubtitles(
       }
       if (generation === activeRequest.current) {
         const error = failure(reason);
-        // Playback may have begun or returned to this track before the new
-        // selection finished. Restore the confirmed choice or automatic match
-        // only then, without promoting an automatic match to a manual choice.
-        if (fallback && error === emptySubtitleMessage) {
-          return load(fallback.subtitle, fallback.manual, { notice: { subtitle, manual, error } });
+        // Playback may have begun or returned to this track mid-switch.
+        // Online failures can still fall back to a cached timeline. Local
+        // access failures must not restore text that could not be verified.
+        if (fallback && (error === emptySubtitleMessage || remote)) {
+          // The requested file can stay unchanged while the previous file
+          // disappears or gets a new signed URL.
+          const latest = lastVisit.current?.rows;
+          const file = latest ? resolveRow(latest, fallback.subtitle) : fallback.subtitle;
+          if (file) return load(file, fallback.manual, { notice: { subtitle, manual, error } });
         }
         // An authorized read with no dialogue can keep the last good text.
         // If we could not verify access to the file, drop it as before.
         if (workId?.startsWith("local:") && error !== emptySubtitleMessage) {
           setActive(previous => previous?.subtitle.path === subtitle.path ? null : previous);
         }
-        setAttempt({ key, subtitle, manual, error });
+        // If the fallback also failed, retry the file the user picked.
+        setAttempt(notice?.subtitle ? { key, ...notice } : { key, subtitle, manual, error });
       }
     }
-  }, [key, trackKey, workId]);
-  const select = useCallback((subtitle: LibrarySubtitleItem) => load(subtitle, true), [load]);
+  }, [key, trackKey, workId, remote]);
+  const pendingMatch = !current && !change?.manual && !change?.error ? change?.subtitle : undefined;
+  const select = useCallback((subtitle: LibrarySubtitleItem) => load(subtitle, true, {
+    fallback: pendingMatch && pendingMatch.path !== subtitle.path ? { subtitle: pendingMatch, manual: false } : undefined,
+  }), [load, pendingMatch]);
 
   const selectForDetail = useCallback(async (subtitle: LibrarySubtitleItem) => {
     if (!detailId) return;
@@ -190,7 +198,7 @@ export function usePlaybackSubtitles(
     // A local reset can run against the old directory before a downloaded
     // subtitle appears. Only an idle track should adopt a newly arrived match.
     const newMatch = hasMatch && !previous?.hasMatch && !current && !change;
-    lastVisit.current = { key, hasMatch };
+    lastVisit.current = { key, rows, hasMatch };
     if (previous?.key === key && !previous.refresh && !newMatch) {
       const switching = !change?.error && change?.subtitle;
       const target = switching || current?.subtitle;
@@ -201,7 +209,8 @@ export function usePlaybackSubtitles(
       // outstanding request, however, must follow the latest signed address.
       if (row && row.sizeBytes === target.sizeBytes &&
         (remote && !switching || row.url === target.url && row.path === target.path)) return;
-      if (row && switching) return void load(row, !!change.manual);
+      // When returning to a pending switch, rebuild its fallback below.
+      if (row && switching && current) return void load(row, !!change.manual);
     }
     activeRequest.current++;
     setActive(null);
@@ -220,12 +229,12 @@ export function usePlaybackSubtitles(
     const matched = rows && media.matchedSubtitle && !work?.filesDeferred
       ? resolveRow(rows, media.matchedSubtitle) : media.matchedSubtitle;
     if (wanted) {
+      const previousRow = rows && previousChoice ? resolveRow(rows, previousChoice) : previousFile;
       const row = rows ? resolveRow(rows, wanted) : prepared?.subtitle ?? (matched && resolveRow([matched], wanted));
       if (row) {
         const read = prepared?.read;
         const reuse = read && !read.invalidated && (read.reusable?.() ?? true)
           && row.path === prepared.subtitle.path && row.url === prepared.subtitle.url && row.sizeBytes === prepared.subtitle.sizeBytes;
-        const previousRow = rows && previousChoice ? resolveRow(rows, previousChoice) : previousFile;
         const fallback = previousRow ?? matched;
         return void load(row, true, {
           prepared: reuse ? read : undefined,
@@ -233,6 +242,7 @@ export function usePlaybackSubtitles(
         });
       }
       const notice = "上次选用的字幕已不在当前文件列表中。";
+      if (previousRow) return void load(previousRow, true, { notice: { error: notice + "已恢复原字幕。" } });
       choices.current.delete(trackKey);
       if (matched) return void load(matched, false, { notice: { error: notice + "已改用自动匹配。" } });
       return setAttempt({ key, error: notice + "请重新选择字幕。" });
@@ -274,25 +284,28 @@ export function usePlaybackSubtitles(
     return current.subtitle.path;
   }, [current, remote, rows]);
 
+  const failedFile = useMemo(() => {
+    if (!change?.error || !change.subtitle) return;
+    return rows ? resolveRow(rows, change.subtitle) : change.subtitle;
+  }, [change, rows]);
   const selection = useMemo<SubtitleSelection | undefined>(() => {
     if (change?.error) {
-      const subtitle = change.subtitle && (rows ? resolveRow(rows, change.subtitle) : change.subtitle);
       return {
         error: change.error,
-        retry: subtitle ? () => void load(subtitle, !!change.manual) : undefined,
+        retry: failedFile ? () => void load(failedFile, !!change.manual) : undefined,
         dismiss: () => setAttempt(previous => previous === change ? { key } : previous),
       };
     }
     const pendingPath = change?.subtitle?.path ?? (!current && !change ? media?.matchedSubtitle?.path : undefined);
     return pendingPath ? { pendingPath } : undefined;
-  }, [change, current, key, load, media?.matchedSubtitle?.path, rows]);
+  }, [change, current, key, load, media?.matchedSubtitle?.path, failedFile]);
   const error = change?.error ?? null;
   const detailSelection = useMemo<DetailSubtitleSelection | undefined>(() => {
     if (!detailId) return;
     if (detailId !== workId) return feedback?.id === detailId ? feedback : undefined;
-    const failed = error && change?.subtitle ? failedRow(change.subtitle, error) : undefined;
+    const failed = error && failedFile ? failedRow(failedFile, error) : undefined;
     return { path, pendingPath: selection?.pendingPath, failed };
-  }, [detailId, workId, feedback, path, selection?.pendingPath, error, change?.subtitle]);
+  }, [detailId, workId, feedback, path, selection?.pendingPath, error, failedFile]);
   const timing = useMemo<SubtitleTiming>(() => ({
     delayMs: current?.delayMs ?? 0,
     hideFuture,

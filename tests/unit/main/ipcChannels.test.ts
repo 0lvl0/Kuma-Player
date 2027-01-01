@@ -9,6 +9,8 @@ describe("IPC channel allowlists", () => {
   it("allows renderer requests only on declared invoke channels", () => {
     expect(isIpcInvokeChannel(channels.kikoeruListWorks)).toBe(true);
     expect(isIpcInvokeChannel(channels.kikoeruAccounts)).toBe(true);
+    expect(channels.kikoeruRemoveConnection).toBe("kikoeru:removeConnection");
+    expect(isIpcInvokeChannel(channels.kikoeruRemoveConnection)).toBe(true);
     expect(isIpcInvokeChannel(channels.nasDownloadConfig)).toBe(true);
     expect(isIpcInvokeChannel(channels.nasDownloadConfigure)).toBe(true);
     expect(isIpcInvokeChannel(channels.nasDownloadStatus)).toBe(true);

@@ -1,15 +1,23 @@
 # 安装指南
 
-按设备选择安装方式。本站暂未开放安装包下载，已有安装包可直接按下表操作。
+在 [GitHub Releases](https://github.com/0lvl0/Kuma-Player/releases) 选择版本，展开 Assets，按下表下载安装包。同一版本的 SHA-256 校验值用于核对文件。标为 Source code 的压缩包供开发者使用。
 
 | 设备 | 安装文件 | 系统与签名 |
 | --- | --- | --- |
 | [macOS](#mac) | `.dmg` | macOS 12 及以上，支持 Apple 芯片和 Intel。应用带本地临时签名，未经 Apple 公证 |
 | [Windows](#windows) | `.exe` | x64，需要 WebView2 |
 | [iPhone 和 iPad](#ios) | `.ipa` | iOS 或 iPadOS 16 及以上，需要用自己的 Apple 账户签名 |
-| [Android](#android) | `.apk` | ARM64，当前未提供发行包 |
+| [Android](#android) | `.apk` | ARM64，使用发行证书签名 |
 
 > 安装前核对文件来源、版本和架构。若有 SHA-256 校验值，请先比对。来源不明、校验不符或系统提示文件损坏、含有恶意软件时，停止安装。也可以[请 Agent 协助检查和安装](#agent)。
+
+### 核对安装包 {#checksum}
+
+将下载文件的 SHA-256 与发布页上同名文件的校验值逐字比对。可在文件所在目录打开终端，将示例中的文件名换成实际文件名。
+
+- macOS 终端执行 `shasum -a 256 "安装包.dmg"`。
+- Windows PowerShell 执行 `Get-FileHash -Algorithm SHA256 "安装包.exe"`。
+- IPA 和 APK 也可以先在电脑上核对，再传到设备安装。
 
 ## 软件更新 {#software-updates}
 

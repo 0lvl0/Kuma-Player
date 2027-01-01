@@ -314,7 +314,7 @@ function apiRoute(pathname) {
   if (!pathname.startsWith(`${apiPrefix}/`)) return null;
   const route = pathname.slice(apiPrefix.length);
   if (["/api/library/summary", "/api/works"].includes(route)
-    || /^\/api\/(?:assets|media)\/[A-Za-z0-9_-]+$/.test(route)
+    || /^\/api\/(?:assets|media)\/(?:[A-Za-z0-9_-]+|voice-comic-file%3A[0-9a-f]{64})$/.test(route)
     || /^\/api\/voice-comic\/covers\/(?:RJ|BJ|VJ)\d{6,9}$/.test(route)) return route;
   return null;
 }
@@ -333,6 +333,7 @@ function proxy(request, response, config, route, url, method = request.method) {
   const versioned = file && /^\?v=[0-9a-f]{24}$/.test(url.search);
   const target = new URL(`${route}${route === "/api/works" || versioned ? url.search : ""}`, config.upstream);
   const transport = target.protocol === "https:" ? https : http;
+  const nasTimeout = 30_000;
   const upstream = transport.request(target, { method, headers }, (result) => {
     clearTimeout(responseTimeout);
     const status = result.statusCode ?? 502;
@@ -359,12 +360,18 @@ function proxy(request, response, config, route, url, method = request.method) {
       response.end();
       result.destroy();
     } else {
+      if (file) {
+        // A player may stop reading while paused. Bound that wait separately
+        // from an unresponsive NAS, and restore the deadline as soon as it drains.
+        result.on("pause", () => upstream.setTimeout(5 * 60_000));
+        result.on("resume", () => upstream.setTimeout(nasTimeout));
+      }
       pipeline(result, response, () => {});
     }
   });
   const onTimeout = () => upstream.destroy(new Error("NAS timeout"));
-  const responseTimeout = setTimeout(onTimeout, 30_000);
-  upstream.setTimeout(30_000, onTimeout);
+  const responseTimeout = setTimeout(onTimeout, nasTimeout);
+  upstream.setTimeout(nasTimeout, onTimeout);
   upstream.on("error", () => {
     clearTimeout(responseTimeout);
     if (!response.headersSent && !response.destroyed) sendJson(response, 502, { error: "library_unavailable" });

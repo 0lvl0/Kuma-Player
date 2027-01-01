@@ -67,6 +67,21 @@ async function exercise(browser, platform, width, height, wheel = false) {
   await page.evaluate(() => Promise.all(document.getAnimations().filter(a =>
     a.timeline === document.timeline && a.effect.getTiming().iterations !== Infinity)
     .map(a => a.finished.catch(() => {}))));
+  if (platform === "ios") {
+    const toolbar = page.locator(".work-detail-toolbar");
+    const clip = await toolbar.boundingBox();
+    const before = await page.screenshot({ clip });
+    const session = await page.context().newCDPSession(page);
+    await session.send("Page.setWebLifecycleState", { state: "frozen" });
+    await session.send("Page.setWebLifecycleState", { state: "active" });
+    await session.detach();
+    // A lost WebKit layer can still pass a DOM visibility or click check.
+    assert.ok(before.equals(await page.screenshot({ clip })), "Toolbar changed after resume");
+    assert.deepEqual(await toolbar.evaluate(el => [null, "::after"].map(pseudo =>
+      getComputedStyle(el, pseudo).backdropFilter)), ["none", "none"]);
+    await toolbar.locator(".work-detail-collection-button").click();
+    await page.getByRole("button", { name: "关闭列表选择" }).click();
+  }
   const { x, y } = await row.evaluate(target => {
     target.addEventListener("click", () => { throw Error("A swipe started playback"); });
     const r = target.getBoundingClientRect();
@@ -124,6 +139,7 @@ try {
   await exercise(browser, "win32", 1280, 860);
   await exercise(browser, "darwin", 1280, 860);
   await exercise(browser, "ios", 820, 1180);
+  await exercise(browser, "ios", 1366, 1024);
   await exercise(browser, "win32", 1280, 860, true);
 } finally {
   await browser.close();

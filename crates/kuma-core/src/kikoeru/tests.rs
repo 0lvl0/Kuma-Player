@@ -36,6 +36,13 @@ impl Site {
     }
 
     pub async fn new(f: impl Fn(&Call) -> Response + Send + Sync + 'static) -> Self {
+        Self::new_async(move |call| std::future::ready(f(&call))).await
+    }
+
+    async fn new_async<F>(f: impl Fn(Call) -> F + Send + Sync + 'static) -> Self
+    where
+        F: std::future::Future<Output = Response> + Send + 'static,
+    {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let log = calls.clone();
         let f = Arc::new(f);
@@ -60,7 +67,7 @@ impl Site {
                         body: serde_json::from_slice(&body).unwrap_or_default(),
                     };
                     log.lock().unwrap().push(call.clone());
-                    f(&call)
+                    f(call).await
                 }
             },
         );
@@ -673,8 +680,289 @@ async fn failed_account_write_rolls_back_the_route_and_saved_session() {
 }
 
 #[tokio::test]
+async fn late_rejections_after_switching_servers_do_not_log_into_the_previous_server() {
+    let mut login_counts = Vec::new();
+    for channel in ["kikoeru:listWorks", "nasDownload:inventory"] {
+        let temp = tempdir().unwrap();
+        let core = Core::open(temp.path().into()).unwrap();
+        let next = nas_site("new").await;
+        let other = core.clone();
+        let destination = next.base.clone();
+        let first = Site::new(move |req| match req.path.as_str() {
+            "/api/health" => "OK".into_response(),
+            "/api/auth/me" => Json(json!({"token":"old"})).into_response(),
+            "/api/works?page=1&pageSize=1" => Json(json!({"works":[]})).into_response(),
+            "/api/works?page=1&pageSize=50" | "/api/work/42" => {
+                // Switching sources deliberately retains the previous login.
+                library::upsert_remote(&database(&other).unwrap(), &destination, "next", false)
+                    .unwrap();
+                StatusCode::UNAUTHORIZED.into_response()
+            }
+            _ => StatusCode::NOT_FOUND.into_response(),
+        })
+        .await;
+        let root = core
+            .dispatch(
+                "kikoeru:connect",
+                json!({
+                    "serverUrl":first.base,"username":"reader","password":"test"
+                }),
+            )
+            .await
+            .unwrap();
+        let payload = if channel == "kikoeru:listWorks" {
+            json!({"rootId":root["root"]["id"]})
+        } else {
+            json!({"workId":"RJ42"})
+        };
+        assert!(core.dispatch(channel, payload).await.is_err());
+        login_counts.push(
+            first
+                .calls()
+                .iter()
+                .filter(|req| req.path == "/api/auth/me")
+                .count(),
+        );
+    }
+    assert_eq!(login_counts, [1, 1]);
+}
+
+#[tokio::test]
+async fn inventory_stops_before_either_search_fallback_when_the_source_or_user_changes() {
+    use tokio::sync::Notify;
+    const DETAIL: &str = "/api/work/42";
+    const SEARCH: &str = "/api/search/RJ000042?page=1&pageSize=100";
+    for (switch_user, hold) in [
+        (false, DETAIL),
+        (true, DETAIL),
+        (false, SEARCH),
+        (true, SEARCH),
+    ] {
+        let temp = tempdir().unwrap();
+        let core = Core::open(temp.path().into()).unwrap();
+        let started = Arc::new(Notify::new());
+        let resume = Arc::new(Notify::new());
+        let gate = (started.clone(), resume.clone());
+        let site = Site::new_async(move |req| {
+            let (started, resume) = gate.clone();
+            async move {
+                if req.path == hold {
+                    started.notify_one();
+                    resume.notified().await;
+                }
+                match req.path.as_str() {
+                    "/api/health" => "OK".into_response(),
+                    "/api/auth/me" => Json(json!({"token":req.body["name"]})).into_response(),
+                    "/api/works?page=1&pageSize=1" => Json(json!({"works":[]})).into_response(),
+                    DETAIL => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                    SEARCH if hold == SEARCH => StatusCode::NOT_FOUND.into_response(),
+                    _ if req.path.starts_with("/api/search") => {
+                        StatusCode::FORBIDDEN.into_response()
+                    }
+                    _ => StatusCode::NOT_FOUND.into_response(),
+                }
+            }
+        })
+        .await;
+        let next = nas_site("other").await;
+        let connect = |username: &str, server: &str| {
+            core.dispatch(
+                "kikoeru:connect",
+                json!({"serverUrl":server,"username":username,"password":"test"}),
+            )
+        };
+        connect("Alice", &site.base).await.unwrap();
+        let (stale, _) = tokio::join!(
+            core.dispatch("nasDownload:inventory", json!({"workId":"RJ42"})),
+            async {
+                tokio::time::timeout(Duration::from_secs(5), started.notified())
+                    .await
+                    .unwrap();
+                connect("Bob", if switch_user { &site.base } else { &next.base })
+                    .await
+                    .unwrap();
+                resume.notify_one();
+            }
+        );
+        assert!(stale.unwrap_err().contains("来源或账号已切换"));
+        let log = site.calls();
+        let searches: Vec<_> = log
+            .iter()
+            .filter(|r| r.path.starts_with("/api/search"))
+            .map(|r| (r.path.as_str(), r.token.as_str()))
+            .collect();
+        let expected = if hold == SEARCH {
+            vec![(SEARCH, "Bearer Alice")]
+        } else {
+            vec![]
+        };
+        assert_eq!(searches, expected, "switch_user={switch_user}, hold={hold}");
+        assert_eq!(
+            log.iter().filter(|r| r.path == "/api/auth/me").count(),
+            1 + usize::from(switch_user)
+        );
+    }
+}
+
+#[tokio::test]
+async fn inventory_discards_a_late_missing_result_when_the_same_server_changes_account() {
+    use tokio::sync::Notify;
+    let started = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let gate = (started.clone(), resume.clone());
+    let site = Site::new(move |req| match req.path.as_str() {
+        "/api/health" => "OK".into_response(),
+        "/api/auth/me" => Json(json!({"token":req.body["name"]})).into_response(),
+        "/api/works?page=1&pageSize=1" => Json(json!({"works":[]})).into_response(),
+        "/api/work/42" if req.token == "Bearer Alice" => {
+            // Some servers signal missing works with an empty 200 response.
+            let (started, resume) = gate.clone();
+            axum::body::Body::from_stream(futures_util::stream::once(async move {
+                started.notify_one();
+                resume.notified().await;
+                Ok::<_, std::convert::Infallible>("")
+            }))
+            .into_response()
+        }
+        "/api/work/42" if req.token == "Bearer Bob" => Json(json!({"id":42})).into_response(),
+        _ => StatusCode::NOT_FOUND.into_response(),
+    })
+    .await;
+    let temp = tempdir().unwrap();
+    let core = Core::open(temp.path().into()).unwrap();
+    let connect = |username: &str| {
+        core.dispatch(
+            "kikoeru:connect",
+            json!({"serverUrl":site.base,"username":username,"password":"test"}),
+        )
+    };
+    let first = connect("Alice").await.unwrap();
+    let lookup = || core.dispatch("nasDownload:inventory", json!({"workId":"RJ42"}));
+    let (stale, _) = tokio::join!(lookup(), async {
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .unwrap();
+        let next = connect("Bob").await.unwrap();
+        assert_eq!(next["root"]["id"], first["root"]["id"]);
+        resume.notify_one();
+    });
+    assert!(stale.unwrap_err().contains("来源或账号已切换"));
+    assert_eq!(lookup().await.unwrap()["state"], "exists");
+}
+
+#[tokio::test]
+async fn inventory_rechecks_the_download_profile_after_waiting_for_kikoeru() {
+    use tokio::sync::Notify;
+    for initially_configured in [true, false] {
+        let temp = tempdir().unwrap();
+        let core = Core::open(temp.path().into()).unwrap();
+        let waiting = Arc::new(Notify::new());
+        let answered = Arc::new(Notify::new());
+        let resume = Arc::new(Notify::new());
+        let gate = (waiting.clone(), answered.clone(), resume.clone());
+        let first = AtomicBool::new(true);
+        let site = Site::new_async(move |req| {
+            let (waiting, answered, resume) = gate.clone();
+            let hold = (req.path == "/api/work/42" || req.path.starts_with("/api/search/"))
+                && first.swap(false, Ordering::SeqCst);
+            async move {
+                if hold {
+                    waiting.notify_one();
+                    resume.notified().await;
+                }
+                match req.path.as_str() {
+                    "/api/status" => Json(json!({
+                        "version":"1","proxyConfigured":true,"proxyOnline":true,"sourceOnline":true,
+                        "kikoeruOnline":true,"libraryWritable":true,"freeBytes":1234,"message":null
+                    }))
+                    .into_response(),
+                    "/api/inventory" if req.token == "Bearer old-token" => {
+                        answered.notify_one();
+                        Json(
+                            json!({"workId":"RJ000042","state":"exists","inLibrary":true,
+                            "indexed":true,"destination":"old-nas","job":null,"message":null}),
+                        )
+                        .into_response()
+                    }
+                    "/api/inventory" => Json(
+                        json!({"workId":"RJ000042","state":"missing","inLibrary":false,
+                        "indexed":false,"destination":null,"job":null,"message":null}),
+                    )
+                    .into_response(),
+                    "/api/search/RJ000042?page=1&pageSize=100" => {
+                        Json(json!({"works":[]})).into_response()
+                    }
+                    _ => StatusCode::NOT_FOUND.into_response(),
+                }
+            }
+        })
+        .await;
+        let root =
+            library::upsert_remote(&database(&core).unwrap(), &site.base, "NAS", false).unwrap();
+        let configure = |token: &str| {
+            core.dispatch(
+                "nasDownload:configure",
+                json!({
+                    "serviceUrl":site.base,"token":token
+                }),
+            )
+        };
+        let mut query = json!({"workId":"RJ42"});
+        if initially_configured {
+            configure("old-token").await.unwrap();
+        } else {
+            query["kikoeruRootId"] = root["id"].clone();
+            query["includeDownloader"] = json!(true);
+        }
+        let (stale, _) = tokio::join!(
+            core.dispatch("nasDownload:inventory", query.clone()),
+            async {
+                tokio::time::timeout(Duration::from_secs(5), waiting.notified())
+                    .await
+                    .unwrap();
+                if initially_configured {
+                    tokio::time::timeout(Duration::from_secs(5), answered.notified())
+                        .await
+                        .unwrap();
+                    // The download service finishes before the catalog lookup does.
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                }
+                configure("new-token").await.unwrap();
+                resume.notify_one();
+            }
+        );
+        assert!(stale.unwrap_err().contains("NAS 配置已变更"));
+        assert_eq!(
+            core.dispatch("nasDownload:inventory", query).await.unwrap()["state"],
+            "missing"
+        );
+        drop(core);
+        // A catalog-only lookup does not require opening the NAS credential store.
+        let locked =
+            Core::with_key_source(temp.path().into(), || panic!("unexpected key access")).unwrap();
+        let selected = locked
+            .dispatch(
+                "nasDownload:inventory",
+                json!({
+                    "workId":"RJ42","kikoeruRootId":root["id"],"includeDownloader":false
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(selected["kikoeru"]["state"], "missing");
+    }
+}
+
+#[tokio::test]
 async fn inventory_keeps_empty_status_and_search_fallback_after_one_renewal() {
-    for status in [200, 404, 500, 401] {
+    for (rejection, status) in [
+        (401, 200),
+        (401, 404),
+        (401, 500),
+        (401, 401),
+        (403, 200),
+        (403, 403),
+    ] {
         let dir = tempdir().unwrap();
         let core = Core::open(dir.path().into()).unwrap();
         let login = AtomicUsize::new(0);
@@ -686,7 +974,7 @@ async fn inventory_keeps_empty_status_and_search_fallback_after_one_renewal() {
             }
             "/api/works?page=1&pageSize=1" => Json(json!({"works":[]})).into_response(),
             "/api/work/123456" if req.token == "Bearer test-0" => {
-                StatusCode::UNAUTHORIZED.into_response()
+                StatusCode::from_u16(rejection).unwrap().into_response()
             }
             "/api/work/123456" => StatusCode::from_u16(status).unwrap().into_response(),
             "/api/search/RJ123456?page=1&pageSize=100" => {
@@ -708,7 +996,12 @@ async fn inventory_keeps_empty_status_and_search_fallback_after_one_renewal() {
             .unwrap();
         assert_eq!(
             result["state"],
-            if status == 401 { "unknown" } else { "missing" }
+            if matches!(status, 401 | 403) {
+                "unknown"
+            } else {
+                "missing"
+            },
+            "first response {rejection}, after renewal {status}"
         );
         let calls = site.calls();
         assert_eq!(calls.iter().filter(|r| r.path == "/api/auth/me").count(), 2);
@@ -1803,6 +2096,7 @@ async fn dual_routes_prioritize_lan_use_independent_logins_and_keep_one_canonica
     assert_eq!(check().await.unwrap()["active"], other);
 }
 
+mod connections;
 mod display_cache;
 mod image_payload;
 mod offline;

@@ -56,6 +56,16 @@ impl DecoderEvent {
         self.event == Seeked
     }
 
+    // Both platforms release their decoder when reporting a classified error.
+    // A play, pause or seek in transit cannot make that decoder usable again.
+    fn is_terminal_error(&self) -> bool {
+        self.event == Error
+            && matches!(
+                self.code.as_deref(),
+                Some("network" | "permission" | "decode" | "unsupported" | "other")
+            )
+    }
+
     pub fn error_code(&self) -> Option<&str> {
         (self.event == Error).then_some(self.code.as_deref().unwrap_or("other"))
     }
@@ -71,13 +81,14 @@ impl Clock {
     ) {
         if let Some(duration) = checked_millis(duration).filter(|n| *n != 0) {
             self.duration = Some(duration);
+            // A fresh decoder can correct an older, longer saved timeline.
+            self.position = self.position.min(duration);
         }
         if self.seeking.is_some() && event != Seeked {
             return;
         }
-        if let Some(buffered) = checked_millis(buffered) {
-            self.buffered = Some(buffered);
-        }
+        // A missing range means the current position is no longer known to be buffered.
+        self.buffered = checked_millis(buffered);
         // The only supported backward jumps are explicit seeks or fresh
         // loads. Both install their target before the first callback. Late
         // ready, pause and failure notifications must not rewind the clock.
@@ -127,6 +138,7 @@ impl Engine {
         // Play/pause may overtake the acknowledgment of an in-flight seek.
         // Only a subsequent seek or load invalidates that acknowledgment.
         let floor = match payload.event {
+            Error if payload.is_terminal_error() => self.load_serial,
             Seeked => self.clock.seeking.unwrap_or(self.transport_serial),
             // The platform can send multiple key presses before receiving
             // our first command. Accept all of them for this same item.
@@ -156,19 +168,27 @@ impl Engine {
             }
             return Ok(true);
         }
-        if self.phase == Phase::Ended
-            || (event == Seeked && self.clock.seeking.is_none() && !self.clock.restoring)
+        if self.phase == Phase::Ended {
+            // Preserve the completed state if the idle decoder was lost.
+            // A subsequent replay must load a new one, not seek the old one.
+            self.refresh_on_resume |= payload.is_terminal_error();
+            return Ok(false);
+        }
+        if (event == Seeked && self.clock.seeking.is_none() && !self.clock.restoring)
             || (matches!(event, Time | Ended) && (self.clock.seeking.is_some() || !self.autoplay))
             || (event == Playing && !self.autoplay && !self.interrupted)
         {
             return Ok(false);
         }
-        self.clock.observe(
-            event,
-            payload.position_ms,
-            payload.duration_ms,
-            payload.buffered_ms,
-        );
+        // A terminal failure can outlive a command, its old clock cannot.
+        if event != Error || payload.serial >= self.transport_serial {
+            self.clock.observe(
+                event,
+                payload.position_ms,
+                payload.duration_ms,
+                payload.buffered_ms,
+            );
+        }
         match event {
             Ready if self.phase == Phase::Loading => self.phase = Phase::Waiting,
             Playing => {

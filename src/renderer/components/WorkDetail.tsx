@@ -25,7 +25,8 @@ import {
   WarningCircle,
   Waveform,
 } from "@phosphor-icons/react";
-import { memo, type ReactNode, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createContext, memo, type ReactNode, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { queueMenuKeys } from "../queueWork";
 import { OpenTrackActions } from "../mobile/MobileTrackActions";
 import { useTrackWindow, type FolderWindow } from "../mobile/useTrackWindow";
 import { audioExtensions } from "../../shared/mediaTypes";
@@ -36,7 +37,7 @@ import { formatWorkDuration, getDlsiteProductPage, getWorkDisplayCode, getWorkTi
 import { AsmrPlaylistButton } from "./AsmrPlaylistEditor";
 import { NasSaveButton } from "./NasSaveButton";
 import { KikoeruSourceHint, type KikoeruSource } from "./KikoeruSourceHint";
-import { formatTrackTitle } from "./PlaybackControls";
+import { formatTrackDuration, formatTrackTitle } from "./PlaybackControls";
 import { CachedAudioBadge, cachedAudioDescription } from "./CachedAudioBadge";
 import { loadPlayback, resumeTarget } from "../playbackHistory";
 import { useDetailPager } from "../hooks/useDetailPager";
@@ -86,6 +87,7 @@ interface WorkDetailProps {
   onDiscardEdit?: (field: EditField) => void;
   activeVideo?: LibraryMediaItem | null;
   activeAudio?: LibraryMediaItem | null;
+  activeDurationSeconds?: number;
 }
 
 interface TreeNode {
@@ -291,18 +293,6 @@ function getFileTypeLabel(node: TreeNode): string {
   return "文件";
 }
 
-function formatDuration(ms?: number | null): string | null {
-  if (ms == null || ms < 0) return null;
-  const totalSeconds = Math.floor(ms / 1000);
-  const hours = Math.floor(totalSeconds / 3600);
-  const minutes = Math.floor((totalSeconds % 3600) / 60);
-  const seconds = totalSeconds % 60;
-  if (hours > 0) {
-    return `${hours}:${minutes.toString().padStart(2, "0")}:${seconds.toString().padStart(2, "0")}`;
-  }
-  return `${minutes}:${seconds.toString().padStart(2, "0")}`;
-}
-
 function formatFileSize(bytes?: number): string | null {
   if (bytes == null || bytes < 0) return null;
   if (bytes < 1024) return `${bytes} B`;
@@ -360,6 +350,7 @@ interface TreeViewProps {
   onToggle: (path: string) => void;
   revealPath?: string;
   current?: LibraryMediaItem | null;
+  activeDurationSeconds?: number;
   subtitleSelection?: DetailSubtitleSelection;
   level?: number;
   cachedAudio: ReadonlySet<LibraryMediaItem>;
@@ -368,8 +359,9 @@ interface TreeViewProps {
 }
 
 const TreeView = memo(function TreeView({
-  nodes, level = 0, cachedAudio, onSelectMedia, onSelectSubtitle, subtitleSelection, revealPath, current, toggled, onToggle,
+  nodes, level = 0, cachedAudio, onSelectMedia, onSelectSubtitle, subtitleSelection, revealPath, current, activeDurationSeconds, toggled, onToggle,
 }: TreeViewProps) {
+  const keys = useContext(MenuKeys);
   const handleClick = (node: TreeNode) => {
     if (node.type === "directory") {
       onToggle(node.path);
@@ -387,20 +379,19 @@ const TreeView = memo(function TreeView({
 
   return (
     <ul className="tree-list work-detail-tree-list" style={{ "--tree-level": level } as React.CSSProperties}>
-      {nodes.map((node) => {
+      {nodes.map((node, index) => {
         const isExpanded = (level === 0 || Boolean(revealPath?.startsWith(node.path + "/"))) !== toggled.has(node.path);
         const isDirectory = node.type === "directory";
-        const duration = formatDuration(node.mediaItem?.durationMs);
+        const duration = formatTrackDuration(node.mediaItem?.durationMs, node.mediaItem === current ? activeDurationSeconds : undefined);
         const size = formatFileSize(node.mediaItem?.sizeBytes);
         const cached = node.mediaItem && cachedAudio.has(node.mediaItem);
         const subtitle = node.subtitleItem && subtitleRow(node.subtitleItem, subtitleSelection);
 
         return (
-          <li className="tree-item work-detail-tree-item" key={node.path}>
+          <li className="tree-item work-detail-tree-item" key={isDirectory ? node.path : index + ":" + node.path}>
             <button
               aria-expanded={isDirectory ? isExpanded : undefined}
-              aria-current={node.mediaItem && current && node.mediaItem.relativePath === current.relativePath
-                && mediaItemKey(node.mediaItem) === mediaItemKey(current) ? "true" : undefined}
+              aria-current={node.mediaItem && node.mediaItem === current ? "true" : undefined}
               aria-description={cached ? cachedAudioDescription : undefined}
               aria-label={isDirectory
                 ? `${isExpanded ? "收起" : "展开"}文件夹 ${node.name}`
@@ -409,7 +400,8 @@ const TreeView = memo(function TreeView({
               data-context-menu={isDirectory ? undefined : "文件操作"} data-context-copy={isDirectory ? undefined : node.name}
               data-context-action={node.subtitleItem ? "subtitle" : node.mediaItem?.type === "image" ? "preview"
                 : node.mediaItem ? "play" : undefined}
-              data-queue-item={node.mediaItem?.type === "audio" || node.mediaItem?.type === "video" ? node.mediaItem.path : undefined}
+              data-queue-item={node.mediaItem?.type === "audio" || node.mediaItem?.type === "video"
+                ? keys?.get(node.mediaItem) ?? node.mediaItem.path : undefined}
               className={`tree-node work-detail-tree-node ${node.type}`}
               onClick={() => handleClick(node)}
               title={node.name}
@@ -445,6 +437,7 @@ const TreeView = memo(function TreeView({
                 onToggle={onToggle}
                 level={level + 1}
                 current={current}
+                activeDurationSeconds={activeDurationSeconds}
                 subtitleSelection={subtitleSelection}
                 revealPath={revealPath}
                 nodes={node.children}
@@ -518,10 +511,14 @@ function DetailTitle({ title }: { title: string }) {
   );
 }
 
+const MenuKeys = createContext<ReturnType<typeof queueMenuKeys>>(undefined);
+
 export function WorkDetail(props: WorkDetailProps) {
   // An input blur, an expanded folder or a late draft must belong to the
   // original work. Refreshing the same directory preserves its editor.
-  return <WorkDetailContent key={props.work.id} {...props} />;
+  return <MenuKeys.Provider value={queueMenuKeys(props.work)}>
+    <WorkDetailContent key={props.work.id} {...props} />
+  </MenuKeys.Provider>;
 }
 
 function WorkDetailContent({
@@ -549,6 +546,7 @@ function WorkDetailContent({
   onDiscardEdit,
   activeVideo,
   activeAudio,
+  activeDurationSeconds,
   lastPlayedRelativePath,
   preparingPlayback = false,
   onResolvePlayback,
@@ -829,11 +827,13 @@ function WorkDetailContent({
           : <EmptyContent icon={<File aria-hidden="true" size={28} />}
             message={isRefreshingFiles ? "正在读取文件…" : fileRefreshError ? "未能读取文件目录。" : "未发现媒体文件。"} />)}
         {tab === "tracks" && <TrackBrowser visible={mounted} previewTop={neighbour?.top}
-          activeAudio={activeAudio} reveal={current && !chosenTab ? target : undefined}
+          activeAudio={activeAudio ? resume?.track : null} reveal={current && !chosenTab ? target : undefined}
+          activeDurationSeconds={activeAudio ? activeDurationSeconds : undefined}
           cachedAudio={cachedAudio} groups={trackGroups} onSelectMedia={handleSelectMedia} />}
         {tab === "videos" ? (
           <VideoBrowser
-            activeVideo={selectedVideo}
+            activeVideo={activeVideo ? resume?.track ?? null : selectedVideo}
+            activeDurationSeconds={activeVideo ? activeDurationSeconds : undefined}
             onSelectVideo={handleSelectMedia}
             videos={videoFiles}
           />
@@ -850,7 +850,8 @@ function WorkDetailContent({
               toggled={toggledFolders}
               onToggle={toggleFolder}
               revealPath={target?.relativePath.replaceAll("\\", "/")}
-              current={activeAudio ?? selectedVideo}
+              current={playingThisWork ? resume?.track : selectedVideo}
+              activeDurationSeconds={playingThisWork ? activeDurationSeconds : undefined}
               subtitleSelection={subtitleSelection}
               cachedAudio={cachedAudio}
               nodes={getTree()}
@@ -1047,7 +1048,7 @@ function WorkDetailContent({
                 className={activeTab === tab.id ? "active" : ""}
                 id={`${tabId(tab.id)}-tab`}
                 key={tab.id}
-                onClick={() => switchTab(tab.id)}
+                onClick={event => switchTab(tab.id, event.currentTarget)}
                 onKeyDown={(event) => moveTab(event, index)}
                 role="tab"
                 tabIndex={activeTab === tab.id ? 0 : -1}
@@ -1076,6 +1077,7 @@ function WorkDetailContent({
 interface TrackPlaybackProps {
   reveal?: LibraryMediaItem | null;
   activeAudio?: LibraryMediaItem | null;
+  activeDurationSeconds?: number;
   cachedAudio: ReadonlySet<LibraryMediaItem>;
   onSelectMedia: (media: LibraryMediaItem) => void;
 }
@@ -1147,7 +1149,7 @@ function WindowedTracks({ groups, collapsed, visible, previewTop, ...playback }:
 }
 
 const TrackFolder = memo(function TrackFolder({
-  group, showHeading, collapsed, onToggle, activeAudio, cachedAudio, onSelectMedia, section,
+  group, showHeading, collapsed, onToggle, activeAudio, activeDurationSeconds, cachedAudio, onSelectMedia, section,
 }: TrackPlaybackProps & {
   group: TrackGroup;
   section?: FolderWindow;
@@ -1158,8 +1160,7 @@ const TrackFolder = memo(function TrackFolder({
   const listId = useId();
   const openActions = useContext(OpenTrackActions);
   const folded = showHeading && collapsed;
-  const activeKey = activeAudio && mediaItemKey(activeAudio);
-  const currentTrack = folded && activeAudio && group.tracks.find(track => mediaItemKey(track) === activeKey);
+  const currentTrack = folded && activeAudio && group.tracks.includes(activeAudio) && activeAudio;
   const FolderIcon = folded ? Folder : FolderOpen;
   const formatLabel = group.formats.length === 1 && group.formats[0] === group.label.toUpperCase();
   return (
@@ -1192,8 +1193,8 @@ const TrackFolder = memo(function TrackFolder({
           const row = section?.tracks[position];
           const index = row?.local ?? position;
           const track = group.tracks[index];
-          const key = mediaItemKey(track);
-          return <TrackRow key={key} group={group} index={index} current={key === activeKey}
+          return <TrackRow key={index + ":" + mediaItemKey(track)} group={group} index={index} current={track === activeAudio}
+            durationSeconds={track === activeAudio ? activeDurationSeconds : undefined}
             cached={cachedAudio.has(track)} onSelectMedia={onSelectMedia} openActions={openActions}
             measure={section?.measure} rowIndex={row?.index} top={row?.top} />;
         })}
@@ -1205,11 +1206,12 @@ const TrackFolder = memo(function TrackFolder({
 // Window positions are rebuilt on every range change. Pass only the
 // coordinates so rows that stay in view can keep their controls and handlers.
 const TrackRow = memo(function TrackRow({
-  group, index, current, cached, onSelectMedia, openActions, measure, rowIndex, top,
+  group, index, current, durationSeconds, cached, onSelectMedia, openActions, measure, rowIndex, top,
 }: {
   group: TrackGroup;
   index: number;
   current: boolean;
+  durationSeconds?: number;
   cached: boolean;
   onSelectMedia: TrackPlaybackProps["onSelectMedia"];
   openActions: React.ContextType<typeof OpenTrackActions>;
@@ -1218,8 +1220,9 @@ const TrackRow = memo(function TrackRow({
   top?: number;
 }) {
   const track = group.tracks[index];
+  const menuKey = useContext(MenuKeys)?.get(track) ?? track.path;
   const trackNumber = group.start + index + 1;
-  const duration = formatDuration(track.durationMs);
+  const duration = formatTrackDuration(track.durationMs, durationSeconds);
   const size = formatFileSize(track.sizeBytes);
   const fileName = getFileName(track.relativePath);
   const { title, format } = trackFileInfo(fileName);
@@ -1231,12 +1234,12 @@ const TrackRow = memo(function TrackRow({
         aria-current={current ? "true" : undefined}
         aria-description={cached ? cachedAudioDescription : undefined}
         aria-label={`播放音轨 ${fileName}`}
-        data-queue-item={track.path}
+        data-queue-item={menuKey}
         className="work-detail-track-row"
         data-context-menu="音轨操作" data-context-action="play" data-context-copy={fileName}
         onTouchStart={openActions && (event => {
           if (event.touches.length === 1) {
-            openActions({ path: track.path, name: fileName, source: event.currentTarget }, event.touches[0]);
+            openActions({ path: menuKey, name: fileName, source: event.currentTarget }, event.touches[0]);
           }
         })}
         onContextMenu={openActions && (event => event.preventDefault())}
@@ -1263,7 +1266,8 @@ const TrackRow = memo(function TrackRow({
       </button>
       {openActions && <button type="button" className="mobile-track-more" aria-haspopup="dialog"
         aria-label={`更多音轨操作 ${fileName}`}
-        onClick={event => openActions({ path: track.path, name: fileName, source: event.currentTarget })} />}
+        data-queue-item={menuKey}
+        onClick={event => openActions({ path: menuKey, name: fileName, source: event.currentTarget })} />}
     </li>
   );
 });
@@ -1271,12 +1275,15 @@ const TrackRow = memo(function TrackRow({
 const VideoBrowser = memo(function VideoBrowser({
   videos,
   activeVideo,
+  activeDurationSeconds,
   onSelectVideo,
 }: {
   videos: LibraryMediaItem[];
   activeVideo: LibraryMediaItem | null;
+  activeDurationSeconds?: number;
   onSelectVideo: (media: LibraryMediaItem) => void;
 }) {
+  const keys = useContext(MenuKeys);
   if (videos.length === 0) {
     return <EmptyContent icon={<FilmSlate aria-hidden="true" size={28} />} message="这部作品没有可播放视频。" />;
   }
@@ -1291,17 +1298,16 @@ const VideoBrowser = memo(function VideoBrowser({
         <ol className="work-detail-video-list">
           {videos.map((video, index) => {
             const fileName = getFileName(video.relativePath);
-            const isActive = activeVideo?.type === "video"
-              && mediaItemKey(video) === mediaItemKey(activeVideo);
-            const metadata = [formatDuration(video.durationMs), formatFileSize(video.sizeBytes)]
+            const isActive = video === activeVideo;
+            const metadata = [formatTrackDuration(video.durationMs, isActive ? activeDurationSeconds : undefined), formatFileSize(video.sizeBytes)]
               .filter(Boolean)
               .join(" · ");
             return (
-              <li key={mediaItemKey(video)}>
+              <li key={index + ":" + mediaItemKey(video)}>
                 <button
                   aria-current={isActive ? "true" : undefined}
                   aria-label={`播放视频 ${fileName}`}
-                  data-queue-item={video.path}
+                  data-queue-item={keys?.get(video) ?? video.path}
                   data-context-menu="视频操作" data-context-action="play" data-context-copy={fileName}
                   className={`work-detail-video-row ${isActive ? "active" : ""}`}
                   onClick={() => onSelectVideo(video)}

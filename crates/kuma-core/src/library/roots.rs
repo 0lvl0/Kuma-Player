@@ -8,6 +8,7 @@ pub(super) fn list(db: &Connection, kind: Option<&str>) -> Fallible<Vec<Value>> 
     let mut query = db.prepare(
         "SELECT r.*,(SELECT count(*) FROM works w WHERE w.root_id=r.id) AS work_count
         FROM library_roots r WHERE (?1 IS NULL OR r.type=?1)
+        AND NOT (r.type='kikoeru' AND r.status='removed' AND r.preserve_history=0)
         AND r.id NOT IN (SELECT root_id FROM offline_roots) ORDER BY r.updated_at DESC,r.id DESC",
     )?;
     let rows=query.query_map([kind], |r|Ok(json!({
@@ -29,16 +30,7 @@ pub(super) fn by_id(db: &Connection, id: u64) -> Fallible<Value> {
 }
 
 pub fn remote_roots(db: &Connection) -> Result<Vec<Value>, String> {
-    let mut roots = list(db, Some("kikoeru")).map_err(|e| e.to_string())?;
-    let mut query = db
-        .prepare("SELECT id FROM library_roots WHERE status='removed' AND preserve_history=0")
-        .map_err(|e| e.to_string())?;
-    let erased = query
-        .query_map([], |row| row.get::<_, u64>(0))
-        .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
-        .map_err(|e| e.to_string())?;
-    roots.retain(|r| !erased.contains(&r["id"].as_u64().unwrap_or_default()));
-    Ok(roots)
+    list(db, Some("kikoeru")).map_err(|e| e.to_string())
 }
 
 fn write_remote(
@@ -169,7 +161,7 @@ pub(super) fn register_local(db: &Connection, path: &str, kind: &str, depth: u8)
     Ok(id)
 }
 
-pub(super) fn clear(core: &Core, db: &Connection, id: u64) -> Fallible<Value> {
+pub(super) fn clear(core: &Core, db: &Connection, id: u64) -> Fallible<()> {
     let root = by_id(db, id)?;
     let tx = db.unchecked_transaction()?;
     tx.execute("DELETE FROM works WHERE root_id=?", [id])?;
@@ -205,7 +197,7 @@ pub(super) fn clear(core: &Core, db: &Connection, id: u64) -> Fallible<Value> {
     if core.setting("library.rootPath") == root["path"] {
         core.set_setting("library.rootPath", &Value::Null)?;
     }
-    Ok(Value::Array(list(db, None)?))
+    Ok(())
 }
 
 fn redirected(path: &str, old: &str, next: &str, remote: bool) -> String {
@@ -226,7 +218,7 @@ fn redirected(path: &str, old: &str, next: &str, remote: bool) -> String {
 
 // Call only within a transaction. Rebinding a NAS mount or API route keeps work
 // ids, favorites, collection entries and the most recent position on conflicts.
-pub(super) fn rebind(
+pub(crate) fn rebind(
     db: &Connection,
     id: u64,
     old: &str,
@@ -243,16 +235,48 @@ pub(super) fn rebind(
     {
         return Err("资料库路径已变化，请刷新。".into());
     }
-    let redirect = |path: &str| redirected(path, old, next, remote);
+    // Playback positions are keyed by URL. While a connection is removed,
+    // scope its entire URL, including signed paths outside the API mount.
+    // Favorites remain user-owned snapshots and never grant media access.
+    let stash = remote && next.starts_with(kikoeru::REMOVED_ROOT_PREFIX);
+    let restore = remote && old.starts_with(kikoeru::REMOVED_ROOT_PREFIX);
+    let redirect = |path: &str| {
+        if stash {
+            format!("{next}/{path}")
+        } else if restore {
+            path.strip_prefix(old)
+                .and_then(|s| s.strip_prefix('/'))
+                .unwrap_or(path)
+                .to_owned()
+        } else {
+            redirected(path, old, next, remote)
+        }
+    };
     let mut works = db.prepare("SELECT id,work_path,cover_path FROM works WHERE root_id=?")?;
-    let mut media =
-        db.prepare("SELECT sort_order,path,stream_url FROM media_files WHERE work_id=?")?;
+    let mut media = db.prepare(
+        "SELECT sort_order,path,stream_url,relative_path FROM media_files WHERE work_id=?",
+    )?;
     let mut rewrite =
         db.prepare("UPDATE media_files SET path=?,stream_url=? WHERE work_id=? AND sort_order=?")?;
+    let mut destination = db.prepare("SELECT 1 FROM playback_positions WHERE file_path=?")?;
     let mut move_position=db.prepare("INSERT INTO playback_positions(file_path,position_ms,duration_ms,updated_at)
           SELECT ?1,position_ms,duration_ms,updated_at FROM playback_positions WHERE file_path=?2
           ON CONFLICT(file_path) DO UPDATE SET position_ms=excluded.position_ms,duration_ms=excluded.duration_ms,
           updated_at=excluded.updated_at WHERE excluded.updated_at>=playback_positions.updated_at")?;
+    // A separately selected child root can already point at this same track.
+    // Require both the exact local path and a matching, unambiguous file ID.
+    let mut shared = db.prepare(
+        "SELECT m.work_id,m.relative_path FROM media_files m
+         JOIN works w ON w.id=m.work_id JOIN readable_local_roots r ON r.id=w.root_id
+         WHERE m.path=?1 AND m.work_id!=?2 AND m.type IN ('audio','video') AND w.source_type='local'",
+    )?;
+    let mut same_track = db.prepare(
+        "SELECT 1 FROM local_work_identity i, json_each(i.tracks) t
+         WHERE i.work_id=?1 AND t.value=?2
+           AND t.key=(SELECT src.key FROM local_work_identity origin, json_each(origin.tracks) src
+                      WHERE origin.work_id=?3 AND src.value=?4)",
+    )?;
+    let mut affected = std::collections::HashSet::new();
     let mut rows = works.query([id])?;
     while let Some(row) = rows.next()? {
         let work = row.get::<_, u64>(0)?;
@@ -262,6 +286,7 @@ pub(super) fn rebind(
             "UPDATE works SET work_path=?,cover_path=? WHERE id=?",
             params![redirect(&base), cover.as_deref().map(redirect), work],
         )?;
+        let mut refresh = false;
         let mut files = media.query([work])?;
         while let Some(file) = files.next()? {
             let path = file.get::<_, String>(1)?;
@@ -274,12 +299,38 @@ pub(super) fn rebind(
                 file.get::<_, u64>(0)?
             ])?;
             if path != changed {
-                move_position.execute(params![changed, path])?;
+                refresh = refresh || destination.exists([&changed])?;
+                let moved = move_position.execute(params![changed, path])?;
+                if !remote && moved != 0 {
+                    let mut matches = shared.query(params![changed, work])?;
+                    while let Some(row) = matches.next()? {
+                        let other = row.get::<_, u64>(0)?;
+                        // Do not walk two entire manifests for each checkpoint.
+                        if !affected.contains(&other)
+                            && same_track.exists(params![
+                                other,
+                                row.get_ref(1)?.as_str()?,
+                                work,
+                                file.get_ref(3)?.as_str()?
+                            ])?
+                        {
+                            affected.insert(other);
+                        }
+                    }
+                }
                 db.execute("DELETE FROM playback_positions WHERE file_path=? AND NOT EXISTS(SELECT 1 FROM media_files WHERE path=?)",params![path,path])?;
             }
         }
+        // A destination checkpoint can win the merge. Refresh both the
+        // progress and the last track before the new paths become visible.
+        if refresh {
+            playback::progress(db, work)?;
+        }
     }
-    if remote {
+    for work in affected {
+        playback::progress(db, work)?;
+    }
+    if remote && !stash && !restore {
         let mut q=db.prepare("SELECT work_stable_id,remote_summary_json FROM work_favorites WHERE remote_summary_json IS NOT NULL AND json_extract(remote_summary_json,'$.id') LIKE ?")?;
         let mut rows = q.query([format!("kikoeru:root-{id}:%")])?;
         while let Some(row) = rows.next()? {

@@ -9,6 +9,7 @@ vi.mock("../../../src/renderer/hooks/updatePlayback", () => ({ prepareUpdatePlay
 
 const release = { version: "0.3.1", build: 1, notes: "修复正在播放页的字幕位置" };
 const channel = () => screen.getByRole("combobox", { name: "更新渠道" });
+const chooseChannel = (value: "stable" | "beta") => act(async () => { fireEvent.change(channel(), { target: { value } }); });
 const automatic = () => screen.getByRole("switch", { name: "自动检查更新" });
 const button = (name: string) => screen.getByRole("button", { name });
 const click = (name: string) => act(async () => { fireEvent.click(button(name)); });
@@ -109,12 +110,16 @@ describe("软件更新", () => {
     expect(updates.check).toHaveBeenCalledTimes(2);
   });
 
-  it("宿主关闭自动检查时避免冷启动发送请求", async () => {
+  it("宿主关闭自动检查时，冷启动和切换渠道都不请求，仍可手动检查", async () => {
     vi.useFakeTimers();
     const updates = host("darwin", false);
-    render(shell(false));
+    render(shell());
     await advance(15000);
+    await act(async () => { fireEvent.change(channel(), { target: { value: "beta" } }); });
+    await act(async () => { fireEvent.change(channel(), { target: { value: "stable" } }); });
     expect(updates.check).not.toHaveBeenCalled();
+    await click("检查更新");
+    expect(updates.check).toHaveBeenCalledExactlyOnceWith("stable");
   });
 
   it("自动检查失败不打扰用户，手动检查失败提供反馈并可再次检查", async () => {
@@ -221,6 +226,9 @@ describe("软件更新", () => {
     await click("取消");
     expect(screen.queryByRole("alert")).toBeNull();
     expect(screen.getByText("测试版访问码已保存到本机")).toBeVisible();
+    await chooseChannel("stable");
+    await chooseChannel("beta");
+    expect(screen.getByText("测试版访问码已保存到本机")).toBeVisible();
     await click("检查更新");
     expect(updates.check).toHaveBeenLastCalledWith("beta");
   });
@@ -255,6 +263,127 @@ describe("软件更新", () => {
     await act(async () => response.resolve(true));
     expect(updates.check.mock.calls).toEqual([["stable"]]);
     expect(screen.queryByText("测试版访问码已保存到本机")).toBeNull();
+  });
+
+  it("切换渠道并离线检查时，迟到的本机版本仍能恢复当前渠道的上次说明", async () => {
+    const api = host("ios");
+    localStorage.setItem("updates.automatic", "false");
+    const view = render(shell());
+    await click("检查更新");
+    await act(async () => { fireEvent.change(channel(), { target: { value: "beta" } }); });
+    api.check.mockResolvedValueOnce({ ...release, notes: "测试版上次说明" });
+    await click("检查更新");
+    await act(async () => { fireEvent.change(channel(), { target: { value: "stable" } }); });
+    view.unmount();
+
+    const version = pending<{ version: string; build: string }>();
+    const offline = pending<void>();
+    api.currentVersion.mockReturnValueOnce(version.promise);
+    api.check.mockReturnValueOnce(offline.promise.then(() => { throw new Error("网络不可用"); }));
+    render(shell());
+    await act(async () => { fireEvent.change(channel(), { target: { value: "beta" } }); });
+    await click("检查更新");
+    await act(async () => version.resolve({ version: "0.3.0", build: "8" }));
+    await act(async () => offline.resolve());
+    expect(screen.getByRole("alert")).toHaveTextContent("网络不可用");
+    expect(screen.queryByText(release.notes)).toBeNull();
+    expect(screen.getByText("测试版上次说明")).toBeVisible();
+    expect(screen.getByText(/上次检查的结果/)).toBeVisible();
+  });
+
+  it("本机版本返回前切换渠道，各自保留最新检查结果，包含暂无更新", async () => {
+    const api = host("ios");
+    localStorage.setItem("updates.automatic", "false");
+    const first = render(shell());
+    await click("检查更新");
+    expect(screen.getByText(release.notes)).toBeVisible();
+    first.unmount();
+
+    const version = pending<{ version: string; build: string }>();
+    api.currentVersion.mockReturnValueOnce(version.promise);
+    api.check.mockResolvedValueOnce(null).mockResolvedValueOnce({ ...release, notes: "测试版新说明" });
+    const second = render(shell());
+    await click("检查更新");
+    expect(screen.getByText(/正式版暂无更新/)).toBeVisible();
+    await chooseChannel("beta");
+    await click("检查更新");
+    await chooseChannel("stable");
+    await act(async () => version.resolve({ version: "0.3.0", build: "8" }));
+    expect(screen.queryByTitle("设置，有可用更新")).toBeNull();
+    expect(screen.queryByText(release.notes)).toBeNull();
+    second.unmount();
+
+    render(shell());
+    await chooseChannel("beta");
+    expect(screen.getByText("测试版新说明")).toBeVisible();
+    await chooseChannel("stable");
+    expect(screen.queryByTitle("设置，有可用更新")).toBeNull();
+    expect(api.check).toHaveBeenCalledTimes(3);
+  });
+
+  it.each(["检查更新", "仅下载"])("点「%s」发现访问码失效，切换渠道和重启后仍需验证", async action => {
+    const api = host();
+    localStorage.setItem("updates.automatic", "false");
+    const first = render(shell());
+    await chooseChannel("beta");
+    await click("检查更新");
+    (action === "仅下载" ? api.download : api.check).mockRejectedValueOnce(new Error("请输入测试版访问码。"));
+    await click(action);
+    await chooseChannel("stable");
+    await click("检查更新");
+    await chooseChannel("beta");
+    expect(screen.getByRole("alert")).toHaveTextContent("访问码失效");
+    expect(screen.queryByTitle("设置，有可用更新")).toBeNull();
+    first.unmount();
+
+    const second = render(shell());
+    const input = await screen.findByLabelText("测试版访问码");
+    expect(screen.queryByText("测试版访问码已保存到本机")).toBeNull();
+    expect(screen.queryByTitle("设置，有可用更新")).toBeNull();
+    fireEvent.change(input, { target: { value: "verified-new-code" } });
+    api.check.mockResolvedValueOnce(null);
+    await click("验证并保存");
+    expect(JSON.stringify(localStorage)).not.toContain("verified-new-code");
+    second.unmount();
+    render(shell());
+    expect(await screen.findByText("测试版访问码已保存到本机")).toBeVisible();
+    expect(screen.queryByTitle("设置，有可用更新")).toBeNull();
+  });
+
+  it("原生凭据已移除后，新保存的访问码不继承旧码的失效状态", async () => {
+    const api = host("ios");
+    localStorage.setItem("updates.automatic", "false");
+    api.check.mockRejectedValueOnce(new Error("请输入测试版访问码。"));
+    render(shell());
+    await chooseChannel("beta");
+    await click("检查更新");
+    expect(screen.getByRole("alert")).toHaveTextContent("访问码失效");
+    await chooseChannel("stable");
+    api.hasBetaCode.mockResolvedValueOnce(false);
+    await chooseChannel("beta");
+    expect(screen.queryByRole("alert")).toBeNull();
+    await chooseChannel("stable");
+    await chooseChannel("beta");
+    expect(screen.getByText("测试版访问码已保存到本机")).toBeVisible();
+  });
+
+  it("测试版下载时访问码失效可直接重新验证，且不沿用失效前的重启选择", async () => {
+    const api = host("win32");
+    api.download.mockRejectedValueOnce(new Error("请输入测试版访问码。"));
+    render(shell());
+    await act(async () => { fireEvent.change(channel(), { target: { value: "beta" } }); });
+    await click("更新并重启");
+    expect(screen.getByRole("alert")).toHaveTextContent("访问码失效");
+    expect(screen.queryByText("测试版访问码已保存到本机")).toBeNull();
+    expect(screen.queryByRole("button", { name: "更新并重启" })).toBeNull();
+    fireEvent.change(screen.getByLabelText("测试版访问码"), { target: { value: "renewed" } });
+    await click("验证并保存");
+    expect(api.check).toHaveBeenLastCalledWith("beta", "renewed");
+    expect(api.download).toHaveBeenCalledOnce();
+    await click("仅下载");
+    expect(api.download).toHaveBeenCalledTimes(2);
+    expect(api.install).not.toHaveBeenCalled();
+    expect(prepare).not.toHaveBeenCalled();
   });
 
   it("仅下载保留进度，离开设置后不会重启，回来明确确认并等待播放位置保存才安装", async () => {
@@ -304,6 +433,23 @@ describe("软件更新", () => {
     expect(updates.install).not.toHaveBeenCalled();
   });
 
+  it("日检到期时不打断下载，下载取消后仍能自动检查", async () => {
+    vi.useFakeTimers();
+    const api = host();
+    const download = pending<null>();
+    api.download.mockReturnValueOnce(download.promise);
+    render(shell());
+    await click("检查更新");
+    await advance(86_400_000 - 1000);
+    await click("仅下载");
+    await advance(2000);
+    expect(api.check).toHaveBeenCalledOnce();
+    await click("取消下载");
+    await act(async () => download.resolve(null));
+    await advance(60_000);
+    expect(api.check).toHaveBeenCalledTimes(2);
+  });
+
   it("下载或签名校验失败时不暂停播放，也不执行安装", async () => {
     const updates = host();
     updates.download.mockRejectedValueOnce(new Error("更新包签名验证失败"));
@@ -323,6 +469,26 @@ describe("软件更新", () => {
     await click("更新并重启");
     expect(await screen.findByRole("alert")).toBeVisible();
     expect(updates.install).not.toHaveBeenCalled();
+    expect(button("重启并安装")).toBeEnabled();
+  });
+
+  it.each([
+    ["重启并安装", "请重新检查更新。"],
+    ["手动下载", "请重新检查更新。"],
+    ["重启并安装", "更新包校验失败，已停止安装。请重新下载。"],
+  ])("%s 返回「%s」后允许重新检查并下载", async (action, reason) => {
+    const api = host();
+    api.check.mockResolvedValueOnce({ ...release, cached: true });
+    (action === "手动下载" ? api.open : api.install).mockRejectedValueOnce(new Error(reason));
+    render(shell());
+    await click("检查更新");
+    await click(action);
+    expect(screen.getByRole("alert")).toHaveTextContent(reason);
+    expect(button("检查更新")).toBeEnabled();
+    await click("仅下载");
+    expect(api.check).toHaveBeenCalledTimes(2);
+    expect(api.download).toHaveBeenCalledExactlyOnceWith("stable", release);
+    expect(button("重启并安装")).toBeEnabled();
   });
 
   it("一键更新在安装失败时恢复先前的播放", async () => {

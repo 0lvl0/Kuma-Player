@@ -1,8 +1,12 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { flushSync } from "react-dom";
 import { selectionShift, type CatalogPosition } from "../hooks/useCatalogSnapshot";
 import "./catalog-grid.css";
 
-type Range = { columns: number; pitch: number; from: number; to: number; offset: number; height: number; cardHeight: number };
+type Range = {
+  columns: number; pitch: number; from: number; to: number; offset: number; height: number; cardHeight: number;
+  width: number; viewport: number;
+};
 // Enough to measure complete rows even in a four-column iPad window. Window
 // the first 40-work server page as well, before it is covered by the player.
 const firstBatch = 24;
@@ -35,6 +39,7 @@ export function CatalogGrid<T extends { id: string }>({ items, children, classNa
   const trackPosition = supportsWindowing && count > 0 && typeof ResizeObserver !== "undefined";
   const windowed = trackPosition && count > firstBatch;
   const [range, setRange] = useState<Range | null>(null);
+  const mountedRange = useRef<Range | null>(null);
   const reposition = useRef<{ from?: number; to: number } | null>(null);
   const anchor = useRef<{ index: number; fraction: number; top: number; end: boolean } | null>(null);
   const [initial] = useState(() => {
@@ -62,7 +67,7 @@ export function CatalogGrid<T extends { id: string }>({ items, children, classNa
       anchor.current = { index: row * columns, fraction: top / pitch - row, top,
         end: reposition.current === null && top > 0 && list.scrollHeight - viewport - top <= 1 };
     };
-    const update = () => {
+    const update = (event?: Event) => {
       if (!pitch) return;
       const rows = Math.ceil(count / columns);
       const from = reposition.current?.from;
@@ -85,10 +90,17 @@ export function CatalogGrid<T extends { id: string }>({ items, children, classNa
       const buffer = Math.ceil(Math.max(660, viewport) / pitch) + 1;
       const start = Math.max(0, first - buffer);
       const end = windowed ? Math.min(rows, first + buffer * 2 + (fixedCells ? 1 : 0)) : rows;
-      setRange({
-        columns, pitch, from: start * columns, to: end * columns, offset: start * pitch,
+      const next = {
+        columns, pitch, width, viewport, from: start * columns, to: end * columns, offset: start * pitch,
         height: rows * pitch - gap, cardHeight: pitch - gap,
-      });
+      };
+      // A scrollbar jump can skip every mounted row. Fill that empty viewport
+      // before paint, leaving ordinary scrolling and remeasurement batched.
+      const prior = mountedRange.current;
+      if (event?.isTrusted && windowed && prior && !reposition.current &&
+          (top + viewport <= prior.offset || top >= prior.to / prior.columns * prior.pitch)) {
+        flushSync(() => setRange(next));
+      } else setRange(next);
     };
     const measure = () => {
       const item = host.firstElementChild;
@@ -147,6 +159,7 @@ export function CatalogGrid<T extends { id: string }>({ items, children, classNa
     };
   }, [count, trackPosition, windowed, fixedCells]);
   useLayoutEffect(() => {
+    mountedRange.current = range;
     if (!range) return;
     const list = grid.current?.parentElement?.parentElement;
     const move = reposition.current;
@@ -154,6 +167,9 @@ export function CatalogGrid<T extends { id: string }>({ items, children, classNa
     // On append, recheck the bottom after committing the new extent. An extra
     // work can fill the existing row without adding another row to scroll to.
     if (!list || (!move && !anchor.current?.end)) return;
+    // CSS may have reflowed the rows before this range committed. Preserve
+    // the end anchor until ResizeObserver measures the new viewport.
+    if (!move && (range.width !== list.clientWidth || range.viewport !== list.clientHeight)) return;
     if (move) {
       // A newer scroll may already be visible before its event is delivered.
       if (move.from !== undefined && scrolledSince(list, move.from)) return;

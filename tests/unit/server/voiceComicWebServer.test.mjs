@@ -14,6 +14,7 @@ const username = "fixture-user";
 const password = randomBytes(18).toString("hex");
 const token = randomBytes(32).toString("hex");
 const media = Buffer.from("sample video byte range");
+const legacyId = "voice-comic-file%3A" + "b".repeat(64);
 const calls = [];
 let root;
 let configEnv;
@@ -91,7 +92,8 @@ before(async () => {
       response.write(media);
       return;
     }
-    if (request.url === "/api/media/sample" || request.url === `/api/media/sample?v=${"c".repeat(24)}`) {
+    if (request.url === "/api/media/sample" || request.url === `/api/media/sample?v=${"c".repeat(24)}`
+      || request.url === `/api/media/${legacyId}?v=${"c".repeat(24)}` || request.url === `/api/assets/${legacyId}`) {
       respondWithMedia(request, response);
       return;
     }
@@ -242,6 +244,26 @@ test("streams ranges and HEAD, preserving Range status and leaving credentials o
   assert.equal(forwarded.find((call) => call.url.startsWith("/api/works")).headers.range, undefined);
 });
 
+test("allows a paused file stream to drain and restores the NAS timeout on resume", async (t) => {
+  const request = http.request;
+  const timeouts = [];
+  t.mock.method(http, "request", (...args) => {
+    const upstream = request(...args);
+    if (upstream.path === "/api/media/sample") upstream.once("response", (stream) => {
+      // Exercise the same pause/resume events as a full downstream socket,
+      // without making the test depend on its buffer size or a 30 second wait.
+      stream.pause();
+      timeouts.push(upstream.socket.timeout);
+      stream.once("resume", () => timeouts.push(upstream.socket.timeout));
+      stream.resume();
+    });
+    return upstream;
+  });
+  const reply = await fetch(base + api + "/api/media/sample", { headers: { Cookie: cookie } });
+  assert.deepEqual(Buffer.from(await reply.arrayBuffer()), media);
+  assert.deepEqual(timeouts, [300_000, 30_000]);
+});
+
 test("only forwards an exact file revision without extra query parameters", async () => {
   const versioned = `/api/media/sample?v=${"c".repeat(24)}`;
   for (const suffix of ["", "&token=private"]) {
@@ -250,6 +272,21 @@ test("only forwards an exact file revision without extra query parameters", asyn
     assert.deepEqual(Buffer.from(await reply.arrayBuffer()), media.subarray(2, 8));
     assert.equal(calls.at(-1).url, suffix ? "/api/media/sample" : versioned);
   }
+});
+
+test("proxies the encoded colon in legacy comic file IDs without accepting arbitrary escapes", async () => {
+  const read = route => fetch(base + api + route, { headers: { Cookie: cookie, Range: "bytes=0-1" } });
+  for (const route of [`/api/media/${legacyId}?v=${"c".repeat(24)}`, `/api/assets/${legacyId}`]) {
+    const reply = await read(route);
+    assert.equal(reply.status, 206);
+    assert.deepEqual(Buffer.from(await reply.arrayBuffer()), media.subarray(0, 2));
+    assert.equal(calls.at(-1).url, route);
+  }
+  const start = calls.length;
+  for (const id of [legacyId.slice(0, -1), legacyId.replace("%3A", "%253A"), "other%3A" + "b".repeat(64)]) {
+    assert.equal((await read("/api/media/" + id)).status, 404);
+  }
+  assert.equal(calls.length, start);
 });
 
 test("supports HEAD against GET-only legacy servers without returning the body", async () => {

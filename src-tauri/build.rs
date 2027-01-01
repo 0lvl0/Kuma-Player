@@ -21,6 +21,14 @@ fn main() {
     if target == "android" {
         println!("cargo:rustc-link-arg-cdylib=-Wl,-z,max-page-size=16384");
     }
+    // MinGW can auto-export every symbol from the unoptimized cdylib,
+    // exceeding the PE export limit. Desktop links the Rust library directly.
+    if target == "windows"
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu")
+        && std::env::var("PROFILE").as_deref() == Ok("debug")
+    {
+        println!("cargo:rustc-link-arg-cdylib=-Wl,--exclude-all-symbols");
+    }
     let build = if matches!(target.as_str(), "ios" | "android") {
         println!("cargo:rerun-if-env-changed=KUMA_MOBILE_BUILD");
         std::env::var("KUMA_MOBILE_BUILD")

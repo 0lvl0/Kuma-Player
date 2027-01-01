@@ -1,7 +1,7 @@
 import { createContext, useEffect, useState, useSyncExternalStore } from "react";
 import type { AppUpdates, UpdateChannel, UpdateProgress, UpdateRelease } from "../../shared/rendererApi";
 import { readPreference, rememberPreference } from "../uiPreferences";
-import { lastUpdate, rememberUpdate } from "./updateHistory";
+import { lastUpdate, rememberUpdate, type LastUpdate } from "./updateHistory";
 import { prepareUpdatePlayback } from "./updatePlayback";
 
 type UpdateState = {
@@ -22,6 +22,12 @@ type UpdateState = {
 
 const channelKey = "updates.channel";
 const autoKey = "updates.automatic";
+const expiredKey = "updates.betaCodeExpired";
+const codeRequired = "请输入测试版访问码。";
+const expiredCode = {
+  busy: null, probing: false, restart: false, progress: null,
+  access: "expired", error: "已保存的访问码失效，请重新输入。",
+} as const;
 const reset = {
   busy: null, release: null, ready: false, checked: false, progress: null,
   restart: false, error: "", probing: false, historical: false, retained: false,
@@ -48,6 +54,7 @@ function createUpdates(api: AppUpdates) {
   }
 
   let accessRequest = 0;
+  let betaCodeExpired = readPreference(expiredKey) === "true";
   let timer: number | undefined;
   let started = false;
   let firstCheckAt = 0;
@@ -55,18 +62,23 @@ function createUpdates(api: AppUpdates) {
   let retryDelay = 0;
   let retryAt = 0;
   let owner = "";
+  // Checks can finish before the host reports its version. Keep each channel's
+  // latest result, including an explicit "no update", across channel switches.
+  const sessionResults = new Map<UpdateChannel, LastUpdate>();
   let active: { automatic: boolean; result: Promise<boolean> } | undefined;
   const day = 86_400_000;
 
   function restore(channel: UpdateChannel) {
-    const previous = lastUpdate(channel, owner);
+    const previous = sessionResults.get(channel) ?? lastUpdate(channel, owner);
     lastSuccess = previous?.at ?? 0;
     set({ ...reset, channel, access: "loading", release: previous?.release ?? null,
       historical: !!previous?.release, retained: previous?.retained ?? false });
   }
 
   function remember() {
-    rememberUpdate(state.channel, owner, { at: lastSuccess, release: state.release, retained: state.retained });
+    const result = { at: lastSuccess, release: state.release, retained: state.retained };
+    sessionResults.set(state.channel, result);
+    if (owner) rememberUpdate(state.channel, owner, result);
   }
 
   function forgetCheck() {
@@ -76,17 +88,38 @@ function createUpdates(api: AppUpdates) {
     set({ busy: null, probing: false, historical: !!state.release, checked: false });
   }
 
+  function automaticAllowed() {
+    return state.automatic && api.allowAutomaticCheck !== false;
+  }
+
   // One startup timer, then one due date. A failed request never consumes the
   // daily allowance. A suspended WebView checks the due date again on resume.
   function schedule(delay = 0) {
     window.clearTimeout(timer);
-    if (!started || !state.automatic || api.allowAutomaticCheck === false || state.ready) return;
+    if (!started || !automaticAllowed() || state.ready) return;
     const now = Date.now();
     const due = lastSuccess && now >= lastSuccess ? lastSuccess + day : 0;
     timer = window.setTimeout(() => {
       if (document.hidden || navigator.onLine === false) return;
-      if (!state.busy && !active) void check(true);
+      // Checks reschedule themselves. A transfer or download page can
+      // outlast the due date without starting a new check when it finishes.
+      if (active) return;
+      if (state.busy) schedule(60_000);
+      else void check(true);
     }, Math.max(delay, firstCheckAt - now, due - now, Math.min(retryAt - now, 3_600_000), 0));
+  }
+
+  // Native storage can still contain a rejected code. Remember only the
+  // rejection, never the credential. A failed replacement leaves it unchanged.
+  function rememberExpiry(expired: boolean) {
+    if (betaCodeExpired === expired) return;
+    betaCodeExpired = expired;
+    rememberPreference(expiredKey, String(expired));
+  }
+
+  function expireCode() {
+    rememberExpiry(true);
+    set(expiredCode);
   }
 
   async function loadAccess(checkOnChange: boolean) {
@@ -94,8 +127,10 @@ function createUpdates(api: AppUpdates) {
     try {
       const saved = await api.hasBetaCode();
       if (id !== accessRequest) return;
+      if (saved && betaCodeExpired) return set(expiredCode);
+      if (!saved) rememberExpiry(false);
       set({ access: saved ? "saved" : "missing" });
-      if (saved && checkOnChange && state.automatic) void check();
+      if (saved && checkOnChange && automaticAllowed()) void check();
       else if (saved) schedule();
     } catch {
       if (id === accessRequest) set({ access: "unknown", error: "无法确认本机是否已保存访问码，请重新验证。" });
@@ -111,7 +146,7 @@ function createUpdates(api: AppUpdates) {
       }
       return active.result;
     }
-    if (state.busy || state.ready || (background && !state.automatic)) return Promise.resolve(false);
+    if (state.busy || state.ready || (background && !automaticAllowed())) return Promise.resolve(false);
     const { channel, access } = state;
     const entered = channel === "beta" ? code?.trim() : undefined;
     if (channel === "beta" && access !== "saved" && !entered) return Promise.resolve(false);
@@ -123,6 +158,7 @@ function createUpdates(api: AppUpdates) {
       try {
         const release = entered ? await api.check(channel, entered) : await api.check(channel);
         if (active !== request) return false;
+        if (channel === "beta") rememberExpiry(false);
         lastSuccess = Date.now();
         retryDelay = retryAt = 0;
         const cached = !!desktop && release?.cached === true;
@@ -132,8 +168,8 @@ function createUpdates(api: AppUpdates) {
       } catch (error) {
         if (active !== request) return false;
         const message = errorMessage(error, "检查更新失败，请稍后重试。");
-        if (channel === "beta" && message === "请输入测试版访问码。") {
-          if (!entered) set({ busy: null, probing: false, access: "expired", error: "已保存的访问码失效，请重新输入。" });
+        if (channel === "beta" && message === codeRequired) {
+          if (!entered) expireCode();
           else set({ busy: null, probing: false, error: access === "editing" ? "新访问码不正确，已保留原访问码。" : "访问码不正确，请重新输入。" });
         } else {
           retryDelay = Math.min(retryDelay ? retryDelay * 2 : 60_000, 3_600_000);
@@ -162,6 +198,17 @@ function createUpdates(api: AppUpdates) {
     return state.release.version === previous.version && state.release.build === previous.build;
   }
 
+  function failPackageAction(error: unknown, fallback: string) {
+    const message = errorMessage(error, fallback);
+    // A stale native session must not leave both check and download disabled.
+    // Keep verified packages for unrelated errors, such as a failed checkpoint.
+    if (state.ready && (message === "请重新检查更新。" || message === "更新包校验失败，已停止安装。请重新下载。")) {
+      set({ ...reset, release: state.release, historical: true, error: message });
+      remember();
+      schedule();
+    } else set({ busy: null, error: message });
+  }
+
   async function install() {
     if (!desktop || state.busy || !state.ready || !state.release) return;
     set({ busy: "installing", error: "" });
@@ -171,7 +218,7 @@ function createUpdates(api: AppUpdates) {
       await desktop.install(state.channel, state.release);
     } catch (error) {
       resume?.();
-      set({ busy: null, error: errorMessage(error, "安装失败，请重试或手动下载。") });
+      failPackageAction(error, "安装失败，请重试或手动下载。");
     }
   }
 
@@ -198,7 +245,10 @@ function createUpdates(api: AppUpdates) {
       remember();
       if (restart) await install();
     } catch (error) {
-      if (id === transfer) set({ busy: null, error: errorMessage(error, "下载更新失败，请稍后重试。") });
+      if (id !== transfer) return;
+      const message = errorMessage(error, "下载更新失败，请稍后重试。");
+      if (state.channel === "beta" && message === codeRequired) expireCode();
+      else set({ busy: null, error: message });
     }
   }
 
@@ -224,7 +274,7 @@ function createUpdates(api: AppUpdates) {
       await api.open(state.channel, state.release);
       set({ busy: null });
     } catch (error) {
-      set({ busy: null, error: errorMessage(error, "无法打开下载页，请稍后重试。") });
+      failPackageAction(error, "无法打开下载页，请稍后重试。");
     }
   }
 
@@ -259,27 +309,24 @@ function createUpdates(api: AppUpdates) {
       retryDelay = retryAt = 0;
       restore(channel);
       if (channel === "beta") void loadAccess(true);
-      else if (state.automatic) void check();
+      else if (automaticAllowed()) void check();
     },
     start() {
       started = true;
       firstCheckAt = Date.now() + 15_000;
       let disposed = false;
-      const initial = state.channel;
-      if (initial === "beta") void loadAccess(false);
-      const startupRequest = accessRequest;
+      if (state.channel === "beta") void loadAccess(false);
       // This is local metadata only; it never blocks the startup catalog.
       void api.currentVersion().then(info => {
         if (disposed) return;
         owner = [window.dlsitePlayer?.platform, info.version, info.build].join("/");
-        if (lastSuccess) remember();
-        else if (!active && !state.busy && !state.release && initial === state.channel
-          && accessRequest === startupRequest) {
-          const previous = lastUpdate(initial, owner);
+        for (const [channel, result] of sessionResults) rememberUpdate(channel, owner, result);
+        if (!sessionResults.has(state.channel) && !state.release) {
+          const previous = lastUpdate(state.channel, owner);
           if (previous) {
             lastSuccess = previous.at;
             set({ historical: !!previous.release, release: previous.release, retained: previous.retained });
-            schedule();
+            if (!active) schedule();
           }
         }
       }).catch(() => {});

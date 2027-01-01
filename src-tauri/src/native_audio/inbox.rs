@@ -148,7 +148,7 @@ impl Inbox {
         left.merge_lost(later);
     }
 
-    fn pop(&self, engine: &Engine) -> Option<Message> {
+    pub(super) fn pop(&self, engine: &Engine) -> Option<Message> {
         let mut queue = self
             .queue
             .lock()
@@ -166,12 +166,16 @@ impl Inbox {
         Some(head)
     }
 
+    pub(super) async fn notified(&self) {
+        self.available.notified().await;
+    }
+
     pub(super) async fn recv(&self, engine: &Engine) -> Message {
         loop {
             if let Some(message) = self.pop(engine) {
                 return message;
             }
-            self.available.notified().await;
+            self.notified().await;
         }
     }
 }

@@ -7,6 +7,7 @@ export function audioClock(seek: (seconds: number) => void, onSeekIntent?: () =>
   const listeners = new Set<() => void>();
   let position = 0;
   let draft: number | null = null;
+  let buffered: readonly [number, number] | null = null;
   const publish = () => {
     if (!document.hidden) for (const notify of listeners) notify();
   };
@@ -22,6 +23,7 @@ export function audioClock(seek: (seconds: number) => void, onSeekIntent?: () =>
       if (!Number.isFinite(seconds)) return;
       if (draft === null) onSeekIntent?.();
       draft = null;
+      buffered = null;
       position = Math.max(0, seconds);
       publish();
       seek(position);
@@ -39,10 +41,23 @@ export function audioClock(seek: (seconds: number) => void, onSeekIntent?: () =>
       };
     },
     position: () => draft ?? position,
-    update(seconds: number) {
-      if (!Number.isFinite(seconds) || seconds === position) return;
-      position = Math.max(0, seconds);
-      if (draft === null) publish();
+    buffered: () => buffered,
+    clearBuffer() {
+      if (!buffered) return;
+      buffered = null;
+      publish();
+    },
+    update(seconds: number, end?: number) {
+      // The host reports a contiguous prefix ahead of its playhead, not
+      // ahead of a drag preview. Keep unchanged snapshots referentially stable.
+      const before = buffered;
+      if (!Number.isFinite(seconds) || seconds < 0 || end === undefined || !Number.isFinite(end) || end <= seconds) {
+        buffered = null;
+      } else if (buffered?.[0] !== seconds || buffered[1] !== end) buffered = [seconds, end];
+      const next = Number.isFinite(seconds) ? Math.max(0, seconds) : position;
+      const moved = position !== next;
+      position = next;
+      if (before !== buffered || (moved && draft === null)) publish();
     },
   };
 }
@@ -52,4 +67,9 @@ const empty = () => 0;
 export function useAudioTime(clock: AudioClock | undefined, webTime: number) {
   const time = useSyncExternalStore(clock?.subscribe ?? idle, clock?.position ?? empty);
   return clock ? time : webTime;
+}
+
+const noBuffer = () => null;
+export function useAudioBuffer(clock: AudioClock | undefined): readonly [number, number] | null {
+  return useSyncExternalStore(clock?.subscribe ?? idle, clock?.buffered ?? noBuffer);
 }

@@ -4,6 +4,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { audioExtensions, imageExtensions, subtitleExtensions, videoExtensions, type MediaType } from "../../src/shared/mediaTypes.js";
 import type { LibraryIndex, ServerMediaFile, ServerWork } from "../types.js";
+import { mediaVersion } from "../mediaVersion.js";
 import { voiceComicEditionFromPath, type VoiceComicEdition } from "./editions.js";
 
 export interface VoiceComicScanOptions {
@@ -139,8 +140,7 @@ export async function scanVoiceComicLibrary(libraryRoot: string, options: VoiceC
     return [{
       type, absolutePath: entryPath, relativePath: path.relative(root, entryPath).split(path.sep).join("/"),
       sizeBytes: Number(stat.size), modifiedAt: stat.mtime.toISOString(),
-      // Keep the playback ID stable. Detect same-size replacements without reading each video again.
-      mediaVersion: hash([stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs, stat.birthtimeNs].join(":")).slice(0, 24),
+      mediaVersion: mediaVersion(stat),
     }];
   }
 

@@ -73,7 +73,22 @@ pub(super) async fn fetch(
     range: Option<&str>,
     method: Method,
 ) -> Result<Upstream, StatusCode> {
-    fetch_inner(core, source, range, method, None).await
+    let response = fetch_inner(core, source, range, method, None).await?;
+    // Check before choosing a cached block, a direct stream or a replay.
+    // Chunked error documents have no length to qualify as a cache block.
+    if source.cache && document_response(&response) {
+        return Err(FAILED);
+    }
+    Ok(response)
+}
+
+fn document_response(response: &Upstream) -> bool {
+    response.status().is_success()
+        && response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(cache::error_document)
 }
 
 pub(super) async fn fetch_cover(
@@ -148,25 +163,40 @@ fn bounds(response: &Upstream) -> Option<(u64, u64, u64)> {
         let size = response.content_length()?;
         return Some((0, size.checked_sub(1)?, size));
     }
-    let (span, total) = response
+    let (start, end, total) = partial_bounds(response)?;
+    Some((start, end, total?))
+}
+
+pub(super) fn partial_bounds(response: &Upstream) -> Option<(u64, u64, Option<u64>)> {
+    let (start, end, total) = content_range(response)?;
+    // A HEAD has an empty body even when it declares the GET length.
+    if let Some(value) = response.headers().get(header::CONTENT_LENGTH) {
+        if value.to_str().ok()?.parse::<u64>().ok()? != end - start + 1 {
+            return None;
+        }
+    }
+    Some((start, end, total))
+}
+
+fn content_range(response: &Upstream) -> Option<(u64, u64, Option<u64>)> {
+    let mut values = response
         .headers()
-        .get(header::CONTENT_RANGE)?
-        .to_str()
-        .ok()?
-        .strip_prefix("bytes ")?
-        .split_once('/')?;
+        .get_all(header::CONTENT_RANGE)
+        .into_iter();
+    let (unit, range) = values.next()?.to_str().ok()?.split_once(' ')?;
+    if values.next().is_some() || !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let (span, total) = range.trim().split_once('/')?;
     let (start, end) = span.split_once('-')?;
-    let (start, end, total) = (
-        start.parse::<u64>().ok()?,
-        end.parse::<u64>().ok()?,
-        total.parse::<u64>().ok()?,
-    );
+    let (start, end) = (start.parse::<u64>().ok()?, end.parse::<u64>().ok()?);
+    let total = match total {
+        "*" => None,
+        size => Some(size.parse::<u64>().ok()?),
+    };
     (response.status() == StatusCode::PARTIAL_CONTENT
         && start <= end
-        && end < total
-        && response
-            .content_length()
-            .is_none_or(|size| end - start + 1 == size))
+        && end < total.unwrap_or(u64::MAX))
     .then_some((start, end, total))
 }
 
@@ -236,7 +266,12 @@ pub(super) async fn chunk(
                     ),
                 )
                 .await??;
-                if bounds(&resp) != Some((offset, end, total)) || validator(&resp) != tag {
+                // Explicit audio/video copies bypass the cache but share this
+                // continuation. Never append an error page to their prefix.
+                if ((source.cache || source.mime.is_some()) && document_response(&resp))
+                    || bounds(&resp) != Some((offset, end, total))
+                    || validator(&resp) != tag
+                {
                     return Err(FAILED);
                 }
                 Ok(resp)
@@ -450,12 +485,58 @@ pub(super) fn direct(resp: Upstream, head: bool, core: Arc<Core>, source: Remote
             out = out.header(name, value)
         }
     }
-    out.body(if head {
+    out.body(if !head {
+        stream_body(resp, source, core, None)
+    } else if resp.headers().contains_key(header::CONTENT_LENGTH) {
         Body::empty()
     } else {
-        stream_body(resp, source, core, None)
+        // A HEAD carries no body. An exact zero size hint would make Axum
+        // advertise an empty file when the upstream GET length is unknown.
+        Body::from_stream(futures_util::stream::empty::<Result<Bytes, Error>>())
     })
     .unwrap_or_else(|_| FAILED.into_response())
+}
+
+fn empty_probe(response: &Upstream) -> bool {
+    let mut ranges = response
+        .headers()
+        .get_all(header::CONTENT_RANGE)
+        .into_iter();
+    response.status() == StatusCode::RANGE_NOT_SATISFIABLE
+        && ranges
+            .next()
+            .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"bytes */0"))
+        && ranges.next().is_none()
+}
+
+// A cold HEAD and a replay after a nonstandard block both ask the server
+// for the original range. Short replies are valid, but a 206 must identify
+// the requested bytes even when the complete length is unknown.
+async fn relay_request(
+    core: Arc<Core>,
+    source: Remote,
+    range: Option<&str>,
+    method: Method,
+    native: bool,
+) -> Result<Response, StatusCode> {
+    let head = method == Method::HEAD;
+    let resp = fetch(&core, &source, range, method).await?;
+    if resp.status() == StatusCode::PARTIAL_CONTENT {
+        let (start, end, total) = partial_bounds(&resp).ok_or(FAILED)?;
+        // Use the minimum possible size for validation only. The forwarded
+        // response retains its original unknown length.
+        let Some(wanted) = Range::parse(range, total.unwrap_or(end + 1)) else {
+            return total.map(invalid_range).ok_or(FAILED);
+        };
+        if start != wanted.start || end > wanted.end {
+            return Err(FAILED);
+        }
+    }
+    Ok(if head {
+        direct(resp, true, core, source)
+    } else {
+        bypass(resp, range, source, core, native)
+    })
 }
 
 // Some NAS endpoints return the entire object even for a 2-byte browser
@@ -494,6 +575,14 @@ fn bypass(
 fn stream_body(mut resp: Upstream, source: Remote, core: Arc<Core>, span: Option<&Range>) -> Body {
     let mut skip = span.map_or(0, |range| range.start);
     let mut left = span.map(|range| range.end - range.start + 1);
+    // A chunked 206 still declares a span. Stop at its final byte and
+    // report an early EOF just as we do for an emulated range.
+    if source.cache
+        && resp.status() == StatusCode::PARTIAL_CONTENT
+        && resp.content_length().is_none()
+    {
+        left = content_range(&resp).map(|(start, end, _)| end - start + 1);
+    }
     Body::from_stream(async_stream::stream! {
         while left != Some(0) {
             let bytes = match chunk(&core, &source, &mut resp).await {
@@ -545,6 +634,33 @@ pub(super) async fn piece(
     index: u64,
     generation: u64,
     first_request: Option<&str>,
+) -> Result<Piece, StatusCode> {
+    read_piece(core, source, index, generation, first_request, false).await
+}
+
+// Keep an unfinished intro during the footer's header wait, but yield it
+// immediately to a real seek or a memory warning. Never cancel the footer.
+async fn with_intro<T>(
+    intro: Option<(Reader, tokio::sync::watch::Receiver<()>)>,
+    request: impl Future<Output = T>,
+) -> T {
+    tokio::pin!(request);
+    if let Some((reader, mut reclaim)) = intro {
+        tokio::select! {
+            result = &mut request => return result,
+            _ = reclaim.changed() => drop(reader),
+        }
+    }
+    request.await
+}
+
+async fn read_piece(
+    core: &Arc<Core>,
+    source: &Remote,
+    index: u64,
+    generation: u64,
+    first_request: Option<&str>,
+    after_probe: bool,
 ) -> Result<Piece, StatusCode> {
     let cache = &core.media.cache;
     let key = (source.key.clone(), index, generation);
@@ -598,8 +714,17 @@ pub(super) async fn piece(
         // Recheck authorization, active readers and disk before using a slot.
     };
     let permit = core.media.downloads.reserve().await;
+    // Rejoin only once this request owns a slot. Never start a new intro.
+    let intro = if after_probe {
+        core.media
+            .downloads
+            .current(&(source.key.clone(), 0, generation))
+            .map(|reader| (reader, permit.reclaim.clone()))
+    } else {
+        None
+    };
     if !audio {
-        return request_block(core, source, key, permit).await;
+        return with_intro(intro, request_block(core, source, key, permit)).await;
     }
     let owner = core.clone();
     let resource = source.clone();
@@ -635,7 +760,7 @@ pub(super) async fn piece(
             _ = gate.abandoned(reclaim, &resource) => {}
         }
     });
-    let result = reply.await.map_err(|_| FAILED)?;
+    let result = with_intro(intro, reply).await.map_err(|_| FAILED)?;
     drop(reader);
     result
 }
@@ -649,7 +774,12 @@ pub(super) async fn request_block(
     let offset = key.1 * BLOCK;
     let range = format!("bytes={offset}-{}", offset.saturating_add(BLOCK - 1));
     let track_failures = !permit.speculative && source.cache && source.mime.is_some();
-    let response = fetch(core, source, Some(&range), Method::GET).await;
+    let response = if permit.speculative {
+        // A warm-up skips non-audio responses without requesting playback recovery.
+        fetch_inner(core, source, Some(&range), Method::GET, None).await
+    } else {
+        fetch(core, source, Some(&range), Method::GET).await
+    };
     // A reset or timeout can happen before any HTTP response. Coalesce
     // reopens just like 503s, without penalizing auth or speculative reads.
     if track_failures {
@@ -670,17 +800,12 @@ pub(super) async fn request_block(
     let field = |name| resp.headers().get(name).and_then(|h| h.to_str().ok());
     let total = match resp.status() {
         StatusCode::PARTIAL_CONTENT => {
-            let Some((segment, total)) = field(header::CONTENT_RANGE)
-                .and_then(|h| h.strip_prefix("bytes "))
-                .and_then(|h| h.split_once('/'))
-            else {
+            // The shared download checks the actual body length and reports
+            // a truncated block to listeners without replaying it as a seek.
+            let Some((start, end, Some(total))) = content_range(&resp) else {
                 return Ok(Piece::NonstandardRange);
             };
-            let Some(total) = total.parse::<u64>().ok().filter(|n| *n > offset) else {
-                return Ok(Piece::NonstandardRange);
-            };
-            let len = BLOCK.min(total - offset);
-            if segment != format!("{}-{}", offset, offset + len - 1) {
+            if start != offset || end - start + 1 != BLOCK.min(total - start) {
                 return Ok(Piece::NonstandardRange);
             }
             total
@@ -764,9 +889,20 @@ async fn handle(
             .token(&core)
             .await
             .map_err(|_| StatusCode::FORBIDDEN)?;
-        let (mime, data) = services::cover(&core, &source.url, token.as_deref(), &source.scope)
+        let cached = if let Some(updates) = core.media.updates.get() {
+            covers::cached_comic(&core, &source.url, &source.scope, |epoch| {
+                updates.queue_comic(&core, &source, epoch);
+            })
             .await
-            .map_err(|_| FAILED)?;
+        } else {
+            None
+        };
+        let (mime, data) = match cached {
+            Some(image) => image,
+            None => services::cover(&core, &source.url, token.as_deref(), &source.scope)
+                .await
+                .map_err(|_| FAILED)?,
+        };
         source
             .token(&core)
             .await
@@ -808,12 +944,7 @@ async fn handle(
             };
             return Ok(span.response(total, &mime, Body::empty()));
         }
-        return Ok(direct(
-            fetch(&core, &source, range, method).await?,
-            true,
-            core,
-            source,
-        ));
+        return relay_request(core, source, range, method, native).await;
     }
     let requested = range
         .and_then(|v| {
@@ -841,6 +972,12 @@ async fn handle(
     .await
     {
         Ok(Piece::Bytes(reader)) => reader,
+        // Only our internal block probe requested a range. A zero-byte
+        // resource can still answer the caller's plain GET.
+        Ok(Piece::Plain(resp)) if range.is_none() && empty_probe(&resp) => {
+            drop(resp);
+            return relay_request(core, source, None, method, native).await;
+        }
         Ok(Piece::Plain(resp)) => return Ok(bypass(resp, range, source, core, native)),
         Ok(Piece::SharedFailure(status)) => {
             let mut response = status.into_response();
@@ -849,11 +986,9 @@ async fn handle(
                 .insert(FromServer { shared: true });
             return Ok(response);
         }
-        // Only a real, nonstandard 206 response warrants replaying the
-        // original browser request. Never double-fetch a broken connection.
+        // Replay a nonstandard 206, never a broken connection.
         Ok(Piece::NonstandardRange) => {
-            let resp = fetch(&core, &source, range, method).await?;
-            return Ok(bypass(resp, range, source, core, native));
+            return relay_request(core, source, range, method, native).await
         }
         Err(status) => return Err(status),
     };
@@ -874,13 +1009,16 @@ async fn handle(
     let start = span.start;
     let last = span.end;
     let tag = first.header.tag.clone();
+    // A cold suffix request may have probed block zero just to learn the
+    // length. Release that reader before competing for the final transfer slot.
+    let mut first = (first_idx == start / BLOCK).then_some(first);
     let data = async_stream::stream! {
-        let mut first = Some(first);
         'blocks: for index in start / BLOCK..=last / BLOCK {
-            let mut reader = if index == first_idx {
-                first.take().unwrap()
+            let mut reader = if let Some(reader) = first.take() {
+                reader
             } else {
-                match piece(&core, &source, index, epoch, None).await {
+                let after_probe = index == start / BLOCK && first_idx != index;
+                match read_piece(&core, &source, index, epoch, None, after_probe).await {
                     Ok(Piece::Bytes(b)) if b.header.total == total && b.header.tag == tag => b,
                     other => {
                         match other {

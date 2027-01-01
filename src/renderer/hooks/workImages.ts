@@ -1,6 +1,7 @@
 import { imageKey } from "./imageUpdate";
 import { thumbnailBusy } from "./thumbnailIdle";
 import { makeThumbnail } from "./workThumbnail";
+import { gatewayReady } from "../tauri/mediaRecovery";
 
 // A single original per authorized gateway URL, shared by the detail grid,
 // both reels, the thumbnail strip and the lightbox. Never use a filename,
@@ -33,12 +34,14 @@ function dispose(entry: Entry) {
   entry.thumbnail = undefined;
   window.clearTimeout(entry.retry);
   if (pool.get(entry.url) === entry) pool.delete(entry.url);
+  if (!pool.size) window.removeEventListener(gatewayReady, recoverImages);
   if (entry.original && !entry.stream) URL.revokeObjectURL(entry.original);
   if (entry.small && entry.small !== entry.original && entry.small !== entry.url) URL.revokeObjectURL(entry.small);
   entry.original = entry.small = undefined;
 }
 
 export function clearWorkImages() {
+  window.removeEventListener(gatewayReady, recoverImages);
   window.clearTimeout(resume);
   resume = undefined;
   const entries = [...pool.values()];
@@ -56,11 +59,31 @@ export function clearWorkImages() {
   }
 }
 
+function cancelBackoff(item: Entry) {
+  window.clearTimeout(item.retry);
+  item.retry = undefined;
+  item.failed = false;
+}
+
+function recoverImages() {
+  // The warmer can outlive a failed tile. Only retry mounted views on reconnect.
+  for (const item of pool.values()) {
+    if (!item.failed || ![...item.readers].some(reader => reader.show)) continue;
+    item.attempts = 0;
+    cancelBackoff(item);
+  }
+  schedule();
+}
+
 export function updateWorkImages(key: string) {
   for (const item of pool.values()) {
     if (imageKey(item.url) !== key) continue;
     if (!item.readers.size && !item.loading) dispose(item);
-    else item.changed = true;
+    else {
+      item.changed = true;
+      item.attempts = 0;
+      if (item.failed) cancelBackoff(item);
+    }
   }
   schedule();
 }
@@ -171,7 +194,9 @@ async function load(item: Entry) {
       item.original = undefined;
       item.size = item.smallBytes ?? 0;
       item.failed = true;
-      if (item.attempts < 2 && [...item.readers].some(r => r.show)) {
+      const mounted = [...item.readers].some(r => r.show);
+      if (mounted) window.addEventListener(gatewayReady, recoverImages, { once: true });
+      if (item.attempts < 2 && mounted) {
         item.retry = window.setTimeout(() => {
           item.retry = undefined;
           item.failed = false;
@@ -250,11 +275,7 @@ export function watchWorkImage(url: string, reader: Reader) {
   }
   if (!item) item = {url, readers: new Set(), loading: false, size: 0, last: 0, attempts: 0};
   // A failed speculative read must not consume the first visible request.
-  if (item.failed && reader.show && (!item.attempts || reader.priority === 0)) {
-    window.clearTimeout(item.retry);
-    item.retry = undefined;
-    item.failed = false;
-  }
+  if (item.failed && reader.show && (!item.attempts || reader.priority === 0)) cancelBackoff(item);
   pool.delete(url);
   pool.set(url, item);
   item.readers.add(reader);

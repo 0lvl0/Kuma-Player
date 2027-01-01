@@ -458,6 +458,25 @@ fn track(name: &str) -> Option<u64> {
     NUMBER.captures(name)?.get(1)?.as_str().parse().ok()
 }
 
+// A language label can hide the track number from track(). Only allow
+// extra leading zeroes, never a partial number such as 01 inside 101.
+fn contains_stem(name: &str, stem: &str) -> bool {
+    let digit = |c: char| c.is_ascii_digit();
+    !stem.is_empty()
+        && name.match_indices(stem).any(|(start, _)| {
+            let right = &name[start + stem.len()..];
+            // Adding digits changes the trailing number, except for 0 -> 00.
+            if stem.ends_with(digit)
+                && right.starts_with(digit)
+                && (stem.trim_end_matches('0').ends_with(digit)
+                    || right.trim_start_matches('0').starts_with(digit))
+            {
+                return false;
+            }
+            !stem.starts_with(digit) || !name[..start].trim_end_matches('0').ends_with(digit)
+        })
+}
+
 #[derive(Default)]
 struct SubFolder<'a> {
     exact: HashMap<String, &'a Value>,
@@ -509,7 +528,7 @@ impl<'a> SubtitleIndex<'a> {
             }
             // Equal track numbers matched above. Don't let Track1 match Track10.
             if let Some((_, sub)) = folder.ordered.iter().find(|(stem, _)| {
-                (stem.contains(name) || name.contains(stem))
+                (contains_stem(stem, name) || contains_stem(name, stem))
                     && (number.is_none() || track(stem).is_none())
             }) {
                 return Some(*sub);
@@ -559,5 +578,33 @@ mod subtitle_tests {
         assert_eq!(index.find("CD/Track10.wav"), Some(&files[0]));
         let fallback = SubtitleIndex::new(&files[..2]);
         assert_eq!(fallback.find("CD\\Track1.wav"), Some(&files[1]));
+    }
+
+    #[test]
+    fn partial_matches_require_whole_numbers_even_with_language_labels() {
+        for (audio, wrong, local) in [
+            ("Track1", "[日文]Track10", "[日文]Track1.zh"),
+            ("01", "【中文】101", "【中文】0001.zh"),
+            ("【中文】101", "01", "101"),
+            ("章节1", "章节11", "章节1.译文"),
+            ("001", "【中文】1001", "Track 1.zh"),
+            ("00", "[日文]001", "[日文]000"),
+            ("Track0", "[译]Track01", "[译]Track00"),
+        ] {
+            let files = [
+                format!("CD/{wrong}.srt"),
+                format!("字幕/{audio}.lrc"),
+                format!("CD/{local}.vtt"),
+            ]
+            .map(|path| json!({"relativePath": path}));
+            let path = format!("CD/{audio}.wav");
+            assert_eq!(match_subtitle(&path, &files[..1]), None, "{audio}");
+            assert_eq!(
+                match_subtitle(&path, &files[..2]),
+                Some(&files[1]),
+                "{audio}"
+            );
+            assert_eq!(match_subtitle(&path, &files), Some(&files[2]), "{audio}");
+        }
     }
 }

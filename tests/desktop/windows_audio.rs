@@ -187,6 +187,14 @@ async fn exercise() {
                 assert_eq!(core.media_stats()["nativeRoutes"], 1);
                 let response = core.http.get(&route).send().await.ok().unwrap();
                 assert!(response.bytes().await.ok().unwrap().as_ref() == wav);
+                let before = core
+                    .dispatch(
+                        "playback:queueHistory",
+                        json!({"op":"read","workId":id,"headOnly":false}),
+                    )
+                    .await
+                    .unwrap();
+                assert!(before["saved"].is_null());
             }
             Command::Stop => {
                 assert_eq!(core.media_stats()["nativeRoutes"], 0);
@@ -199,7 +207,17 @@ async fn exercise() {
             _ => panic!("incorrect decoder instruction"),
         }
         #[cfg(windows)]
-        if let Some(mut event) = player.apply(command) {
+        let event = player.apply(command);
+        // Only a decoder acknowledgement may commit the pending history.
+        // Non-Windows hosts exercise the same protocol without a WinRT player.
+        #[cfg(not(windows))]
+        let event = match command {
+            Command::Play => Some(json!({"event":"playing","durationMs":4000})),
+            Command::Pause => Some(json!({"event":"paused"})),
+            Command::Seek(ticks) => Some(json!({"event":"seeked","positionMs":ticks / 10_000})),
+            _ => None,
+        };
+        if let Some(mut event) = event {
             event["id"] = frame["id"].clone();
             event["serial"] = frame["serial"].clone();
             let reply = engine

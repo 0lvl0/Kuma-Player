@@ -30,6 +30,33 @@ pub(super) fn picker_source(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn an_inbox_alias_never_moves_a_provider_original() {
+        use std::{fs, os::unix::fs::symlink};
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("app");
+        let provider = temp.path().join("provider");
+        fs::create_dir_all(home.join("Documents")).unwrap();
+        fs::create_dir(&provider).unwrap();
+        symlink(&provider, home.join("Documents/Inbox")).unwrap();
+        let original = provider.join("track.wav");
+        fs::write(&original, b"original").unwrap();
+        let selected = home.join("Documents/Inbox/track.wav");
+        let target = home.join("track.wav");
+        let mut output = File::create_new(&target).unwrap();
+        let mut input = picker_source(&selected, &target, Some(&home))
+            .unwrap()
+            .unwrap();
+        std::io::copy(&mut input, &mut output).unwrap();
+        assert_eq!(fs::read(&original).unwrap(), b"original");
+        assert_eq!(fs::read(&target).unwrap(), b"original");
+        let link = home.join("link.wav");
+        symlink(&original, &link).unwrap();
+        assert!(picker_source(&link, &target, Some(&home)).is_err());
+    }
+
     #[test]
     fn only_disposable_picker_copies_move() {
         let temp =

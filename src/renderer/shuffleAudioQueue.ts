@@ -9,7 +9,7 @@ function withoutFormatLabel(part: string) {
   return part.trim().replace(formatLabel, "").trim();
 }
 
-function audioVersion(item: LibraryMediaItem) {
+export function audioVersion(item: LibraryMediaItem) {
   const parts = item.relativePath.normalize("NFKC").toLowerCase().split(/[\\/]/).filter(Boolean);
   const file = parts.pop() ?? "";
   const format = extension.exec(file)?.[1];

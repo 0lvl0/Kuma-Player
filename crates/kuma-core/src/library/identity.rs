@@ -1,10 +1,14 @@
 //! Local filesystem identity supplements, but never broadens, a picker grant.
 //! Do filesystem I/O outside the catalog lock. All rebinding is transactional.
 use super::*;
+use crate::queue_history::LocalRenames;
 use std::{collections::BTreeMap, fs};
 
 pub(super) const CHANGED: &str = "无法确认这是原来的磁盘、共享或文件夹，已保留原索引。请接回原来源后重试，或将新来源挂载到其他位置再添加。若确定要替换，请先在「来源」中移除旧索引（会丢失手动编辑的资料）。";
 pub(super) const WAIT: &str = "暂时无法核对磁盘或共享，已保留原索引。请检查连接和读取权限后重试。";
+
+const WORK_CONFLICT: &str =
+    "作品改名后与原有路径冲突，已保留原索引。请将作品移至各自独立的目录后重试。";
 
 pub(super) enum Evidence {
     Offline,
@@ -345,6 +349,75 @@ impl Source {
 // rebind then leaves these identities valid without rewriting the manifest.
 type Tracks = BTreeMap<String, Option<String>>;
 
+#[derive(Default)]
+pub(super) struct TrackMoves {
+    pub history: LocalRenames,
+    // A decoder can still be writing to the previous absolute path when
+    // only a parent directory moved. No queue row changes in that case.
+    pub files: BTreeMap<String, (String, String)>,
+}
+
+fn check_new_tracks(
+    db: &Connection,
+    entry: &files::Entry<'_>,
+    known: Option<&Tracks>,
+) -> Fallible<()> {
+    // A nested root can still own the old path's checkpoint. A new
+    // stable ID isolates favorites, but cannot isolate a path-only
+    // position. Preserve both records if the track IDs disagree.
+    let mut shared = db.prepare_cached(
+        "SELECT 1 FROM media_files m JOIN works w ON w.id=m.work_id
+         JOIN playback_positions p ON p.file_path=m.path
+         JOIN local_work_identity i ON i.work_id=m.work_id
+         WHERE m.path=?1 AND w.root_id!=?2 AND w.source_type='local'
+         AND EXISTS (SELECT 1 FROM json_each(i.tracks) t
+                     WHERE t.value=m.relative_path AND t.key!=?3)",
+    )?;
+    for file in entry.files {
+        if let Some(key) = &file.identity {
+            if known.is_none_or(|tracks| !tracks.contains_key(key))
+                && shared.exists(params![file.path, entry.root, key])?
+            {
+                return Err(
+                    "同名音轨在另一资料库中仍有播放记录，已保留原记录。请为新音轨改名后重试。"
+                        .into(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+// Group a vacated folder's old location and unreferenced positions under
+// one prefix. Tracks added later must not inherit the previous positions.
+fn retire_vacated_paths(
+    db: &Connection,
+    entry: &files::Entry<'_>,
+    former: Option<&str>,
+) -> Fallible<()> {
+    let prefix = format!(":retired:{}:", uuid::Uuid::new_v4().simple());
+    if let Some(former) = former {
+        db.prepare_cached(
+            "UPDATE local_work_aliases SET location=?1||location WHERE stable_id=?2",
+        )?
+        .execute(params![prefix, former])?;
+    }
+    if entry.kind == "folder" {
+        // A binary prefix range uses the path index and treats % and _ literally.
+        // Single files already displace their exact orphan in move_positions.
+        let sep = std::path::MAIN_SEPARATOR;
+        let lower = format!("{}{sep}", entry.base);
+        let upper = format!("{}{}", entry.base, char::from(sep as u8 + 1));
+        db.prepare_cached(
+            "UPDATE playback_positions SET file_path=?1||file_path
+             WHERE file_path>=?2 AND file_path<?3
+             AND NOT EXISTS(SELECT 1 FROM media_files WHERE path=playback_positions.file_path)",
+        )?
+        .execute(params![prefix, lower, upper])?;
+    }
+    Ok(())
+}
+
 pub(super) struct Manifest {
     token: Option<String>,
     tracks: Tracks,
@@ -379,7 +452,7 @@ impl Manifest {
         entry: files::Entry<'_>,
         location: &str,
         retry: bool,
-    ) -> Fallible<Option<u64>> {
+    ) -> Fallible<Option<(u64, TrackMoves)>> {
         // Never fold case. Two entries which differ by case may both exist.
         // Match only a single filesystem object within this root and kind.
         let mut query = db.prepare_cached(
@@ -391,8 +464,19 @@ impl Manifest {
                UNION SELECT work_id FROM local_work_identity WHERE token=?4
              ) LIMIT 2",
         )?;
+        let alias = db
+            .prepare_cached(
+                "SELECT a.stable_id, w.id FROM local_work_aliases a
+                 LEFT JOIN works w ON w.stable_id=a.stable_id
+                 WHERE a.root_id=? AND a.location=?",
+            )?
+            .query_row(params![entry.root, location], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<u64>>(1)?))
+            })
+            .optional()?;
         let mut rows = query.query(params![entry.root, entry.kind, entry.base, self.token])?;
         let mut moved = vec![];
+        let mut renames = TrackMoves::default();
         let id = if let Some(row) = rows.next()? {
             let (work, id, old, tracks, previous_token) = (
                 row.get::<_, u64>(0)?,
@@ -401,29 +485,48 @@ impl Manifest {
                 row.get::<_, Option<String>>(3)?,
                 row.get::<_, Option<String>>(4)?,
             );
-            if rows.next()?.is_some() {
-                return Err(
-                    "作品改名后与原有路径冲突，已保留原索引。请将作品移至各自独立的目录后重试。"
-                        .into(),
-                );
+            if rows.next()?.is_some() || matches!(&alias, Some((_, Some(owner))) if *owner != work)
+            {
+                return Err(WORK_CONFLICT.into());
             }
             if !retry && previous_token.is_some() && previous_token != self.token {
                 return Ok(None);
             }
+            // A vacated folder may have checkpoints even if it was never
+            // renamed. Reopening the same path must not retire its history.
+            let same_work = previous_token.is_some() && previous_token == self.token;
+            let former = match &alias {
+                Some((id, None)) => Some(id.as_str()),
+                _ => None,
+            };
+            if former.is_some() || (old != entry.base && entry.kind == "folder") {
+                if !same_work {
+                    return Err(WORK_CONFLICT.into());
+                }
+                retire_vacated_paths(db, &entry, former)?;
+            }
             if let Some(tracks) = tracks {
                 let previous: Tracks = serde_json::from_str(&tracks)?;
-                if old != entry.base || previous != self.tracks {
-                    moved = self.move_positions(db, work, &entry, &previous)?;
+                let changed = previous != self.tracks;
+                if changed {
+                    check_new_tracks(db, &entry, Some(&previous))?;
+                }
+                if old != entry.base || changed {
+                    moved = self.move_positions(
+                        db,
+                        work,
+                        &entry,
+                        &previous,
+                        same_work.then_some(&mut renames),
+                    )?;
                 }
             }
             id
-        } else if let Some(alias) = db
-            .prepare_cached(
-                "SELECT stable_id FROM local_work_aliases WHERE root_id=? AND location=?",
-            )?
-            .query_row(params![entry.root, location], |r| r.get::<_, String>(0))
-            .optional()?
-        {
+        } else if let Some((alias, owner)) = alias {
+            if owner.is_some() {
+                return Err(WORK_CONFLICT.into());
+            }
+            check_new_tracks(db, &entry, None)?;
             alias
         } else if db
             .prepare_cached(
@@ -432,6 +535,7 @@ impl Manifest {
             )?
             .exists([entry.id])?
         {
+            check_new_tracks(db, &entry, None)?;
             // The original path may be reused after a rename. Never steal the
             // other work's favorites, even for two NFC-equivalent spellings.
             format!("{}:{}", entry.id, uuid::Uuid::new_v4())
@@ -462,7 +566,7 @@ impl Manifest {
             WHERE token IS NOT excluded.token OR tracks!=excluded.tracks",
         )?
         .execute(params![work, self.token, tracks])?;
-        Ok(Some(work))
+        Ok(Some((work, renames)))
     }
 
     fn move_positions(
@@ -471,6 +575,7 @@ impl Manifest {
         work: u64,
         entry: &files::Entry<'_>,
         old: &Tracks,
+        mut renames: Option<&mut TrackMoves>,
     ) -> Fallible<Vec<String>> {
         let old_names: BTreeMap<_, _> = old
             .iter()
@@ -483,11 +588,12 @@ impl Manifest {
         let new_paths: BTreeMap<_, _> = entry
             .files
             .iter()
-            .map(|f| (f.relative.as_str(), f.path.as_str()))
+            .map(|f| (f.relative.as_str(), (f.path.as_str(), f.kind.as_str())))
             .collect();
-        let occupied: std::collections::HashSet<_> = new_paths.values().copied().collect();
+        let occupied: std::collections::HashSet<_> =
+            new_paths.values().map(|(path, _)| *path).collect();
         let mut q = db.prepare_cached(
-            "SELECT path,relative_path FROM media_files
+            "SELECT path,relative_path,type FROM media_files
              WHERE work_id=? AND type IN ('audio','video')",
         )?;
         let mut rows = q.query([work])?;
@@ -498,11 +604,23 @@ impl Manifest {
             let Some((name, key)) = old_names.get(relative) else {
                 continue;
             };
-            let Some(next) = new_paths.get(name) else {
+            let Some((next, kind)) = new_paths.get(name) else {
                 continue;
             };
             if path == *next {
                 continue;
+            }
+            // A manual order can include tracks that have never been played.
+            if *kind == row.get_ref(2)?.as_str()? {
+                if let Some(moves) = renames.as_deref_mut() {
+                    moves.files.insert(
+                        format!("0:{kind}:{relative}"),
+                        (format!("0:{kind}:{name}"), (*next).to_owned()),
+                    );
+                    if relative != *name {
+                        moves.history.record(kind, relative, name);
+                    }
+                }
             }
             if !db
                 .prepare_cached("SELECT 1 FROM playback_positions WHERE file_path IN (?,?)")?

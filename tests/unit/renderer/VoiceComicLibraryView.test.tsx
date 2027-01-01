@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { VoiceComicLibraryView, type VoiceComicWork } from "../../../src/renderer/components/VoiceComicLibraryView";
+import { versionFileLabels } from "../../../src/renderer/components/comicPresentation";
 import { voiceComicWorkFromLibrary } from "../../../src/renderer/voiceComicCatalog";
 import { createVoiceComicTestClient } from "../../../src/renderer/voiceComicTestClient";
 import type { LibraryWorkSummary } from "../../../src/shared/types";
@@ -284,6 +285,30 @@ describe("VoiceComicLibraryView", () => {
     fireEvent.click(rows[1]);
     fireEvent.click(details.getByRole("button", { name: "播放所选版本" }));
     expect(onPlay).toHaveBeenCalledWith(work, versions[1]);
+  });
+
+  it.each(["/", "\\"])("合并版本末尾同名目录，保留章节、版式和播放目标（%s）", separator => {
+    const chapters = ["第一话/夜航/夜航.MP4", "第二话/夜航/夜航.mp4", "汉化/夜航_双页.mp4", "夜航/夜航特别篇.mp4"];
+    const versions = chapters.map((path, i) => ({ ...works[0].versions[0], id: String(i),
+      title: ("漫画/" + path).replaceAll("/", separator) }));
+    const work = { ...works[0], versions };
+    const play = vi.fn();
+    render(<VoiceComicLibraryView works={[work]} onPlay={play} />);
+    fireEvent.click(screen.getByRole("button", { name: "查看作品 A 海边来信" }));
+    const dialog = within(screen.getByRole("dialog"));
+    for (const [i, name] of ["第一话/夜航", "第二话/夜航", "汉化/夜航_双页", "夜航/夜航特别篇"].entries()) {
+      const row = dialog.getByTitle(versions[i].title);
+      expect(row.querySelector(".voice-comic-version-file")?.textContent).toBe(name.replaceAll("/", separator));
+    }
+    fireEvent.click(dialog.getByTitle(versions[1].title));
+    fireEvent.click(dialog.getByRole("button", { name: "播放所选版本" }));
+    expect(play).toHaveBeenCalledWith(work, versions[1]);
+  });
+
+  it("去重会造成版本同名时保留目录，只有一个版本时只显示文件名", () => {
+    const versions = ["夜航/夜航.mp4", "夜航.mp4"].map(title => ({ ...works[0].versions[0], title }));
+    expect(versionFileLabels(versions)).toEqual(["夜航/夜航", "夜航"]);
+    expect(versionFileLabels(versions.slice(0, 1))).toEqual(["夜航"]);
   });
 
   it("空版本作品保持禁用播放", () => {

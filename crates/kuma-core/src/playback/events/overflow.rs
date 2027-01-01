@@ -21,6 +21,7 @@ pub(super) struct Overflow {
     stop: Option<Stop>,
     remote: Option<u64>,
     seeked: Option<Ack>,
+    terminal: Option<u64>,
     transport: Option<u64>,
 }
 
@@ -45,6 +46,7 @@ impl Overflow {
                     duration: e.duration_ms,
                 })
             }
+            Error if e.is_terminal_error() => loss.terminal = Some(e.serial),
             Time => {}
             _ => loss.transport = Some(e.serial),
         }
@@ -68,12 +70,18 @@ impl Overflow {
         }
         self.seeked = latest(self.seeked, later.seeked);
         self.remote = self.remote.max(later.remote);
+        self.terminal = self.terminal.max(later.terminal);
         self.transport = self.transport.max(later.transport);
     }
 
     fn valid_stop(&self, engine: &Engine) -> Option<Stop> {
         self.stop
             .filter(|s| (engine.remote_serial..=engine.serial).contains(&s.serial))
+    }
+
+    fn lost_decoder(&self, engine: &Engine) -> bool {
+        self.terminal
+            .is_some_and(|s| (engine.load_serial..=engine.serial).contains(&s))
     }
 
     // Conservative for transport events: we cannot reconstruct the order
@@ -83,9 +91,10 @@ impl Overflow {
             .is_some_and(|s| (engine.remote_serial..=engine.serial).contains(&s))
             || self.seeked.is_some_and(|ack| engine.accepts_ack(ack))
             || (engine.phase != Phase::Ended
-                && self
-                    .transport
-                    .is_some_and(|s| (engine.transport_serial..=engine.serial).contains(&s)))
+                && (self.lost_decoder(engine)
+                    || self
+                        .transport
+                        .is_some_and(|s| (engine.transport_serial..=engine.serial).contains(&s))))
     }
 }
 
@@ -164,6 +173,7 @@ impl Engine {
             };
             self.fail(core, out, code);
         } else {
+            self.refresh_on_resume |= loss.lost_decoder(self);
             return Ok(false);
         }
         Ok(true)

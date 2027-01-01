@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import { OfflineSelection } from "../../../src/renderer/components/OfflineSelection";
 import type { LibraryMediaItem, LibraryWorkSummary } from "../../../src/shared/types";
@@ -26,6 +26,91 @@ const work: LibraryWorkSummary = {
 const options = () => ({ work, saved: [], busy: false, availableBytes: 500 * mib, onDownload: vi.fn() });
 const select = (path: string) => screen.getByRole("checkbox", { name: "选择 " + path });
 const submit = () => screen.getByRole("button", { name: "下载所选文件" });
+
+it("合并快速勾选的未知项，补齐音轨、匹配字幕大小和空间检查，下载只提交文件标识", async () => {
+  const song = { relativePath: "01.wav", id: "a" };
+  const caption = { relativePath: "01.srt", id: "s" };
+  const subtitle = resource(caption.relativePath, caption.id);
+  const album = { ...work, mediaFiles: [
+    { ...track(song.relativePath, song.id), matchedSubtitle: subtitle }, track("02.wav", "known", mib),
+  ], subtitleFiles: [subtitle] };
+  const sizes = vi.fn().mockResolvedValue([
+    { ...song, sizeBytes: 36 * mib }, { ...caption, sizeBytes: 2048 }, { id: "known", relativePath: "02.wav", sizeBytes: 1 },
+  ]);
+  const props = { ...options(), work: album, sizes, availableBytes: 137 * mib };
+  const { rerender } = render(<OfflineSelection {...props} />);
+  fireEvent.click(select("02.wav"));
+  fireEvent.click(select("01.wav"));
+  fireEvent.click(screen.getByRole("button", { name: /勾选匹配字幕/ }));
+  expect(sizes).not.toHaveBeenCalled();
+  expect(screen.getByText("正在查询文件大小…")).toBeVisible();
+  expect(screen.getAllByText("查询中…")).toHaveLength(2);
+  expect(screen.queryByText("大小未知")).toBeNull();
+  expect(submit()).toBeEnabled();
+  expect(await screen.findByText("已选 3 项 · 37.0 MB")).toBeVisible();
+  expect(screen.queryByText("正在查询文件大小…")).toBeNull();
+  expect(screen.queryByText("查询中…")).toBeNull();
+  expect(sizes).toHaveBeenCalledExactlyOnceWith({ workId: work.id, upstreamId: "9", selected: [song, caption] }, expect.any(AbortSignal));
+  for (const size of ["36.0 MB", "1.0 MB", "2.0 KB"]) expect(screen.getByText(size)).toBeVisible();
+  expect(screen.getByText(/空间不足/)).toBeVisible();
+  expect(submit()).toBeDisabled();
+  rerender(<OfflineSelection {...props} availableBytes={138 * mib} />);
+  fireEvent.click(submit());
+  expect(props.onDownload).toHaveBeenCalledExactlyOnceWith([song, { id: "known", relativePath: "02.wav" }, caption]);
+});
+
+it("服务器无法提供原文件长度时，结束查询并保留已选项", async () => {
+  const sizes = vi.fn().mockRejectedValue(new Error("服务未提供文件大小"));
+  const props = options();
+  render(<OfflineSelection {...props} sizes={sizes} />);
+  fireEvent.click(select("视频.mp4"));
+  fireEvent.click(select("插画.png"));
+  expect(screen.getByText("正在查询文件大小…")).toBeVisible();
+  expect(await screen.findByText("有 1 个文件大小未知")).toBeVisible();
+  expect(screen.getByText("大小未知")).toBeVisible();
+  expect(screen.queryByText("正在查询文件大小…")).toBeNull();
+  expect(submit()).toBeEnabled();
+  expect(select("插画.png")).toBeChecked();
+});
+
+it("取消勾选、提交或关闭时中止大小查询，迟到结果不更新界面", async () => {
+  const sizes = vi.fn().mockImplementation(() => new Promise(() => {}));
+  let resolve!: (values: unknown[]) => void;
+  sizes.mockReturnValueOnce(new Promise(done => { resolve = done; }));
+  const { unmount } = render(<OfflineSelection {...options()} sizes={sizes} />);
+  fireEvent.click(select("视频.mp4"));
+  fireEvent.click(select("插画.png"));
+  await waitFor(() => expect(sizes).toHaveBeenCalledTimes(1));
+  fireEvent.click(select("插画.png"));
+  expect(sizes.mock.calls[0][1].aborted).toBe(true);
+  await act(async () => resolve([{ relativePath: "插画.png", id: "i1", sizeBytes: mib }]));
+  expect(screen.getByText("大小未知")).toBeVisible();
+
+  fireEvent.click(select("插画.png"));
+  await waitFor(() => expect(sizes).toHaveBeenCalledTimes(2));
+  fireEvent.click(submit());
+  expect(sizes.mock.calls[1][1].aborted).toBe(true);
+  fireEvent.click(select("含 SE"));
+  await waitFor(() => expect(sizes).toHaveBeenCalledTimes(3));
+  unmount();
+  expect(sizes.mock.calls[2][1].aborted).toBe(true);
+});
+
+it("选中大目录只补查一批，部分缺失仍能下载，不会自行循环重查", async () => {
+  const album = { ...work, mediaFiles: Array.from({ length: 65 }, (_, n) => track("目录/" + n + ".wav", String(n))) };
+  const sizes = vi.fn().mockResolvedValue([
+    { relativePath: "目录/0.wav", id: "0", sizeBytes: mib },
+    { relativePath: "目录/1.wav", id: "other", sizeBytes: mib },
+    { relativePath: "目录/2.wav", id: "2", sizeBytes: -1 },
+  ]);
+  render(<OfflineSelection {...options()} work={album} sizes={sizes} />);
+  fireEvent.click(select("目录"));
+  expect(await screen.findByText("有 64 个文件大小未知")).toBeVisible();
+  expect(sizes.mock.calls[0][0].selected).toHaveLength(64);
+  expect(submit()).toBeEnabled();
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 320)); });
+  expect(sizes).toHaveBeenCalledTimes(1);
+});
 
 it("默认全不选，按含 SE / 无 SE 版本和单轨勾选，字幕可独立添加和取消", () => {
   const props = options();

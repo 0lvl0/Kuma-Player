@@ -1,4 +1,4 @@
-import { isCancelledError, QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { isCancelledError, onlineManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import { channels } from "../../../src/main/ipc/channels";
@@ -34,7 +34,7 @@ const pressure = () => act(() => {
   window.dispatchEvent(new CustomEvent("kuma:audio-session", { detail: "memory-warning" }));
 });
 
-function mount(visible = true) {
+function mount(visible = true, online = source) {
   const client = new QueryClient();
   const store = {
     summary: vi.fn<NonNullable<OfflineStore["summary"]>>(async () => [first, second].map(summarize)),
@@ -51,7 +51,7 @@ function mount(visible = true) {
     if (downloads.album) return <OfflineFileManager downloads={downloads} album={downloads.album}
       playing={false} onBack={() => downloads.setManaging("")} />;
     return <>
-      <button onClick={() => downloads.setSource(source)}>下载</button>
+      <button onClick={() => downloads.setSource(online)}>下载</button>
       {show && <>
         <button disabled={downloads.index.isFetching} onClick={() => void downloads.index.refetch()}>刷新</button>
         {downloads.status}
@@ -207,6 +207,138 @@ it("取消且没有新增时只反馈结果，不刷新摘要、明细或更改�
   expect(store.list).toHaveBeenCalledExactlyOnceWith(source.id);
   expect(store.summary).not.toHaveBeenCalled();
   expect(screen.getByRole("checkbox", { name: "选择 1.mp3" })).toBeChecked();
+});
+
+it("下载时传入原封面，只有封面新增也更新离线卡片和作品信息", async () => {
+  const online = { ...source, coverPath: "https://example.test/cover.jpg?type=main" };
+  const { store, client, onChange } = mount(true, online);
+  await screen.findByText("雨夜");
+  const saved = { ...first, work: { ...first.work, coverPath: "local-cover.jpg" }, coverBytes: 100 };
+  store.list.mockResolvedValueOnce(detail([])).mockResolvedValueOnce(detail([saved]));
+  store.download.mockResolvedValueOnce({ id: first.work.id, added: 0, cancelled: false, coverSaved: true });
+  click("下载");
+  fireEvent.click(await screen.findByRole("checkbox", { name: "选择 1.mp3" }));
+  click("下载所选文件");
+  await screen.findByText("已保存离线封面");
+  expect(store.download).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    coverPath: online.coverPath, selected: [selected[0]],
+  }));
+  expect(onChange).toHaveBeenCalledWith("「雨声」已保存离线封面", false, first.work.id, saved.work);
+  expect(client.getQueryData(offlineIndex)).toEqual([summarize(saved), summarize(second)]);
+});
+
+it("自动封面计入离线占用，不增加文件数，移除最后一批文件时才计入可释放空间", async () => {
+  const { store } = mount();
+  await screen.findByText("雨夜");
+  const saved = { ...album("雨夜", 2), coverBytes: 100 };
+  expect(summarize(saved)).toMatchObject({ fileCount: 2, sizeBytes: 120 });
+  store.list.mockResolvedValueOnce(detail([saved]));
+  click("管理离线文件 雨夜");
+  expect(await screen.findByText("2 个文件 · 120 B")).toBeVisible();
+  expect(screen.getAllByRole("checkbox")).toHaveLength(2);
+  fireEvent.click(screen.getAllByRole("checkbox")[0]);
+  expect(screen.getByText("可释放 10 B")).toBeVisible();
+  click("全选");
+  expect(screen.getByText("可释放 120 B")).toBeVisible();
+});
+
+it("只补存封面，不下载其他已勾选的音轨，失败可重试，成功后隐藏入口", async () => {
+  const online = { ...source, coverPath: "online-cover.jpg" };
+  const { store, client } = mount(true, online);
+  await screen.findByText("雨夜");
+  const missing = { ...first, coverBytes: 0 };
+  const repaired = { ...first, work: { ...first.work, coverPath: "local-cover.jpg" }, coverBytes: 100 };
+  store.list.mockResolvedValueOnce(detail([missing])).mockResolvedValueOnce(detail([missing]))
+    .mockResolvedValueOnce(detail([repaired]));
+  let finish!: () => void;
+  store.download.mockRejectedValueOnce(new Error("封面获取失败"))
+    .mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({ id: first.work.id, added: 0, coverSaved: true, cancelled: false });
+    }));
+  click("下载");
+  fireEvent.click(await screen.findByRole("checkbox", { name: "选择 2.mp3" }));
+  click("补存封面");
+  expect(await screen.findByRole("alert")).toHaveTextContent("封面获取失败");
+  click("补存封面");
+  await waitFor(() => expect(button("补存封面")).toBeDisabled());
+  expect(button("下载所选文件")).toBeDisabled();
+  expect(store.download).toHaveBeenCalledTimes(2);
+  expect(store.download).toHaveBeenLastCalledWith(expect.objectContaining({
+    coverPath: online.coverPath, selected: [], coverOnly: true,
+  }));
+  await act(async () => finish());
+  await screen.findByText("已保存离线封面");
+  expect(screen.queryByRole("button", { name: "补存封面" })).toBeNull();
+  expect(screen.getByRole("checkbox", { name: "选择 2.mp3" })).toBeChecked();
+  expect(client.getQueryData(offlineIndex)).toEqual([summarize(repaired), summarize(second)]);
+});
+
+it("已下载音轨缺失且只剩字幕时不提供补存封面", async () => {
+  const { store } = mount(false, { ...source, coverPath: "online-cover.jpg" });
+  store.list.mockResolvedValueOnce(detail([{ ...first, coverBytes: 0, files: [
+    { ...first.files[0], missing: true }, { relativePath: "1.srt", type: "subtitle", sizeBytes: 10 },
+  ] }]));
+  click("下载");
+  await screen.findByRole("button", { name: /打开已下载/ });
+  expect(screen.queryByRole("button", { name: "补存封面" })).toBeNull();
+});
+
+it.each(["封面补齐", "封面未变", "切换账号", "关闭面板"])("追加文件失败后仅同步同一作品新增的封面（%s）", async state => {
+  const { store, client, onChange } = mount(true, { ...source, coverPath: "online.jpg" });
+  await screen.findByText("雨夜");
+  const target = state === "切换账号" ? album("夜风", 2) : first;
+  const after = { ...target, work: { ...target.work, coverPath: "local.jpg" }, coverBytes: 100 };
+  const before = state === "封面未变" ? after : { ...first, coverBytes: 0 };
+  const closed = state === "关闭面板";
+  const changed = state === "封面补齐" || closed;
+  client.setQueryData(offlineIndex, [before, second].map(summarize));
+  store.list.mockResolvedValueOnce(detail([before])).mockResolvedValueOnce(detail([after]));
+  let fail!: (error: Error) => void;
+  store.download.mockImplementationOnce(() => new Promise((_, reject) => { fail = reject; }));
+  click("下载");
+  fireEvent.click(await screen.findByRole("checkbox", { name: "选择 2.mp3" }));
+  click("下载所选文件");
+  await waitFor(() => expect(store.download).toHaveBeenCalled());
+  if (closed) {
+    click("关闭离线下载");
+    await waitFor(() => expect(client.getQueryData(offlineFiles(source.id))).toBeUndefined());
+  }
+  await act(async () => fail(new Error("下载失败")));
+  await waitFor(() => expect(onChange).toHaveBeenCalled());
+  if (!closed) expect(await screen.findByRole("alert")).toHaveTextContent("下载失败");
+  if (!closed && state !== "切换账号") expect(screen.getByRole("checkbox", { name: "选择 2.mp3" })).toBeChecked();
+  expect(screen.queryByRole("button", { name: "补存封面" })).toBeNull();
+  expect(onChange).toHaveBeenCalledExactlyOnceWith("「雨声」下载失败", true,
+    changed ? first.work.id : undefined, changed ? after.work : undefined);
+  expect(client.getQueryData(offlineIndex)).toEqual([changed ? after : before, second].map(summarize));
+  expect(client.getQueryData(offlineFiles(target.work.id))).toEqual(changed ? { album: after, availableBytes: 2 ** 30 } : undefined);
+});
+
+it.each(["取消", "断网"])("首项保存后%s，立即同步封面并保留待下载选择", async reason => {
+  const { store, client, onChange } = mount(true, { ...source, coverPath: "online.jpg" });
+  await screen.findByText("雨夜");
+  const saved = { ...first, work: { ...first.work, coverPath: "local.jpg" }, coverBytes: 100 };
+  store.list.mockResolvedValueOnce(detail([])).mockResolvedValueOnce(detail([saved]));
+  const failed = reason === "断网";
+  store.download.mockImplementationOnce(async () => {
+    if (!failed) return { id: first.work.id, added: 1, cancelled: true, coverSaved: true };
+    onlineManager.setOnline(false);
+    throw new Error("网络已断开");
+  });
+  click("下载");
+  fireEvent.click(await screen.findByRole("checkbox", { name: "选择 1.mp3" }));
+  fireEvent.click(screen.getByRole("checkbox", { name: "选择 2.mp3" }));
+  try {
+    click("下载所选文件");
+    const text = failed ? "网络已断开" : "已取消，已保存 1 个文件";
+    expect(await screen.findByText(text)).toBeVisible();
+    expect(onChange).toHaveBeenCalledExactlyOnceWith("「雨声」" + text, failed, first.work.id, saved.work);
+    expect(client.getQueryData(offlineIndex)).toEqual([saved, second].map(summarize));
+    expect(screen.queryByRole("button", { name: "补存封面" })).toBeNull();
+    expect(screen.getByRole("checkbox", { name: "选择 2.mp3" })).toBeChecked();
+  } finally {
+    if (failed) act(() => onlineManager.setOnline(true));
+  }
 });
 
 it("逐文件保存后中断，保留待下载选择，重试只补剩余文件且清除旧错误", async () => {

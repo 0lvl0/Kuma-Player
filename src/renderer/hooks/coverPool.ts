@@ -23,17 +23,24 @@ let generation = 0;
 let revision = 0;
 let pending: { url: string; image: HTMLImageElement } | undefined;
 
-// The host sends this only after a different, verified original is ready.
-// Parked cards can be dropped, mounted cards and mobile slides update in place.
-export function imageChanged(key: string) {
-  if (!/^[a-f0-9]{64}$/.test(key)) return;
+// A verified replacement can update in place. A confirmed removal must
+// retire the old pixels without opening a second request for a missing file.
+export function imageChanged(change: string | { removed: string }) {
+  const key = typeof change === "string" ? change : change?.removed;
+  if (typeof key !== "string" || !/^[a-f0-9]{64}$/.test(key)) return;
   for (const [id, entry] of covers) if (imageKey(entry.url) === key) remove(id);
   cancelPending(url => imageKey(url) === key);
-  updateWorkImages(key);
+  if (typeof change === "string") updateWorkImages(key);
   revision++;
   for (const node of document.images) {
     const url = node.getAttribute("src");
     if (!url || node.dataset.workSrc || imageKey(url) !== key) continue;
+    if (typeof change !== "string") {
+      invalid.add(node);
+      node.removeAttribute("src");
+      node.dispatchEvent(new Event("kuma:cover-removed"));
+      continue;
+    }
     const original = url.split("?")[0]!;
     node.dataset.artworkOrigin = original;
     replaceImage(node, original + "?rev=" + revision);

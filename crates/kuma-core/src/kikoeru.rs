@@ -35,13 +35,14 @@ const CDN: [&str; 3] = [
     "large.kiko-play-niptan.one",
 ];
 const MAX_SAFE_INT: u64 = (1 << 53) - 1;
+pub(crate) const REMOVED_ROOT_PREFIX: &str = "kikoeru:removed:";
 
 #[derive(Default)]
 pub(crate) struct State {
     grant_epoch: Arc<AtomicU64>,
     probes: AsyncMutex<Option<(Instant, Vec<Value>)>>,
     renewals: Mutex<HashMap<[u8; 32], session::Renewal>>,
-    sync_versions: Mutex<HashMap<String, u64>>,
+    sync_versions: Mutex<HashMap<String, Arc<AsyncMutex<u64>>>>,
 }
 
 impl State {
@@ -64,7 +65,10 @@ pub(crate) fn init(db: &Connection) -> Result<State, String> {
          CREATE TABLE IF NOT EXISTS kikoeru_resources (
             scope TEXT NOT NULL, digest BLOB NOT NULL, work_id TEXT NOT NULL,
             PRIMARY KEY(scope, digest, work_id)
-         ) WITHOUT ROWID;",
+         ) WITHOUT ROWID;
+         CREATE TEMP TABLE kikoeru_revocations (
+            server BLOB NOT NULL, root_id INTEGER
+         );",
     )
     .map_err(db_error)?;
     // One catalog connection owns all mutations. Invalidate before releasing
@@ -314,17 +318,20 @@ fn resolve_resource(base: &str, raw: &str) -> Result<String, String> {
     Ok(resolved.into())
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct Root {
     id: u64,
     base: String,
     username: Option<String>,
+    revision: u64,
 }
 
 impl Root {
     // The media gateway may validate many covers in one frame. Avoid the
     // full library summary (including per-root work counts) on this path.
-    const ACTIVE: &'static str = "SELECT r.id, r.path, a.username FROM library_roots r
+    const ACTIVE: &'static str = "SELECT r.id, r.path, a.username,
+         (SELECT coalesce(max(rowid),0) FROM kikoeru_revocations WHERE root_id=r.id)
+         FROM library_roots r
          LEFT JOIN kikoeru_accounts a ON a.base=r.path
          WHERE r.type='kikoeru' AND r.status!='removed'";
 
@@ -333,6 +340,7 @@ impl Root {
             id: row.get(0)?,
             base: row.get(1)?,
             username: row.get(2)?,
+            revision: row.get(3)?,
         })
     }
 
@@ -349,7 +357,7 @@ impl Root {
 
     fn check(&self, db: &Connection) -> Result<(), String> {
         let other = Self::from_db(db, self.id)?;
-        if self.base != other.base || self.username != other.username {
+        if *self != other {
             return Err(invalid("来源或账号已切换，请重新打开作品或播放列表。"));
         }
         Ok(())
@@ -477,6 +485,45 @@ pub(crate) fn resource_scope(
     work_id: Option<&str>,
 ) -> Result<String, String> {
     resource_owner(core, url, work_id).map(|(_, scope)| scope)
+}
+
+// Bind all requests in one NAS inventory check to the same logical sources.
+// Token renewal and LAN/WAN changes do not change an account's identity.
+#[derive(PartialEq, Eq)]
+pub(crate) struct InventorySources(Vec<Root>);
+
+pub(crate) fn inventory_scopes(db: &Connection) -> Result<InventorySources, String> {
+    let mut query = db
+        .prepare_cached(&format!("{} AND r.asmr=0 ORDER BY r.id", Root::ACTIVE))
+        .map_err(db_error)?;
+    let roots = query.query_map([], Root::read).map_err(db_error)?;
+    Ok(InventorySources(
+        roots.collect::<rusqlite::Result<_>>().map_err(db_error)?,
+    ))
+}
+
+impl InventorySources {
+    pub(crate) async fn search(
+        &self,
+        core: &Arc<Core>,
+        root_id: u64,
+        code: &str,
+    ) -> Result<Value, String> {
+        let root = self
+            .0
+            .iter()
+            .find(|r| r.id == root_id)
+            .ok_or_else(|| invalid("Kikoeru 来源已切换。"))?;
+        request_catalog(
+            core,
+            root.clone(),
+            "kikoeru:listWorks",
+            &json!({
+                "rootId": root_id, "query":code, "page":1, "pageSize":100
+            }),
+        )
+        .await
+    }
 }
 
 // A suspended queue must not acquire a different user's grants when playback
@@ -611,6 +658,10 @@ pub(crate) use session::{
 pub async fn dispatch(core: &Arc<Core>, channel: &str, payload: Value) -> Result<Value, String> {
     match channel {
         "kikoeru:accounts" => core.blocking(session::accounts).await,
+        "kikoeru:removeConnection" => {
+            core.blocking(move |core| session::remove_connection(core, &payload))
+                .await
+        }
         "kikoeru:connect" => session::connect(core, &payload).await,
         "kikoeru:asmrProbe" => {
             if payload.get("force").is_some_and(|v| !v.is_boolean()) {
@@ -625,24 +676,33 @@ pub async fn dispatch(core: &Arc<Core>, channel: &str, payload: Value) -> Result
             let root = core
                 .blocking(move |core| Root::from_db(&*database(core)?, id))
                 .await?;
-            let request = catalog::validate(channel, &payload, is_asmr(&root.base))?;
-            let result = catalog::request(core, &root, request).await;
-            let mark = channel != "kikoeru:listTags";
-            core.blocking(move |core| {
-                let db = database(core)?;
-                root.check(&db)?;
-                if mark {
-                    let reason = result
-                        .as_ref()
-                        .err()
-                        .map(|message| message.splitn(3, ':').nth(2).unwrap_or(message));
-                    library::mark_remote(&db, root.id, reason)?;
-                }
-                result
-            })
-            .await
+            request_catalog(core, root, channel, &payload).await
         }
         key if key.starts_with("asmrPlaylists:") => playlists::dispatch(core, key, &payload).await,
         _ => Err(invalid("不支持的 Kikoeru 操作。")),
     }
+}
+
+async fn request_catalog(
+    core: &Arc<Core>,
+    root: Root,
+    channel: &str,
+    payload: &Value,
+) -> Result<Value, String> {
+    let request = catalog::validate(channel, payload, is_asmr(&root.base))?;
+    let result = catalog::request(core, &root, request).await;
+    let mark = channel != "kikoeru:listTags";
+    core.blocking(move |core| {
+        let db = database(core)?;
+        root.check(&db)?;
+        if mark {
+            let reason = result
+                .as_ref()
+                .err()
+                .map(|message| message.splitn(3, ':').nth(2).unwrap_or(message));
+            library::mark_remote(&db, root.id, reason)?;
+        }
+        result
+    })
+    .await
 }

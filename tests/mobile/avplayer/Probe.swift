@@ -27,6 +27,15 @@ private func report(_ message: String) {
 
 @main
 final class Probe: UIResponder, UIApplicationDelegate {
+    func application(_ application: UIApplication, configurationForConnecting session: UISceneSession,
+                     options: UIScene.ConnectionOptions) -> UISceneConfiguration {
+        let config = UISceneConfiguration(name: nil, sessionRole: session.role)
+        config.delegateClass = ProbeScene.self
+        return config
+    }
+}
+
+final class ProbeScene: UIResponder, UIWindowSceneDelegate {
     var window: UIWindow?
     private let player = AVPlayer()
     private var tracks = [URL]()
@@ -37,9 +46,9 @@ final class Probe: UIResponder, UIApplicationDelegate {
     private var time: Double { player.currentTime().seconds }
     private var background: Bool { UIApplication.shared.applicationState == .background }
 
-    func application(_ application: UIApplication,
-                     didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
-        let window = UIWindow()
+    func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options: UIScene.ConnectionOptions) {
+        guard let scene = scene as? UIWindowScene else { return }
+        let window = UIWindow(windowScene: scene)
         window.rootViewController = UIViewController()
         window.makeKeyAndVisible()
         self.window = window
@@ -53,7 +62,6 @@ final class Probe: UIResponder, UIApplicationDelegate {
                 exit(1)
             }
         }
-        return true
     }
 
     private func wait(_ step: String, timeout: Double = 10, until ready: () -> Bool) async throws {

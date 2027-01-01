@@ -169,6 +169,193 @@ fn local_and_external_commits_invalidate_the_current_snapshot() {
 }
 
 #[test]
+fn namesake_link_refresh_never_moves_progress_onto_a_retained_path() {
+    let (_tmp, core) = fixture();
+    let db = core.db.lock().unwrap();
+    let work = "kikoeru:root-2:42";
+    let a = "https://example.org/a";
+    let b = "https://example.org/b";
+    let renewed = "https://example.org/b?next";
+    db.execute_batch(
+        "UPDATE media_files SET relative_path='a',remote_id='A' WHERE work_id=2 AND type='audio';
+        INSERT INTO playback_positions VALUES ('https://example.org/a',18200,90000,'2026');",
+    )
+    .unwrap();
+    let refresh = |urls: &[&str]| {
+        let tracks: Vec<_> = urls
+            .iter()
+            .map(|url| json!({"id":"A","type":"audio","relativePath":"a","path":url}))
+            .collect();
+        let tx = db.unchecked_transaction().unwrap();
+        refresh_track_links(&tx, work, &tracks).unwrap();
+        tx.commit().unwrap();
+    };
+    let position = |url: &str| native_position(&core, &db, &json!(url));
+    refresh(&[b, a]);
+    assert_eq!(position(b), None);
+    assert_eq!(position(a), Some((18200, Some(90000))));
+    db.execute(
+        "INSERT INTO playback_positions VALUES (?,3100,32000,'2025')",
+        [b],
+    )
+    .unwrap();
+    refresh(&[renewed, a]);
+    assert_eq!(position(b), None);
+    assert_eq!(position(renewed), Some((3100, Some(32000))));
+    assert_eq!(position(a), Some((18200, Some(90000))));
+    refresh(&[renewed]);
+    assert_eq!(position(renewed), Some((3100, Some(32000))));
+    let unknown = "https://example.org/other";
+    refresh(&[unknown]);
+    assert_eq!(position(unknown), None);
+    assert_eq!(position(a), Some((18200, Some(90000))));
+    assert_eq!(position(renewed), Some((3100, Some(32000))));
+}
+
+#[test]
+fn namesake_web_checkpoints_require_an_exact_unambiguous_path() {
+    let (_tmp, core) = fixture();
+    let db = core.db.lock().unwrap();
+    db.execute(
+        "UPDATE media_files SET relative_path='a',remote_id='A' WHERE work_id=2 AND type='audio'",
+        [],
+    )
+    .unwrap();
+    let mut input = remote();
+    for (suffix, pos) in [("a", 18), ("b", 3)] {
+        input["filePath"] = json!(format!("https://example.org/{suffix}"));
+        input["positionMs"] = json!(pos);
+        assert_eq!(save(&core, &db, &input).unwrap()["ok"], true);
+        assert_cards(&db);
+    }
+    for unknown in ["https://example.org/c", "https://example.org/deleted"] {
+        input["filePath"] = json!(unknown);
+        assert_eq!(save(&core, &db, &input).unwrap()["ok"], false);
+    }
+    assert_eq!(
+        native_position(&core, &db, &json!("https://example.org/a")),
+        Some((18, Some(100)))
+    );
+    assert_eq!(
+        native_position(&core, &db, &json!("https://example.org/b")),
+        Some((3, Some(100)))
+    );
+}
+
+#[test]
+fn remote_duplicates_save_one_position_only_if_all_matches_share_a_path() {
+    let (_tmp, core) = fixture();
+    let db = core.db.lock().unwrap();
+    let mut p = remote();
+    p["filePath"] = json!("https://example.org/a");
+    db.execute_batch(
+        "UPDATE media_files SET path='https://example.org/a',relative_path='a',remote_id='A'
+            WHERE work_id=2 AND sort_order=1;
+         UPDATE media_files SET type='audio',relative_path='a',remote_id='A'
+            WHERE work_id=2 AND sort_order=2;",
+    )
+    .unwrap();
+
+    // The first two matches agree, but a third path makes the request ambiguous.
+    let before = db.total_changes();
+    assert_eq!(save(&core, &db, &p).unwrap(), json!({"ok":false}));
+    assert_eq!(db.total_changes(), before);
+    assert_eq!(files::recent(&core, &db).unwrap(), json!([]));
+
+    db.execute(
+        "UPDATE media_files SET remote_id='C' WHERE work_id=2 AND sort_order=2",
+        [],
+    )
+    .unwrap();
+    for position in [0, 42, 21] {
+        p["positionMs"] = json!(position);
+        let saved = save(&core, &db, &p).unwrap();
+        assert_eq!(saved["ok"], true);
+        // Both directory entries contribute to the card, with one shared position.
+        assert_eq!(saved["progress"], position as f64 * 2. / 400.);
+        let state = request(&core, &db, "playback:getState", &p["filePath"]).unwrap();
+        assert_eq!(state["positionMs"], position);
+        assert_eq!(
+            files::recent(&core, &db).unwrap().as_array().unwrap().len(),
+            usize::from(position > 0)
+        );
+        assert_cards(&db);
+    }
+    p["mediaId"] = Value::Null;
+    let before = db.total_changes();
+    assert_eq!(save(&core, &db, &p).unwrap()["ok"], false);
+    assert_eq!(db.total_changes(), before);
+}
+
+#[test]
+fn scoped_shared_path_only_marks_the_played_work_recent_through_reindex() {
+    let (tmp, core) = fixture();
+    let path = "https://example.org/a";
+    let mut queued = json!({"rootId":2,"queueOnly":true,"work":{
+        "id":"kikoeru:root-2:43","sourceType":"kikoeru","workKind":"folder","language":"ja",
+        "metadataJson":{"provider":"kikoeru"},"progress":0,"subtitleFiles":[],
+        "mediaFiles":[{"type":"audio","relativePath":"also-a","path":path,"url":path},
+            {"type":"audio","relativePath":"own","path":"https://example.org/own","url":"https://example.org/own"}]
+    }});
+    {
+        let db = core.db.lock().unwrap();
+        remember(&core, &db, &queued).unwrap();
+        assert_eq!(save(&core, &db, &remote()).unwrap()["progress"], 42. / 400.);
+        let recent = files::recent(&core, &db).unwrap();
+        assert_eq!(recent.as_array().unwrap().len(), 1);
+        assert_eq!(recent[0]["id"], remote()["workId"]);
+        let sibling = files::detail(&core, &db, "kikoeru:root-2:43").unwrap();
+        assert!(sibling["mediaFiles"][0]["durationMs"].is_null());
+    }
+    drop(core);
+    let core = Core::open(tmp.path().to_owned()).unwrap();
+    let db = core.db.lock().unwrap();
+    let recent = files::recent(&core, &db).unwrap();
+    assert_eq!(recent.as_array().unwrap().len(), 1);
+    // A changed manifest forces the queued work's summary to be rebuilt.
+    queued["work"]["mediaFiles"][0]["sizeBytes"] = json!(123);
+    assert!(remember(&core, &db, &queued).unwrap()["lastPlayedAt"].is_null());
+    assert_eq!(files::recent(&core, &db).unwrap(), recent);
+
+    // A zero checkpoint for another track follows the single-file fast path.
+    let zero = json!({"workId":"kikoeru:root-2:43","relativePath":"own","type":"audio",
+        "positionMs":0,"durationMs":100});
+    assert_eq!(save(&core, &db, &zero).unwrap()["progress"], 0.);
+    assert_eq!(files::recent(&core, &db).unwrap(), recent);
+
+    // Path-only writers retain their existing behavior across all indexed works.
+    let p = json!({"filePath":path,"positionMs":57,"durationMs":100});
+    assert_eq!(save(&core, &db, &p).unwrap()["ok"], true);
+    let recent = files::recent(&core, &db).unwrap();
+    assert_eq!(recent.as_array().unwrap().len(), 2);
+    let sibling = files::detail(&core, &db, "kikoeru:root-2:43").unwrap();
+    assert_eq!(sibling["mediaFiles"][0]["durationMs"], 100);
+    assert!(recent
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|card| card["lastPlayedAt"].is_string()));
+    assert_cards(&db);
+}
+
+#[test]
+fn remote_reindex_can_restore_an_unshared_position_before_first_play() {
+    let (_tmp, core) = fixture();
+    let db = core.db.lock().unwrap();
+    db.execute_batch(
+        "UPDATE media_files SET path='https://example.org/b',relative_path='b'
+           WHERE work_id=2 AND sort_order=0;
+         INSERT INTO playback_positions VALUES ('https://example.org/b',31,100,'2020');",
+    )
+    .unwrap();
+    progress(&db, 2).unwrap();
+    let recent = files::recent(&core, &db).unwrap();
+    assert_eq!(recent[0]["progress"], 62. / 400.);
+    assert!(recent[0]["lastPlayedAt"].is_null());
+    assert_cards(&db);
+}
+
+#[test]
 fn remote_hint_rechecks_selector_uniqueness_rotated_urls_and_removed_roots() {
     let (tmp, core) = fixture();
     let db = core.db.lock().unwrap();

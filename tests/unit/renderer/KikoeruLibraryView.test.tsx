@@ -4,6 +4,8 @@ import {
   KikoeruLibraryView,
   type KikoeruLibraryViewProps,
 } from "../../../src/renderer/components/KikoeruLibraryView";
+import { DesktopContextMenus } from "../../../src/renderer/components/DesktopContextMenus";
+import { FavoriteContext } from "../../../src/renderer/components/WorkFavorites";
 import { getWorkTiming } from "../../../src/renderer/components/workMetadata";
 import type { LibraryRootSummary, LibraryWorkSummary } from "../../../src/shared/types";
 
@@ -111,6 +113,49 @@ describe("KikoeruLibraryView", () => {
     expect(await screen.findByText("刷新失败")).toBeVisible();
     expect(screen.queryByText("已刷新")).toBeNull();
     expect(refresh).toBeEnabled();
+  });
+
+  it.each(["asmr", "kikoeru"] as const)("%s 仅在搜索生效后解除旧刷新锁，迟到结果不覆盖新的反馈", async sourceScope => {
+    let finish!: (ok: boolean) => void;
+    const first = new Promise<boolean>(resolve => { finish = resolve; });
+    const onRetry = vi.fn().mockReturnValueOnce(first).mockResolvedValueOnce(true);
+    const scrollFeed = { resetKey: "a", committedSearch: "", loading: false, hasMore: false, error: null, loadMore: vi.fn() };
+    const { props, rerender } = renderView({ sourceScope, scrollFeed, onRetry });
+    const refresh = screen.getByRole("button", { name: "刷新作品" });
+    fireEvent.click(refresh);
+    rerender(<KikoeruLibraryView {...props} searchQuery="海" scrollFeed={{ ...scrollFeed, pending: "typing" }} />);
+    expect(screen.getByText("正在刷新…")).toBeVisible();
+    const next = { ...scrollFeed, resetKey: "b", committedSearch: "海" };
+    rerender(<KikoeruLibraryView {...props} searchQuery="海" scrollFeed={next} />);
+    expect(refresh).toBeEnabled();
+    expect(screen.queryByText("正在刷新…")).toBeNull();
+    fireEvent.click(refresh);
+    expect(await screen.findByText("已刷新")).toBeVisible();
+    rerender(<KikoeruLibraryView {...props} searchQuery="海" scrollFeed={{ ...next, resetKey: "refreshed" }} />);
+    await act(async () => finish(false));
+    expect(screen.getByText("已刷新")).toBeVisible();
+    expect(screen.queryByText("刷新失败")).toBeNull();
+  });
+
+  it("已打开的右键菜单不能在搜索期间操作旧卡片，恢复后可以正常收藏", async () => {
+    const toggle = vi.fn(async () => {});
+    const controls = { ids: new Set<string>(), toggle, disabled: false };
+    const catalog = (pending?: "search") => <FavoriteContext.Provider value={controls}>
+      <DesktopContextMenus />
+      <KikoeruLibraryView root={root} works={works} searchQuery={pending ? "海" : ""} onOpenDetails={vi.fn()}
+        scrollFeed={{ resetKey: "a", pending, loading: false, hasMore: false, error: null, loadMore: vi.fn() }} />
+    </FavoriteContext.Provider>;
+    const { rerender } = render(catalog());
+    const card = screen.getByRole("button", { name: "选择作品 月下旅人" });
+    fireEvent.contextMenu(card);
+    rerender(catalog("search"));
+    expect(card.closest("[inert]")).not.toBeNull();
+    await act(async () => { fireEvent.click(screen.getByRole("menuitem", { name: "加入我喜欢的" })); });
+    expect(toggle).not.toHaveBeenCalled();
+    rerender(catalog());
+    fireEvent.contextMenu(card);
+    await act(async () => { fireEvent.click(screen.getByRole("menuitem", { name: "加入我喜欢的" })); });
+    expect(toggle).toHaveBeenCalledWith(works[0], true);
   });
 
   it("搜索尚未生效时不归顶，搜索请求期间保留画面并禁止误点旧结果", () => {

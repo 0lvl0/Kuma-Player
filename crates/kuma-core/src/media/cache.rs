@@ -82,10 +82,24 @@ pub struct Block {
     pub bytes: Bytes,
 }
 
+// A proxy can return a successful HTTP status with a login page or API
+// error. Keep opaque and mislabelled binary streams eligible for playback.
+pub(super) fn error_document(mime: &str) -> bool {
+    let kind = mime.split(';').next().unwrap_or_default().trim();
+    [
+        "text/html",
+        "application/xhtml+xml",
+        "application/json",
+        "application/problem+json",
+    ]
+    .iter()
+    .any(|value| kind.eq_ignore_ascii_case(value))
+}
+
 impl Block {
     fn valid(&self, part: u64) -> bool {
         let left = self.total.saturating_sub(part.saturating_mul(BLOCK));
-        left > 0 && self.bytes.len() as u64 == left.min(BLOCK)
+        left > 0 && self.bytes.len() as u64 == left.min(BLOCK) && !error_document(&self.mime)
     }
 }
 
@@ -125,6 +139,23 @@ fn complete(db: &Connection, key: &str) -> rusqlite::Result<bool> {
     db.prepare_cached("SELECT EXISTS(SELECT 1 FROM media_usage WHERE id=? AND bytes=total)")?
         .query_row([key], |r| r.get(0))
 }
+// Legacy HTTP 200 documents could appear complete in the byte counters.
+// Check only the first block's metadata on a positive index hit. Avoid
+// copying the payload or promoting speculative reads in the LRU.
+fn playable_intro(db: &Connection, key: &str, mime: Option<String>) -> bool {
+    let Some(mime) = mime else { return false };
+    if !error_document(&mime) {
+        return true;
+    }
+    // Let a valid prefetch replace the bad row. Even a read-only cache
+    // should report the miss and keep checking the rest of the batch.
+    let _ = db.execute(
+        "DELETE FROM blocks WHERE id=? AND part=0 AND mime=?",
+        params![key, mime],
+    );
+    false
+}
+
 impl Cache {
     pub fn new(dir: &Path) -> Self {
         Self {
@@ -269,18 +300,20 @@ impl Cache {
         .await
         .ok()
         .flatten()
+        .filter(|block| !error_document(&block.mime))
     }
     // A speculative hit should not copy a two-megabyte blob into memory,
     // promote an unplayed file in the LRU, or evict an offline track.
     pub(super) async fn first_block(&self, key: String, limit: u64) -> Result<FirstBlock, String> {
         self.run(move |db| {
-            let cached: bool = db
+            let mime = db
                 .prepare_cached(
-                    "SELECT EXISTS(SELECT 1 FROM block_access WHERE id=? AND part=0
-                 AND size=MIN(total,?) AND size>0)",
+                    "SELECT b.mime FROM block_access a JOIN blocks b USING(id,part)
+                     WHERE a.id=? AND a.part=0 AND a.size=MIN(a.total,?) AND a.size>0",
                 )?
-                .query_row(params![key, BLOCK], |r| r.get(0))?;
-            Ok(if cached {
+                .query_row(params![key, BLOCK], |r| r.get(0))
+                .optional()?;
+            Ok(if playable_intro(db, &key, mime) {
                 FirstBlock::Cached
             } else if used(db)?.saturating_add(BLOCK) <= limit {
                 FirstBlock::Missing
@@ -382,9 +415,14 @@ impl Cache {
         }
         self.run(move |db| {
             let mut found = vec![];
+            let mut lookup = db.prepare_cached(
+                "SELECT b.mime FROM media_usage u JOIN blocks b ON b.id=u.id AND b.part=0
+                 WHERE u.id=? AND u.bytes=u.total",
+            )?;
             for (index, key) in keys.iter().enumerate() {
                 if let Some(key) = key {
-                    if complete(db, key)? {
+                    let mime = lookup.query_row([key], |r| r.get(0)).optional()?;
+                    if playable_intro(db, key, mime) {
                         found.push(index);
                     }
                 }
@@ -444,6 +482,37 @@ mod tests {
             tag: "v1".into(),
             bytes: Bytes::from(vec![0; (total - part * BLOCK).min(BLOCK) as usize]),
         }
+    }
+
+    #[tokio::test]
+    async fn stale_error_documents_are_not_served_as_cached_media() {
+        let home = tempfile::tempdir().unwrap();
+        let cache = Cache::new(home.path());
+        cache
+            .run(|db| {
+                for key in ["bad", "status", "warm"] {
+                    db.execute(
+                        "INSERT INTO blocks VALUES (?,0,2,?,'',1,x'7B7D')",
+                        [key, "Application/JSON; charset=utf-8"],
+                    )?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(cache.info("bad".into()).await.is_none());
+        assert!(cache.get("bad".into(), 0).await.is_none());
+        cache
+            .put("good".into(), 0, sample(4, 0), 0, GIB)
+            .await
+            .unwrap();
+        let keys = vec![Some("status".into()), None, Some("good".into())];
+        assert_eq!(cache.status(keys).await.unwrap(), json!([2]));
+        assert!(matches!(
+            cache.first_block("warm".into(), GIB).await.unwrap(),
+            FirstBlock::Missing
+        ));
+        assert_eq!(cache.stats(GIB).await.unwrap()["usedBytes"], 4);
     }
 
     #[tokio::test]

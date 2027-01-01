@@ -34,6 +34,7 @@ pub(crate) use metadata::repair_downloaded_covers;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 pub use mobile_import::import_files;
 pub(crate) use playback::refresh_track_links;
+pub(crate) use roots::rebind;
 pub use roots::{mark_remote, remote_roots, update_remote, upsert_remote};
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 pub use scan::discard_failed_import;
@@ -107,6 +108,17 @@ pub async fn dispatch(core: &Arc<Core>, channel: &str, payload: Value) -> Result
         .map_err(|e| e.to_string())
 }
 
+pub(crate) fn list_roots(_core: &Core, db: &Connection, kind: Option<&str>) -> Fallible<Value> {
+    let roots = roots::list(db, kind)?;
+    #[cfg(any(target_os = "ios", target_os = "android", test))]
+    let roots = {
+        let mut roots = roots;
+        imports::annotate(_core, db, &mut roots)?;
+        roots
+    };
+    Ok(Value::Array(roots))
+}
+
 async fn handle(core: &Arc<Core>, channel: &str, payload: Value) -> Fallible<Value> {
     match channel {
         #[cfg(any(target_os = "ios", target_os = "android", test))]
@@ -139,30 +151,19 @@ async fn handle(core: &Arc<Core>, channel: &str, payload: Value) -> Fallible<Val
         let _pending = pending;
         let db = lock(&core.db)?;
         match channel.as_str() {
-            "library:listRoots" | "library:clearRootIndex" => {
-                let result = if channel == "library:listRoots" {
-                    Value::Array(roots::list(&db, payload["type"].as_str())?)
-                } else {
-                    let id = index(&payload["rootId"])?;
-                    #[cfg(any(target_os = "ios", target_os = "android", test))]
-                    {
-                        let mut root = roots::by_id(&db, id)?;
-                        imports::annotate(&core, &db, std::slice::from_mut(&mut root))?;
-                        if root["imported"] == true {
-                            return Err("请在本机来源中管理导入副本。".into());
-                        }
-                    }
-                    roots::clear(&core, &db, id)?
-                };
+            "library:listRoots" => list_roots(&core, &db, payload["type"].as_str()),
+            "library:clearRootIndex" => {
+                let id = index(&payload["rootId"])?;
                 #[cfg(any(target_os = "ios", target_os = "android", test))]
-                let result = {
-                    let mut result = result;
-                    if let Some(roots) = result.as_array_mut() {
-                        imports::annotate(&core, &db, roots)?;
+                {
+                    let mut root = roots::by_id(&db, id)?;
+                    imports::annotate(&core, &db, std::slice::from_mut(&mut root))?;
+                    if root["imported"] == true {
+                        return Err("请在本机来源中管理导入副本。".into());
                     }
-                    result
-                };
-                Ok(result)
+                }
+                roots::clear(&core, &db, id)?;
+                list_roots(&core, &db, None)
             }
             "library:listWorks" => match payload.get("queueWorkIds") {
                 Some(ids) => files::queue_works(&core, &db, ids),

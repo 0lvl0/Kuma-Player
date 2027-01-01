@@ -161,7 +161,15 @@ async fn track_timer_beats_background_repeat_and_advance_once() {
 async fn track_timer_survives_queue_edits_but_not_skip_stop_or_cancel() {
     let mut p = Player::new().await;
     p.send(set(1, &p.tracks[..2])).await;
+    let warm = tokio::spawn(std::future::pending::<()>());
+    let pending = warm.abort_handle();
+    p.engine.warm = Some(Warm(warm));
     p.engine.set_track_timer(Some(1)).unwrap();
+    tokio::task::yield_now().await;
+    assert!(
+        pending.is_finished(),
+        "do not wait for the next decoder tick"
+    );
     p.send(edit(1, json!({}))).await;
     assert_eq!(p.engine.track_timer(), Some(1));
     let mut skip = p.event("remote", 100);
@@ -305,6 +313,51 @@ async fn advances_and_checkpoints_while_the_view_is_suspended() {
     assert!(p.engine.catalog().is_empty());
     ignored(p.send(late).await);
     ignored(p.send(request).await);
+}
+
+#[tokio::test]
+async fn detached_decoder_after_end_reloads_only_on_explicit_replay() {
+    for folded in [false, true] {
+        let mut p = Player::new().await;
+        p.send(set(1, &p.tracks[..1])).await;
+        p.send(p.event("ended", 10000)).await;
+        // An iOS media services reset can reopen the ended item and fail.
+        let mut error = p.event("error", 0)["payload"].take();
+        error["code"] = json!("network");
+        let mut failure = DecoderEvent::deserialize(error).unwrap();
+        if folded {
+            failure.merge_lost(DecoderEvent::deserialize(&p.event("ready", 0)["payload"]).unwrap());
+        }
+        ignored(
+            p.engine
+                .apply_decoder(&p.core, &failure, false, false)
+                .await
+                .unwrap(),
+        );
+        let snapshot = p.send(json!({"op":"snapshot"})).await;
+        assert_eq!(state(&snapshot)["phase"], "ended");
+        assert_eq!(state(&snapshot)["positionMs"], 10000);
+        let replay = single(&p.send(json!({"op":"play"})).await, "load");
+        assert_eq!(replay["id"], 2);
+        assert_eq!(replay["positionMs"], 0);
+    }
+}
+
+#[tokio::test]
+async fn restored_position_cannot_exceed_the_new_decoder_duration() {
+    let mut p = Player::new().await;
+    p.seed(0, 8400).await;
+    let initial = p.send(set(1, &p.tracks[..2])).await;
+    assert_eq!(single(&initial, "load")["positionMs"], 8400);
+    // A corrected timeline can end earlier than the stored resume point.
+    for (event, position) in [("ready", 0), ("seeked", 5500), ("playing", 5500)] {
+        let mut report = p.event(event, position);
+        report["payload"]["durationMs"] = json!(5500);
+        let result = p.send(report).await;
+        assert_eq!(state(&result)["positionMs"], 5500);
+        assert_eq!(state(&result)["durationMs"], 5500);
+    }
+    assert_eq!(p.saved(0).await["positionMs"], 5500);
 }
 
 #[tokio::test]
@@ -458,6 +511,8 @@ async fn rapid_seek_remote_keys_and_system_interruptions_keep_the_latest_clock()
     p.send(json!({"op":"pause"})).await;
     let sought = p.send(acknowledged).await;
     assert_eq!(state(&sought)["phase"], "paused");
+    let pending = p.send(json!({"op":"snapshot"})).await;
+    assert!(state(&pending)["pausedAfterStart"].is_null());
     assert_eq!(p.saved(0).await["positionMs"], 2500);
     let mut remote = p.event("remote", 2500);
     remote["payload"]["action"] = json!("play");
@@ -465,6 +520,9 @@ async fn rapid_seek_remote_keys_and_system_interruptions_keep_the_latest_clock()
     p.send(p.event("playing", 2500)).await;
     let interrupted = p.send(p.event("paused", 3000)).await;
     assert_eq!(state(&interrupted)["autoplay"], false);
+    assert!(state(&interrupted)["pausedAfterStart"].is_null());
+    let confirmed = p.send(json!({"op":"snapshot"})).await;
+    assert_eq!(state(&confirmed)["pausedAfterStart"], true);
     assert_eq!(p.saved(0).await["positionMs"], 3000);
     let resumed = p.send(p.event("playing", 3000)).await;
     assert_eq!(state(&resumed)["phase"], "playing");
@@ -607,6 +665,136 @@ async fn same_name_tracks_keep_their_media_id_through_updates_and_reconnection()
         json!([first["workId"], "01.wav", "audio", "first", 0])
     );
     assert!(!catalog.to_string().contains("http"));
+}
+
+#[tokio::test]
+async fn swapping_namesakes_prefers_the_unique_active_url_to_a_reused_ordinal() {
+    let mut p = Player::new().await;
+    let mut a = p.tracks[0].clone();
+    a["mediaId"] = json!("same");
+    let mut b = a.clone();
+    b["url"] = p.tracks[1]["url"].clone();
+    b["occurrence"] = json!(1);
+    p.send(set(1, &[a.clone(), b.clone()])).await;
+    p.send(p.event("playing", 4200)).await;
+    p.send(json!({"op":"pause"})).await;
+    a["occurrence"] = json!(1);
+    b["occurrence"] = json!(0);
+    let update = p
+        .send(json!({"op":"update","revision":2,"index":0,
+        "repeatMode":"off","tracks":[b,a]}))
+        .await;
+    assert_eq!(state(&update)["index"], 1);
+    assert_eq!(state(&update)["positionMs"], 4200);
+    assert_eq!(state(&update)["autoplay"], false);
+}
+
+#[tokio::test]
+async fn namesakes_keep_the_background_track_after_a_partial_url_renewal() {
+    let mut p = Player::new().await;
+    // Same catalog name, two files. B has a second valid gateway URL.
+    let rename = "UPDATE media_files SET relative_path='01.wav' WHERE relative_path='02.mp3'";
+    p.core.db.lock().unwrap().execute(rename, []).unwrap();
+    let row = |url: &Value, n: u32| {
+        let mut track = p.tracks[0].clone();
+        track["mediaId"] = json!("same");
+        track["url"] = url.clone();
+        track["occurrence"] = json!(n);
+        track
+    };
+    let renewed = json!(p.core.media.local(&p._tmp.path().join("music/02.mp3")));
+    assert_ne!(renewed, p.tracks[1]["url"]);
+    let a = |n| row(&p.tracks[0]["url"], n);
+    let b = |n| row(&p.tracks[1]["url"], n);
+    let fresh = |n| row(&renewed, n);
+    let removed = a(1);
+    let cases = [
+        (vec![a(0), b(1)], vec![fresh(0), a(1)], 0),
+        (vec![a(0), b(1), b(2)], vec![b(0), b(1), a(2)], 0),
+        // An omitted namesake returns. A did not move, so keep B's ordinal.
+        (vec![a(0), b(2)], vec![a(0), fresh(1), fresh(2)], 2),
+    ];
+    for (before, after, expected) in cases {
+        let revision = p.engine.revision + 2;
+        p.send(set(revision - 1, &before)).await;
+        p.send(p.event("ended", 10000)).await;
+        let playing = p.send(p.event("playing", 2700)).await;
+        assert_eq!(state(&playing)["phase"], "playing");
+        assert_eq!(state(&playing)["index"], 1);
+        p.send(json!({"op":"pause"})).await;
+        let drop_b = json!({"op":"update","revision":revision,"index":0,
+            "repeatMode":"off","tracks":[removed]});
+        assert!(p.engine.apply(&p.core, drop_b, false).await.is_err());
+        let updated = p
+            .send(json!({"op":"update","revision":revision,"index":1,
+            "repeatMode":"off","tracks":after}))
+            .await;
+        assert_eq!(state(&updated)["index"], expected);
+        assert_eq!(state(&updated)["id"], state(&playing)["id"]);
+        assert_eq!(state(&updated)["positionMs"], 2700);
+        assert_eq!(state(&updated)["phase"], "paused");
+        assert_eq!(state(&updated)["autoplay"], false);
+    }
+}
+
+#[tokio::test]
+async fn full_refresh_preserves_a_paused_decoder_when_an_earlier_namesake_disappears() {
+    for same_id in [false, true] {
+        let mut p = Player::new().await;
+        let mut first = p.tracks[0].clone();
+        first["mediaId"] = json!(if same_id { "song" } else { "first" });
+        let mut second = first.clone();
+        second["mediaId"] = json!("song");
+        first["url"] = p.tracks[1]["url"].clone();
+        second["occurrence"] = json!(1);
+        let mut start = set(1, &[first, second.clone()]);
+        start["index"] = json!(1);
+        p.send(start).await;
+        p.send(p.event("playing", 4200)).await;
+        let paused = p.send(json!({"op":"pause"})).await;
+        assert_eq!(state(&paused)["positionMs"], 4200);
+        second["occurrence"] = json!(0);
+        let refreshed = p
+            .send(json!({"op":"update","revision":2,"index":0,
+            "repeatMode":"off","tracks":[second]}))
+            .await;
+        assert_eq!(state(&refreshed)["id"], state(&paused)["id"]);
+        assert_eq!(state(&refreshed)["positionMs"], 4200);
+        assert_eq!(state(&refreshed)["autoplay"], false);
+        assert_eq!(p.engine.queue.current().unwrap().occurrence, 0);
+    }
+}
+
+#[tokio::test]
+async fn same_name_and_id_edits_preserve_the_exact_directory_occurrence() {
+    let mut p = Player::new().await;
+    let first = p.tracks[0].clone();
+    let mut second = first.clone();
+    second["occurrence"] = json!(1);
+    p.send(set(1, &[first.clone(), second.clone()])).await;
+    // The decoder advanced to the second copy while the page still shows the first.
+    p.send(p.event("ended", 10000)).await;
+    let playing = p.send(p.event("playing", 2300)).await;
+    let update = json!({"op":"update","revision":2,"index":0,
+        "repeatMode":"off","tracks":[first,second],"history":{"kind":"manual"}});
+    let result = p.send(update).await;
+    assert_eq!(state(&result)["index"], 1);
+    assert_eq!(state(&result)["positionMs"], 2300);
+    assert_eq!(state(&result)["id"], state(&playing)["id"]);
+    assert_eq!(
+        history(&p.core, &first["workId"], true).await["track"],
+        "1:audio:01.wav"
+    );
+
+    // Neither a refresh nor an entire replacement may substitute its twin.
+    for change in [
+        edit(2, json!({"refresh":[[1, first]]})),
+        json!({"op":"update","revision":3,"index":0,"repeatMode":"off","tracks":[first]}),
+    ] {
+        assert!(p.engine.apply(&p.core, change, false).await.is_err());
+        assert_eq!(p.engine.revision, 2);
+        assert_eq!(p.engine.queue.current().unwrap().occurrence, 1);
+    }
 }
 
 #[tokio::test]
@@ -799,6 +987,11 @@ async fn bounded_network_retry_preserves_position_and_never_restarts_user_pause(
     assert_eq!(state(&retry)["id"], 2);
     assert!(retry.network_retry);
     ignored(p.send(late).await);
+    for serial in [0, 1, p.engine.serial + 1] {
+        let mut outside_load = failure(&p, "network");
+        outside_load["payload"]["serial"] = json!(serial);
+        ignored(p.send(outside_load).await);
+    }
     p.send(p.event("waiting", 4300)).await;
     assert_eq!(
         state(&p.send(p.event("ready", 0)).await)["positionMs"],
@@ -1356,6 +1549,11 @@ async fn background_prefetch_uses_only_granted_bytes_and_queues_never_change_acc
     let playing = p.event("playing", 7000);
     p.engine.apply(&core, playing, false).await.unwrap();
     assert!(p.engine.warm.is_none());
+    // AVPlayer omits the field when no loaded range contains the playhead.
+    let mut gap = p.event("time", 7200);
+    gap["payload"].as_object_mut().unwrap().remove("bufferedMs");
+    p.send(gap).await;
+    assert!(p.engine.warm.is_none());
     let mut short = p.event("time", 7300);
     short["payload"]["bufferedMs"] = json!(8300);
     p.send(short).await;
@@ -1802,6 +2000,129 @@ async fn only_a_confirmed_decoder_start_moves_the_resume_cursor() {
 }
 
 #[tokio::test]
+async fn retrying_an_unavailable_initial_track_retains_pending_queue_history() {
+    let mut p = Player::new().await;
+    let work = p.tracks[0]["workId"].clone();
+    let path = p._tmp.path().join("music/01.wav");
+    let offline = path.with_extension("offline");
+    fs::rename(&path, &offline).unwrap();
+    let mut start = set(1, &p.tracks[..2]);
+    start["history"] = json!({"kind":"manual"});
+    let denied = p.send(start).await;
+    assert_eq!(state(&denied)["code"], "permission");
+    assert!(history(&p.core, &work, false).await.is_null());
+    fs::rename(&offline, &path).unwrap();
+    single(&p.send(json!({"op":"play"})).await, "load");
+    assert!(history(&p.core, &work, false).await.is_null());
+    p.send(p.event("playing", 0)).await;
+    let saved = history(&p.core, &work, false).await;
+    assert_eq!(saved["manual"], json!(["0:audio:01.wav", "0:audio:02.mp3"]));
+    assert_eq!(saved["track"], saved["manual"][0]);
+}
+
+#[tokio::test]
+async fn access_failure_keeps_edits_pending_and_file_tree_retries_temporary() {
+    let mut p = Player::new().await;
+    let work = p.tracks[0]["workId"].clone();
+    let mut start = set(1, &p.tracks[..2]);
+    start["history"] = json!({"kind":"natural"});
+    p.send(start).await;
+    p.send(p.event("playing", 2300)).await;
+    let original = history(&p.core, &work, false).await;
+    let mut failure = p.event("error", 2300);
+    failure["payload"]["code"] = json!("permission");
+    p.send(failure).await;
+
+    // A revoked decoder must not publish edits until an authorized start.
+    p.send(edit(1, json!({"move":[0,1], "history":{"kind":"manual"}})))
+        .await;
+    assert_eq!(history(&p.core, &work, false).await, original);
+    p.send(json!({"op":"play"})).await;
+    p.send(p.event("playing", 2400)).await;
+    let saved = history(&p.core, &work, false).await;
+    assert_eq!(saved["manual"][1], original["track"]);
+
+    let path = p._tmp.path().join("music/02.mp3");
+    let offline = path.with_extension("offline");
+    fs::rename(&path, &offline).unwrap();
+    let denied = p.send(json!({"op":"previous"})).await;
+    assert_eq!(state(&denied)["code"], "permission");
+    p.send(edit(2, json!({"history":{"kind":"fileTree"}})))
+        .await;
+    let snapshot = p.send(json!({"op":"snapshot"})).await;
+    assert_eq!(state(&snapshot)["fromFileTree"], true);
+    assert_eq!(history(&p.core, &work, false).await, saved);
+    fs::rename(&offline, &path).unwrap();
+    p.send(json!({"op":"play"})).await;
+    assert_eq!(history(&p.core, &work, false).await, saved);
+    p.send(p.event("playing", 0)).await;
+    let resumed = history(&p.core, &work, false).await;
+    assert_eq!(resumed["track"], saved["manual"][0]);
+    assert_eq!(resumed["manual"], saved["manual"]);
+}
+
+#[tokio::test]
+async fn file_tree_advances_only_the_confirmed_track_across_restart() {
+    let mut p = Player::new().await;
+    let work = p.tracks[0]["workId"].clone();
+    let mut start = set(1, &p.tracks[..2]);
+    start["history"] = json!({"kind":"shuffled","manual":["0:audio:02.mp3","0:audio:01.wav"]});
+    start["repeatMode"] = json!("all");
+    p.send(start).await;
+    p.send(p.event("playing", 4100)).await;
+    let mut expected = history(&p.core, &work, false).await;
+    let mut folder = set(2, &p.tracks[1..2]);
+    folder["history"] = json!({"kind":"fileTree"});
+    p.send(folder).await;
+    p.send(p.event("ready", 0)).await;
+    assert_eq!(history(&p.core, &work, false).await, expected);
+    p.send(p.event("playing", 6800)).await;
+    p.send(p.event("paused", 6900)).await;
+    p.send(json!({"op":"stop"})).await;
+    expected["track"] = json!("0:audio:02.mp3");
+    let reopened = Core::open(p._tmp.path().join("state")).unwrap();
+    assert_eq!(history(&reopened, &work, false).await, expected);
+    assert_eq!(p.saved(0).await["positionMs"], 4100);
+    assert_eq!(p.saved(1).await["positionMs"], 6900);
+}
+
+#[tokio::test]
+async fn one_off_folder_resume_is_skipped_after_the_first_pass_in_background() {
+    let mut p = Player::new().await;
+    p.tracks[2] = p.tracks[0].clone();
+    p.tracks[2]["occurrence"] = json!(1);
+    let work = p.tracks[0]["workId"].clone();
+    let mut start = set(1, &p.tracks[1..]);
+    start["history"] = json!({"kind":"manual"});
+    start["repeatMode"] = json!("all");
+    p.send(start).await;
+    p.send(p.event("playing", 0)).await;
+    let mut expected = history(&p.core, &work, false).await;
+    let mut resume = set(2, &p.tracks);
+    resume["history"] = json!({"kind":"oneOff","index":0});
+    resume["repeatMode"] = json!("all");
+    p.send(resume).await;
+    assert_eq!(
+        state(&p.send(json!({"op":"snapshot"})).await)["oneOffIndex"],
+        0
+    );
+    p.send(p.event("playing", 0)).await;
+    expected["track"] = json!("0:audio:01.wav");
+    assert_eq!(history(&p.core, &work, false).await, expected);
+    for index in [1, 2, 1] {
+        assert_eq!(
+            state(&p.send(p.event("ended", 10000)).await)["index"],
+            index
+        );
+        assert_eq!(history(&p.core, &work, false).await, expected);
+        p.send(p.event("playing", 0)).await;
+        expected["track"] = expected["manual"][index - 1].clone();
+        assert_eq!(history(&p.core, &work, false).await, expected);
+    }
+    assert_eq!(state(&p.send(json!({"op":"previous"})).await)["index"], 2);
+}
+
+#[tokio::test]
 async fn order_is_durable_and_background_skips_never_touch_order_storage() {
     let mut p = Player::new().await;
     let work = p.tracks[0]["workId"].clone();
@@ -1906,6 +2227,11 @@ async fn file_tree_selection_survives_lock_screen_skip_and_link_refresh() {
     assert_eq!(state(&snapshot)["fromFileTree"], true);
     assert_eq!(state(&snapshot)["index"], 1);
     assert!(history(&p.core, &work, false).await.is_null());
+    p.send(p.event("playing", 0)).await;
+    assert_eq!(
+        history(&p.core, &work, false).await,
+        json!({"track":"0:audio:02.mp3","repeatMode":"off"})
+    );
     let mut next = set(3, &p.tracks[..2]);
     next["history"] = json!({"kind":"selection"});
     p.send(next).await;
@@ -1996,6 +2322,13 @@ async fn queue_cursor_cannot_cross_a_changed_server_scope() {
     let scope = request(json!({"op":"read","workId":id})).await.unwrap()["scope"].clone();
     let save = json!({"op":"save","workId":id,"scope":scope,"order":{},"track":"0:audio:first.wav","repeatMode":"off"});
     assert_eq!(request(save.clone()).await.unwrap(), true);
+    let cursor = json!({"op":"save","workId":id,"scope":scope,"track":"0:audio:MP3/1.mp3",
+        "trackOnly":true,"repeatMode":"one"});
+    assert_eq!(request(cursor.clone()).await.unwrap(), true);
+    assert_eq!(
+        history(&p.core, &id, false).await,
+        json!({"track":"0:audio:MP3/1.mp3","repeatMode":"off"})
+    );
     p.core
         .db
         .lock()
@@ -2006,6 +2339,7 @@ async fn queue_cursor_cannot_cross_a_changed_server_scope() {
         )
         .unwrap();
     assert!(request(save).await.is_err());
+    assert!(request(cursor).await.is_err());
     assert!(history(&p.core, &id, false).await.is_null());
 }
 

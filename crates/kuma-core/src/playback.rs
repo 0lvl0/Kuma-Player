@@ -111,6 +111,7 @@ pub struct Engine {
     revision: u64, // WebView queue edits, retained as a high-water mark on stop
     id: u64,       // unique per decoder load, including retries
     serial: u64,   // global across all commands and items
+    load_serial: u64,
     remote_serial: u64,
     transport_serial: u64,
     active: bool,
@@ -152,8 +153,12 @@ impl Engine {
     }
 
     pub fn set_track_timer(&mut self, id: Option<u64>) -> Result<(), String> {
-        if id.is_some() && self.queue.current().is_none() {
-            return Err("请先选择要播放的音轨。".into());
+        if id.is_some() {
+            if self.queue.current().is_none() {
+                return Err("请先选择要播放的音轨。".into());
+            }
+            // Dropping Warm aborts prefetch even if the next clock tick is delayed.
+            self.warm = None;
         }
         self.track_timer = id;
         Ok(())
@@ -238,11 +243,17 @@ impl Engine {
         }
         if snapshot {
             value["repeatMode"] = json!(self.queue.repeat_mode);
+            if self.phase == Phase::Paused && self.active && self.queue.started {
+                value["pausedAfterStart"] = Value::Bool(true);
+            }
             if self.queue.temporary {
                 value["temporary"] = Value::Bool(true);
                 if self.queue.from_file_tree {
                     value["fromFileTree"] = Value::Bool(true);
                 }
+            }
+            if let Some(index) = self.queue.one_off_index {
+                value["oneOffIndex"] = json!(index);
             }
             if let Some(track) = self.queue.current() {
                 value["workId"] = json!(track.work.work_id);
@@ -379,10 +390,8 @@ impl Engine {
                     self.fail(core, &mut out, "permission");
                 } else {
                     self.sync_controls(&mut out, before);
-                    if self.active || offline {
-                        self.queue.remember(core, history).await;
-                    }
                 }
+                self.queue.remember(core, history).await;
             }
             "set" | "update" => {
                 let revision = revision(&request)?;
@@ -401,11 +410,7 @@ impl Engine {
                     Some(volume(&request)?)
                 };
                 let history = queue::History::take(&mut request)?;
-                let mut queue = Queue::parse(
-                    core,
-                    request,
-                    if update { self.queue.current() } else { None },
-                )?;
+                let mut queue = Queue::parse(core, request, update.then_some(&self.queue))?;
                 queue.bind(core, update.then_some(&self.queue)).await;
                 if update {
                     queue.started = self.queue.started;
@@ -438,9 +443,7 @@ impl Engine {
                         self.sync_controls(&mut out, plan);
                     }
                 }
-                if self.active || self.code == Some("network") {
-                    self.queue.remember(core, history).await;
-                }
+                self.queue.remember(core, history).await;
             }
             _ => {
                 if (op != "stop" || request.get("revision").is_some())
@@ -528,6 +531,11 @@ impl Engine {
             Phase::Error
         };
         self.code = Some(code);
+        // Offline edits recheck the current grant. For all other failures,
+        // stage the layout until a new decoder confirms an authorized start.
+        if code != "network" {
+            self.queue.started = false;
+        }
         if code == "permission" {
             self.autoplay = false;
         }
@@ -628,7 +636,8 @@ impl Engine {
                 self.artwork_owner = owner;
             }
         }
-        self.remote_serial = self.serial + 1;
+        self.load_serial = self.serial + 1;
+        self.remote_serial = self.load_serial;
         self.routes = resource.routes;
         self.active = true;
         self.phase = if autoplay {

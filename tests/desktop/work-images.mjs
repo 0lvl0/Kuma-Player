@@ -106,7 +106,7 @@ try {
   page.on("console", message => {
     if (message.type() === "error" || message.type() === "warning") errors.push(message.text());
   });
-  await page.route("**/*", async route => {
+  await page.route(/^https?:/, async route => {
     const request = route.request();
     if (request.url() === home) return route.fulfill({contentType:"text/html",body:'<!doctype html><title>Kuma Player</title><div id="root"></div>'});
     if (request.url() === new URL("./workThumbnail.worker.ts", home).href) {

@@ -96,9 +96,10 @@ it.each([false, true])("停止请求晚于入库时只显示真实完成结果�
   expect(screen.queryByText(/已停止|正在停止|停止请求未送达/)).toBeNull();
 });
 
-it.each(["ios", "android"])("%s 隐藏最后一份导入后仍能在来源中恢复，永久删除必须再次确认", async platform => {
+async function openImportManager(platform: string, legacy?: "missing" | "intact" | "lostBatch") {
   const root = { id: 7, name: "雨声", type: "local", workDirectoryDepth: 0, path: "/imports/batch/雨声",
-    status: "available", imported: true, workCount: 1 };
+    status: legacy ? "removed" : "available", imported: true, workCount: !legacy || legacy === "lostBatch" ? 1 : 0,
+    canForgetImport: legacy === "missing" || legacy === "lostBatch" };
   const manageImport = vi.fn(async (id, op) => {
     expect(id).toBe(root.id);
     root.status = op === "hide" ? "removed" : op === "restore" ? "available" : "deleted";
@@ -122,6 +123,11 @@ it.each(["ios", "android"])("%s 隐藏最后一份导入后仍能在来源中恢
     await click(/^来源/);
     await click(name);
   };
+  return { click, show, invoke, manageImport };
+}
+
+it.each(["ios", "android"])("%s 隐藏最后一份导入后仍能在来源中恢复，永久删除必须再次确认", async platform => {
+  const { click, show, invoke, manageImport } = await openImportManager(platform);
   const hide = async () => {
     await show("隐藏 雨声");
     expect(screen.getByRole("alertdialog")).toHaveTextContent("仍占用本机空间");
@@ -140,4 +146,40 @@ it.each(["ios", "android"])("%s 隐藏最后一份导入后仍能在来源中恢
   expect(manageImport).toHaveBeenLastCalledWith(7, "delete");
   expect(screen.queryByRole("button", { name: /^来源/ })).toBeNull();
   expect(invoke).not.toHaveBeenCalledWith(channels.libraryScan, expect.anything());
+});
+
+it.each(["ios", "android"])("%s 旧导入失效后只能确认移除记录，不删除遗留文件", async platform => {
+  const { click, show, manageImport } = await openImportManager(platform, "missing");
+  await show("管理副本 雨声");
+  expect(screen.queryByRole("button", { name: "删除副本" })).toBeNull();
+  await click("仅移除记录");
+  const dialog = screen.getByRole("alertdialog");
+  expect(dialog).toHaveTextContent("不会删除任何文件");
+  expect(within(dialog).getByRole("button", { name: "取消" })).toHaveFocus();
+  await click("取消");
+  expect(manageImport).not.toHaveBeenCalled();
+  await show("管理副本 雨声");
+  await click("仅移除记录");
+  await click("确认移除记录");
+  expect(manageImport.mock.calls).toEqual([[7, "forget", 0]]);
+  expect(await screen.findByText("已移除失效记录，未删除文件")).toBeVisible();
+  expect(screen.queryByText("已删除应用内副本")).toBeNull();
+});
+
+it("仍能恢复的旧导入不显示任何移除入口", async () => {
+  const { show } = await openImportManager("ios", "intact");
+  await show("管理副本 雨声");
+  expect(screen.getByRole("button", { name: "恢复作品" })).toBeEnabled();
+  expect(screen.queryByRole("button", { name: /移除|删除/ })).toBeNull();
+});
+
+it("整批目录缺失时只清理已确认的索引，不发送删除文件请求", async () => {
+  const { click, show, manageImport } = await openImportManager("android", "lostBatch");
+  await show("管理副本 雨声");
+  expect(screen.queryByRole("button", { name: "删除副本" })).toBeNull();
+  await click("仅移除记录");
+  expect(screen.getByRole("alertdialog")).toHaveTextContent("索引和本地编辑资料");
+  expect(manageImport).not.toHaveBeenCalled();
+  await click("确认移除记录");
+  expect(manageImport.mock.calls).toEqual([[7, "forget", 1]]);
 });

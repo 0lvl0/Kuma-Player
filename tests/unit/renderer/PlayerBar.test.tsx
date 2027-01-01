@@ -1,10 +1,12 @@
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { createRef } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { channels } from "../../../src/main/ipc/channels";
 import type { LibraryMediaItem } from "../../../src/shared/types";
 import { formatTrackTitle, PlaybackTimeline } from "../../../src/renderer/components/PlaybackControls";
-import { PlayerBar as Transport, type PlayerBarProps } from "../../../src/renderer/components/PlayerBar";
+import {
+  invalidatePlaybackSource, PlayerBar as Transport, supersedeWebCheckpoint, type PlayerBarProps,
+} from "../../../src/renderer/components/PlayerBar";
 import { PlaybackScrubContext } from "../../../src/renderer/hooks/usePlaybackScrub";
 import { prepareUpdatePlayback } from "../../../src/renderer/hooks/updatePlayback";
 import { SleepTimerContext, useSleepTimer } from "../../../src/renderer/hooks/useSleepTimer";
@@ -84,7 +86,10 @@ beforeEach(() => {
   vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue();
 });
 
-afterEach(() => {
+afterEach(async () => {
+  // Unmount can flush or retry a position. Let those writes settle against
+  // this test's mock before resetting it for the next transport.
+  await act(async () => { cleanup(); });
   vi.useRealTimers();
   apiMocks.invoke.mockReset();
   vi.restoreAllMocks();
@@ -106,8 +111,181 @@ describe("桌面更新前保存播放位置", () => {
     fireEvent.loadedMetadata(el);
     el.currentTime = 14.25;
     vi.clearAllMocks();
-    return { el, ...view };
+    return { el, audioRef, videoRef, ...view };
   }
+
+  it.each([true, false])("自然结束的暂停、结束和卸载只保存一次，首笔仍在等待 %s", async pending => {
+    const onNext = vi.fn();
+    const { el, unmount } = await start({ canNext: true, onNext });
+    Object.defineProperty(el, "duration", { value: 1.6 });
+    el.currentTime = 1.6;
+    let finish!: () => void;
+    apiMocks.invoke.mockReturnValue(new Promise(resolve => { finish = () => resolve({ ok: true }); }));
+    await act(async () => el.pause());
+    if (!pending) await act(async () => finish());
+    fireEvent.ended(el);
+    unmount();
+    if (pending) await act(async () => finish());
+    expect(onNext).toHaveBeenCalledOnce();
+    expect(apiMocks.invoke).toHaveBeenCalledExactlyOnceWith(channels.playbackSaveState,
+      { filePath: queue[0].path, positionMs: 1600, durationMs: 1600 });
+  });
+
+  function delayedCheckpoint(retryOk = true) {
+    let finish!: (result: boolean | Error) => void;
+    apiMocks.invoke.mockReturnValueOnce(new Promise((resolve, reject) => {
+      finish = result => result instanceof Error ? reject(result) : resolve({ ok: result, progress: .8 });
+    })).mockImplementation(async channel => channel === channels.playbackSaveState
+      ? { ok: retryOk, progress: .2 } : null);
+    const writes = () => apiMocks.invoke.mock.calls.filter(([channel]) => channel === channels.playbackSaveState);
+    return { finish, writes };
+  }
+
+  it.each(["换轨", "结束", "卸载", "再次失败"])("%s后才收到暂停保存失败，只补写一次原始位置", async action => {
+    const workId = "kikoeru:root-5:12";
+    const onProgressSaved = vi.fn();
+    const { el, audioRef, videoRef, rerender, unmount } = await start({
+      workId, mediaId: "first", trackName: queue[0].relativePath, onProgressSaved,
+    });
+    const { finish, writes } = delayedCheckpoint(action !== "再次失败");
+    await act(async () => el.pause());
+    if (action === "换轨") {
+      await act(async () => rerender(<PlayerBar {...defaultProps} audioRef={audioRef} videoRef={videoRef}
+        workId={workId} mediaId="next" onProgressSaved={onProgressSaved} trackName={queue[2].relativePath}
+        currentMediaUrl={queue[2].url} currentFilePath={queue[2].path} />));
+    } else {
+      if (action !== "卸载") fireEvent.ended(el);
+      if (action !== "结束") unmount();
+    }
+    expect(writes()).toHaveLength(1);
+    el.currentTime = 1;
+    await act(async () => finish(action === "换轨" ? new Error("IPC") : false));
+    expect(writes()).toHaveLength(2);
+    expect(writes()[1]).toEqual(writes()[0]);
+    expect(writes()[1][1]).toMatchObject({ workId, mediaId: "first", relativePath: queue[0].relativePath, positionMs: 14250 });
+    if (action === "再次失败") expect(onProgressSaved).not.toHaveBeenCalled();
+    else expect(onProgressSaved).toHaveBeenCalledExactlyOnceWith(workId, .2);
+  });
+
+  it.each(["新进度", "切换账号", "旧账号成功", "其他来源失效"])("%s不让待补写的旧进度串到新会话", async action => {
+    const workId = "kikoeru:root-5:12";
+    const onProgressSaved = vi.fn();
+    const { el, unmount } = await start({ workId, onProgressSaved, trackName: queue[0].relativePath });
+    const { finish, writes } = delayedCheckpoint();
+    await act(async () => el.pause());
+    fireEvent.ended(el);
+    if (action === "新进度") {
+      el.currentTime = 7;
+      await act(async () => { fireEvent.seeked(el); });
+    } else {
+      unmount();
+      invalidatePlaybackSource(action === "其他来源失效" ? 50 : 5);
+    }
+    await act(async () => finish(action === "旧账号成功"));
+    const saved = action === "新进度" || action === "其他来源失效";
+    expect(writes().map(([, payload]) => payload.positionMs)).toEqual(saved
+      ? [14250, action === "新进度" ? 7000 : 14250] : [14250]);
+    expect(onProgressSaved.mock.calls).toEqual(saved ? [[workId, .2]] : []);
+  });
+
+  it("收到暂停保存失败的同一轮卸载，仍能补写原位置", async () => {
+    const { el, unmount } = await start();
+    const { finish, writes } = delayedCheckpoint();
+    await act(async () => el.pause());
+    await act(async () => {
+      finish(false);
+      // Let the IPC response run, before all promise cleanup callbacks.
+      await Promise.resolve();
+      await Promise.resolve();
+      unmount();
+    });
+    expect(writes()).toHaveLength(2);
+    expect(writes()[1]).toEqual(writes()[0]);
+  });
+
+  it.each(["晚失败", "晚成功", "不同作品"])("原生已保存进度，网页旧轨%s不覆盖新进度", async action => {
+    const workId = "kikoeru:root-5:12";
+    const onProgressSaved = vi.fn();
+    const { el, unmount } = await start({ workId, onProgressSaved, trackName: queue[0].relativePath });
+    const { finish, writes } = delayedCheckpoint();
+    await act(async () => el.pause());
+    unmount();
+    const otherWork = action === "不同作品";
+    supersedeWebCheckpoint(otherWork ? "kikoeru:root-5:13" : workId);
+    await act(async () => finish(action === "晚成功"));
+    expect(writes()).toHaveLength(otherWork ? 2 : 1);
+    expect(onProgressSaved.mock.calls).toEqual(otherWork ? [[workId, .2]] : []);
+  });
+
+  it.each(["同作换轨", "重载播放器", "同服换账号"])("%s保存新轨后，旧轨失败不再补写", async action => {
+    const workId = "kikoeru:root-5:12";
+    const onProgressSaved = vi.fn();
+    const { el, audioRef, videoRef, rerender } = await start({ workId, onProgressSaved, trackName: queue[0].relativePath });
+    const { finish, writes } = delayedCheckpoint();
+    await act(async () => el.pause());
+    if (action === "同服换账号") {
+      invalidatePlaybackSource(5);
+      el.currentTime = 16;
+    }
+    await act(async () => rerender(<PlayerBar {...defaultProps} key={action === "同作换轨" ? undefined : "new"}
+      audioRef={audioRef} videoRef={videoRef} workId={workId} onProgressSaved={onProgressSaved}
+      trackName={queue[2].relativePath} currentMediaUrl={queue[2].url} currentFilePath={queue[2].path} />));
+    const next = audioRef.current!;
+    next.currentTime = 7;
+    await act(async () => next.pause());
+    await act(async () => finish(false));
+    expect(writes().map(([, payload]) => payload.positionMs)).toEqual([14250, 7000]);
+    expect(onProgressSaved).toHaveBeenCalledExactlyOnceWith(workId, .2);
+  });
+
+  it("显式停止强制保存已暂停的位置，首笔失败后不再重复写入", async () => {
+    let stop!: () => void;
+    const { el, unmount } = await start({ onStop: () => stop() });
+    stop = unmount;
+    const { finish, writes } = delayedCheckpoint();
+    await act(async () => el.pause());
+    fireEvent.click(screen.getByRole("button", { name: "停止播放" }));
+    expect(writes()).toHaveLength(2);
+    await act(async () => finish(false));
+    expect(writes()).toHaveLength(2);
+  });
+
+  it("保存失败后可重试相同位置，安装前仍强制写入并等待成功", async () => {
+    const { el, unmount } = await start();
+    apiMocks.invoke.mockRejectedValueOnce(new Error("IPC")).mockResolvedValueOnce({ ok: true })
+      .mockResolvedValueOnce({ ok: false }).mockResolvedValue({ ok: true });
+    await act(async () => el.pause());
+    await act(async () => { fireEvent.seeked(el); });
+    expect(apiMocks.invoke).toHaveBeenCalledTimes(2);
+    await act(async () => { await expect(prepareUpdatePlayback()).rejects.toThrow("未能保存播放进度"); });
+    await act(async () => (await prepareUpdatePlayback())());
+    unmount();
+    expect(apiMocks.invoke).toHaveBeenCalledTimes(4);
+  });
+
+  it.each(["同轨回跳", "同作换轨", "切换作品"])("%s时，迟到的进度回执不会覆盖同作品的新进度", async action => {
+    const workId = "kikoeru:root-5:12";
+    const nextId = action === "切换作品" ? "kikoeru:root-5:13" : workId;
+    const onProgressSaved = vi.fn();
+    const { el, audioRef, videoRef, rerender } = await start({ workId, onProgressSaved, trackName: queue[0].relativePath });
+    let finish!: () => void;
+    apiMocks.invoke.mockReturnValueOnce(new Promise(resolve => { finish = () => resolve({ ok: true, progress: .8 }); }))
+      .mockImplementation(async channel => channel === channels.playbackSaveState ? { ok: true, progress: .2 } : null);
+    await act(async () => el.pause());
+    if (action === "同轨回跳") {
+      el.currentTime = 2;
+      await act(async () => { fireEvent.seeked(el); });
+    } else {
+      await act(async () => rerender(<PlayerBar {...defaultProps} audioRef={audioRef} videoRef={videoRef}
+        workId={nextId} onProgressSaved={onProgressSaved} trackName={queue[2].relativePath}
+        currentMediaUrl={queue[2].url} currentFilePath={queue[2].path} />));
+      el.currentTime = 14.25;
+      await act(async () => el.pause());
+    }
+    expect(onProgressSaved).toHaveBeenCalledExactlyOnceWith(nextId, .2);
+    await act(async () => finish());
+    expect(onProgressSaved.mock.calls).toEqual(nextId === workId ? [[workId, .2]] : [[nextId, .2], [workId, .8]]);
+  });
 
   it("先暂停，再等同名 Kikoeru 音轨的最后一次写入成功，安装失败可恢复", async () => {
     const workId = "kikoeru:root-5:12";
@@ -185,6 +363,43 @@ describe("桌面更新前保存播放位置", () => {
 });
 
 describe("进度条跳转", () => {
+  it.each([false, true])("仅绘制当前媒体已缓冲的区间，切换来源或清空时移除（视频 %s）", video => {
+    const element = document.createElement(video ? "video" : "audio");
+    const mediaRef = { current: element };
+    const ranges = [[0, 45], [90, 135]];
+    Object.defineProperty(element, "buffered", { get: () => ({
+      length: ranges.length, start: (n: number) => ranges[n][0], end: (n: number) => ranges[n][1],
+    }) });
+    const seek = vi.fn();
+    const timeline = (mediaUrl: string, duration = 120) => (
+      <PlaybackScrubContext.Provider value={{ mediaRef, mediaUrl, transport: { current: null } }}>
+        <PlaybackTimeline video={video} position={30} duration={duration} onSeek={seek} />
+      </PlaybackScrubContext.Provider>
+    );
+    element.src = queue[0].url;
+    const { rerender } = render(timeline(queue[0].url));
+    const slider = screen.getByRole("slider");
+    const rangesShown = () => slider.style.getPropertyValue("--buffered-ranges");
+    expect(rangesShown()).toContain("0% 37.5%");
+    expect(rangesShown()).toContain("75% 100%");
+    ranges.splice(0, 2, [30, 75]);
+    fireEvent.progress(element);
+    expect(rangesShown()).toContain("25% 62.5%");
+    expect(slider.style.getPropertyValue("--range-fill")).toBe("25%");
+    rerender(timeline(queue[1].url));
+    fireEvent.progress(element);
+    expect(rangesShown()).toBe("");
+    element.src = queue[1].url;
+    fireEvent.loadedMetadata(element);
+    expect(rangesShown()).toContain("25% 62.5%");
+    fireEvent.emptied(element);
+    expect(rangesShown()).toBe("");
+    rerender(timeline(queue[1].url, Infinity));
+    fireEvent.progress(element);
+    expect(rangesShown()).toBe("");
+    expect(seek).not.toHaveBeenCalled();
+  });
+
   afterEach(() => vi.unstubAllGlobals());
 
   it("网页播放同名远程音轨时把媒体编号和类型一并交给 Rust 保存", async () => {

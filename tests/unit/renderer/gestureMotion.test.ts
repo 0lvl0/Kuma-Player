@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { dragVelocity, releaseEasing, releaseProgress, releaseSlope } from "../../../src/renderer/hooks/gestureMotion";
+import { detailCurve, dragVelocity, releaseEasing, releaseProgress, releaseSlope } from "../../../src/renderer/hooks/gestureMotion";
 
 it("松手按最后一段速度衔接，停住或反向时不沿原方向冲出", () => {
   const speed = dragVelocity(0);
@@ -25,5 +25,32 @@ it("短距离快甩不会越界，非手势翻页保留原减速曲线", () => {
       previous = x;
     }
     expect(previous).toBe(1);
+  }
+});
+
+it("手机和平板的切页曲线在不同速度下均贴合桌面轨迹，减速时不越过终点", () => {
+  for (const distance of [1, 34, 180, 360, 778, 920, 1300]) {
+    for (const speed of [-2, 0, .6, 2, 30]) {
+      const curve = detailCurve(distance, speed);
+      const stops = curve.keyframes();
+      expect(stops[0].progress).toBe(0);
+      expect(stops.at(-1)?.progress).toBe(1);
+      let maxError = 0, previous = 0;
+      for (let i = 0; i < stops.length - 1; i++) {
+        const { progress, easing } = stops[i];
+        const [x1, y1, x2, y2] = easing.slice("cubic-bezier(".length, -1).split(",").map(Number);
+        expect([x1, x2]).toEqual([1 / 3, 2 / 3]);
+        for (let sample = 0; sample <= 20; sample++) {
+          const t = sample / 20;
+          const mix = 3 * t * (1 - t) ** 2 * y1 + 3 * t ** 2 * (1 - t) * y2 + t ** 3;
+          const value = progress + (stops[i + 1].progress - progress) * mix;
+          expect(value).toBeGreaterThanOrEqual(previous - 1e-10);
+          const target = 1 - curve.remaining((i + t) / (stops.length - 1));
+          maxError = Math.max(maxError, Math.abs(value - target) * distance);
+          previous = value;
+        }
+      }
+      expect(maxError).toBeLessThan(.25);
+    }
   }
 });

@@ -26,6 +26,26 @@ const tracks = () => screen.getAllByRole("button", { name: /^播放音轨 / });
 const firstFolder = () => screen.getAllByRole("button", { name: /^正篇\/原音/ })[0];
 afterEach(() => vi.unstubAllGlobals());
 
+it("音轨和文件树仅对当前版本使用播放时长，切轨后还原目录时长", () => {
+  const album = makeWork("local:duration", ["MP3/雨声.mp3", "WAV/雨声.wav"]);
+  for (const track of album.mediaFiles) track.durationMs = 1_473_000;
+  const view = (index: number, activeDurationSeconds: number) =>
+    <WorkDetail {...props} work={album} onSelectMedia={vi.fn()}
+      activeAudio={{ ...album.mediaFiles[index] }} activeDurationSeconds={activeDurationSeconds} />;
+  const { rerender } = render(view(0, 1472.999));
+  const check = (mp3: string, wav: string) => {
+    expect(screen.getByRole("button", { name: "播放音轨 雨声.mp3" })).toHaveTextContent(mp3);
+    expect(screen.getByRole("button", { name: "播放音轨 雨声.wav" })).toHaveTextContent(wav);
+  };
+  check("24:32", "24:33");
+  fireEvent.click(screen.getByRole("tab", { name: "文件 2" }));
+  check("24:32", "24:33");
+  rerender(view(1, 1474.1));
+  check("24:33", "24:34");
+  rerender(view(1, 0));
+  check("24:33", "24:33");
+});
+
 it("按音轨后缀在标题前标注格式，收起目录后保留去重的格式", () => {
   const album = makeWork("local:formats", [
     "原音/01 海风.Mp3", "原音\\02 海风.WAV", "原音/03 海风.flac", "原音/04 夜雨.wave",

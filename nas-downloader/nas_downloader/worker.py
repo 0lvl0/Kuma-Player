@@ -34,6 +34,10 @@ class MediaAddressRejected(DownloadError):
     """An expired signed address may be replaced by the same work's current manifest."""
 
 
+def part_path(relative_path: str) -> str:
+    return "parts/" + hashlib.sha256(relative_path.encode()).hexdigest()
+
+
 def redacted_metadata(value):
     if isinstance(value, dict):
         return {k: redacted_metadata(v) for k, v in value.items()
@@ -325,6 +329,9 @@ class Worker:
         def cannot_read(error):
             raise error
         for root, directories, files in os.walk(self.config.library, followlinks=False, onerror=cannot_read):
+            # Apply the same exclusions as the media check before matching a work
+            # or descending into a trash folder or NAS metadata cache.
+            directories[:] = [name for name in directories if not name.startswith(".") and name != "@eaDir"]
             for name in directories:
                 count += 1
                 if count > 200_000:
@@ -334,7 +341,7 @@ class Worker:
             # os.walk puts broken links and links to files in 'files'. These
             # still occupy a path, as does a regular file at the publish target.
             for name in files:
-                if "rj" not in name.lower() or not matches(name):
+                if name.startswith(".") or "rj" not in name.lower() or not matches(name):
                     continue
                 path = Path(root) / name
                 if (name == code and path.parent == self.config.library) or path.is_symlink():
@@ -376,7 +383,7 @@ class Worker:
             job = self.prepare(job)
         elif job.get("layoutVersion", 1) < 2:
             job = self.migrate_legacy_staging(job)
-        remaining = sum(max(0, (item.get("size") or 0) - item.get("partialBytes", 0)) for item in job["files"] if not item["done"])
+        remaining = self.remaining_bytes(job)
         if remaining + self.config.min_free_bytes > shutil.disk_usage(self.config.staging).free:
             raise DownloadError("NAS 剩余空间不足以完整保存此作品。")
         job_root = secure_directory(self.config.staging / job_id)
@@ -391,9 +398,11 @@ class Worker:
             for index, item in enumerate(files):
                 self.cancel_check(job_id)
                 target = "payload/" + item["path"]
-                if item["done"] and tree.exists(target) and tree.size(target) == item["size"] and tree.sha256(target) == item["sha256"]:
-                    continue
-                item["done"] = False
+                if item["done"]:
+                    if tree.exists(target) and tree.size(target) == item["size"] and tree.sha256(target) == item["sha256"]:
+                        continue
+                    item.update(done=False, sha256=None, validator=None, partialBytes=0)
+                    self.progress(job_id, files)
                 self.update(job_id, currentFile=item["path"])
                 error = None
                 refreshed = False
@@ -478,6 +487,7 @@ class Worker:
                     # An ETag alone cannot bind a partial file to a different URL.
                     # download_file drops unverified parts before its next request.
                     item.update(validator=None, partialBytes=0)
+                    item.pop("partialSha256", None)
         self.progress(job["id"], files)
 
     def read_manifest(self, code: str, source: str, *, independent: bool = False) -> dict:
@@ -535,9 +545,16 @@ class Worker:
         previous = {item["path"]: item for item in job["files"]}
         for item in fresh["files"]:
             old = previous.get(item["path"])
-            if old and old.get("url") == item["url"] and tuple(old.get("digest") or ()) == tuple(item["digest"] or ()) and (item["size"] is None or item["size"] == old.get("size")):
-                for field in ("size", "sha256", "done", "validator", "partialBytes"):
-                    item[field] = old.get(field, item[field])
+            if not old or tuple(old.get("digest") or ()) != tuple(item["digest"] or ()):
+                continue
+            if item["size"] is not None and item["size"] != old.get("size"):
+                continue
+            # A new signed URL need not invalidate a completed, checksummed
+            # original. The normal done-file check still verifies it on disk.
+            if old.get("url") != item["url"] and not (item["digest"] and old.get("done") and old.get("sha256")):
+                continue
+            for field in ("size", "sha256", "done", "validator", "partialBytes"):
+                item[field] = old.get(field, item[field])
         removable = derived | LEGACY_AUXILIARY_FILES | {name + ".tmp" for name in LEGACY_AUXILIARY_FILES}
         files = fresh["files"]
         return self.update(job["id"], title=fresh["title"], files=files, metadata=fresh["metadata"], directories=fresh["directories"],
@@ -563,34 +580,161 @@ class Worker:
             tree.rmdir_empty(".kuma-source")
 
     def progress(self, job_id, files):
-        self.update(job_id, files=files, totalBytes=sum(item["size"] or 0 for item in files),
-                    completedFiles=sum(bool(item["done"]) for item in files),
-                    downloadedBytes=sum(item["size"] if item["done"] else item.get("partialBytes", 0) for item in files))
+        # A pause can arrive after the file moved into the payload. Save the
+        # completed work without touching queue state, then honor the pause.
+        self.store.update(job_id, files=files, totalBytes=sum(item["size"] or 0 for item in files),
+                          completedFiles=sum(bool(item["done"]) for item in files),
+                          downloadedBytes=sum(item["size"] if item["done"] else item.get("partialBytes", 0) for item in files))
+        self.cancel_check(job_id)
+
+    def remaining_bytes(self, job: dict) -> int:
+        files = job["files"]
+        # Downloads are serial. Pausing or a failed connectivity check can
+        # clear the display name before we get a chance to verify the file.
+        current = job.get("currentFile")
+        pending = [item for item in files if not item["done"]]
+        if not pending:
+            return 0
+        active = next((item for item in pending if item["path"] == current), pending[0])
+        remaining = 0
+        for item in pending:
+            occupied = item.get("partialBytes", 0)
+            # A legacy upgrade can invalidate earlier URLs, moving a staged
+            # original behind the first pending file in the new manifest.
+            if item is active or ("legacyCleanup" in job and item.get("digest")):
+                self.cancel_check(job["id"])
+                occupied = self.recover_staged_file(job, item)
+            if not item["done"] and item["size"] is not None:
+                remaining += item["size"] - occupied
+        # Even an oversized part is removed before saving the next file.
+        return max(0, remaining)
+
+    def recover_staged_file(self, job: dict, item: dict) -> int:
+        # A crash can fall on either side of the move into payload, before
+        # progress() records completion. A verified file needs no extra space.
+        part = part_path(item["path"])
+        try:
+            with SafeTree(self.config.staging / job["id"]) as tree:
+                source = part if tree.exists(part) else "payload/" + item["path"]
+                if source != part and not item.get("digest"):
+                    return 0
+                size = tree.size(source)
+                # The part's space can be reused or freed. This never changes
+                # the saved proof or offset used by download_file for a resume.
+                occupied = size if source == part else 0
+                if not item.get("digest") or (item["size"] is not None and size != item["size"]):
+                    return occupied
+                self.check_capacity(job["files"], item, size)
+                if not self.finish_transfer(job["id"], tree, source, item, size):
+                    return occupied
+        except FileNotFoundError:
+            # Missing staging is handled by the regular download path.
+            return 0
+        self.progress(job["id"], job["files"])
+        return 0
+
+    def check_capacity(self, files: list[dict], item: dict, expected: int | None) -> int:
+        if expected is not None and expected > self.config.max_file_bytes:
+            raise DownloadError("文件超过下载服务容量保护上限。")
+        # The manifest may omit sizes. Reserve the other selected files
+        # before accepting this response or writing a lengthless stream.
+        budget = self.config.max_work_bytes - sum(
+            other["size"] or other.get("partialBytes", 0) for other in files if other is not item)
+        if (expected or 0) > budget:
+            raise DownloadError("作品实际大小超过下载服务容量保护上限。")
+        return budget
+
+    def finish_transfer(self, job_id: str, tree: SafeTree, source: str, item: dict, size: int, received=None) -> bool:
+        if item.get("digest"):
+            algorithm, expected = item["digest"]
+            sha = hashlib.sha256()
+            check = sha if algorithm == "sha256" else hashlib.new(algorithm)
+            with tree.open(source, os.O_RDONLY) as f:
+                while chunk := f.read(1024 * 1024):
+                    self.cancel_check(job_id)
+                    sha.update(chunk)
+                    if check is not sha:
+                        check.update(chunk)
+            if check.hexdigest() != expected:
+                return False
+            sha256 = sha.hexdigest()
+        else:
+            sha256 = tree.sha256(source)
+            if received is None or sha256 != received.hexdigest():
+                return False
+        target = "payload/" + item["path"]
+        if source != target:
+            tree.move(source, target)
+        item.pop("partialSha256", None)
+        item.update(size=size, sha256=sha256, done=True, partialBytes=size)
+        return True
 
     def download_file(self, job_id: str, files: list[dict], index: int, tree: SafeTree):
         item = files[index]
-        part = "parts/" + hashlib.sha256(item["path"].encode()).hexdigest()
+        part = part_path(item["path"])
+        received = None if item.get("digest") else hashlib.sha256()
+
+        def discard_partial():
+            # The next request may itself fail before it can save a new offset.
+            tree.unlink(part)
+            item.pop("partialSha256", None)
+            item.update(validator=None, partialBytes=0)
+            self.progress(job_id, files)
+
+        def finish_part(actual_size):
+            if self.finish_transfer(job_id, tree, part, item, actual_size, received):
+                return
+            discard_partial()
+            if item.get("digest"):
+                raise DownloadError("文件校验值不匹配，将重新下载该文件。")
+            raise DownloadError("暂存文件与接收内容不一致，将重新下载该文件。")
+
         offset = tree.size(part) if tree.exists(part) else 0
-        if offset and not item.get("validator") and not item.get("digest"):
-            tree.unlink(part)
-            offset = 0
         if item["size"] is not None and offset > item["size"]:
-            tree.unlink(part)
+            discard_partial()
             offset = 0
+        if offset and received is not None:
+            # If-Range checks the remote version. Without a source digest,
+            # verify our local prefix separately before resuming.
+            proof = item.get("partialSha256")
+            verified = False
+            if item.get("validator") and proof and offset == item.get("partialBytes"):
+                with tree.open(part, os.O_RDONLY) as source:
+                    while chunk := source.read(1024 * 1024):
+                        self.cancel_check(job_id)
+                        received.update(chunk)
+                verified = received.hexdigest() == proof
+            if not verified:
+                discard_partial()
+                received = hashlib.sha256()
+                offset = 0
+        # Staging may have changed while paused. Persist the same offset we
+        # will request even if the source never sends a successful response.
+        if offset != item.get("partialBytes", 0):
+            item["partialBytes"] = offset
+            if not offset:
+                item["validator"] = None
+                item.pop("partialSha256", None)
+            self.progress(job_id, files)
+        # A pause or crash during verification can leave a complete part.
+        # Only an independent manifest digest can confirm its contents offline.
+        if offset and offset == item["size"] and item.get("digest"):
+            self.check_capacity(files, item, offset)
+            finish_part(offset)
+            return
         headers = {}
         if offset:
             headers["Range"] = f"bytes={offset}-"
             if item.get("validator"):
                 headers["If-Range"] = item["validator"]
         response = self.remote.get(item["url"], headers=headers)
+        saved_offset = None
         try:
             if response.status_code not in (200, 206):
                 if response.status_code in (401, 403, 404, 410):
                     raise MediaAddressRejected(f"文件下载失败（HTTP {response.status_code}）。")
                 if response.status_code == 416:
-                    tree.unlink(part)
-                    item["partialBytes"] = 0
-                    item["validator"] = None
+                    discard_partial()
                 error_type = RetryableDownloadError if response.status_code == 429 or response.status_code >= 500 else DownloadError
                 raise error_type(f"文件下载失败（HTTP {response.status_code}）。")
             encoding = response.headers.get("Content-Encoding", "identity").lower()
@@ -615,16 +759,13 @@ class Worker:
             expected = item["size"] if item["size"] is not None else total
             if expected is None and item.get("digest") is None:
                 raise DownloadError("文件没有可靠长度或校验值，无法确认完整下载。")
-            if expected is not None and expected > self.config.max_file_bytes:
-                raise DownloadError("文件超过下载服务容量保护上限。")
+            budget = self.check_capacity(files, item, expected)
             etag = response.headers.get("ETag")
             validator = etag if etag and not etag.startswith("W/") else response.headers.get("Last-Modified")
             if validator and (len(validator) > 500 or any(ord(c) < 32 for c in validator)):
                 validator = None
             if offset and item.get("validator") and validator != item["validator"]:
-                tree.unlink(part)
-                item["validator"] = None
-                item["partialBytes"] = 0
+                discard_partial()
                 raise DownloadError("断点续传时文件版本发生变化，将重新下载该文件。")
             flags = os.O_RDWR | os.O_CREAT
             with tree.open(part, flags, True) as output:
@@ -633,9 +774,14 @@ class Worker:
                     # A full response to If-Range replaces the old version. Never
                     # persist its new validator while the old prefix is still on disk.
                     os.fsync(output.fileno())
+                    if received is not None:
+                        received = hashlib.sha256()
+                if not offset:
+                    item.pop("partialSha256", None)
                 output.seek(offset)
                 item.update(validator=validator, size=expected, partialBytes=offset)
                 self.progress(job_id, files)
+                saved_offset = offset
                 last_saved = time.monotonic()
                 for chunk in response.iter_content(1024 * 1024):
                     self.cancel_check(job_id)
@@ -644,40 +790,37 @@ class Worker:
                     current = output.tell()
                     if current + len(chunk) > self.config.max_file_bytes or (expected is not None and current + len(chunk) > expected):
                         raise DownloadError("上游文件超过声明的长度，已停止。")
+                    if current + len(chunk) > budget:
+                        raise DownloadError("作品实际大小超过下载服务容量保护上限。")
                     if shutil.disk_usage(self.config.staging).free < len(chunk) + self.config.min_free_bytes:
                         raise DownloadError("NAS 可用空间不足，已暂停写入。")
                     output.write(chunk)
+                    if received is not None:
+                        received.update(chunk)
                     item["partialBytes"] = output.tell()
                     if time.monotonic() - last_saved >= 0.5:
                         output.flush()
                         with self.store.lock:
                             self.cancel_check(job_id)
                             self.store.checkpoint_transfer(job_id, index, item["partialBytes"])
+                        saved_offset = item["partialBytes"]
                         last_saved = time.monotonic()
                 output.flush()
                 os.fsync(output.fileno())
                 actual_size = output.tell()
             if expected is not None and actual_size != expected:
-                self.progress(job_id, files)
                 raise DownloadError("文件传输未完成；已保留断点。")
-            sha256 = tree.sha256(part)
-            if item.get("digest"):
-                algorithm, expected_digest = item["digest"]
-                h = hashlib.new(algorithm)
-                with tree.open(part, os.O_RDONLY) as f:
-                    while chunk := f.read(1024 * 1024):
-                        self.cancel_check(job_id)
-                        h.update(chunk)
-                if h.hexdigest() != expected_digest:
-                    tree.unlink(part)
-                    item["partialBytes"] = 0
-                    item["validator"] = None
-                    self.progress(job_id, files)
-                    raise DownloadError("文件校验值不匹配，将重新下载该文件。")
-            if sum((f["size"] or f.get("partialBytes", 0)) for f in files) > self.config.max_work_bytes:
-                raise DownloadError("作品实际大小超过下载服务容量保护上限。")
-            tree.move(part, "payload/" + item["path"])
-            item.update(size=actual_size, sha256=sha256, done=True, partialBytes=actual_size)
+            finish_part(actual_size)
+        except (Paused, requests.RequestException, DownloadError):
+            # Closing the output flushed any bytes written since the last
+            # checkpoint, including a prefix saved before a capacity limit.
+            if saved_offset is not None and received is not None and item.get("validator") and item["partialBytes"]:
+                # A single snapshot per interruption keeps chunk checkpoints cheap.
+                item["partialSha256"] = received.hexdigest()
+                self.progress(job_id, files)
+            elif saved_offset is not None and item["partialBytes"] > saved_offset:
+                self.store.checkpoint_transfer(job_id, index, item["partialBytes"])
+            raise
         finally:
             response.close()
 

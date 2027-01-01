@@ -1,4 +1,5 @@
 import { useRef, useState } from "react";
+import type { ImportAction } from "../../shared/rendererApi";
 import type { LibraryRootSummary, LibraryWorkDirectoryDepth } from "../../shared/types";
 import { ModalDialog } from "./ModalDialog";
 
@@ -161,13 +162,14 @@ export function UrlInputDialog({
 export function ManageImportDialog({ root, onCancel, onSubmit }: {
   root: LibraryRootSummary;
   onCancel: () => void;
-  onSubmit: (op: "hide" | "restore" | "delete") => Promise<void>;
+  onSubmit: (op: ImportAction) => Promise<void>;
 }) {
   const hidden = root.status === "removed";
-  const [deleting, setDeleting] = useState(false);
+  const canForget = hidden && root.canForgetImport === true && (root.workCount === 0 || root.workCount === 1);
+  const [confirm, setConfirm] = useState<"delete" | "forget" | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const submit = async (op: "hide" | "restore" | "delete") => {
+  const submit = async (op: ImportAction) => {
     if (busy) return;
     setBusy(true);
     try {
@@ -178,13 +180,17 @@ export function ManageImportDialog({ root, onCancel, onSubmit }: {
       setError(cause instanceof Error ? cause.message : "操作失败，请重试。");
     }
   };
-  const title = deleting ? "永久删除应用内副本" : hidden ? "管理已隐藏的作品" : "隐藏本机作品";
-  return <ModalDialog key={String(deleting)} className="import-dialog" role="alertdialog" titleId="import-title" descriptionId="import-description"
+  const title = confirm === "forget" ? "仅移除失效记录？" : confirm === "delete" ? "永久删除应用内副本" : hidden ? "管理已隐藏的作品" : "隐藏本机作品";
+  return <ModalDialog key={confirm ?? "manage"} className="import-dialog" role="alertdialog" titleId="import-title" descriptionId="import-description"
     busy={busy} onClose={onCancel}>
     <h3 id="import-title">{title}</h3>
     <p className="dialog-description" id="import-description">
-      「{root.name}」{deleting
-        ? "的应用内文件、编辑资料和播放进度将永久删除，收藏和列表关联也会移除。系统文件中的原件不受影响。"
+      「{root.name}」{confirm === "forget"
+        ? root.workCount === 1
+          ? "的副本目录已缺失。移除记录会清理作品索引和本地编辑资料，不会删除任何文件。"
+          : "将从「来源」中移除，不会删除任何文件。移除后无法再通过此记录恢复作品。"
+        : confirm === "delete" ? "的应用内文件、编辑资料和播放进度将永久删除，收藏和列表关联也会移除。系统文件中的原件不受影响。"
+        : canForget ? "未找到可恢复的音视频。可以重试恢复，或仅移除失效的导入记录。"
         : hidden
           ? "的副本仍占用本机空间。恢复后可从原有进度继续播放，无需重新导入。"
           : "将从资料库和播放列表中隐藏。文件、编辑资料和进度都会保留，仍占用本机空间。可在「本机 → 来源」中恢复或删除副本。"}
@@ -193,11 +199,13 @@ export function ManageImportDialog({ root, onCancel, onSubmit }: {
     {error && <p role="alert">{error}</p>}
     <div className="dialog-actions">
       <button type="button" disabled={busy} onClick={onCancel}>取消</button>
-      {hidden && !deleting && root.workCount > 0 &&
-        <button type="button" disabled={busy} onClick={() => { setError(""); setDeleting(true); }}>删除副本</button>}
-      <button type="button" disabled={busy} className={deleting ? "danger-button" : undefined}
-        onClick={() => void submit(deleting ? "delete" : hidden ? "restore" : "hide")}>
-        {busy ? "处理中…" : deleting ? "确认永久删除" : hidden ? "恢复作品" : "隐藏作品"}
+      {hidden && !confirm && (canForget || root.workCount > 0) &&
+        <button type="button" disabled={busy} onClick={() => { setError(""); setConfirm(canForget ? "forget" : "delete"); }}>
+          {canForget ? "仅移除记录" : "删除副本"}
+        </button>}
+      <button type="button" disabled={busy} className={confirm ? "danger-button" : undefined}
+        onClick={() => void submit(confirm ?? (hidden ? "restore" : "hide"))}>
+        {busy ? "处理中…" : confirm === "forget" ? "确认移除记录" : confirm === "delete" ? "确认永久删除" : hidden ? "恢复作品" : "隐藏作品"}
       </button>
     </div>
   </ModalDialog>;

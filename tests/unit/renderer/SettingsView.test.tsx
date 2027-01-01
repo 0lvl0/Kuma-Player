@@ -73,6 +73,123 @@ describe("SettingsView", () => {
     expect(connect).toHaveBeenCalledTimes(1);
   });
 
+  it("先核对移除目标和影响，取消不改当前连接，选择其他 Kikoeru 地址不发起切换", async () => {
+    const current = "https://nas.example";
+    const other = "https://audio.example/books";
+    const connect = vi.fn();
+    const remove = vi.fn().mockResolvedValue(undefined);
+    const props = { kikoeruServerUrl: current, onConnectKikoeru: connect, onRemoveKikoeru: remove };
+    const { rerender } = render(<SettingsView {...props} kikoeruAccounts={[
+      { serverUrl: other, username: "reader", hasSavedPassword: true },
+      { serverUrl: asmrServers[0].serverUrl, username: "other", hasSavedPassword: true },
+    ]} />);
+    const open = () => fireEvent.click(screen.getByRole("button", { name: "移除Kikoeru 服务器" }));
+    open();
+    expect(screen.getByText(current, { selector: "strong" })).toBeVisible();
+    expect(screen.getByText(/仅移除本机保存的连接和凭据/)).toHaveTextContent("保留离线文件和播放记录");
+    expect(screen.getByText(/停止该服务的播放/)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    expect(screen.getByLabelText("已保存的Kikoeru 服务器")).toHaveValue(current);
+    expect(remove).not.toHaveBeenCalled();
+    open();
+    const picker = screen.getByLabelText("要移除的 Kikoeru 连接");
+    expect(within(picker).getAllByRole("option")).toHaveLength(2);
+    fireEvent.change(picker, { target: { value: other } });
+    expect(screen.getByText(other, { selector: "strong" })).toBeVisible();
+    expect(screen.queryByText(/停止该服务的播放/)).toBeNull();
+    expect(remove).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "确认移除" }));
+    expect(remove).toHaveBeenCalledWith(other);
+    expect(connect).not.toHaveBeenCalled();
+    await screen.findByText("已应用修改");
+    rerender(<SettingsView {...props} />);
+    expect(screen.getByLabelText("已保存的Kikoeru 服务器")).toHaveValue(current);
+    expect(within(screen.getByRole("form", { name: "ASMR.ONE" })).queryByRole("button", { name: /移除/ })).toBeNull();
+  });
+
+  it("切换失败后默认移除未连上的地址，移除失败可重试且不会重复提交", async () => {
+    const current = "https://nas.example";
+    const other = "http://192.168.1.21:8080";
+    const connect = vi.fn().mockRejectedValue(new Error("offline"));
+    let finish!: () => void;
+    const remove = vi.fn().mockRejectedValueOnce(new Error("private details"))
+      .mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve; }));
+    render(<SettingsView kikoeruServerUrl={current} onConnectKikoeru={connect} onRemoveKikoeru={remove}
+      kikoeruAccounts={[{ serverUrl: other, username: "reader", hasSavedPassword: true }]} />);
+    fireEvent.change(screen.getByLabelText("已保存的Kikoeru 服务器"), { target: { value: other } });
+    await screen.findByText("编辑未连上的配置");
+    fireEvent.click(screen.getByRole("button", { name: "移除Kikoeru 服务器" }));
+    const picker = screen.getByLabelText("要移除的 Kikoeru 连接");
+    expect(picker).toHaveValue(other);
+    const confirm = screen.getByRole("button", { name: "确认移除" });
+    fireEvent.click(confirm);
+    expect(await screen.findByRole("alert")).toHaveTextContent("移除失败，请重试");
+    expect(picker).toHaveValue(other);
+    fireEvent.click(confirm);
+    expect(confirm).toBeDisabled();
+    expect(picker).toBeDisabled();
+    expect(screen.getByRole("button", { name: "取消" })).toBeDisabled();
+    fireEvent.click(confirm);
+    expect(remove).toHaveBeenCalledTimes(2);
+    expect(remove).toHaveBeenLastCalledWith(other);
+    await act(async () => finish());
+    expect(screen.getByLabelText("已保存的Kikoeru 服务器")).toHaveValue(current);
+    expect(screen.queryByText("编辑未连上的配置")).toBeNull();
+    expect(connect).toHaveBeenCalledTimes(1);
+  });
+
+  it("没有当前连接也能管理已保存的地址，目标失效后不会误删其他连接", async () => {
+    const account = { serverUrl: "https://offline.example", username: "reader", hasSavedPassword: true };
+    const other = { ...account, serverUrl: "https://other.example" };
+    const props = { focusServer: "kikoeru" as const, onConnectKikoeru: vi.fn(), onRemoveKikoeru: vi.fn().mockResolvedValue(undefined) };
+    const { rerender } = render(<SettingsView {...props} kikoeruAccounts={[account, other]} isConnectingKikoeru />);
+    const open = () => screen.getByRole("button", { name: "移除Kikoeru 服务器" });
+    expect(open()).toBeDisabled();
+    rerender(<SettingsView {...props} kikoeruAccounts={[account, other]} />);
+    fireEvent.click(open());
+    expect(screen.getByLabelText("要移除的 Kikoeru 连接")).toHaveValue(account.serverUrl);
+    rerender(<SettingsView {...props} kikoeruAccounts={[other]} />);
+    expect(screen.queryByRole("button", { name: "确认移除" })).toBeNull();
+    expect(props.onRemoveKikoeru).not.toHaveBeenCalled();
+    fireEvent.click(open());
+    fireEvent.click(screen.getByRole("button", { name: "确认移除" }));
+    await screen.findByText("已应用修改");
+    expect(props.onRemoveKikoeru).toHaveBeenCalledWith(other.serverUrl);
+    expect(props.onConnectKikoeru).not.toHaveBeenCalled();
+  });
+
+  it("移动端隐藏入口时可以直接移除最后一条访客连接，无需重新开启或连接", async () => {
+    window.dlsitePlayer.isMobile = true;
+    const current = "http://localhost:8080";
+    const props = { mobileSection: "kikoeru" as const, showKikoeru: false, onKikoeruVisibilityChange: vi.fn(),
+      onConnectKikoeru: vi.fn(), onRemoveKikoeru: vi.fn().mockResolvedValue(undefined) };
+    const { rerender } = render(<SettingsView {...props} kikoeruServerUrl={current} />);
+    fireEvent.click(screen.getByRole("button", { name: "移除Kikoeru 服务器" }));
+    expect(screen.getByText(current)).toBeVisible();
+    expect(screen.getByRole("switch", { name: "显示 Kikoeru 入口" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "确认移除" }));
+    expect(props.onRemoveKikoeru).toHaveBeenCalledWith(current);
+    await screen.findByText("已应用修改");
+    rerender(<SettingsView {...props} />);
+    expect(screen.queryByRole("button", { name: /移除/ })).toBeNull();
+    expect(props.onConnectKikoeru).not.toHaveBeenCalled();
+    expect(props.onKikoeruVisibilityChange).not.toHaveBeenCalled();
+  });
+
+  it("已保存的 HTTP 域名可直接移除，确认时不提示先编辑地址", async () => {
+    const current = "http://offline.local:8080";
+    const connect = vi.fn();
+    const remove = vi.fn().mockResolvedValue(undefined);
+    render(<SettingsView kikoeruServerUrl={current} onConnectKikoeru={connect} onRemoveKikoeru={remove} />);
+    expect(screen.getByText(/请编辑已保存的连接/)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "移除Kikoeru 服务器" }));
+    expect(screen.queryByText(/请编辑已保存的连接/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "确认移除" }));
+    await screen.findByText("已应用修改");
+    expect(remove).toHaveBeenCalledWith(current);
+    expect(connect).not.toHaveBeenCalled();
+  });
+
   it("submits Kikoeru credentials once and clears the password after success without storing it in the renderer", async () => {
     const onConnectKikoeru = vi.fn().mockResolvedValue(undefined);
     render(<SettingsView kikoeruServerUrl="https://kikoeru.example.test" onConnectKikoeru={onConnectKikoeru} />);
@@ -606,7 +723,9 @@ describe("SettingsView", () => {
 
     render(<SettingsView />);
     const traySwitch = screen.getByRole("switch", { name: "关闭窗口时隐藏到系统托盘" });
-    await waitFor(() => expect(screen.getByText(storedValue ? "开启" : "关闭", { exact: true })).toBeVisible());
+    // The placeholder already says "关闭" while the native value is pending.
+    await waitFor(() => expect(traySwitch).toBeEnabled());
+    expect(screen.getByText(storedValue ? "开启" : "关闭", { exact: true })).toBeVisible();
     fireEvent.click(screen.getByText("关闭窗口时隐藏到系统托盘"));
     expect(screen.getByText(storedValue ? "关闭" : "开启", { exact: true })).toBeVisible();
     expect((traySwitch as HTMLInputElement).checked).toBe(!storedValue);

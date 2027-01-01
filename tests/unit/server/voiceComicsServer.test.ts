@@ -109,6 +109,82 @@ describe("isolated voice comic service", () => {
     } finally { await instance.stop(); }
   });
 
+  it("never serves replacement bytes under stale media or artwork revisions", async () => {
+    const folder = path.join(source, "RJ01000001");
+    await fs.mkdir(folder);
+    const video = path.join(folder, "movie.mp4");
+    const cover = path.join(folder, "cover.jpg");
+    await fs.writeFile(video, "first");
+    await fs.writeFile(cover, "cover");
+    const instance = await start({ scanMediaLibrary: scanVoiceComicLibrary });
+    const read = async () => {
+      expect((await scan(instance.url)).lastError).toBeNull();
+      const { items } = await (await fetch(instance.url + "/api/works", { headers })).json();
+      const work = items[0];
+      const media = work.mediaFiles[0];
+      return { media: media.url + "?v=" + media.mediaVersion, cover: work.coverPath + "?v=" + work.coverVersion };
+    };
+    const get = (route: string, method = "GET") => fetch(instance.url + route, { method, headers: { ...headers, range: "bytes=1-3" } });
+    try {
+      const before = await read();
+      expect(await (await get(before.media)).text()).toBe("irs");
+      expect(await (await get(before.cover)).text()).toBe("ove");
+      await fs.rename(video, path.join(root, "old.mp4"));
+      await fs.rename(cover, path.join(root, "old.jpg"));
+      await fs.writeFile(video, "other");
+      await fs.writeFile(cover, "photo");
+      expect((await get(before.media)).status).toBe(404);
+      expect((await get(before.cover, "HEAD")).status).toBe(404);
+      const after = await read();
+      expect((await get(before.media, "HEAD")).status).toBe(404);
+      expect((await get(before.cover)).status).toBe(404);
+      expect(await (await get(after.media)).text()).toBe("the");
+      expect(await (await get(after.cover)).text()).toBe("hot");
+      // Legacy clients request the latest file without specifying a revision.
+      expect(await (await get(before.media.split("?")[0]!)).text()).toBe("the");
+    } finally { await instance.stop(); }
+  });
+
+  it("checks versioned reads against the file even when an older index has no revision", async () => {
+    const video = path.join(source, "RJ01000001.mp4");
+    await fs.writeFile(video, "first");
+    const index = await scanVoiceComicLibrary(source);
+    const file = index.works[0]!.files[0]!;
+    const route = "/api/media/" + file.id;
+    const versioned = route + "?v=" + file.mediaVersion;
+    delete file.mediaVersion;
+    const instance = await start({ scanMediaLibrary: async () => index });
+    const get = (path: string, method = "GET") => fetch(instance.url + path, { method, headers: { ...headers, range: "bytes=0-1" } });
+    try {
+      expect((await scan(instance.url)).lastError).toBeNull();
+      expect(await (await get(versioned)).text()).toBe("fi");
+      await fs.rename(video, path.join(root, "old.mp4"));
+      await fs.writeFile(video, "other");
+      expect((await get(versioned)).status).toBe(404);
+      expect((await get(versioned, "HEAD")).status).toBe(404);
+      expect(await (await get(route)).text()).toBe("ot");
+    } finally { await instance.stop(); }
+  });
+
+  it.skipIf(process.platform === "win32")("keeps control characters out of comic display paths without merging media", async () => {
+    const folder = path.join(source, "RJ01000001");
+    await fs.mkdir(folder);
+    await fs.writeFile(path.join(folder, "01\tintro.mp4"), "tab");
+    await fs.writeFile(path.join(folder, "01 intro.mp4"), "space");
+    const instance = await start({ scanMediaLibrary: scanVoiceComicLibrary });
+    try {
+      expect((await scan(instance.url)).lastError).toBeNull();
+      const { items } = await (await fetch(instance.url + "/api/works", { headers })).json();
+      const files = items[0].mediaFiles;
+      const tab = files.find((file: { path: string }) => file.path.endsWith("01\tintro.mp4"));
+      const space = files.find((file: { path: string }) => file.path.endsWith("01 intro.mp4"));
+      expect(tab.relativePath).toBe("RJ01000001/01␉intro.mp4");
+      expect(space.relativePath).toBe("RJ01000001/01 intro.mp4");
+      expect(tab.id).not.toBe(space.id);
+      expect(await (await fetch(instance.url + tab.url, { headers })).text()).toBe("tab");
+    } finally { await instance.stop(); }
+  });
+
   it("protects its index, scan, cached covers and video while keeping health public", async () => {
     const instance = await start();
     try {

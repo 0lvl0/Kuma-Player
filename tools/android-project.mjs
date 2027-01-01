@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process'
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { androidRustFlags } from './android-rustflags.mjs'
 import { mobileBuild } from '../mobile/build-number.mjs'
 import { updateCounter } from './build-counter.mjs'
 import { finishPackage, watchPackage } from './verify-package.mjs'
@@ -113,7 +114,10 @@ if (plan) {
   const result = spawnSync(process.execPath, [
     cli, 'android', 'build', '--target', 'aarch64', '--config', config, ...args,
   ], {
-    cwd: root, stdio: 'inherit', env: { ...process.env, KUMA_MOBILE_BUILD: String(plan.number) },
+    cwd: root, stdio: 'inherit', env: {
+      ...process.env, KUMA_MOBILE_BUILD: String(plan.number),
+      CARGO_ENCODED_RUSTFLAGS: androidRustFlags(root, process.env),
+    },
   })
   if (result.error) throw result.error
   if (result.status !== 0) process.exit(result.status ?? 1)

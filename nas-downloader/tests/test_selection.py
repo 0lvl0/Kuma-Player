@@ -9,6 +9,7 @@ import os
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -184,6 +185,20 @@ class SelectionTests(Base):
         self.assertEqual(self.remote.json_requests, [])
 
     @unittest.skipUnless(os.name == "posix", "Requires POSIX directory descriptors")
+    def test_hidden_and_nas_metadata_paths_do_not_count_as_library_works(self):
+        root = self.config.library
+        (root / ".RJ123456.link").symlink_to(self.root / "missing")
+        for path in (".Trash/RJ123456", "分类/@eaDir/RJ123456", ".RJ123456"):
+            hidden = root / path / "01.wav"
+            hidden.parent.mkdir(parents=True)
+            hidden.write_bytes(b"old")
+        self.assertEqual(self.worker.inventory("RJ123456")["state"], "missing")
+        self.assertEqual(self.process()["state"], "completed")
+        self.assertEqual((root / "RJ123456/音频/01.wav").read_bytes(), b"abcd")
+        self.assertEqual((root / ".Trash/RJ123456/01.wav").read_bytes(), b"old")
+        self.assertEqual(self.worker.inventory("RJ123456")["destination"], "RJ123456")
+
+    @unittest.skipUnless(os.name == "posix", "Requires POSIX directory descriptors")
     def test_empty_or_metadata_only_directory_blocks_writes_until_rechecked(self):
         folder = self.config.library / "RJ123456"
         folder.mkdir()
@@ -315,6 +330,25 @@ class LocalDownloadTree:
 
 
 class DownloadScopeTests(Base):
+    def test_unknown_size_cannot_exceed_work_capacity_while_streaming(self):
+        self.worker.config = replace(self.config, max_work_bytes=8)
+        self.remote.nodes[1].pop("size")
+        self.remote.nodes[1]["sha256"] = hashlib.sha256(b"hello").hexdigest()
+        job = self.job()
+        for has_length in (True, False):
+            with self.subTest(has_length=has_length):
+                files = self.worker.prepare(job)["files"]
+                root = self.config.staging / str(has_length)
+                root.mkdir()
+                response = Response(b"hello")
+                if not has_length:
+                    del response.headers["Content-Length"]
+                self.remote.scripted[CDN + "/readme"] = [response]
+                with self.assertRaisesRegex(DownloadError, "容量"):
+                    self.worker.download_file(job["id"], files, 1, LocalDownloadTree(root))
+                self.assertTrue(response.closed)
+                self.assertEqual(sum(p.stat().st_size for p in root.rglob("*") if p.is_file()), 0)
+
     def test_actual_download_loop_only_requests_selected_mp3_and_no_se_wav_bytes(self):
         remote = variant_remote()
         worker = Worker(self.config, self.store, remote, self.kikoeru)

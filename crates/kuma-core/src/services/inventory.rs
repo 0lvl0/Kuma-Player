@@ -14,10 +14,10 @@ pub(super) async fn lookup(
     profile: Option<&Profile>,
     target: Option<u64>,
 ) -> Result<Value, String> {
-    let roots = core
+    let (roots, scopes) = core
         .blocking(|core| {
             let db = core.db.lock().map_err(|_| "无法读取 NAS 资料来源。")?;
-            library::remote_roots(&db)
+            Ok((library::remote_roots(&db)?, kikoeru::inventory_scopes(&db)?))
         })
         .await?;
     let mut sources = roots
@@ -56,11 +56,12 @@ pub(super) async fn lookup(
         result["message"] = json!("尚未连接可仓检的 NAS 资料库，也未配置可用的 NAS 下载服务。");
         return Ok(result);
     }
+    let origin = &scopes;
     let checks = join_all(sources.into_iter().map(|(ty, base, _)| async move {
         if ty == "kikoeru" {
-            contains_kikoeru(core, &base, id).await
+            contains_kikoeru(core, origin, &base, id).await
         } else {
-            contains_remote(core, &base, id).await
+            contains_remote(core, origin, &base, id).await
         }
     }));
     let (mut matches, service, selected) = tokio::join!(
@@ -75,12 +76,7 @@ pub(super) async fn lookup(
         },
         async {
             if let Some(root) = target {
-                let page = kikoeru::dispatch(
-                    core,
-                    "kikoeru:listWorks",
-                    json!({"rootId":root,"query":id,"page":1,"pageSize":100}),
-                )
-                .await;
+                let page = origin.search(core, root, id).await;
                 Some(match page {
                     Ok(page) => match_target(page, id),
                     Err(_) => json!({"state":"unavailable"}),
@@ -122,7 +118,14 @@ pub(super) async fn lookup(
         result["inLibrary"] = service["inLibrary"].clone();
         result["indexed"] = json!(false);
     }
-    Ok(result)
+    core.blocking(move |core| {
+        let db = core.db.lock().map_err(|_| "无法读取 NAS 资料来源。")?;
+        if kikoeru::inventory_scopes(&db)? != scopes {
+            return Err("Kikoeru 来源或账号已切换，请重新检查 NAS 库存。".into());
+        }
+        Ok(result)
+    })
+    .await
 }
 
 // Number17 can return translations related to a code. Only an unambiguous
@@ -186,17 +189,29 @@ fn matches_work(work: &Value, id: &str) -> bool {
     nas::work_id(&json!(format!("RJ{number}"))).is_ok_and(|s| s == id)
 }
 
-async fn contains_kikoeru(core: &Arc<Core>, base: &str, id: &str) -> Option<bool> {
+async fn contains_kikoeru(
+    core: &Arc<Core>,
+    origin: &kikoeru::InventorySources,
+    base: &str,
+    id: &str,
+) -> Option<bool> {
     let number = id.get(2..)?.parse::<u32>().ok()?;
-    match read(core, base, &format!("/api/work/{number}")).await? {
+    match read(core, origin, base, &format!("/api/work/{number}")).await? {
         (404, _) | (200, None) => Some(false),
         (200, Some(work)) => matches_work(&work, id).then_some(true),
         (500, _) => {
-            let search = read(core, base, &format!("/api/search/{id}?page=1&pageSize=100")).await?;
+            let search = read(
+                core,
+                origin,
+                base,
+                &format!("/api/search/{id}?page=1&pageSize=100"),
+            )
+            .await?;
             let (200, Some(page)) = (match search.0 {
                 404 | 405 => {
                     read(
                         core,
+                        origin,
                         base,
                         &format!("/api/search?keyword={id}&page=1&pageSize=100"),
                     )
@@ -222,7 +237,12 @@ async fn contains_kikoeru(core: &Arc<Core>, base: &str, id: &str) -> Option<bool
     }
 }
 
-async fn contains_remote(core: &Arc<Core>, base: &str, id: &str) -> Option<bool> {
+async fn contains_remote(
+    core: &Arc<Core>,
+    origin: &kikoeru::InventorySources,
+    base: &str,
+    id: &str,
+) -> Option<bool> {
     let mut seen = HashSet::new();
     let mut cursor = String::new();
     for _ in 0..50 {
@@ -235,7 +255,7 @@ async fn contains_remote(core: &Arc<Core>, base: &str, id: &str) -> Option<bool>
                     .finish(),
             );
         }
-        let (200, Some(page)) = read(core, base, &path).await? else {
+        let (200, Some(page)) = read(core, origin, base, &path).await? else {
             return None;
         };
         if page["items"]
@@ -258,7 +278,12 @@ async fn contains_remote(core: &Arc<Core>, base: &str, id: &str) -> Option<bool>
 
 // Preserve the difference between a genuinely empty 200 response and JSON
 // null. Some Kikoeru forks return no response body for absent work IDs.
-async fn read(core: &Arc<Core>, base: &str, path: &str) -> Option<(u16, Option<Value>)> {
+async fn read(
+    core: &Arc<Core>,
+    origin: &kikoeru::InventorySources,
+    base: &str,
+    path: &str,
+) -> Option<(u16, Option<Value>)> {
     let url = Url::parse(base).ok()?;
     if !matches!(url.scheme(), "http" | "https")
         || url.query().is_some()
@@ -268,7 +293,9 @@ async fn read(core: &Arc<Core>, base: &str, path: &str) -> Option<(u16, Option<V
     {
         return None;
     }
-    let response = kikoeru::inventory_response(core, base, path).await.ok()?;
+    let response = kikoeru::inventory_response(core, origin, base, path)
+        .await
+        .ok()?;
     let status = response.status().as_u16();
     if status != 200 {
         return Some((status, None));

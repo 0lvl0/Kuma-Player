@@ -138,6 +138,36 @@ function setupFeed(load: (params: FeedRequest) => Promise<KikoeruWorksPage>, ini
   return { ...renderHook(useKikoeruLibrary, { wrapper, initialProps }), list, client };
 }
 
+it("移除连接后迟到的账号结果不能重新出现，目录缓存只清理对应来源", async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  clients.push(client);
+  const other = { serverUrl: asmrRoot.path, username: "listener", hasSavedPassword: true };
+  const original = [{ serverUrl: root.path, username: "a", hasSavedPassword: true }, other];
+  const accountsKey = ["kikoeru-accounts"];
+  const otherTracks = ["kikoeru", 980, asmrRoot.path, "tracks", "99"];
+  client.setQueryData(accountsKey, original);
+  client.setQueryData(otherTracks, ["preserve"]);
+  client.setQueryData(tracksKey, tracks("first.mp3"));
+  let reads = 0;
+  let finish!: (value: typeof original) => void;
+  const delayed = new Promise<typeof original>(resolve => { finish = resolve; });
+  vi.spyOn(api, "invoke").mockImplementation(async channel => {
+    if (channel === channels.kikoeruAccounts) return (++reads === 1 ? await delayed : [other]) as never;
+    if (channel === channels.kikoeruRemoveConnection) return [] as never;
+    throw new Error("移除操作不应访问服务器");
+  });
+  const wrapper = ({ children }: PropsWithChildren) => <QueryClientProvider client={client}>{children}</QueryClientProvider>;
+  const hook = renderHook(useKikoeruLibrary, { wrapper, initialProps: { ...feedOptions, catalogEnabled: false } });
+  let pending!: Promise<void>;
+  act(() => { pending = client.invalidateQueries({ queryKey: accountsKey }); });
+  await waitFor(() => expect(reads).toBe(1));
+  await act(async () => { await hook.result.current.removeConnection(root.path); });
+  await act(async () => { finish(original); await pending; });
+  await waitFor(() => expect(hook.result.current.accounts).toEqual([other]));
+  expect(client.getQueryData(tracksKey)).toBeUndefined();
+  expect(client.getQueryData(otherTracks)).toEqual(["preserve"]);
+});
+
 describe("在线目录授权", () => {
   const denied = new Error("KIKOERU_ERROR:auth_required:需要重新登录");
   it.each([root, asmrRoot])("明确失去授权会清空同一来源并暂停自动读取，重新登录后恢复 %o", async source => {

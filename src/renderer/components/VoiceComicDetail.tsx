@@ -4,7 +4,7 @@ import type { ComicPaging } from "../hooks/usePagedVoiceComics";
 import { ComicCover } from "./ComicCover";
 import { FavoriteButton } from "./WorkFavorites";
 import type { VoiceComicLibraryViewProps, VoiceComicVersion, VoiceComicWork } from "./VoiceComicLibraryView";
-import { editionLabels, formatDuration, pageLayout, productCode, sharedVersionFolder, tagKey, useOfficialComicTags, withComicTags } from "./comicPresentation";
+import { editionLabels, formatDuration, pageLayout, productCode, tagKey, useOfficialComicTags, versionFileLabels, withComicTags } from "./comicPresentation";
 import { getDlsiteProductPage } from "./workMetadata";
 import "./voice-comic-detail.css";
 
@@ -26,7 +26,7 @@ export function VoiceComicDetail({ work, paging, collectionAction, onBack, onTag
   useOfficialComicTags(product ? code : null, onLoadDlsiteTags, paging.setOfficial);
   const { title, tags, versions } = withComicTags(work, paging.official);
   const labels = new Map(paging.official.get(code ?? "")?.map(tag => [tagKey(tag.original), tag.label]));
-  const folder = sharedVersionFolder(versions);
+  const fileLabels = versionFileLabels(versions);
   const duration = formatDuration(work.durationMs);
   useLayoutEffect(() => {
     // iOS keeps one detail scroll view alive between successive works.
@@ -78,10 +78,7 @@ export function VoiceComicDetail({ work, paging, collectionAction, onBack, onTag
       <section className="comic-work-editions" aria-label="播放版本">
         <h2>播放版本 <small>{versions.length}</small></h2>
         {paging.detailRemoved ? <p role="status">这部作品已不在当前资料库中。你仍可查看详情，返回后可浏览其他作品。</p>
-          : versions.length ? versions.map(version => {
-          const file = version.title.slice(folder.length);
-          const extension = "." + version.format.toUpperCase();
-          const name = file.toUpperCase().endsWith(extension) ? file.slice(0, -extension.length) : file;
+          : versions.length ? versions.map((version, index) => {
           const edition = editionLabels[version.edition];
           const layout = pageLayout(version.title);
           const time = formatDuration(version.durationMs);
@@ -90,7 +87,7 @@ export function VoiceComicDetail({ work, paging, collectionAction, onBack, onTag
             onClick={() => onPlay(work, version)}>
             <span className="comic-work-play"><Play weight="fill" size={17} aria-hidden="true" /></span>
             <span className="comic-work-file">
-              <strong dir="auto">{name || file}</strong>
+              <strong dir="auto">{fileLabels[index]}</strong>
               <span>{[edition, layout, version.format].filter(Boolean).join(" · ")}
                 {version.id === lastVersionId && <em>上次播放</em>}
               </span>

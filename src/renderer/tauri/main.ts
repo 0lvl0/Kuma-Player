@@ -18,6 +18,13 @@ const platform = mobile ?? (navigator.platform.startsWith("Mac") ? "darwin"
 let subtitleIntent = Date.now() * 1000;
 let subtitleFrame: unknown;
 let checkId = Date.now() * 1000;
+let sizeCheckId = Date.now() * 1000;
+// A quick rotate and close must reach the native window in that order.
+let statusBarUpdate = Promise.resolve();
+function setVideoStatusBarHidden(hidden: boolean) {
+  statusBarUpdate = statusBarUpdate.then(() => request<void>("window:videoStatusBarHidden", hidden))
+    .catch(() => console.warn("无法更新视频状态栏。"));
+}
 const bridge: RendererApi = {
   appUpdates: platform === "linux" ? undefined : {
     allowAutomaticCheck: import.meta.env.PROD,
@@ -37,6 +44,17 @@ const bridge: RendererApi = {
   offline: {
     summary: verify => request("library:offline", { op: "summary", verify }),
     list: workId => request("library:offline", { op: "list", workId }),
+    sizes: async (input, signal) => {
+      if (signal.aborted) return [];
+      const requestId = ++sizeCheckId;
+      const cancel = () => void request("library:offline", { op: "cancelSizes", requestId }).catch(() => {});
+      signal.addEventListener("abort", cancel, { once: true });
+      try {
+        return await request("library:offline", { ...input, op: "sizes", requestId });
+      } finally {
+        signal.removeEventListener("abort", cancel);
+      }
+    },
     download: input => request("library:offline", { op: "download", ...input }),
     progress: () => request("library:offline", { op: "progress" }),
     cancel: workId => request("library:offline", { op: "cancel", workId }),
@@ -49,8 +67,10 @@ const bridge: RendererApi = {
     onChange: callback => subscribe("routes:changed", callback),
   },
   nativeAudio: mobile ? nativeTransport() : undefined,
-  manageImport: mobile ? (rootId, op) => request("library:manageImport", { rootId, op }) : undefined,
+  manageImport: mobile ? (rootId, op, workCount) => request("library:manageImport",
+    op === "forget" ? { rootId, op, workCount } : { rootId, op }) : undefined,
   setWindowAppearance: mobile === "ios" ? appearance => request("window:appearance", appearance) : undefined,
+  setVideoStatusBarHidden: mobile ? setVideoStatusBarHidden : undefined,
   sleepTimer: mobile ? {
     read: () => request("audio:command", { op: "sleepTimer" }),
     set: choice => request("audio:command", choice === "track" ? { op: "sleepTimer", track: true }
@@ -99,6 +119,8 @@ function publishVisibility() {
   void request("audio:command", { op: "visible", value: !document.hidden }).catch(() => {});
 }
 if (mobile) {
+  // The WebView can be reloaded without unmounting the previous player.
+  setVideoStatusBarHidden(false);
   publishVisibility();
   document.addEventListener("visibilitychange", publishVisibility);
 }

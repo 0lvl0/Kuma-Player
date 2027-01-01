@@ -44,10 +44,14 @@ ffmpeg -v error -f lavfi -i "sine=frequency=550:duration=3" -ac 2 -c:a vorbis -s
 ffmpeg -v error -f lavfi -i "sine=frequency=660:sample_rate=48000:duration=240" -ac 2 -fflags +bitexact d.wav
 ffmpeg -v error -f lavfi -i "color=c=skyblue:s=640x480" -frames:v 1 cover.jpg
 cat > entry.c <<'EOF'
+#include <stdint.h>
 extern void probe_start(void);
 extern void probe_event(const char *);
 static void (*audio_command)(const char *);
 void kuma_register_native_audio(void (*callback)(const char *)) { audio_command = callback; }
+// This audio-only probe has no WebView.
+void kuma_register_appearance(void (*callback)(void *, int32_t)) { (void)callback; }
+void kuma_register_video_status_bar(void (*callback)(void *, _Bool)) { (void)callback; }
 void start_app(void) { probe_start(); }
 void kuma_ios_event(int event) {}
 void kuma_native_audio_event(const char *json) { probe_event(json); }

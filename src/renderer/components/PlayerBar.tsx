@@ -49,6 +49,37 @@ export interface PlaybackTransportState {
 
 type Handoff = { positionMs: number; autoplay: boolean };
 
+// A pause can still be saving when its decoder is replaced. Keep only the
+// active players and their latest outstanding write, including across remounts.
+type PlaybackSource = { key: string; active: number; latest?: symbol };
+const playbackSources = new Map<string, PlaybackSource>();
+
+function acquirePlaybackSource(key: string): PlaybackSource {
+  const source = playbackSources.get(key) ?? { key, active: 0 };
+  source.active++;
+  playbackSources.set(key, source);
+  return source;
+}
+
+function forgetIdleSource(source: PlaybackSource) {
+  if (!source.active && !source.latest && playbackSources.get(source.key) === source) playbackSources.delete(source.key);
+}
+
+// A different account can reuse the same work and media identifiers.
+export function invalidatePlaybackSource(rootId: number) {
+  const prefix = `kikoeru:root-${rootId}:`;
+  for (const key of playbackSources.keys()) if (key.startsWith(prefix)) playbackSources.delete(key);
+}
+
+// A mobile queue can return to native playback before WebView receives
+// its last acknowledgement. The committed native progress takes precedence.
+export function supersedeWebCheckpoint(workId: string) {
+  const source = playbackSources.get(workId);
+  if (!source) return;
+  source.latest = undefined;
+  forgetIdleSource(source);
+}
+
 export interface PlayerBarProps {
   initialVolume?: number;
   handoff?: Handoff | null;
@@ -61,6 +92,8 @@ export interface PlayerBarProps {
   currentMediaUrl: string | null;
   currentMediaType: PlayerMediaType | null;
   currentFilePath: string | null;
+  entryKey?: string | null;
+  localMove?: RefObject<{ entry: string; from: string; to: string } | null>;
   mediaId?: string;
   workId?: string | null;
   workTitle: string | null;
@@ -154,6 +187,8 @@ export function PlayerBar({
   currentMediaUrl,
   currentMediaType,
   currentFilePath,
+  entryKey,
+  localMove,
   mediaId,
   workId,
   workTitle,
@@ -172,7 +207,7 @@ export function PlayerBar({
   onPlaybackIntent,
   onPlaybackStarted,
   canAutoAdvance,
-  onStop,
+  onStop: stopPlayback,
   onPrevious,
   onNext,
   canPrevious = false,
@@ -205,6 +240,7 @@ export function PlayerBar({
   const restartPathRef = useRef<string | null>(null);
   const mediaIdentityRef = useRef<string | null>(null);
   const webResume = useRef<(Handoff & { source: Handoff }) | null>(null);
+  const localResume = useRef<(Handoff & { entry: string; path: string }) | null>(null);
   const saveTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const playbackIntent = useRef(onPlaybackIntent);
   playbackIntent.current = onPlaybackIntent;
@@ -214,9 +250,14 @@ export function PlayerBar({
   queuedPlay.current = onQueuedPlay;
   const activePlaybackRef = useRef<{
     element: HTMLMediaElement;
+    source: PlaybackSource;
     filePath: string | null;
     restoring: boolean;
     canSave: boolean;
+    checkpoint?: {
+      filePath: string; positionMs: number; durationMs: number | null; relativePath: string | null;
+      writing: Promise<boolean>; retryOnFailure?: boolean;
+    };
     pending?: () => void;
     confirm: () => void;
     fail: (message: string) => void;
@@ -410,12 +451,23 @@ export function PlayerBar({
   const checkpointName = useRef(trackName);
   const pendingWrites = useRef(new Set<Promise<boolean>>());
   const pausingForUpdate = useRef<HTMLMediaElement | null>(null);
+  const onStop = stopPlayback && (() => {
+    // An explicit stop is the last chance to save a paused track. A pending
+    // pause write could still fail after the transport has gone away.
+    const active = activePlaybackRef.current;
+    if (active?.element.paused && active.checkpoint && pendingWrites.current.has(active.checkpoint.writing)) {
+      active.checkpoint = undefined;
+    }
+    stopPlayback();
+  });
   useEffect(() => { checkpointName.current = trackName; }, [trackName]);
-  const persistPlaybackState = useCallback((element: HTMLMediaElement, filePath: string | null) => {
+  const persistPlaybackState = useCallback((element: HTMLMediaElement, filePath: string | null, reason?: "final" | "update") => {
     // Restoring an existing position can itself emit seeked on a paused
     // element. It must not create a new entry in Recently Played.
     const active = activePlaybackRef.current;
     if (!active?.canSave || active.element !== element || active.pending) return;
+    const source = active.source;
+    if (playbackSources.get(source.key) !== source) return;
     if (!filePath || !Number.isFinite(element.currentTime) || element.currentTime < 0) return;
     // Stopping during restore must not replace the saved position with the initial zero.
     if (element.currentTime === 0 && (element.error || activePlaybackRef.current?.restoring)) return;
@@ -423,29 +475,55 @@ export function PlayerBar({
       ? Math.floor(element.duration * 1000)
       : null;
     const positionMs = Math.floor(element.currentTime * 1000);
-    if (workId?.startsWith("voice-comic:")) onComicProgress?.(workId, filePath, positionMs, durationMs);
-    try {
-      const writing = Promise.resolve(api.invoke<{ ok: boolean; progress?: number }>(channels.playbackSaveState, {
-        filePath,
-        positionMs,
-        durationMs,
-        ...(workId?.startsWith("kikoeru:") && checkpointName.current ? {
-          workId, relativePath: checkpointName.current,
-          ...(window.dlsitePlayer?.isTauri && mediaId ? { mediaId, type: currentMediaType } : {}),
-        } : {}),
-      })).then((result) => {
-        if (workId && result?.ok && typeof result.progress === "number") onProgressSaved?.(workId, result.progress);
-        return result?.ok === true;
-      }).catch(() => false);
-      const pending = pendingWrites.current;
-      pending.add(writing);
-      void writing.then(() => pending.delete(writing));
-      return writing;
-    } catch {
-      // App shutdown can tear down IPC before the media element unmounts.
-      return false;
+    const move = localMove?.current;
+    if (move && move.entry === entryKey && move.from === filePath) filePath = move.to;
+    const relativePath = workId?.startsWith("kikoeru:") ? checkpointName.current : null;
+    // Natural completion can deliver pause, ended and source cleanup in order.
+    // Share only the last pending or successful write for this exact playback.
+    const last = active.checkpoint;
+    if (reason !== "update" && last?.positionMs === positionMs && last.durationMs === durationMs &&
+      last.relativePath === relativePath && (last.filePath === filePath || !pendingWrites.current.has(last.writing))) {
+      if (reason === "final") last.retryOnFailure = true;
+      return last.writing;
     }
-  }, [onProgressSaved, onComicProgress, workId, mediaId, currentMediaType]);
+    if (workId?.startsWith("voice-comic:")) onComicProgress?.(workId, filePath, positionMs, durationMs);
+    const payload = {
+      filePath, positionMs, durationMs,
+      ...(relativePath ? {
+        workId, relativePath,
+        ...(window.dlsitePlayer?.isTauri && mediaId ? { mediaId, type: currentMediaType } : {}),
+      } : {}),
+    };
+    const attempt = Symbol();
+    source.latest = attempt;
+    const latest = () => source.latest === attempt && playbackSources.get(source.key) === source;
+    const save = async () => {
+      try {
+        return await api.invoke<{ ok: boolean; progress?: number }>(channels.playbackSaveState, payload);
+      } catch {
+        // App shutdown can tear down IPC before the media element unmounts.
+        return null;
+      }
+    };
+    const writing = save().then(async result => {
+      // A final event shared an unfinished pause write. If it failed, retry
+      // its snapshot once, without reading the next track's name or clock.
+      if (!result?.ok && reason !== "update" && active.checkpoint?.retryOnFailure && latest()) result = await save();
+      // A final event can also run between this response and promise cleanup.
+      if (!result?.ok && active.checkpoint?.writing === writing) active.checkpoint = undefined;
+      if (workId && latest() && result?.ok && typeof result.progress === "number") onProgressSaved?.(workId, result.progress);
+      return result?.ok === true;
+    }).catch(() => false);
+    const pending = pendingWrites.current;
+    pending.add(writing);
+    active.checkpoint = { filePath, positionMs, durationMs, relativePath, writing };
+    void writing.then(() => {
+      pending.delete(writing);
+      if (source.latest === attempt) source.latest = undefined;
+      forgetIdleSource(source);
+    });
+    return writing;
+  }, [onProgressSaved, onComicProgress, workId, mediaId, currentMediaType, localMove, entryKey]);
 
   useEffect(() => registerUpdatePlayback(async () => {
     const active = activePlaybackRef.current;
@@ -466,7 +544,7 @@ export function PlayerBar({
       let saved = !previous.includes(false);
       if (active && active === activePlaybackRef.current && active.canSave && !active.pending) {
         const position = active.element.currentTime;
-        saved = await persistPlaybackState(active.element, active.filePath) === true;
+        saved = await persistPlaybackState(active.element, active.filePath, "update") === true;
         if (position !== active.element.currentTime) throw new Error("播放位置已改变，请重试。");
       }
       if (!saved) throw new Error("未能保存播放进度，已取消安装。请稍后重试。");
@@ -480,10 +558,10 @@ export function PlayerBar({
     }
   }), [holdAutoplay, persistPlaybackState]);
 
-  const persistActivePlaybackState = useCallback((element: HTMLMediaElement) => {
+  const persistActivePlaybackState = useCallback((element: HTMLMediaElement, reason?: "final") => {
     const activePlayback = activePlaybackRef.current;
     if (!activePlayback || activePlayback.element !== element) return;
-    persistPlaybackState(element, activePlayback.filePath);
+    persistPlaybackState(element, activePlayback.filePath, reason);
   }, [persistPlaybackState]);
 
   useEffect(() => {
@@ -534,7 +612,7 @@ export function PlayerBar({
       if (el.loop) return;
       if (window.dlsitePlayer?.planPlayback && (!el.ended || activePlaybackRef.current?.element !== el)) return;
       setPlaying(false);
-      persistActivePlaybackState(el);
+      persistActivePlaybackState(el, "final");
       if (finishWebTrack?.() || canAutoAdvance?.() === false) return;
       if (advance.current) {
         advance.current();
@@ -596,10 +674,12 @@ export function PlayerBar({
     // One native handoff can outlive several signed URLs, including the
     // interval without a URL while the gateway resolves a replacement.
     if (webResume.current?.source !== handoff) webResume.current = null;
-    const resume = webResume.current ?? handoff;
+    const local = localResume.current;
+    const resume = webResume.current ?? handoff ?? (local && local.path === currentFilePath && local.entry === entryKey ? local : null);
+    if (currentMediaUrl || local?.entry !== entryKey || local?.path !== currentFilePath) localResume.current = null;
     const requestId = ++loadRequestRef.current;
     const mediaIdentity = currentMediaType && currentMediaUrl
-      ? `${currentMediaType}:${currentFilePath ?? currentMediaUrl}`
+      ? JSON.stringify([currentMediaType, entryKey, currentFilePath ?? currentMediaUrl])
       : null;
     const restoresInMemoryPosition = mediaIdentity !== null && mediaIdentity === mediaIdentityRef.current;
     const inMemoryPositionSeconds = restoresInMemoryPosition ? currentTimeRef.current : 0;
@@ -650,7 +730,8 @@ export function PlayerBar({
     let disposed = false;
     let confirmed = false;
     const onStarted = started.current;
-    const activePlayback = { element: el, filePath: currentFilePath, restoring: true, pending: queuedPlay.current, canSave: false,
+    const source = acquirePlaybackSource(workId ?? `file:${currentFilePath ?? currentMediaUrl}`);
+    const activePlayback = { element: el, source, filePath: currentFilePath, restoring: true, pending: queuedPlay.current, canSave: false,
       fail(message: string) {
         if (disposed || isReconnecting(el)) return;
         onPlaybackError?.(message);
@@ -711,6 +792,9 @@ export function PlayerBar({
             onTimeUpdateRef.current?.(restoredSeconds);
           }
         }
+        // The preceding local decoder already played this selection. A
+        // paused replacement can accept queue edits without starting audio.
+        if (local && local === resume && !local.autoplay) onStarted?.();
       };
       const play = () => {
         const current = ++attempt;
@@ -758,7 +842,7 @@ export function PlayerBar({
           if (busy) onPlaybackRecovered?.();
         }, { local: workId?.startsWith("local:"), onUnsupported: () => onPlaybackError?.(describeMediaError(el)) });
       }
-      if (!handoff && !restoresInMemoryPosition && !fromStart) {
+      if (!resume && !restoresInMemoryPosition && !fromStart) {
         try {
           if (currentFilePath) {
             const state = await api.invoke<{ positionMs: number; durationMs: number | null } | null>(
@@ -782,7 +866,18 @@ export function PlayerBar({
 
     return () => {
       if (handoff && !activePlayback.restoring) checkpointForReload(!el.paused);
-      persistPlaybackState(el, currentFilePath);
+      persistPlaybackState(el, currentFilePath, "final");
+      const move = localMove?.current;
+      if (move && move.entry === entryKey && move.from === currentFilePath) {
+        localMove.current = null;
+        if (!el.ended && (activePlayback.canSave || (local && local === resume))) {
+          const positionMs = local && local === resume && activePlayback.restoring
+            ? local.positionMs : checkpointForReload(!el.paused);
+          localResume.current = { entry: move.entry, path: move.to, positionMs, autoplay: !el.paused };
+        }
+      }
+      source.active--;
+      forgetIdleSource(source);
       if (window.dlsitePlayer?.isMobile && window.dlsitePlayer.nativeAudio && !el.isConnected && el.hasAttribute("src")) {
         el.pause();
         el.removeAttribute("src");
@@ -796,7 +891,7 @@ export function PlayerBar({
       stopWatching?.();
       removeLoadedListener?.();
     };
-  }, [audioRef, currentFilePath, currentMediaType, currentMediaUrl, getActiveMediaElement, handoff, onPlaybackError, onPlaybackRecovered, persistPlaybackState, retryHandoff, scrub, videoRef, workId]);
+  }, [audioRef, currentFilePath, currentMediaType, currentMediaUrl, entryKey, getActiveMediaElement, handoff, localMove, onPlaybackError, onPlaybackRecovered, persistPlaybackState, retryHandoff, scrub, videoRef, workId]);
 
   // Docking keeps the video playing, so there may be no pause or checkpoint yet.
   useEffect(() => {

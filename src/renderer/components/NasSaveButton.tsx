@@ -1,5 +1,5 @@
 import { ArrowsClockwise, CheckCircle, DownloadSimple, SpinnerGap, WarningCircle } from "@phosphor-icons/react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { channels } from "../../main/ipc/channels";
 import { isAsmrServerUrl } from "../../shared/kikoeruProvider";
 import { nasInventoryNotice, normalizeNasWorkId, type NasDownloadConfig, type NasDownloadSource, type NasDownloadPreview, type NasWorkInventory } from "../../shared/nasDownload";
@@ -13,6 +13,26 @@ import type { KikoeruSource } from "./KikoeruSourceHint";
 import { NasDownloadSelectionDialog } from "./NasDownloadSelectionDialog";
 import "./nas-download.css";
 
+// Invalidate cached inventory and active controls even if the user has
+// left settings. A token change can select a different account at the same URL.
+let nasRevision = 0;
+type ConnectionListener = (config: NasDownloadConfig) => void;
+const nasListeners = new Set<ConnectionListener>();
+
+export function subscribeNasConnection(listener: ConnectionListener) {
+  nasListeners.add(listener);
+  return () => { nasListeners.delete(listener); };
+}
+
+export function nasConnectionChanged(saved: NasDownloadConfig) {
+  nasRevision++;
+  nasListeners.forEach(listener => listener(saved));
+}
+
+export function useNasConnectionRevision(enabled = true) {
+  return useSyncExternalStore(subscribeNasConnection, () => enabled ? nasRevision : 0);
+}
+
 export function getNasDownloadSource(work: WorkSummary): NasDownloadSource | null {
   if (work.sourceType !== "kikoeru") return null;
   const sourceUrl = work.rootPaths?.find(isAsmrServerUrl);
@@ -22,9 +42,10 @@ export function getNasDownloadSource(work: WorkSummary): NasDownloadSource | nul
 }
 
 export function NasSaveButton({ work, lookup }: { work: WorkSummary; lookup?: KikoeruSource }) {
+  const revision = useNasConnectionRevision(!lookup);
   const source = getNasDownloadSource(work);
   if (!window.dlsitePlayer?.supportsNasDownload || !source || readNasDownloadPreference() === false) return null;
-  return <NasSaveControl key={`${source.sourceUrl}:${source.workId}`} source={source} lookup={lookup} />;
+  return <NasSaveControl key={`${source.sourceUrl}:${source.workId}:${revision}`} source={source} lookup={lookup} />;
 }
 
 function canDownload(checked: NasWorkInventory | null): boolean {

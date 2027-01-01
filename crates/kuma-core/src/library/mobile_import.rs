@@ -2,7 +2,7 @@
 //! guard so a pause or stop survives the transition between the two stages.
 use super::*;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::{self, File},
     io::{self, Read, Write},
     time::Instant,
@@ -13,6 +13,7 @@ const DUPLICATE: &str = "所选文件中有重名文件，请分批导入或先�
 struct Staged {
     work: PathBuf,
     created: Vec<PathBuf>,
+    expected: HashMap<PathBuf, u64>,
     previous: Value,
 }
 
@@ -58,6 +59,7 @@ impl Progress<'_> {
         source: impl Fn(T, &Path) -> Result<Option<File>, String>,
     ) -> Fallible<bool> {
         let mut buffer = vec![0; 256 * 1024];
+        let mut sizes = Vec::with_capacity(files.len());
         self.total = files.len();
         self.report(false);
         for (name, file) in files {
@@ -72,21 +74,36 @@ impl Progress<'_> {
             staged.created.push(name);
             // iOS can move its disposable picker copy onto our reservation.
             // Android and other providers stream from the supplied handle.
-            if let Some(mut input) = source(file, &destination)? {
+            // A provider may have blocked while the user stopped, including
+            // when opening or reading ultimately returns an error.
+            let opened = source(file, &destination);
+            if self.stopped()? {
+                return Ok(false);
+            }
+            let opened = opened?;
+            // Android providers may return a pipe or report no size.
+            sizes.push(
+                opened
+                    .as_ref()
+                    .and_then(|input| input.metadata().ok())
+                    .filter(|m| m.is_file() && m.len() > 0)
+                    .map(|m| m.len()),
+            );
+            if let Some(mut input) = opened {
                 loop {
                     if self.stopped()? {
                         return Ok(false);
                     }
-                    let read = match input.read(&mut buffer) {
+                    let chunk = input.read(&mut buffer);
+                    if self.stopped()? {
+                        return Ok(false);
+                    }
+                    let read = match chunk {
                         Ok(0) => break,
                         Ok(n) => n,
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                         Err(e) => return Err(e.into()),
                     };
-                    // A provider read may have blocked while the user stopped.
-                    if self.stopped()? {
-                        return Ok(false);
-                    }
                     output.write_all(&buffer[..read])?;
                     self.bytes += read as u64;
                     if self.bytes == read as u64 {
@@ -95,6 +112,22 @@ impl Progress<'_> {
                 }
             }
             self.files += 1;
+        }
+        // Recheck the complete batch before indexing. A provider may have
+        // returned EOF early, or an earlier copy may no longer exist.
+        for (name, size) in staged.created.iter().zip(sizes) {
+            if self.stopped()? {
+                return Ok(false);
+            }
+            let media = matches!(classify(name), Some("audio" | "video"));
+            let info = fs::symlink_metadata(staged.work.join(name))?;
+            if !info.is_file()
+                || (media && info.len() == 0)
+                || size.is_some_and(|n| n != info.len())
+            {
+                return Err("文件复制不完整，请检查所选文件后重试。".into());
+            }
+            staged.expected.insert(name.clone(), info.len());
         }
         Ok(!self.stopped()?)
     }
@@ -119,7 +152,11 @@ fn stage<T>(
         if progress.stopped()? {
             return Ok(None);
         }
-        let name = name_of(&file)?;
+        let name = name_of(&file);
+        if progress.stopped()? {
+            return Ok(None);
+        }
+        let name = name?;
         if name.file_name() != Some(name.as_os_str()) {
             return Err("文件名无效。".into());
         }
@@ -138,6 +175,9 @@ fn stage<T>(
         .ok_or("请选择音频或视频，可以同时选择封面和字幕。")?;
     let storage = job.core.data_dir.join("imports");
     fs::create_dir_all(&storage)?;
+    if !fs::symlink_metadata(&storage)?.is_dir() {
+        return Err("无法核对本机导入目录。".into());
+    }
     let batch = storage.join(format!("{:032x}", rand::random::<u128>()));
     fs::create_dir(&batch)?;
     let work = batch.join(title);
@@ -148,6 +188,7 @@ fn stage<T>(
     let mut staged = Staged {
         work,
         created: Vec::with_capacity(files.len()),
+        expected: HashMap::with_capacity(files.len()),
         previous: job.core.setting("library.rootPath"),
     };
     match progress.copy(&mut staged, files, source) {
@@ -172,11 +213,12 @@ pub async fn import_files<T: Send + 'static>(
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
     let stopped = || json!({"stopped":true,"cancelled":false,"rootPath":null,"works":[],"unclassifiedPaths":[]});
-    let Some(staged) = staged else {
+    let Some(mut staged) = staged else {
         return Ok(stopped());
     };
+    let expected = std::mem::take(&mut staged.expected);
     let result = match staged.work.to_str() {
-        Some(path) => scan::run(job.clone(), path, "local", 0, true).await,
+        Some(path) => scan::run(job.clone(), path, "local", 0, true, Some(expected)).await,
         None => Err("文件夹名称编码无效。".into()),
     };
     if result.as_ref().is_ok_and(|value| {
@@ -193,4 +235,197 @@ pub async fn import_files<T: Send + 'static>(
         .await
         .map_err(|e| e.to_string())??;
     result.map(|_| stopped()).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn import_track(core: &Arc<Core>, path: &Path) -> Result<Value, String> {
+        import_files(
+            core,
+            vec![path.to_owned()],
+            |_| Ok("track.mp3".into()),
+            |path, _| File::open(path).map(Some).map_err(|e| e.to_string()),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn early_eof_rolls_back_and_reselecting_creates_independent_copies() {
+        let temp = tempfile::tempdir().unwrap();
+        let core = Core::open(temp.path().join("data")).unwrap();
+        let input = temp.path().join("provider");
+        fs::write(&input, vec![7; 800_000]).unwrap();
+        let interrupted = input.clone();
+        core.events(move |channel, data| {
+            if channel == "library:scanProgress"
+                && data["phase"] == "copying"
+                && data["batch"] == 1
+                && data["copiedBytes"] != 0
+            {
+                // Simulate a provider ending the file while it is being read.
+                File::create(&interrupted).unwrap();
+            }
+        });
+        assert!(import_track(&core, &input).await.is_err());
+        assert_eq!(
+            fs::read_dir(core.data_dir.join("imports")).unwrap().count(),
+            0
+        );
+        assert!(core
+            .dispatch("library:listWorks", Value::Null)
+            .await
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .is_empty());
+        fs::write(&input, b"first").unwrap();
+        let first = import_track(&core, &input).await.unwrap();
+        fs::write(&input, b"retry").unwrap();
+        let second = import_track(&core, &input).await.unwrap();
+        assert_ne!(first["works"][0]["id"], second["works"][0]["id"]);
+        let read = |work: &Value| {
+            fs::read(Path::new(work["rootPath"].as_str().unwrap()).join("track.mp3")).unwrap()
+        };
+        assert_eq!(read(&first), b"first");
+        assert_eq!(read(&second), b"retry");
+    }
+
+    #[tokio::test]
+    async fn a_batch_changed_after_indexing_starts_never_commits_a_partial_work() {
+        for (lost, truncate) in [
+            ("track.mp3", false),
+            ("cover.jpg", false),
+            ("track.mp3", true),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let core = Core::open(temp.path().join("data")).unwrap();
+            core.events(move |channel, data| {
+                if channel == "library:scanProgress" && data["phase"] == "started" {
+                    let path = Path::new(data["rootPath"].as_str().unwrap()).join(lost);
+                    if truncate {
+                        fs::write(path, b"a").unwrap();
+                    } else {
+                        fs::remove_file(path).unwrap();
+                    }
+                }
+            });
+            let result = import_files(
+                &core,
+                vec!["track.mp3", "cover.jpg"],
+                |name| Ok((*name).into()),
+                |_, destination| {
+                    fs::write(destination, b"data").unwrap();
+                    Ok(None)
+                },
+            )
+            .await;
+            assert!(result.is_err());
+            let roots = core
+                .dispatch("library:listRoots", json!({"checkReachability":false}))
+                .await
+                .unwrap();
+            assert_eq!(roots, json!([]));
+            assert_eq!(
+                fs::read_dir(core.data_dir.join("imports")).unwrap().count(),
+                0
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stopped_provider_calls_roll_back_even_when_they_return_an_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let core = Core::open(temp.path().join("data")).unwrap();
+        for during_name in [false, true] {
+            let naming = core.clone();
+            let opening = core.clone();
+            let result = import_files(
+                &core,
+                vec![()],
+                move |_| {
+                    if during_name {
+                        naming.scan.control("library:scanStop", None).unwrap();
+                        return Err("模拟文件名读取失败".into());
+                    }
+                    Ok("track.mp3".into())
+                },
+                move |_, _| {
+                    opening.scan.control("library:scanStop", None).unwrap();
+                    Err("模拟云端文件已断开".into())
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(result["stopped"], true);
+            assert_eq!(
+                fs::read_dir(core.data_dir.join("imports")).unwrap().count(),
+                0
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn provider_stream_without_a_length_is_still_supported() {
+        let temp = tempfile::tempdir().unwrap();
+        let core = Core::open(temp.path().join("data")).unwrap();
+        let (reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        writer.write_all(b"stream").unwrap();
+        drop(writer);
+        let result = import_files(
+            &core,
+            vec![reader],
+            |_| Ok("track.mp3".into()),
+            |stream, _| Ok(Some(std::os::fd::OwnedFd::from(stream).into())),
+        )
+        .await
+        .unwrap();
+        let copy = Path::new(result["rootPath"].as_str().unwrap()).join("track.mp3");
+        assert_eq!(fs::read(copy).unwrap(), b"stream");
+    }
+
+    #[tokio::test]
+    async fn empty_or_lost_media_does_not_create_an_artwork_only_import() {
+        let temp = tempfile::tempdir().unwrap();
+        let core = Core::open(temp.path().join("data")).unwrap();
+        for lost in [true, false] {
+            let result = import_files(
+                &core,
+                vec!["track.mp3", "cover.jpg"],
+                |name| Ok((*name).into()),
+                move |name, destination| {
+                    if lost || name == "cover.jpg" {
+                        fs::write(destination, b"data").unwrap();
+                    }
+                    if lost && name == "cover.jpg" {
+                        fs::remove_file(destination.with_file_name("track.mp3")).unwrap();
+                    }
+                    Ok(None)
+                },
+            )
+            .await;
+            assert!(result.is_err());
+            assert_eq!(
+                fs::read_dir(core.data_dir.join("imports")).unwrap().count(),
+                0
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn linked_storage_does_not_receive_private_copies() {
+        let temp = tempfile::tempdir().unwrap();
+        let core = Core::open(temp.path().join("data")).unwrap();
+        let external = temp.path().join("external");
+        fs::create_dir(&external).unwrap();
+        std::os::unix::fs::symlink(&external, core.data_dir.join("imports")).unwrap();
+        let input = temp.path().join("track.mp3");
+        fs::write(&input, b"audio").unwrap();
+        let result = import_track(&core, &input).await;
+        assert_eq!(fs::read_dir(&external).unwrap().count(), 0);
+        assert!(result.is_err());
+    }
 }

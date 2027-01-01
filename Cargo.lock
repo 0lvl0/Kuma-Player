@@ -2341,7 +2341,7 @@ dependencies = [
 
 [[package]]
 name = "kuma-core"
-version = "0.3.0"
+version = "0.3.2"
 dependencies = [
  "aes-gcm",
  "async-stream",
@@ -2380,7 +2380,7 @@ dependencies = [
 
 [[package]]
 name = "kuma-tauri"
-version = "0.3.0"
+version = "0.3.2"
 dependencies = [
  "base64 0.22.1",
  "block2",

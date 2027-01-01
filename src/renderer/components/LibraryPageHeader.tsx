@@ -107,13 +107,28 @@ export function LibraryPageHeader({ title, onBack, meta, actions, search, search
 interface LibrarySearchProps {
   label: string;
   placeholder: string;
+  shortPlaceholder?: string;
   value: string;
   onChange: (value: string) => void;
   inputRef?: Ref<HTMLInputElement>;
 }
 
-export function LibrarySearch({ label, placeholder, value, onChange, inputRef }: LibrarySearchProps) {
+export function LibrarySearch({ label, placeholder, shortPlaceholder = label, value, onChange, inputRef }: LibrarySearchProps) {
   const field = useRef<HTMLDivElement>(null);
+  const [short, setShort] = useState(false);
+  useEffect(() => {
+    const input = field.current?.querySelector("input");
+    if (!window.dlsitePlayer?.isMobile || !input || typeof ResizeObserver === "undefined") return;
+    // Filters move in and out of the search row on rotation. The hints use
+    // full-width Chinese characters, so measure the input in em, not the screen.
+    const update = () => {
+      if (input.clientWidth) setShort(input.clientWidth < placeholder.length * parseFloat(getComputedStyle(input).fontSize));
+    };
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(input);
+    return () => observer.disconnect();
+  }, [placeholder]);
   // Keep marked text local so choosing a candidate doesn't briefly replace
   // the catalog with matches for the unfinished spelling.
   const [composition, setComposition] = useState<string | null>(null);
@@ -165,7 +180,8 @@ export function LibrarySearch({ label, placeholder, value, onChange, inputRef }:
           if (composition !== null) setComposition(event.currentTarget.value);
           else onChange(event.currentTarget.value);
         }}
-        placeholder={placeholder}
+        placeholder={short ? shortPlaceholder : placeholder}
+        aria-description={short && placeholder !== label ? placeholder : undefined}
         ref={inputRef}
         type="search"
         value={composition ?? value}

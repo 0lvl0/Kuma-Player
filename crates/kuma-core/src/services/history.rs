@@ -1,9 +1,9 @@
-use super::Profile;
+use super::{comic::Catalog, Profile};
 use crate::Core;
 use chrono::{SecondsFormat, Utc};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, types::ValueRef, Connection, OptionalExtension, Row};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::HashSet;
 
 const UNAVAILABLE: &str = "无法读写音声漫画历史。";
 const INVALID: &str = "漫画作品或版本不属于当前资料库，请刷新后重试。";
@@ -14,24 +14,28 @@ fn scoped(work: &Value, p: &Profile) -> bool {
         .as_str()
         .is_some_and(|s| s.starts_with(&format!("{prefix}work:")))
         && work["mediaFiles"].as_array().is_some_and(|files| {
+            let media_prefix = format!("{prefix}media:");
+            let mut ids = HashSet::with_capacity(files.len());
             files.iter().all(|f| {
                 f["id"] == f["path"]
                     && f["id"]
                         .as_str()
-                        .is_some_and(|s| s.starts_with(&format!("{prefix}media:")))
+                        .is_some_and(|s| s.starts_with(&media_prefix) && ids.insert(s))
             })
         })
 }
 
-fn playable(file: &Value) -> bool {
-    matches!(file["type"].as_str(), Some("audio" | "video"))
+// The comic player exposes only video editions. Supplementary audio may
+// sort first or have a more recent position, but cannot be resumed here.
+fn edition(file: &Value) -> bool {
+    file["type"] == "video"
 }
 
 pub(super) fn remember(
     core: &Core,
     p: &Profile,
     input: &Value,
-    catalog: &HashMap<String, Value>,
+    catalog: &Catalog,
 ) -> Result<Value, String> {
     let work_id = input["workId"].as_str().ok_or(INVALID)?;
     let media_id = input["mediaId"].as_str().ok_or(INVALID)?;
@@ -51,7 +55,7 @@ pub(super) fn remember(
         || !scoped(&snapshot, p)
         || !snapshot["mediaFiles"]
             .as_array()
-            .is_some_and(|files| files.iter().any(|f| playable(f) && f["id"] == media_id))
+            .is_some_and(|files| files.iter().any(|f| edition(f) && f["id"] == media_id))
     {
         return Err(INVALID.into());
     }
@@ -71,18 +75,33 @@ struct Position {
     updated: String,
 }
 
+// Decode both the batch join and the single-edition lookup the same way.
+// Missing or damaged positions should not hide the work. A bad duration can
+// still fall back to the duration supplied by the catalog.
+fn read_position(row: &Row<'_>, start: usize) -> rusqlite::Result<Option<Position>> {
+    let millis = |value: ValueRef<'_>| value.as_i64().ok().and_then(|n| u64::try_from(n).ok());
+    let (Some(position), Ok(updated)) = (
+        millis(row.get_ref(start)?),
+        row.get_ref(start + 2)?.as_str(),
+    ) else {
+        return Ok(None);
+    };
+    Ok(Some(Position {
+        position,
+        duration: millis(row.get_ref(start + 1)?),
+        updated: updated.to_owned(),
+    }))
+}
+
 fn position(db: &Connection, file: &Value) -> rusqlite::Result<Option<Position>> {
     db.prepare_cached(
         "SELECT position_ms, duration_ms, updated_at FROM playback_positions WHERE file_path=?",
     )?
     .query_row([file["path"].as_str().unwrap_or_default()], |row| {
-        Ok(Position {
-            position: row.get(0)?,
-            duration: row.get(1)?,
-            updated: row.get(2)?,
-        })
+        read_position(row, 0)
     })
     .optional()
+    .map(Option::flatten)
 }
 
 fn apply(
@@ -92,14 +111,14 @@ fn apply(
     lookup: impl Fn(&Value) -> rusqlite::Result<Option<Position>>,
 ) -> Result<(), String> {
     let files = work["mediaFiles"].as_array().ok_or(INVALID)?;
-    let mut selected = files.iter().find(|f| playable(f) && f["id"] == last_id);
+    let mut selected = files.iter().find(|f| edition(f) && f["id"] == last_id);
     // A late pause from another edition may have a newer timestamp. Only
     // choose by timestamp if the explicitly selected edition disappeared.
     let mut state = None;
     if let Some(file) = selected {
         state = lookup(file).map_err(|_| UNAVAILABLE)?;
     } else {
-        for file in files.iter().filter(|f| playable(f)) {
+        for file in files.iter().filter(|f| edition(f)) {
             selected.get_or_insert(file);
             if let Some(next) = lookup(file).map_err(|_| UNAVAILABLE)? {
                 if state.as_ref().is_none_or(|s| next.updated > s.updated) {
@@ -132,7 +151,13 @@ fn apply(
     Ok(())
 }
 
-pub(super) fn recent(core: &Core, p: &Profile) -> Result<Vec<Value>, String> {
+// An old or damaged record can contain non-text or invalid UTF-8 in a
+// TEXT column. Skip just that record, but propagate query and I/O failures.
+fn text<'a>(row: &'a Row<'_>, index: usize) -> Result<Option<&'a str>, String> {
+    Ok(row.get_ref(index).map_err(|_| UNAVAILABLE)?.as_str().ok())
+}
+
+pub(super) fn recent(core: &Core, p: &Profile, catalog: &Catalog) -> Result<Vec<Value>, String> {
     let db = core.db.lock().map_err(|_| UNAVAILABLE)?;
     let mut query = db.prepare(
         "SELECT work_id,snapshot_json,last_media_id,last_played_at FROM voice_comic_history WHERE source_id=?"
@@ -140,27 +165,30 @@ pub(super) fn recent(core: &Core, p: &Profile) -> Result<Vec<Value>, String> {
     let mut rows = query.query([&p.id]).map_err(|_| UNAVAILABLE)?;
     let mut result = Vec::new();
     while let Some(row) = rows.next().map_err(|_| UNAVAILABLE)? {
-        let snapshot = row
-            .get_ref(1)
-            .map_err(|_| UNAVAILABLE)?
-            .as_str()
-            .map_err(|_| UNAVAILABLE)?;
-        let Ok(mut work) = serde_json::from_str::<Value>(snapshot) else {
+        let (Some(work_id), Some(last_id), Some(played)) =
+            (text(row, 0)?, text(row, 2)?, text(row, 3)?)
+        else {
             continue;
         };
-        if work["id"] != row.get::<_, String>(0).map_err(|_| UNAVAILABLE)?
-            || !scoped(&work, p)
-            || !work["metadataJson"].is_object()
-        {
+        // A recent entry can outlive an unsuccessful snapshot write. Prefer
+        // the accepted live resources, but keep offline-only history usable.
+        let mut work = if let Some(live) = catalog.get(work_id) {
+            live.clone()
+        } else {
+            let Some(snapshot) = text(row, 1)? else {
+                continue;
+            };
+            let Ok(work) = serde_json::from_str::<Value>(snapshot) else {
+                continue;
+            };
+            work
+        };
+        if work["id"] != work_id || !scoped(&work, p) || !work["metadataJson"].is_object() {
             continue;
         }
-        let id = row.get::<_, String>(2).map_err(|_| UNAVAILABLE)?;
-        apply(
-            &mut work,
-            &id,
-            row.get(3).map_err(|_| UNAVAILABLE)?,
-            |file| position(&db, file),
-        )?;
+        apply(&mut work, last_id, played.to_owned(), |file| {
+            position(&db, file)
+        })?;
         result.push(work);
     }
     result.sort_by(|a, b| b["lastPlayedAt"].as_str().cmp(&a["lastPlayedAt"].as_str()));
@@ -235,26 +263,16 @@ pub(super) fn merge(core: &Core, p: &Profile, works: &mut [Value]) -> Result<(),
     while let Some(row) = rows.next().map_err(|_| UNAVAILABLE)? {
         let index = row.get::<_, usize>(0).map_err(|_| UNAVAILABLE)?;
         let work = works.get_mut(index).ok_or(INVALID)?;
-        let last_id = row.get::<_, String>(1).map_err(|_| UNAVAILABLE)?;
-        apply(
-            work,
-            &last_id,
-            row.get(2).map_err(|_| UNAVAILABLE)?,
-            |file| {
-                // Only a removed edition needs to probe its alternative files.
-                if file["id"] != last_id {
-                    return position(&db, file);
-                }
-                let Some(position) = row.get::<_, Option<u64>>(3)? else {
-                    return Ok(None);
-                };
-                Ok(Some(Position {
-                    position,
-                    duration: row.get(4)?,
-                    updated: row.get(5)?,
-                }))
-            },
-        )?;
+        let (Some(last_id), Some(played)) = (text(row, 1)?, text(row, 2)?) else {
+            continue;
+        };
+        apply(work, last_id, played.to_owned(), |file| {
+            // Only a removed edition needs to probe its alternative files.
+            if file["id"] != last_id {
+                return position(&db, file);
+            }
+            read_position(row, 3)
+        })?;
     }
     Ok(())
 }

@@ -109,8 +109,10 @@ export interface ScanProgress {
 
 export interface LibraryRootSummary {
   id: number;
-  /** A private, recoverable mobile picker copy verified by the host. */
+  /** A mobile picker batch managed by the host, even if its copy is missing. */
   imported?: boolean;
+  /** The host rechecks the folder and work count before removing a stale record. */
+  canForgetImport?: boolean;
   type: LibraryRootType;
   path: string;
   name: string;

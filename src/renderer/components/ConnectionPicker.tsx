@@ -9,10 +9,11 @@ interface ConnectionPickerProps {
   onSelect: (url: string) => void;
   onEdit: (url: string) => void;
   children?: ReactNode;
+  removeAction?: ReactNode;
 }
 
 /** The selection follows the last verified connection, even while a switch is pending. */
-export function ConnectionPicker({ name, current, options, disabled, onSelect, onEdit, children }: ConnectionPickerProps) {
+export function ConnectionPicker({ name, current, options, disabled, onSelect, onEdit, children, removeAction }: ConnectionPickerProps) {
   return <>
     {options.length ? (
       <select aria-label={`已保存的${name}`} title={current} value={current} disabled={disabled}
@@ -33,6 +34,7 @@ export function ConnectionPicker({ name, current, options, disabled, onSelect, o
         disabled={disabled} aria-label={`添加${name}`} onClick={() => onEdit("")}>
         <Plus aria-hidden="true" size={16} />添加
       </button>
+      {removeAction}
     </div>
   </>;
 }

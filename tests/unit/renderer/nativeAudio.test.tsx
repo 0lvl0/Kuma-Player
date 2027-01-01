@@ -8,7 +8,7 @@ import { useNativeAudio } from "../../../src/renderer/mobile/useNativeAudio";
 import { MobileMini } from "../../../src/renderer/mobile/MobileMini";
 import { PlaybackDiagnostics } from "../../../src/renderer/components/PlaybackDiagnostics";
 import { gatewayReady } from "../../../src/renderer/tauri/mediaRecovery";
-import { audioClock } from "../../../src/renderer/mobile/audioClock";
+import { audioClock, useAudioBuffer } from "../../../src/renderer/mobile/audioClock";
 import { liveSession, queueDifference, queueTracks } from "../../../src/renderer/mobile/nativeQueue";
 
 const item = (path: string, type: "audio" | "video" = "audio"): PlayableMediaItem => ({
@@ -26,9 +26,13 @@ function state(overrides: Partial<NativeAudioState> = {}): NativeAudioState {
     phase: "playing", autoplay: true, positionMs: 12000, durationMs: 60000,
     volume: 1, canNext: true, canPrevious: false, ...overrides };
 }
-function suite(snapshot?: NativeAudioState) {
+function suite(snapshot?: NativeAudioState | Error) {
   const subscribers = new Set<(e: NativeAudioState) => void>();
-  const command = vi.fn<NativeAudio["command"]>(async request => request.op === "snapshot" ? snapshot ?? null : null);
+  const command = vi.fn<NativeAudio["command"]>(async request => {
+    if (request.op !== "snapshot") return null;
+    if (snapshot instanceof Error) throw snapshot;
+    return snapshot ?? null;
+  });
   const bridge: NativeAudio = {
     command, onState(fn) { subscribers.add(fn); return () => {subscribers.delete(fn);}; },
   };
@@ -178,6 +182,61 @@ it("移动端隐藏时只记住最新进度，恢复可见时同步，取消订�
   expect(timeline).toHaveBeenCalledOnce();
 });
 
+it("暂停时单独更新缓冲，预览不会挪动真实缓冲区间或重绘资料库", () => {
+  const { result, start, emit, renders } = suite();
+  const paused = state({ revision: start(), phase: "paused", autoplay: false, bufferedMs: 19300 });
+  emit(paused);
+  const clock = result.current.transport.clock;
+  const bar = renderHook(() => useAudioBuffer(clock));
+  const first = bar.result.current;
+  expect(first).toEqual([12, 19.3]);
+  const before = renders();
+  act(() => clock.transport.preview(40));
+  emit({ ...paused, sequence: 2 });
+  expect(bar.result.current).toBe(first);
+  emit({ ...paused, sequence: 3, bufferedMs: 65000 });
+  expect(bar.result.current).toEqual([12, 60]);
+  expect(clock.position()).toBe(40);
+  for (const [i, bufferedMs] of [undefined, 12000, 11999, NaN, Infinity].entries()) {
+    emit({ ...paused, sequence: 4 + i, bufferedMs });
+    expect(bar.result.current).toBeNull();
+  }
+  expect(renders()).toBe(before);
+});
+
+it("定位立刻清除旧缓冲，较早的定位回执不能覆盖更新的缓冲", async () => {
+  const { start, result, emit, command } = suite();
+  const initial = state({ revision: start(), bufferedMs: 24000 });
+  emit(initial);
+  const { clock, seek } = result.current.transport;
+  let finish!: (s: NativeAudioState) => void;
+  command.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  act(() => seek(30));
+  expect(clock.buffered()).toBeNull();
+  emit({ ...initial, sequence: 3, positionMs: 31000, bufferedMs: 38000 });
+  await act(async () => finish({ ...initial, sequence: 2, positionMs: 30000 }));
+  expect(clock.buffered()).toEqual([31, 38]);
+  emit({ ...initial, sequence: 2 });
+  expect(clock.buffered()).toEqual([31, 38]);
+});
+
+it.each(["web", "error", "stopped"] as const)("切歌和 %s 状态不沿用旧缓冲", async phase => {
+  const { result, start, emit, command } = suite();
+  const initial = state({ revision: start(), bufferedMs: 24000 });
+  const { clock } = result.current.transport;
+  emit(initial);
+  expect(clock.buffered()).toEqual([12, 24]);
+  const next = { ...initial, sequence: 2, index: 1, id: 2, positionMs: 2000, bufferedMs: 9000 };
+  command.mockResolvedValueOnce(next);
+  await act(async () => {
+    result.current.transport.playAt(1);
+    expect(clock.buffered()).toBeNull();
+  });
+  expect(clock.buffered()).toEqual([2, 9]);
+  emit({ ...next, sequence: 3, phase });
+  expect(clock.buffered()).toBeNull();
+});
+
 it("原生播放只加载一次，时钟样本不重绘整个资料库，返回事件不会触发第二个解码器", () => {
   const { result, actions, start, emit, renders, opts }=suite();
   const revision=start();
@@ -186,7 +245,7 @@ it("原生播放只加载一次，时钟样本不重绘整个资料库，返回�
   expect(queued).toMatchObject({index:0,autoplay:true,tracks:[{relativePath:a.relativePath},{relativePath:b.relativePath},{type:"video"}]});
   emit(state({revision}));
   const count=renders();
-  for(let i=2;i<=101;i++)emit(state({revision,sequence:i,positionMs:i*250}));
+  for(let i=2;i<=101;i++)emit(state({revision,sequence:i,positionMs:i*250,bufferedMs:42000}));
   expect(renders()).toBe(count);
   expect(result.current.transport.clock.position()).toBe(25.25);
   emit(state({revision,sequence:102,id:2,index:1,positionMs:1000,progress:.25,progressWorkId:work.id}));
@@ -240,6 +299,91 @@ it("锁屏暂停、拖动预览、连续切歌和主动停止均使用同一条�
   expect(opts.onStopped).toHaveBeenCalledOnce();
   expect(result.current.session).toBeNull();
   expect(actions("stop")).toHaveLength(0);
+});
+
+it.each(["断网", "锁屏"])("定位回执到达前先收到%s状态，应以系统最后确认的位置为准", async mode => {
+  const { start, result, emit, command } = suite();
+  const revision = start();
+  const initial = mode === "断网" ? state({ revision, phase: "error", code: "network" })
+    : state({ revision, autoplay: false, phase: "paused" });
+  emit(initial);
+  let finish!: (s: NativeAudioState) => void;
+  command.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  act(() => result.current.transport.seek(34));
+  const reply = { ...initial, sequence: 2, positionMs: mode === "断网" ? 12000 : 34000 };
+  // Native transport publishes to listeners before the command promise settles.
+  emit(reply);
+  if (mode === "锁屏") emit({ ...initial, sequence: 3, remoteControl: true, positionMs: 48000 });
+  await act(async () => finish(reply));
+  expect(result.current.transport.clock.position()).toBe(mode === "断网" ? 12 : 48);
+});
+
+it.each(["锁屏定位", "解码器重试", "网络错误"])("定位请求失败时已有同轨的%s，使用更新的位置和状态", async mode => {
+  const { start, result, emit, command, opts } = suite();
+  const revision = start();
+  emit(state({ revision }));
+  let reject!: (error: Error) => void;
+  command.mockReturnValueOnce(new Promise((_, fail) => { reject = fail; }));
+  act(() => result.current.transport.seek(18));
+  expect(result.current.transport.clock.position()).toBe(18);
+  emit(state({ revision, sequence: 3, id: mode === "解码器重试" ? 2 : 1, positionMs: 37000,
+    remoteControl: mode === "锁屏定位", autoplay: false, phase: mode === "网络错误" ? "error" : "paused",
+    code: mode === "网络错误" ? "network" : undefined }));
+  const notifications = opts.onError.mock.calls.length;
+  await act(async () => reject(new Error("stale")));
+  expect(result.current.transport.clock.position()).toBe(37);
+  expect(result.current.transport.failed).toBe(mode === "网络错误");
+  expect(result.current.transport.networkError).toBe(mode === "网络错误");
+  expect(opts.onError).toHaveBeenCalledTimes(notifications);
+});
+
+it("定位请求失败且没有新的状态时仍然报告错误", async () => {
+  const { start, result, emit, command, opts } = suite();
+  const revision = start();
+  emit(state({ revision }));
+  command.mockRejectedValueOnce(new Error("failed"));
+  await act(async () => result.current.transport.seek(18));
+  expect(result.current.transport.failed).toBe(true);
+  expect(opts.onError).toHaveBeenLastCalledWith(expect.any(String));
+});
+
+it("选曲尚未确认时旧定位失败，不覆盖新曲的拖动位置或报错", async () => {
+  const { start, result, emit, command, actions } = suite();
+  const revision = start();
+  emit(state({ revision }));
+  let reject!: (error: Error) => void, confirm!: (s: NativeAudioState) => void;
+  command.mockReturnValueOnce(new Promise((_, fail) => { reject = fail; }))
+    .mockReturnValueOnce(new Promise(resolve => { confirm = resolve; }));
+  act(() => result.current.transport.seek(18));
+  emit(state({ revision, sequence: 2, positionMs: 15000 }));
+  act(() => result.current.transport.playAt(1));
+  act(() => result.current.transport.seek(40));
+  await act(async () => reject(new Error("stale")));
+  expect(result.current.transport.failed).toBe(false);
+  expect(result.current.transport.clock.position()).toBe(40);
+  await act(async () => confirm(state({ revision, sequence: 3, index: 1, id: 2 })));
+  expect(result.current.session?.track).toBe(b);
+  expect(actions("seek").at(-1)).toMatchObject({ revision, positionMs: 40000 });
+});
+
+it.each([true, false])("切歌后旧定位不影响新曲的定位和播放状态，旧命令失败 %s", async rejected => {
+  const { start, result, emit, command } = suite();
+  const revision = start();
+  emit(state({ revision }));
+  let finish!: () => void, confirm!: (s: NativeAudioState) => void;
+  command.mockReturnValueOnce(new Promise((resolve, reject) => {
+    finish = () => rejected ? reject(new Error("stale")) : resolve(state({ revision, sequence: 2 }));
+  })).mockReturnValueOnce(new Promise(resolve => { confirm = resolve; }));
+  act(() => result.current.transport.seek(18));
+  const next = state({ revision, sequence: 3, index: 1, id: 2, positionMs: 3000 });
+  emit(next);
+  act(() => result.current.transport.seek(40));
+  await act(async () => finish());
+  expect(result.current.transport.failed).toBe(false);
+  emit({ ...next, sequence: 4, positionMs: 4000 });
+  expect(result.current.transport.clock.position()).toBe(40);
+  await act(async () => confirm({ ...next, sequence: 5, positionMs: 39700 }));
+  expect(result.current.transport.clock.position()).toBe(39.7);
 });
 
 it("切曲时连续后退和快进按新曲的恢复位置逐次截断，只提交最后一个位置", async () => {
@@ -425,6 +569,155 @@ it("回退只跟随当前目录条目，换签和重排后切到重名同编号�
   expect(actions("set")[1]).toMatchObject({ index: 1, tracks: [{ url: fresh[1].url }, { url: fresh[0].url }] });
 });
 
+it("重载时系统快照暂时不可用，回到前台能恢复后台队列，不重新加载音轨", async () => {
+  const { result, command, actions } = suite(new Error("busy"));
+  await act(async () => {});
+  const saved = state({ revision: 39, index: 1, catalog: [[work.id, a.relativePath], [work.id, b.relativePath]] });
+  command.mockResolvedValue(saved);
+  const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+  fireEvent(document, new Event("visibilitychange"));
+  expect(result.current.session).toBeNull();
+  hidden.mockReturnValue(false);
+  await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+  expect(result.current.session?.track).toBe(b);
+  expect(result.current.transport.clock.position()).toBe(12);
+  expect(actions("set")).toHaveLength(0);
+  expect(actions("stop")).toHaveLength(0);
+});
+
+it("重载快照不因同一解码器的暂停拖动丢失当前项，不向新解码器传递开播标记", async () => {
+  const saved = state({ revision: 39, sequence: 11, queueLength: 2, phase: "paused", autoplay: false,
+    pausedAfterStart: true, catalog: [[work.id, a.relativePath], [work.id, b.relativePath]] });
+  const { result, command, emit } = suite(saved);
+  let finish!: (s: NativeAudioState) => void;
+  command.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  await act(async () => {});
+  const seek = { ...saved, catalog: undefined, pausedAfterStart: undefined, sequence: 14, positionMs: 3100 };
+  emit(seek);
+  await act(async () => finish({ ...saved, catalog: undefined, sequence: 13 }));
+  expect(result.current.transport.clock.position()).toBe(3.1);
+  expect(result.current.transport.pausedAfterStart).toBe(true);
+  expect(result.current.transport.started).toBe(false);
+  emit({ ...seek, sequence: 15, id: 2 });
+  expect(result.current.transport.pausedAfterStart).toBe(false);
+});
+
+it.each(["停止", "切歌", "过期通知", "其他队列"])("恢复快照晚于%s事件送达时，只接受本队列的最新状态", async mode => {
+  const saved = state({ revision: 39, sequence: 11, queueLength: 2, phase: "paused", autoplay: false,
+    catalog: [[work.id, a.relativePath], [work.id, b.relativePath]] });
+  const { result, actions, command, emit } = suite(saved);
+  let finish!: (s: NativeAudioState) => void;
+  command.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  await act(async () => {});
+  expect(actions("snapshot").at(-1)).toEqual({ op: "snapshot" });
+  const reply = { ...saved, catalog: undefined, sequence: 13 };
+  emit({ ...reply, revision: mode === "其他队列" ? 38 : saved.revision,
+    sequence: mode === "过期通知" ? 12 : 14, remoteControl: true,
+    ...(mode === "停止" ? { phase: "stopped", queueLength: 0 } : { index: 1, id: 2, positionMs: 3100 }) });
+  await act(async () => finish(reply));
+  if (mode === "停止") expect(result.current.session).toBeNull();
+  else {
+    expect(result.current.session?.track).toBe(mode === "切歌" ? b : a);
+    expect(result.current.transport.clock.position()).toBe(mode === "切歌" ? 3.1 : 12);
+  }
+  expect(actions("set")).toHaveLength(0);
+  expect(actions("stop")).toHaveLength(0);
+});
+
+it("回滚被拒的编辑时，旧版本的停止通知先于快照送达，不能把已停止的队列挂回界面", async () => {
+  const { start, result, command, emit, actions, opts } = suite();
+  const revision = start();
+  emit(state({ revision }));
+  let finish!: (s: NativeAudioState) => void;
+  const reply = new Promise<NativeAudioState>(resolve => { finish = resolve; });
+  command.mockImplementation(async request => request.op === "snapshot" ? reply : null);
+  await act(async () => result.current.queueActions.remove!(1));
+  expect(actions("snapshot").at(-1)).toEqual({ op: "snapshot" });
+  emit(state({ revision, sequence: 4, phase: "stopped", autoplay: false, queueLength: 0, remoteControl: true }));
+  await act(async () => finish(state({ revision, sequence: 3, index: 1, id: 2 })));
+  expect(result.current.session).toBeNull();
+  expect(opts.onStopped).toHaveBeenCalledOnce();
+  expect(actions("stop")).toHaveLength(0);
+});
+
+it("重连清理缺失音轨时，先到的新版本停止通知优先于清理回执", async () => {
+  const saved = state({ revision: 64, sequence: 5, queueLength: 2,
+    catalog: [[work.id, a.relativePath], [work.id, "gone.wav"]] });
+  const { command, result, actions, emit } = suite(saved);
+  let finish!: (s: NativeAudioState) => void;
+  const reply = new Promise<NativeAudioState>(resolve => { finish = resolve; });
+  command.mockImplementation(async request => request.op === "edit" ? reply : saved);
+  await act(async () => {});
+  const edit = actions("edit")[0];
+  if (edit?.op !== "edit") throw new Error("未清理失效音轨");
+  emit(state({ revision: edit.revision, sequence: 8, phase: "stopped", autoplay: false, queueLength: 0 }));
+  await act(async () => finish(state({ revision: edit.revision, sequence: 7, queueLength: 1 })));
+  expect(result.current.session).toBeNull();
+  expect(actions("stop")).toHaveLength(0);
+  expect(actions("set")).toHaveLength(0);
+});
+
+it("重连读取目录期间后台切走一次性曲目，清理已播项且不重启播放器", async () => {
+  const saved = state({ revision: 64, sequence: 5, oneOffIndex: 0,
+    catalog: [[work.id, a.relativePath], [work.id, b.relativePath], [work.id, c.relativePath]] });
+  const { command, result, actions } = suite(saved);
+  const selected = state({ revision: saved.revision, sequence: 7, index: 1, id: 2 });
+  command.mockImplementation(async request => request.op === "edit"
+    ? { ...selected, revision: request.revision, sequence: 8, index: 0, queueLength: 2 } : selected);
+  await act(async () => {});
+  expect(result.current.session).toMatchObject({track:b,queue:[b,c],queueIndex:0});
+  expect(result.current.session?.retireOnSkip).toBeUndefined();
+  expect(actions("edit")).toHaveLength(1);
+  expect(actions("set")).toHaveLength(0);
+  expect(actions("stop")).toHaveLength(0);
+});
+
+it("重连的缺失项复核快照晚于有效切歌通知时，保留新曲目", async () => {
+  const saved = state({ revision: 64, sequence: 5, queueLength: 2,
+    catalog: [[work.id, "gone.wav"], [work.id, b.relativePath]] });
+  const { command, result, actions, emit } = suite(saved);
+  let finish!: (s: NativeAudioState) => void;
+  command.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  await act(async () => {});
+  const selected = state({ revision: saved.revision, sequence: 7, index: 1, queueLength: 2, id: 2 });
+  command.mockImplementation(async request => request.op === "edit"
+    ? { ...selected, revision: request.revision, sequence: 9, index: 0, queueLength: 1 } : { ...selected, sequence: 8 });
+  emit(selected);
+  await act(async () => finish({ ...saved, catalog: undefined, sequence: 6 }));
+  expect(result.current.session?.track).toBe(b);
+  expect(actions("edit")).toMatchObject([{ baseRevision: saved.revision, retain: [1] }]);
+  expect(actions("stop")).toHaveLength(0);
+});
+
+it("恢复快照失败后已经开播并停止，回前台不再恢复旧队列", async () => {
+  const { start, result, command, actions } = suite(new Error("busy"));
+  await act(async () => {});
+  const snapshots = actions("snapshot").length;
+  start();
+  act(() => result.current.stop());
+  command.mockResolvedValue(state({ catalog: [[work.id, b.relativePath]] }));
+  await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+  expect(actions("snapshot")).toHaveLength(snapshots);
+  expect(result.current.session).toBeNull();
+});
+
+it.each(["snapshot", "recover"])("回前台时迟到的 %s 失败不能把已切换的新曲标为播放失败", async op => {
+  const { start, result, emit, command, opts } = suite();
+  const revision = start();
+  emit(state({ revision }));
+  let fail!: (reason: Error) => void;
+  command.mockReturnValueOnce(new Promise((_, reject) => { fail = reject; }));
+  if (op === "snapshot") fireEvent(document, new Event("visibilitychange"));
+  else fireEvent(window, new CustomEvent(gatewayReady, { detail: { reason: "resume" } }));
+  expect(command).toHaveBeenLastCalledWith(expect.objectContaining({ op }));
+  emit(state({ revision, sequence: 2, index: 1, id: 2, positionMs: 2100 }));
+  await act(async () => fail(new Error("stale")));
+  expect(result.current.session?.track).toBe(b);
+  expect(result.current.transport.playing).toBe(true);
+  expect(result.current.transport.failed).toBe(false);
+  expect(opts.onError).toHaveBeenLastCalledWith(null);
+});
+
 it("播放界面重载后从 Rust 会话恢复，既不重播也不改变曲序", async()=>{
   const saved=state({phase:"paused",index:1,autoplay:false,positionMs:21250,repeatMode:"one",catalog:[[work.id,a.relativePath],[work.id,b.relativePath]]});
   const {result,actions,subscribers,unmount}=suite(saved);
@@ -515,14 +808,20 @@ it("原生迷你栏不创建网页音频对象，丢弃隐藏期间旧值并在�
     workTitle="海边" creator={null} trackName="01.wav" coverPath={null} playing durationSeconds={40}
     currentTime={0} togglePlay={vi.fn()}/>);
   expect(container.querySelector("audio")).toBeNull();
-  act(()=>clock.update(20));
+  const buffer = () => container.querySelector<HTMLElement>(".mobile-mini-buffer")!.style.getPropertyValue("--buffered-ranges");
+  act(()=>clock.update(20, 25));
+  expect(buffer()).toContain("50% 62.5%");
   expect(container.querySelector(".mobile-mini-progress")).toHaveStyle({transform:"scaleX(0.5)"});
   const hidden=vi.spyOn(document,"hidden","get").mockReturnValue(true);
-  act(()=>clock.update(30));
+  act(()=>clock.update(30, 40));
+  expect(buffer()).toContain("50% 62.5%");
   expect(container.querySelector(".mobile-mini-progress")).toHaveStyle({transform:"scaleX(0.5)"});
   hidden.mockReturnValue(false);
   fireEvent(document,new Event("visibilitychange"));
   expect(container.querySelector(".mobile-mini-progress")).toHaveStyle({transform:"scaleX(0.75)"});
+  expect(buffer()).toContain("75% 100%");
+  act(() => clock.update(30));
+  expect(buffer()).toBe("");
 });
 
 it("诊断页显示真实系统音频状态和序号，不显示作品名或链接",async()=>{
@@ -609,6 +908,126 @@ it("移除的行刚好已被后台选中，恢复旧版本和实际播放位置�
   act(() => result.current.transport.toggle());
   expect(actions("toggle")).toEqual([{op:"toggle",revision}]);
 });
+
+it.each([
+  [1, "web"], [1, "loading"], [1, "paused"], [1, "error"], [1, "playing"], [0, "paused"], [0, "web"],
+] as const)("刷新后的队列编辑被拒，恢复第 %i 行 %s 时只在同轨保留原解码器", async (index, phase) => {
+  const { result, actions, emit, command, opts } = suite();
+  const album = { ...work, sourceType: "kikoeru" as const, id: "kikoeru:root-3:99",
+    mediaFiles: [a, b, c].map((row, i) => ({ ...row, id: String(i) })) };
+  act(() => result.current.start({ work: album, track: album.mediaFiles[0] }));
+  const first = actions("set")[0];
+  if (first.op !== "set") throw Error("未建立原生队列");
+  emit(state({ revision: first.revision }));
+  const key = result.current.transport.key;
+  const fresh = { ...album, mediaFiles: album.mediaFiles.map(row => ({ ...row, url: row.url + "?new" })) };
+  command.mockImplementation(async request => request.op === "edit" || request.op === "update"
+    ? state({ revision: request.revision, sequence: 2 }) : null);
+  await act(async () => result.current.enqueue(fresh, fresh.mediaFiles[2], "end"));
+  const edit = actions("edit")[0] ?? actions("update")[0];
+  if (edit.op !== "edit" && edit.op !== "update") throw Error("未同步目录");
+  expect(result.current.session?.webSource).toBe(album.mediaFiles[0]);
+  const same = index === 0;
+  const actual = state({ revision: edit.revision, sequence: 4, id: index + 1, index, phase, positionMs: 2430,
+    pausedAfterStart: same && phase === "paused", autoplay: phase !== "paused" && phase !== "error",
+    code: phase === "web" ? "decode" : phase === "error" ? "permission" : undefined });
+  result.current.transport.clock.transport.preview(32);
+  command.mockRejectedValueOnce(new Error("edit conflict")).mockResolvedValueOnce(actual);
+  await act(async () => result.current.queueActions.remove!(1));
+  const { session, transport } = result.current;
+  expect(session?.track).toBe(fresh.mediaFiles[index]);
+  expect(session?.webSource).toBe(same ? album.mediaFiles[0] : undefined);
+  expect(transport.key === key).toBe(same);
+  expect(transport.started).toBe(phase === "playing" || (same && phase === "paused"));
+  expect(transport.pausedAfterStart).toBe(same && phase === "paused");
+  expect(transport.clock.transport.previewing).toBe(same);
+  if (phase === "web") expect(transport.fallback).toMatchObject({ key: transport.key, positionMs: 2430 });
+  else if (!same) expect(transport.clock.position()).toBeCloseTo(2.43);
+  expect(opts.onAudioFallback).toHaveBeenCalledTimes(same && phase === "web" ? 1 : 0);
+  expect(actions("set")).toHaveLength(1);
+  expect(actions("select")).toHaveLength(0);
+  expect(actions("stop")).toHaveLength(phase === "web" ? 1 : 0);
+});
+
+it.each(["next", "select"] as const)("队列编辑被拒时紧接着按 %s，仍要同步后台实际播放的曲目和版本", async op => {
+  const { start, result, command, emit, actions } = suite();
+  const revision = start();
+  emit(state({ revision }));
+  let finish!: () => void;
+  const rejected = new Promise<null>(resolve => { finish = () => resolve(null); });
+  command.mockImplementation(async request => {
+    if (request.op === op) return rejected;
+    if (request.op === "snapshot") {
+      await rejected;
+      return state({ revision, sequence: 4, index: 1, id: 2, positionMs: 3200 });
+    }
+    return null;
+  });
+  // B became active in the background. Removing it and the following
+  // command against the unconfirmed revision both fail on the host.
+  act(() => result.current.queueActions.remove!(1));
+  act(() => result.current.transport.issue(op === "select" ? { op, index: 1 } : { op }));
+  await act(async () => {});
+  await act(async () => finish());
+  expect(result.current.session?.track).toBe(b);
+  expect(result.current.transport.clock.position()).toBe(3.2);
+  act(() => result.current.transport.toggle());
+  expect(actions("toggle")).toEqual([{ op: "toggle", revision }]);
+  expect(actions("set")).toHaveLength(1);
+});
+
+it.each(["读取目录时后台停止", "清理缺失项时后台停止", "清理缺失项时主动停止"])(
+  "连续编辑被拒，恢复旧队列期间%s，播放栏和后台都应停止", async during => {
+    const { start, result, command, invoke, emit, opts, actions, subscribers } = suite();
+    const revision = start();
+    emit(state({ revision }));
+    // The decoder reached B before its removal. Both that edit and the
+    // following repeat change now target a layout the host cannot apply.
+    let actual = state({ revision, sequence: 2, index: 1, catalog: [
+      [work.id, a.relativePath], [work.id, b.relativePath], [work.id, c.relativePath],
+    ] });
+    const stop = () => {
+      actual = state({ revision: actual.revision, sequence: 4, phase: "stopped", autoplay: false, queueLength: 0 });
+      for (const receive of subscribers) receive(actual);
+    };
+    let confirm!: (s: NativeAudioState) => void;
+    const reply = new Promise<NativeAudioState>(resolve => { confirm = resolve; });
+    command.mockImplementation(async request => {
+      if (request.op === "snapshot") return actual;
+      if (request.op === "edit" && "retain" in request) {
+        if (during === "清理缺失项时后台停止") stop();
+        else {
+          actual = state({ revision: request.revision, index: 1, queueLength: 2, sequence: 3 });
+          return reply;
+        }
+      }
+      if (request.op === "stop") {
+        await reply;
+        if (request.revision === actual.revision) {
+          stop();
+          return actual;
+        }
+      }
+      return null;
+    });
+    invoke.mockImplementation(async () => {
+      if (during === "读取目录时后台停止") stop();
+      return [{ ...work, mediaFiles: [a, b] }];
+    });
+    act(() => result.current.queueActions.remove!(1));
+    act(() => result.current.queueActions.cycleRepeat!());
+    await act(async () => {});
+    if (during === "清理缺失项时主动停止") {
+      act(() => result.current.stop());
+      await act(async () => confirm(actual));
+      expect(actions("stop").at(-1)).toEqual({ op: "stop", revision: actual.revision });
+    } else {
+      expect(opts.onStopped).toHaveBeenCalledOnce();
+      expect(actions("stop")).toHaveLength(0);
+    }
+    expect(result.current.session).toBeNull();
+    expect(actual.phase).toBe("stopped");
+  });
 
 it("队列版本不一致后只读同步，迟到的结果不覆盖新播放", async () => {
   const { start, actions, result, emit, command } = suite();
@@ -845,6 +1264,116 @@ it("随机中将已在下一位的曲目设为下一首，也能保存更新后�
     history: { kind: "shuffled", manual: ["0:audio:01.wav", "0:audio:02.m4a", "0:audio:03.ogg"] },
   });
   expect(actions("select")).toHaveLength(0);
+});
+
+it.each(["移除同名项", "同编号移除前项", "更新地址并改名", "移除当前项"])("暂停后刷新目录%s，当前解码器不会自行重播", mode => {
+  const first = { ...a, id: mode === "同编号移除前项" ? "second" : "first" };
+  const second = { ...a, id: "second", path: "alternate", url: a.url + "?v=2" };
+  const album = { ...work, sourceType: "kikoeru" as const, mediaFiles: [first, second] };
+  const { result, actions, emit } = suite();
+  act(() => result.current.start({ work: album, track: second }));
+  const { revision } = actions("set")[0] as { revision: number };
+  emit(state({ revision, index: 1, queueLength: 2 }));
+  emit(state({ revision, index: 1, queueLength: 2, sequence: 2, phase: "paused", autoplay: false }));
+  const retained = mode === "移除当前项" ? first : mode === "更新地址并改名"
+    ? { ...second, relativePath: "new.wav", path: "new", url: a.url + "?v=3" } : second;
+  act(() => result.current.reconcileWorks([{ ...album, mediaFiles: [{ ...retained }] }]));
+  expect(actions("set")).toHaveLength(1);
+  expect(result.current.transport.clock.position()).toBe(12);
+  expect(result.current.transport.playing).toBe(false);
+  expect(result.current.transport.started).toBe(true);
+});
+
+it("同名同编号但地址不同的条目互换时，完整更新以保留后台真实播放项", () => {
+  const first = { ...a, id: "same" };
+  const second = { ...first, url: a.url + "?2", path: "second" };
+  const album = { ...work, sourceType: "kikoeru" as const, mediaFiles: [first, second, b] };
+  const { result, actions } = suite();
+  act(() => result.current.start({ work: album, track: b }));
+  act(() => result.current.reconcileWorks([{ ...album, mediaFiles: [{ ...second }, { ...first }, { ...b }] }]));
+  expect(actions("update")).toHaveLength(1);
+  expect(actions("edit")).toHaveLength(0);
+});
+
+it.each(["普通", "临时", "混合", "共用网关"])("%s队列中重名同编号的音轨换序后，点另一首不会继续原曲", async mode => {
+  const first = { ...a, id: "same" };
+  const second = { ...first, path: "second", url: mode === "共用网关" ? a.url : a.url + "?2" };
+  const album = { ...work, id: "kikoeru:root-1:9", sourceType: "kikoeru" as const, mediaFiles: [first, second] };
+  const fresh = { ...album, mediaFiles: [{ ...second }, { ...first }] };
+  const { result, command, emit } = suite();
+  act(() => result.current.start({ work: album, track: first, queue: mode === "临时" ? album.mediaFiles : undefined }));
+  if (mode === "混合") act(() => result.current.enqueue(work, b, "end"));
+  const initial = command.mock.calls.at(-1)![0];
+  if (initial.op === "snapshot") throw Error("missing queue");
+  const queueLength = result.current.session!.queue.length;
+  emit(state({ revision: initial.revision, queueLength }));
+  emit(state({ revision: initial.revision, queueLength, sequence: 2, phase: "paused", autoplay: false }));
+  command.mockImplementation(async request => {
+    if (request.op !== "set" && request.op !== "update") return null;
+    // Updating a queue keeps the host's decoder, following its unique URL across a reorder.
+    const same = request.op === "update";
+    const index = same ? request.tracks.findIndex(row => row.url === first.url) : request.index;
+    return state({ revision: request.revision, index, queueLength, id: same ? 1 : 2,
+      phase: same ? "paused" : "playing", autoplay: !same, positionMs: same ? 12000 : 0 });
+  });
+  await act(async () => result.current.start({ work: fresh, track: fresh.mediaFiles[0] }));
+  expect(result.current.session?.track.path).toBe(second.path);
+  expect(result.current.transport.playing).toBe(true);
+  expect(command.mock.calls.at(-1)?.[0]).toMatchObject({ op: "set", autoplay: true, index: mode === "临时" || mode === "混合" ? 1 : 0 });
+});
+
+it("换序后多个同名项仍共用一个链接，不能把相同旧序号当作正在播放的那一项", () => {
+  const first = { ...a, id: "same" };
+  const second = { ...first };
+  const third = { ...first, path: "third", url: a.url + "?3" };
+  const album = { ...work, sourceType: "kikoeru" as const, mediaFiles: [first, second, third] };
+  const fresh = { ...album, mediaFiles: [{ ...third }, { ...first }, { ...second }] };
+  const { result, actions } = suite();
+  act(() => result.current.start({ work: album, track: second }));
+  act(() => result.current.start({ work: fresh, track: fresh.mediaFiles[1] }));
+  expect(actions("set")[1]).toMatchObject({ index: 1, autoplay: true });
+});
+
+it("网页接管后目录同名项换序，主动切到另一项时不沿用原解码器的回退状态", () => {
+  const first = { ...a, id: "same" };
+  const second = { ...first, url: a.url + "?2", path: "second" };
+  const album = { ...work, sourceType: "kikoeru" as const, mediaFiles: [first, second] };
+  const { result, actions, emit } = suite();
+  act(() => result.current.start({ work: album, track: first }));
+  const { revision } = actions("set")[0] as { revision: number };
+  emit(state({ revision, phase: "web", code: "decode", autoplay: false, positionMs: 18000, queueLength: 2 }));
+  act(() => result.current.reconcileWorks([{ ...album, mediaFiles: [{ ...second }, { ...first }] }], first));
+  expect(result.current.transport.fallback?.positionMs).toBe(18000);
+  act(() => result.current.playAt(0));
+  expect(result.current.transport.fallback).toBeNull();
+  expect(result.current.transport.active).toBe(true);
+  expect(actions("set")).toHaveLength(2);
+});
+
+it("同名同编号的目录条目即使共用播放地址，重排时也要移动对应的原始序号", () => {
+  const first = { ...a, id: "same" };
+  const second = { ...first, path: "second" };
+  const album = { ...work, mediaFiles: [first, second] };
+  const original: PlaybackSession = { work: album, track: first, queue: [first, second], queueIndex: 0, repeatMode: "off" };
+  expect(queueDifference(original, { ...original, queue: [second, first], queueIndex: 1 })).toEqual({ move: [0, 1] });
+});
+
+it("换队列时改选同名同编号的另一项，不沿用原项的播放进度和启动标记", () => {
+  const first = { ...a, id: "same" };
+  const second = { ...first, path: "second", url: "second" };
+  const album = { ...work, mediaFiles: [first, second] };
+  const { result, actions, emit } = suite();
+  act(() => result.current.start({ work: album, track: first }));
+  const initial = actions("set")[0];
+  if (initial.op !== "set") throw Error("missing native load");
+  emit(state({ revision: initial.revision, queueLength: 2 }));
+  const key = result.current.transport.key;
+  act(() => result.current.start({ work: album, track: second, queue: [second] }));
+  expect(actions("set")[1]).toMatchObject({ index: 0, tracks: [{ url: second.url, occurrence: 1 }] });
+  expect(actions("update")).toHaveLength(0);
+  expect(result.current.transport.key).not.toBe(key);
+  expect(result.current.transport.started).toBe(false);
+  expect(result.current.transport.clock.position()).toBe(0);
 });
 
 it("重载后同名同编号音轨按原目录序号恢复，不用队列顺序猜测", async () => {

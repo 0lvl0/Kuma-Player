@@ -9,7 +9,7 @@
 }
 
 .app-shell :where(.catalog-page, .settings-view, .offline-manage-actions)::before,
-.app-shell :where(.catalog-page, .settings-view, .detail-stack:not(:empty), .work-detail-toolbar)::after {
+.app-shell :where(.catalog-page, .settings-view, .detail-stack:not(:empty))::after {
   content: "";
   display: block;
   flex: none;
@@ -44,16 +44,16 @@
 .app-shell .settings-view::before { position: sticky; top: 0; }
 .app-shell :is(.settings-view, .detail-stack)::after { position: sticky; bottom: 0; }
 
-.app-shell .work-detail-toolbar::after,
 .app-shell .offline-manage-actions::before {
   position: absolute;
   inset-inline: 0;
   height: 10px;
+  bottom: 100%;
+  --fade-direction: to top;
 }
-.app-shell .work-detail-toolbar::after { top: 100%; }
-.app-shell .offline-manage-actions::before { bottom: 100%; --fade-direction: to top; }
 
-/* The tab strip scrolls horizontally and clips its own descendants. */
-.app-shell .work-detail-tabs {
+/* Keep the sticky controls off filtered layers that can go blank when
+   WebKit resumes. A shadow also works on the horizontally clipped tabs. */
+.app-shell :is(.work-detail-toolbar, .work-detail-tabs) {
   box-shadow: 0 3px 3px -1px var(--fs-bg), 0 8px 10px -5px var(--fs-bg);
 }

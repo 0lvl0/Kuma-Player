@@ -4,7 +4,7 @@ import type { NativeAudioState, QueueEdit, QueueRow, QueueTrack } from "../../sh
 import type { LibraryWorkSummary } from "../../shared/types";
 import { api } from "../api/client";
 import type { PlayableMediaItem, PlaybackSession } from "../hooks/usePlaybackSession";
-import { loadPlayback, occurrence, restorePlayback } from "../playbackHistory";
+import { loadPlayback, occurrence, playbackEntry, restorePlayback } from "../playbackHistory";
 import { adjacentEdit } from "../queueEdit";
 import { trackLabel } from "./trackLabel";
 
@@ -12,7 +12,7 @@ export function audioIdentity(session: PlaybackSession, index = session.queueInd
   const item = session.queue[index];
   if (!item) return "";
   const owner = session.owners?.get(item) ?? session.work;
-  return [owner.id, item.type, item.relativePath, item.id].join("\0");
+  return playbackEntry(owner, item);
 }
 
 function mediaFields(work: LibraryWorkSummary, item: PlayableMediaItem) {
@@ -61,6 +61,7 @@ function sameRow(a: PlaybackSession, i: number, b: PlaybackSession, j: number) {
   const item = a.queue[i], next = b.queue[j];
   const owner = a.owners?.get(item) ?? a.work, other = b.owners?.get(next) ?? b.work;
   return sameWork(owner, other) &&
+    occurrence(owner.mediaFiles, item) === occurrence(other.mediaFiles, next) &&
     (item === next || (item.type === next.type && item.id === next.id && item.relativePath === next.relativePath &&
       item.sizeBytes === next.sizeBytes && mediaPlaybackUrl(item) === mediaPlaybackUrl(next)));
 }
@@ -115,6 +116,12 @@ export function queueDifference(a: PlaybackSession, b: PlaybackSession): QueueEd
     if (audioIdentity(a, i) !== audioIdentity(b, i)) return permutation(a, b);
     if (refresh.length >= maxChangedRows) return "update";
     refresh.push([i, queueTrack(b, b.queue[i])]);
+  }
+  // A URL moving between slots can be a directory reorder, not a renewal.
+  // Only a full update lets the host remap a track reached in the background.
+  if (refresh.length > 1) {
+    const oldUrls = new Set(refresh.map(([i]) => mediaPlaybackUrl(a.queue[i])));
+    if (refresh.some(([i, row]) => row.url !== mediaPlaybackUrl(a.queue[i]) && oldUrls.has(row.url))) return "update";
   }
   return { refresh };
 }
@@ -182,6 +189,9 @@ export async function liveSession(state: NativeAudioState, recheckIndex?: () => 
         else directory.set(file.relativePath, existing ? [existing, item] : item);
       }
       for (const index of slots.get(id)!) {
+        // The background decoder keeps stable indices while skipping a
+        // one-off resume. Compact that row when the WebView comes back.
+        if (index === state.oneOffIndex && index !== state.index) continue;
         const item = catalogEntry(entries, catalog[index]);
         if (!item) continue;
         queue[index] = item;
@@ -207,6 +217,7 @@ export async function liveSession(state: NativeAudioState, recheckIndex?: () => 
   return {
     work: current, track, queue, queueIndex: retained?.indexOf(index) ?? index, repeatMode: state.repeatMode ?? "off",
     ...(retained ? { retained } : {}),
+    ...(index === state.oneOffIndex ? { retireOnSkip: track } : {}),
     ...(owners && state.fromFileTree ? { fromFileTree: true } : {}),
     ...(owners ? { owners, queueMode: "selection" } :
       sameOrder ? { beforeShuffle: previous.beforeShuffle, queueMode: previous.queueMode } : { queueMode: "manual" }),

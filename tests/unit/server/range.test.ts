@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createRangeResponse } from "../../../server/range";
+import { mediaVersion } from "../../../server/mediaVersion";
 
 let tempDir: string;
 
@@ -39,6 +40,28 @@ describe("createRangeResponse", () => {
     expect(response.headers["content-range"]).toBe("bytes 2-5/10");
     expect(response.headers["content-length"]).toBe("4");
     await expect(streamToString(response.stream)).resolves.toBe("2345");
+  });
+
+  it("aborts a versioned range before publishing bytes overwritten in place during a read", async () => {
+    const file = path.join(tempDir, "movie.mp4");
+    const half = 1024 * 1024;
+    await fs.writeFile(file, Buffer.alloc(2 * half, 0x61));
+    await fs.utimes(file, 1_600_000_000, 1_600_000_000);
+    const revision = mediaVersion(await fs.stat(file, { bigint: true }));
+    const { stream } = await createRangeResponse(file, "bytes=0-" + (2 * half - 1), false, revision);
+    const received: Buffer[] = [];
+    async function readWhileReplacing() {
+      for await (const chunk of stream) {
+        received.push(chunk);
+        if (received.length !== 1) continue;
+        const writer = await fs.open(file, "r+");
+        try { await writer.write(Buffer.alloc(half, 0x62), 0, half, half); }
+        finally { await writer.close(); }
+      }
+    }
+    await expect(readWhileReplacing()).rejects.toThrow(/changed/);
+    expect(received.length).toBeGreaterThan(0);
+    expect(Buffer.concat(received).includes(0x62)).toBe(false);
   });
 
   it("rejects invalid ranges", async () => {

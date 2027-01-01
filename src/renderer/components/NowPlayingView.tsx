@@ -54,6 +54,7 @@ export interface NowPlayingViewProps {
   onLocate?: () => void;
   nativeClock?: import("../mobile/audioClock").AudioClock;
   onPlayerPull?: (phase: "start" | "cancel" | "commit") => void;
+  playbackPhase?: import("../../shared/nativeAudio").NativePhase;
   buffering?: boolean;
   reconnecting?: boolean;
   subtitlePending?: boolean;
@@ -160,6 +161,7 @@ function DesktopNowPlayingView({
   const anchorCueRef = useRef<HTMLParagraphElement | null>(null);
   const lyricsRef = useRef<HTMLDivElement | null>(null);
   const manualSubtitleScrollRef = useRef(false);
+  const keyboardCueRef = useRef<{ button: HTMLButtonElement; leave: () => void } | null>(null);
   const subtitleFollowTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const videoStageRef = useRef<HTMLDivElement | null>(null);
   const lastAudibleVolumeRef = useRef(volume > 0 ? volume : 1);
@@ -336,7 +338,6 @@ function DesktopNowPlayingView({
     const lyrics = lyricsRef.current;
     if (showVideo || showQueue || !lyrics) return;
     let pointerHeld = false;
-    let keyboardHeld = false;
     manualSubtitleScrollRef.current = false;
     const clearResumeTimer = () => {
       if (subtitleFollowTimerRef.current) clearTimeout(subtitleFollowTimerRef.current);
@@ -345,7 +346,7 @@ function DesktopNowPlayingView({
     const deferFollowing = () => {
       manualSubtitleScrollRef.current = true;
       clearResumeTimer();
-      if (pointerHeld || keyboardHeld) return;
+      if (pointerHeld || keyboardCueRef.current) return;
       subtitleFollowTimerRef.current = setTimeout(() => {
         subtitleFollowTimerRef.current = null;
         manualSubtitleScrollRef.current = false;
@@ -361,15 +362,15 @@ function DesktopNowPlayingView({
       }
       deferFollowing();
     };
+    const leaveCue = () => {
+      if (!keyboardCueRef.current) return;
+      keyboardCueRef.current = null;
+      deferFollowing();
+    };
     const focusCue = (event: FocusEvent) => {
       if (!(event.target instanceof HTMLButtonElement) || !event.target.matches(":focus-visible")) return;
-      keyboardHeld = true;
+      keyboardCueRef.current = { button: event.target, leave: leaveCue };
       beginManualScroll();
-    };
-    const leaveCue = () => {
-      if (!keyboardHeld) return;
-      keyboardHeld = false;
-      deferFollowing();
     };
     const handleScroll = () => {
       // 惯性滚动也延后恢复；自动跟随产生的 scroll 事件不启动计时。
@@ -404,6 +405,7 @@ function DesktopNowPlayingView({
     window.addEventListener("blur", releasePointer);
     return () => {
       clearResumeTimer();
+      keyboardCueRef.current = null;
       manualSubtitleScrollRef.current = false;
       lyrics.removeEventListener("focusin", focusCue);
       lyrics.removeEventListener("focusout", leaveCue);
@@ -417,18 +419,29 @@ function DesktopNowPlayingView({
     };
   }, [showVideo, mediaUrl, currentSubtitlePath, followSubtitle, showQueue, releaseCueFocus]);
 
+  // When rewinding in spoiler mode WebKit can remove the focused cue
+  // without a focusout event. Apply the same delay as a normal focus exit.
   useLayoutEffect(() => {
-    if (showVideo || showQueue) return;
-    // An explicit timeline drag takes over from browsing the transcript.
+    const focused = keyboardCueRef.current;
+    if (focused && !focused.button.isConnected) focused.leave();
+  }, [cues, visibleCount]);
+
+  useLayoutEffect(() => {
+    if (!showVideo && !showQueue && !manualSubtitleScrollRef.current) followSubtitle();
+  }, [anchorCueIndex, activeCueIndex, showVideo, mediaUrl, cues, subtitleFontScale, followSubtitle, showQueue]);
+
+  // A drag can stay within the same cue. Resume once on that preview without
+  // restarting normal smooth scrolling on every playback clock update.
+  useLayoutEffect(() => {
+    if (showVideo || showQueue || !manualSubtitleScrollRef.current) return;
     const clock = scrub?.transport.current;
-    if (manualSubtitleScrollRef.current && (clock?.previewing || clock?.settlingScrub)) {
-      releaseCueFocus();
-      if (subtitleFollowTimerRef.current) clearTimeout(subtitleFollowTimerRef.current);
-      subtitleFollowTimerRef.current = null;
-      manualSubtitleScrollRef.current = false;
-    }
-    if (!manualSubtitleScrollRef.current) followSubtitle();
-  }, [anchorCueIndex, activeCueIndex, showVideo, mediaUrl, cues, subtitleFontScale, followSubtitle, showQueue, scrub, releaseCueFocus]);
+    if (!clock?.previewing && !clock?.settlingScrub) return;
+    releaseCueFocus();
+    if (subtitleFollowTimerRef.current) clearTimeout(subtitleFollowTimerRef.current);
+    subtitleFollowTimerRef.current = null;
+    manualSubtitleScrollRef.current = false;
+    followSubtitle();
+  }, [safeCurrentTime, showVideo, showQueue, scrub, releaseCueFocus, followSubtitle]);
 
   useEffect(() => {
     const lyrics = lyricsRef.current;

@@ -32,7 +32,8 @@ function ManageFiles({ album, busy, remove, playing }: {
     });
   }, [album.files]);
   const totalBytes = useMemo(() => summarize(album).sizeBytes, [album]);
-  const bytes = album.files.reduce((sum, file) => sum + (!file.missing && paths.has(file.relativePath) ? file.sizeBytes : 0), 0);
+  const bytes = paths.size === album.files.length ? totalBytes
+    : album.files.reduce((sum, file) => sum + (!file.missing && paths.has(file.relativePath) ? file.sizeBytes : 0), 0);
   const onlyExtras = paths.size < album.files.length && !album.files.some(file =>
     !paths.has(file.relativePath) && !file.missing && (file.type === "audio" || file.type === "video"));
   return <>
@@ -114,11 +115,15 @@ export function useOfflineDownloads(store: OfflineStore | undefined, visible: bo
     if (client.getQueryState(offlineIndex)?.status === "success") updateCard(client, managing, detail.data.album);
   }, [client, detail.data, detail.isError, detail.isFetching, managing, target]);
   const cancel = useMutation({ networkMode: "always", mutationFn: (id: string) => store!.cancel(id) });
+  const submitting = useRef(false);
   const change = useMutation({
     networkMode: "always", gcTime: 0,
     mutationFn: async (op: OfflineOperation) => {
       if ("download" in op) {
-        const { id, added, cancelled } = await store!.download(op.download);
+        const { id, added, cancelled, coverSaved } = await store!.download(op.download);
+        if (!added && (coverSaved || (op.download.coverOnly && !cancelled))) {
+          return { message: cancelled ? "已取消，已保存离线封面" : "已保存离线封面", id };
+        }
         const message = (cancelled ? "已取消，已保存 " : "已离线保存 ") + added + " 个文件";
         return { message, id: added ? id : undefined };
       }
@@ -126,6 +131,7 @@ export function useOfflineDownloads(store: OfflineStore | undefined, visible: bo
       return { message: "已移除所选本机文件", id: op.id };
     },
     onSettled: async (result, error, op) => {
+      submitting.current = false;
       cancel.reset();
       await client.cancelQueries({ queryKey: progressKey });
       client.setQueryData(progressKey, null);
@@ -158,6 +164,21 @@ export function useOfflineDownloads(store: OfflineStore | undefined, visible: bo
 
   const active = activity.data;
   const busy = change.isPending || !!active;
+  const blockSubmit = busy || detail.isError || detail.isFetching;
+  function download(work: WorkSummary, selected: Selection | "cover") {
+    if (blockSubmit || submitting.current) return;
+    submitting.current = true;
+    // Closing the picker evicts its remote query before a transfer may settle.
+    const saved = detail.data?.album;
+    change.mutate({
+      previous: saved && { id: saved.work.id, missingCover: saved.coverBytes === 0 },
+      download: {
+        workId: work.id, upstreamId: upstreamWorkId(work), title: work.title || getWorkDisplayCode(work) || "未命名作品",
+        creator: work.creator, rjCode: getWorkDisplayCode(work), coverPath: work.coverPath,
+        ...(selected === "cover" ? { coverOnly: true, selected: [] } : { selected }),
+      },
+    });
+  }
   const albums = index.data ?? emptyAlbums;
   const byId = useMemo(() => new Map(albums.map(album => [album.work.id, album])), [albums]);
   const works = useMemo(() => albums.map(album => album.work), [albums]);
@@ -202,10 +223,7 @@ export function useOfflineDownloads(store: OfflineStore | undefined, visible: bo
     savingSelection: !!source && (active?.workId === source.id || (change.isPending && !!matchesSource)),
     album: entry ? detail.data?.album ?? { work: entry.work, files: [] } : undefined,
     remove: (id: string, paths: string[]) => change.mutate({ id, paths }),
-    download: (work: WorkSummary, selected: Selection) => change.mutate({ download: {
-      workId: work.id, upstreamId: upstreamWorkId(work), title: work.title || getWorkDisplayCode(work) || "未命名作品",
-      creator: work.creator, rjCode: getWorkDisplayCode(work), selected,
-    } }),
+    download, blockSubmit, sizes: store?.sizes,
     message: matchesSource && change.isSuccess ? change.data.message : null,
   };
 }
@@ -257,7 +275,7 @@ export function OfflineDownloadPicker({ source, downloads, onOpen }: {
   source: WorkSummary; downloads: Downloads; onOpen: (work: WorkSummary) => void;
 }) {
   const title = useId();
-  const { closePicker, detail, issue, message, busy, status } = downloads;
+  const { closePicker, detail, issue, message, status } = downloads;
   const saved = detail.data?.album;
   const files = useMemo(() => saved?.files.filter(f => !f.missing) ?? [], [saved]);
   return <ModalDialog className="nas-selection-dialog offline-dialog" titleId={title} onClose={closePicker}>
@@ -277,9 +295,12 @@ export function OfflineDownloadPicker({ source, downloads, onOpen }: {
           <button type="button" onClick={() => { closePicker(); onOpen(saved.work); }}>
             打开已下载的 {files.length} 项 <CaretRight size={14} />
           </button>
+          {source.coverPath && saved.coverBytes === 0 && files.some(f => f.type === "audio" || f.type === "video")
+            && <button type="button" className="nas-download-secondary" disabled={downloads.blockSubmit}
+              onClick={() => downloads.download(source, "cover")}>补存封面</button>}
         </div>}
         <OfflineSelection key={source.id} work={source} saved={files} availableBytes={detail.data.availableBytes}
-          busy={downloads.savingSelection} blockSubmit={busy || detail.isError || detail.isFetching}
+          busy={downloads.savingSelection} blockSubmit={downloads.blockSubmit} sizes={downloads.sizes}
           onDownload={selected => downloads.download(source, selected)} />
       </>}
   </ModalDialog>;

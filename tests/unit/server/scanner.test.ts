@@ -15,6 +15,32 @@ afterEach(async () => {
 });
 
 describe("scanMediaLibrary", () => {
+  it("distinguishes a missing library root from an empty directory before replacing the index", async () => {
+    expect((await scanMediaLibrary(tempDir)).works).toEqual([]);
+    await expect(scanMediaLibrary(path.join(tempDir, "unmounted"))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("revises a replacement without changing its playback ID or the unchanged cover", async () => {
+    const folder = path.join(tempDir, "RJ01000001");
+    const track = path.join(folder, "片段 #1.wav");
+    await fs.mkdir(folder);
+    await fs.writeFile(path.join(folder, "cover.jpg"), "cover");
+    const writeTrack = async (data: string) => {
+      await fs.writeFile(track, data);
+      await fs.utimes(track, 1_720_000_000, 1_720_000_000);
+      const files = (await scanMediaLibrary(tempDir)).works[0]!.files;
+      return { audio: files.find(file => file.type === "audio")!, cover: files.find(file => file.type === "image")! };
+    };
+    const before = await writeTrack("first");
+    await fs.rename(track, track + ".bak");
+    const after = await writeTrack("other");
+    expect(before.audio.mediaVersion).toMatch(/^[0-9a-f]{24}$/);
+    expect(after.audio.mediaVersion).toMatch(/^[0-9a-f]{24}$/);
+    expect(after.audio.mediaVersion).not.toBe(before.audio.mediaVersion);
+    expect({ ...after.audio, mediaVersion: before.audio.mediaVersion }).toEqual(before.audio);
+    expect(after.cover).toEqual(before.cover);
+  });
+
   it("ignores RJ in an ancestor and preserves distinct, stable same-number folders", async () => {
     const root = path.join(tempDir, "RJ123456-parent");
     for (const name of ["Unnumbered", "RJ000001 A", "RJ000001 B"]) {

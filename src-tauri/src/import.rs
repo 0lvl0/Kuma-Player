@@ -130,6 +130,41 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_import_keeps_the_pending_file_for_retry() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let selected = dir.path().join("selected.json");
+        let newer = dir.path().join("newer.json");
+        let replacement = VALID.replace("8092", "8093");
+        write_config(&selected, VALID, 0o600);
+        write_config(&newer, &replacement, 0o600);
+        let first = AtomicBool::new(true);
+        let pending = selected.clone();
+        let core = Core::with_key_source(dir.path().join("profile"), move || {
+            if first.swap(false, Ordering::Relaxed) {
+                return Err("模拟安全存储不可用".into());
+            }
+            // A newer selection replaces the file while the vault is opening.
+            fs::rename(&newer, &pending).unwrap();
+            Ok([7; 32])
+        })
+        .unwrap();
+        let path = selected.to_str().unwrap();
+        assert!(consume(&core, path).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), VALID);
+        assert!(consume(&core, path).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), replacement);
+        assert!(!core.has_secret("nasDownload.profiles").unwrap());
+        consume(&core, path).unwrap();
+        assert!(!selected.exists());
+        let saved = core.secret("nasDownload.profiles").unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&saved).unwrap()["active"],
+            "http://127.0.0.1:8093"
+        );
+    }
+
+    #[test]
     fn invalid_or_shared_input_does_not_replace_the_profile_or_remove_files() {
         let dir = tempfile::tempdir().unwrap();
         let core = Core::open(dir.path().join("profile")).unwrap();

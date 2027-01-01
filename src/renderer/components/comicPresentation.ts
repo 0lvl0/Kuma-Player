@@ -12,14 +12,29 @@ export const editionLabels: Record<VoiceComicVersion["edition"], string> = {
 export const tagKey = (tag: string) => tag.trim().toLocaleLowerCase("zh-CN");
 export const productCode = (work: VoiceComicWork | undefined) => work?.code?.trim().toUpperCase() ?? null;
 
-export function sharedVersionFolder(versions: VoiceComicVersion[]): string {
+export function versionFileLabels(versions: VoiceComicVersion[]): string[] {
   let shared = "";
   for (const folder of versions[0]?.title.match(/[^\\/]*[\\/]/g) ?? []) {
     const next = shared + folder;
     if (!versions.every(({ title }) => title.startsWith(next))) break;
     shared = next;
   }
-  return shared;
+  const names = versions.map(({ title, format }) => {
+    const file = title.slice(shared.length);
+    const suffix = "." + format.toUpperCase();
+    return file.length > suffix.length && file.toUpperCase().endsWith(suffix)
+      ? file.slice(0, -suffix.length) : file;
+  });
+  // Some libraries repeat the entire file name as the last directory.
+  // Keep different chapter paths distinct, and leave the actual titles intact.
+  const originals = new Set(names);
+  return names.map(name => {
+    const parts = name.split(/[\\/]/);
+    const stem = parts.at(-1);
+    if (!stem || stem !== parts.at(-2)) return name;
+    const shorter = name.slice(0, -stem.length - 1);
+    return originals.has(shorter) ? name : shorter;
+  });
 }
 
 export function pageLayout(path: string) {

@@ -150,6 +150,188 @@ describe("AsmrPlaylistsView", () => {
     expect(button).toBeEnabled();
   });
 
+  it.each([1, 2])("手动同步时第 %i 页尚未返回，旧响应不能代替本次同步后的作品", async slowPage => {
+    let finish!: (page: KikoeruWorksPage) => void;
+    let refreshed = false;
+    const requests = tauriWorks(true, page => {
+      if (refreshed) return { ...playlistPage(page, 12, 1), items: [work] };
+      if (page === slowPage) return new Promise(resolve => { finish = resolve; });
+      return playlistPage(page, 12, 24);
+    });
+    const { container } = setup();
+    fireEvent.click(await screen.findByRole("button", { name: /睡前收藏/ }));
+    if (slowPage === 2) {
+      await screen.findByText("作品 12");
+      playlistScroll(container)(2400);
+    }
+    await waitFor(() => expect(finish).toBeDefined());
+    refreshed = true;
+    const sync = await screen.findByRole("button", { name: "从 ASMR.ONE 同步" });
+    vi.mocked(window.dlsitePlayer.invoke).mockResolvedValueOnce({ ...snapshot, playlists: [{ ...snapshot.playlists[0], workCount: 1 }] });
+    await act(async () => { fireEvent.click(sync); });
+    await act(async () => finish(playlistPage(slowPage, 12, 24)));
+    expect(await screen.findByText("已同步")).toBeVisible();
+    expect(screen.getByText("林间小憩")).toBeVisible();
+    expect(screen.queryByText("作品 1")).toBeNull();
+    expect(requests().map(input => (input as { page: number }).page))
+      .toEqual(slowPage === 1 ? [1, 1] : [1, 2, 1]);
+  });
+
+  it("在另一歌单添加作品后，原歌单先前未完成的读取不能盖掉本次修改", async () => {
+    window.dlsitePlayer.isTauri = true;
+    let finish!: (page: KikoeruWorksPage) => void;
+    let added = false;
+    const old = playlistPage(1, 40, 1);
+    const invoke = vi.fn(async (channel: string, payload?: unknown) => {
+      if (channel === channels.asmrPlaylistsWorks) {
+        if ((payload as { playlistId: string }).playlistId === "liked") return { ...old, items: [work] };
+        if (!added) return new Promise(resolve => { finish = resolve; });
+        return { ...old, items: [...old.items, work], totalCount: 2 };
+      }
+      if (channel === channels.asmrPlaylistsMemberships || channel === channels.asmrPlaylistsSetMembership) {
+        if (channel === channels.asmrPlaylistsSetMembership) added = true;
+        return [{ id: "mine", name: "睡前收藏", included: added, workCount: added ? 2 : 1 }];
+      }
+      return { ...snapshot, playlists: [{ ...snapshot.playlists[0], workCount: added ? 2 : 1 }, snapshot.playlists[1]] };
+    });
+    window.dlsitePlayer.invoke = invoke as typeof window.dlsitePlayer.invoke;
+    setup();
+    fireEvent.click(await screen.findByRole("button", { name: /睡前收藏/ }));
+    await waitFor(() => expect(finish).toBeDefined());
+    fireEvent.click(screen.getByRole("button", { name: "全部播放列表" }));
+    fireEvent.click(screen.getByRole("button", { name: /雨声合集/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "将 林间小憩 加入 ASMR.ONE 播放列表" }));
+    fireEvent.click(await screen.findByRole("checkbox", { name: "睡前收藏" }));
+    await screen.findByText("已加入「睡前收藏」");
+    fireEvent.click(screen.getByRole("button", { name: "完成" }));
+    await act(async () => finish(old));
+    fireEvent.click(screen.getByRole("button", { name: "全部播放列表" }));
+    fireEvent.click(await screen.findByRole("button", { name: /睡前收藏 2 部作品/ }));
+    expect(await screen.findByText("作品 1")).toBeVisible();
+    expect(await screen.findByText("林间小憩")).toBeVisible();
+  });
+
+  it.each([[true, false], [true, true], [false, false], [false, true]])(
+    "跨歌单修改后手动同步保留两次提交并重读当前歌单，先提交修改 %s，目录读取迟到 %s", async (editFirst, delayed) => {
+      window.dlsitePlayer.isTauri = true;
+      let save!: () => void;
+      let sync!: () => void;
+      let finishRead: (() => void) | undefined;
+      let directory = snapshot;
+      let reads = 0;
+      let syncs = 0;
+      const member = (included: boolean) => [{ id: "mine", name: "睡前收藏", included, workCount: null }];
+      vi.mocked(window.dlsitePlayer.invoke).mockImplementation(async channel => {
+        if (channel === channels.asmrPlaylistsGet) {
+          const local = directory;
+          if (delayed && local !== snapshot && !finishRead) await new Promise<void>(resolve => { finishRead = resolve; });
+          return local;
+        }
+        if (channel === channels.asmrPlaylistsSync) {
+          if (++syncs === 1) return snapshot;
+          // The directory may commit before the edit but reach the view later.
+          const commit = () => {
+            directory = { ...directory, syncedAt: "2026-11-05T08:01:00.000Z", playlists: [
+              ...directory.playlists, { ...snapshot.playlists[0], id: "external", name: "另一端新增" },
+            ] };
+            return directory;
+          };
+          const committed = editFirst ? null : commit();
+          await new Promise<void>(resolve => { sync = resolve; });
+          return committed ?? commit();
+        }
+        if (channel === channels.asmrPlaylistsMemberships) return member(false);
+        if (channel === channels.asmrPlaylistsSetMembership) {
+          await new Promise<void>(resolve => { save = resolve; });
+          directory = { ...directory, playlists: directory.playlists.map(row => row.id === "mine" ? { ...row, workCount: 61 } : row) };
+          return member(true);
+        }
+        if (channel === channels.asmrPlaylistsWorks) {
+          const next = { ...work, id: "kikoeru:root-3:74", title: "远端新作" };
+          return { ...playlistPage(1, 40, 1), items: [++reads === 1 ? work : next] };
+        }
+        throw new Error(channel);
+      });
+      setup();
+      fireEvent.click(await screen.findByRole("button", { name: /雨声合集/ }));
+      fireEvent.click(await screen.findByRole("button", { name: "将 林间小憩 加入 ASMR.ONE 播放列表" }));
+      fireEvent.click(await screen.findByRole("checkbox", { name: "睡前收藏" }));
+      await waitFor(() => expect(save).toBeDefined());
+      fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+      fireEvent.click(await screen.findByRole("button", { name: "从 ASMR.ONE 同步" }));
+      await waitFor(() => expect(sync).toBeDefined());
+      await act(async () => save());
+      if (delayed) expect(finishRead).toBeDefined();
+      await act(async () => sync());
+      expect(await screen.findByText("已同步")).toBeVisible();
+      await act(async () => finishRead?.());
+      expect(reads).toBe(2);
+      expect(screen.getByText("远端新作")).toBeVisible();
+      fireEvent.click(screen.getByRole("button", { name: "全部播放列表" }));
+      expect(screen.getByRole("button", { name: /另一端新增/ })).toBeVisible();
+      expect(screen.getByRole("button", { name: /睡前收藏 61 部作品/ })).toBeVisible();
+    });
+
+  it.each([1, 2])("手动同步中修改当前歌单 %i 次，等最后一次刷新完成再提示同步结果", async changes => {
+    window.dlsitePlayer.isTauri = true;
+    const pending: (() => void)[] = [];
+    let reads = 0;
+    let included = true;
+    vi.mocked(window.dlsitePlayer.invoke).mockImplementation(async (channel, input) => {
+      if (channel === channels.asmrPlaylistsWorks) {
+        const page = included ? { ...playlistPage(1, 40, 1), items: [work] } : playlistPage(1, 40, 0);
+        if (++reads > 1) await new Promise<void>(resolve => pending.push(resolve));
+        return page;
+      }
+      if (channel === channels.asmrPlaylistsMemberships || channel === channels.asmrPlaylistsSetMembership) {
+        if (channel === channels.asmrPlaylistsSetMembership) included = (input as AsmrMembershipChange).included;
+        return [{ id: "mine", name: "睡前收藏", included, workCount: Number(included) }];
+      }
+      return { ...snapshot, playlists: [{ ...snapshot.playlists[0], workCount: Number(included) }] };
+    });
+    setup();
+    fireEvent.click(await screen.findByRole("button", { name: /睡前收藏/ }));
+    const open = await screen.findByRole("button", { name: "将 林间小憩 加入 ASMR.ONE 播放列表" });
+    const sync = await screen.findByRole("button", { name: "从 ASMR.ONE 同步" });
+    fireEvent.click(sync);
+    await waitFor(() => expect(pending).toHaveLength(1));
+    fireEvent.click(open);
+    for (let i = 0; i < changes; i++) {
+      fireEvent.click(await screen.findByRole("checkbox", { name: "睡前收藏" }));
+      await waitFor(() => expect(pending).toHaveLength(i + 2));
+    }
+    fireEvent.click(await screen.findByRole("button", { name: "完成" }));
+    await act(async () => pending.slice(0, -1).forEach(finish => finish()));
+    expect(sync).toBeDisabled();
+    expect(screen.queryByText("已同步")).toBeNull();
+    await act(async () => pending.at(-1)!());
+    expect(await screen.findByText("已同步")).toBeVisible();
+    expect(await screen.findByText(changes === 1 ? "这个播放列表还是空的" : "林间小憩")).toBeVisible();
+  });
+
+  it("手动同步后立即重开同一作品的菜单，勾选反映另一设备的修改", async () => {
+    window.dlsitePlayer.isTauri = true;
+    let added = false;
+    vi.mocked(window.dlsitePlayer.invoke).mockImplementation(async channel => {
+      if (channel === channels.asmrPlaylistsWorks) return { ...playlistPage(1, 40, 1), items: [work] };
+      if (channel === channels.asmrPlaylistsMemberships) {
+        return [{ id: "mine", name: "睡前收藏", included: added, workCount: Number(added) }];
+      }
+      return { ...snapshot, playlists: [{ ...snapshot.playlists[0], workCount: Number(added) }, snapshot.playlists[1]] };
+    });
+    setup();
+    fireEvent.click(await screen.findByRole("button", { name: /雨声合集/ }));
+    const open = await screen.findByRole("button", { name: "将 林间小憩 加入 ASMR.ONE 播放列表" });
+    fireEvent.click(open);
+    expect(await screen.findByRole("checkbox", { name: "睡前收藏" })).not.toBeChecked();
+    fireEvent.click(screen.getByRole("button", { name: "完成" }));
+    added = true;
+    fireEvent.click(await screen.findByRole("button", { name: "从 ASMR.ONE 同步" }));
+    await screen.findByText("已同步");
+    fireEvent.click(open);
+    await waitFor(() => expect(screen.getByRole("checkbox", { name: "睡前收藏" })).toBeChecked());
+  });
+
   it.each([false, true])("同步时改看另一歌单，当前歌单刷新失败不会夹带旧的成功提示，移动端 %s", async mobile => {
     tauriWorks(mobile, page => playlistPage(page, 12, 2));
     setup();

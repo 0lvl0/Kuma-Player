@@ -31,3 +31,30 @@ export function releaseProgress(t: number, slope: number) {
 export function releaseEasing(distance: number, duration: number, velocity: number) {
   return `cubic-bezier(${1 / 3},${releaseSlope(distance, duration, velocity) / 3},${2 / 3},1)`;
 }
+
+// A wide pane can have nearly a full screen left to travel. Carry the
+// release speed into the turn, ending with zero velocity and acceleration.
+export function detailCurve(distance: number, speed?: number) {
+  const duration = speed === undefined ? Math.min(460, 280 + distance * .2) : Math.min(560, 250 + distance * .36);
+  const slope = distance > 0 ? Math.min(4, Math.max(0, (speed ?? 0) * duration / distance)) : 0;
+  const remaining = (t: number) => (1 - t) ** 4 * (1 + (4 - slope) * t);
+  const velocity = (t: number) => (1 - t) ** 3 * (slope + 5 * (4 - slope) * t);
+  return {
+    duration, remaining,
+    // Web Animations interpolates cubic curves on the WebView's own clock.
+    // Match position and velocity at each join. Cubic Hermite error scales
+    // with interval length to the fourth power, independent of frame rate.
+    keyframes() {
+      const parts = Math.max(1, Math.ceil((distance / .25) ** .25));
+      return Array.from({ length: parts + 1 }, (_, index) => {
+        const t = index / parts;
+        if (index === parts) return { progress: 1, easing: "linear" };
+        const next = (index + 1) / parts;
+        const span = 3 * parts * (remaining(t) - remaining(next));
+        const y1 = Math.min(1, velocity(t) / span);
+        const y2 = Math.max(0, 1 - velocity(next) / span);
+        return { progress: 1 - remaining(t), easing: `cubic-bezier(${1 / 3},${y1},${2 / 3},${y2})` };
+      });
+    },
+  };
+}

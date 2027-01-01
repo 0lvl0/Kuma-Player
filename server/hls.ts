@@ -36,6 +36,16 @@ export async function ensureHlsManifest(file: ServerMediaFile, options: HlsOptio
   }
 }
 
+async function completeVideoManifest(playlist: string, dir: string, stamp: string): Promise<boolean> {
+  if (!playlist.startsWith("#EXTM3U\n") || !playlist.trimEnd().endsWith("\n#EXT-X-ENDLIST")) return false;
+  const segments = playlist.split(/\r?\n/).filter(line => line && !line.startsWith("#"));
+  if (!segments.length) return false;
+  // Check the whole playlist in one directory read, even for long videos.
+  const entries = await fs.readdir(dir, { withFileTypes: true });
+  const files = new Set(entries.filter(entry => entry.isFile()).map(entry => entry.name));
+  return segments.every(name => name.startsWith("segment-" + stamp + "-") && files.has(name));
+}
+
 async function generate(file: ServerMediaFile, options: HlsOptions, streamDir: string): Promise<Manifest> {
   for (const dir of [options.cacheDir, path.dirname(streamDir), streamDir]) {
     await fs.mkdir(dir, { recursive: true });
@@ -53,9 +63,9 @@ async function generate(file: ServerMediaFile, options: HlsOptions, streamDir: s
   const cached = await fs.lstat(manifestPath).catch(() => null);
   if (cached?.isFile() && cached.size <= 4 * 1024 * 1024) {
     const content = await fs.readFile(manifestPath, "utf8");
-    if (file.type === "audio" ? content === audio : content.startsWith(prefix)) {
-      return { manifestPath, generated: false };
-    }
+    const valid = file.type === "audio" ? content === audio
+      : content.startsWith(prefix) && await completeVideoManifest(content, streamDir, stamp);
+    if (valid) return { manifestPath, generated: false };
   }
 
   const video = file.type === "video";
@@ -74,7 +84,7 @@ async function generate(file: ServerMediaFile, options: HlsOptions, streamDir: s
           "-hls_time", "6", "-hls_playlist_type", "vod", "-hls_segment_filename", path.join(temp, segments), output,
         ]);
         const raw = await fs.readFile(output, "utf8");
-        if (!raw.startsWith("#EXTM3U\n") || !raw.includes("#EXT-X-ENDLIST") || stamp !== await sourceStamp(file.absolutePath)) {
+        if (!await completeVideoManifest(raw, temp, stamp) || stamp !== await sourceStamp(file.absolutePath)) {
           throw new Error("Incomplete HLS conversion or source changed");
         }
         await fs.writeFile(output, prefix + raw.slice("#EXTM3U\n".length));

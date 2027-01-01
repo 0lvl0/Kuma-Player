@@ -2,7 +2,7 @@
 
 iPhone、iPad、Android 和桌面端共用本仓库的 Rust 工程。移动端应用标识为 `org.kumaplayer.mobile`，使用独立的应用目录。各设备分别保存自己的资料库和进度。
 
-本文对应尚未发布的 0.3.0 开发分支。iOS 的 Build 11 及之后的改动见[更新日志](../CHANGELOG.md)。Android 使用独立的构建号。
+本文对应 0.3.2 Build 1，详见[更新日志](../CHANGELOG.md)。Android 系统升级码为 23，与播放器显示的构建号分开计数。
 
 在「设置」中打开自建 Kikoeru、音声漫画或 NAS 下载，可以为当前连接[添加备用线路](getting-started.md#在家直连出门自动切换)。需要直连时，请允许系统的本地网络访问权限。自动模式会在网络变化后重新选线，支持后台播放器继续请求后续分段。
 
@@ -45,6 +45,8 @@ iPhone、iPad、Android 和桌面端共用本仓库的 Rust 工程。移动端�
 
 「本机 → 来源」中可以隐藏已导入的作品，保留原副本和索引。点已隐藏作品旁的「管理」可以恢复，或另外确认永久删除应用内副本。清理只处理该导入目录内可核对的文件，遇到未登记的文件、子目录或链接时会停止。
 
+已隐藏的导入批次如果整个副本目录缺失，或没有索引且找不到可恢复的音视频，「管理」会提供「仅移除记录」。确认时会重新核对目录状态和作品数量。移除会清理该批次的索引和本地编辑资料，保留磁盘文件和播放位置。目录暂时不可用时，请先恢复访问并重试。
+
 iOS 更新后如果应用数据目录发生变化，启动时会根据当前应用的私有导入目录修复原有索引。已隐藏的导入批次只更新路径，继续保持隐藏。作品编号、收藏、列表和文件进度继续沿用。遇到路径越界、符号链接或已占用的目标会跳过。图集也会识别本机封面与同一个图片文件，避免重复翻到封面。
 
 ## 构建
@@ -75,7 +77,9 @@ npm run build:ios:sim
 npm run package:ios
 ```
 
-第一个构建命令输出模拟器应用路径。可以用 Xcode 打开 `src-tauri/ios/KumaPlayer.xcodeproj` 运行 Debug 目标。修改前端或 Rust 代码后要重新生成静态库。第二个命令编译设备版的 Rust 静态库、链接应用并检查版本号、arm64 架构与 IPA 完整性，输出到 `release/mobile`。IPA 由使用者个人签名，操作步骤见[安装指南](../web/guide/articles/install.md)。Xcode 工程只负责链接和应用资源，图标来自同一套 Kuma 素材。
+第一个构建命令输出模拟器应用路径。模拟器使用本机临时签名，便于在钥匙串中保存测试连接，无需开发者证书。可以用 Xcode 打开 `src-tauri/ios/KumaPlayer.xcodeproj` 运行 Debug 目标。修改前端或 Rust 代码后要重新生成静态库。
+
+第二个命令编译设备版的 Rust 静态库、链接应用并检查版本号、arm64 架构与 IPA 完整性，输出到 `release/mobile`。IPA 由使用者个人签名，操作步骤见[安装指南](../web/guide/articles/install.md)。Xcode 工程只负责链接和应用资源，图标来自同一套 Kuma 素材。
 
 ### Android
 
@@ -87,7 +91,22 @@ npm run prepare:android
 npm run build:android -- --debug --apk
 ```
 
-首次准备会生成 `src-tauri/gen/android`，并把维护在 `src-tauri/android` 的宿主代码和资源同步进工程。修改 Kotlin 后重新运行准备命令。使用 `npm run build:android` 打包时，Android 的系统升级码 `versionCode` 以 `tauri.android.conf.json` 的值为下限，跨版本递增，独立于设置页的 Build。更换构建机器时应同步保存的编号记录，或按上次发行的升级码调整下限。发布签名另行配置。手动导出后在仓库运行 `node mobile/prune-builds.mjs`，只保留最近五份移动安装包。
+首次准备会生成 `src-tauri/gen/android`，并把维护在 `src-tauri/android` 的宿主代码和资源同步进工程。修改 Kotlin 后重新运行准备命令。使用 `npm run build:android` 打包时，Android 的系统升级码 `versionCode` 以 `tauri.android.conf.json` 的值为下限，跨版本递增，独立于设置页的 Build。更换构建机器时应同步保存的编号记录，或按上次发行的升级码调整下限。手动导出并核验后，可运行 `node mobile/prune-builds.mjs` 保留最近五份移动安装包。
+
+### 本地签署 Android 发行包
+
+准备 Python 3、Android SDK Build Tools，把 `aapt2`、`zipalign` 和 `apksigner` 加入 PATH。使用仓库外的长期 PKCS#12 密钥库，库密码与密钥密码一致。保留加密备份，单独记录发行证书的 SHA-256 指纹。用调试证书安装的版本不能直接覆盖为发行版，验证时可用另一台设备或独立测试环境。
+
+```sh
+npm run build:android -- --apk --ci
+python3 tools/sign-android-release.py "$UNSIGNED_APK" \
+  --keystore "$ANDROID_RELEASE_STORE" --cert-sha256 "$ANDROID_RELEASE_CERT_SHA256"
+python3 tools/check-apk-privacy.py "$SIGNED_APK"
+```
+
+`UNSIGNED_APK` 指本次生成的 release APK。两个签名参数分别是密钥库文件路径和已核实的证书指纹。按提示输入口令，也可由系统密码管理器直接通过标准输入交给签名工具。避免将口令写在命令行、日志或仓库中。`SIGNED_APK` 指签名通过后保存在 `release/mobile/` 的 APK。
+
+Android 编译会把 Rust 源码路径替换成通用前缀。签名前后都检查包名、版本、升级码、ARM64 架构、调试与备份标记、16 KiB 对齐和解压内容。签名工具核对 v2、v3 签名及证书指纹后输出 APK 的 SHA-256。隐私检查返回 0 表示未发现已知标记，1 表示发现风险，2 表示文件无法读取或校验。上述步骤仅生成本地文件，不发布更新。
 
 ## 音频播放
 
@@ -136,6 +155,7 @@ npm run build:android -- --debug --apk
 node tests/mobile/artwork-reuse.mjs
 node tests/mobile/catalog-artwork.mjs
 node tests/mobile/catalog-paging.mjs
+node tests/mobile/catalog-return.mjs
 node tests/mobile/catalog-search.mjs
 node tests/mobile/touch-feedback.mjs
 node tests/mobile/player-gestures.mjs

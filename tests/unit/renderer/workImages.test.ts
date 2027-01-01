@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { clearWorkImages, prepareWorkImages, trimWorkImages, watchWorkImage } from "../../../src/renderer/hooks/workImages";
+import { clearWorkImages, prepareWorkImages, trimWorkImages, updateWorkImages, watchWorkImage } from "../../../src/renderer/hooks/workImages";
+import { gatewayReady } from "../../../src/renderer/tauri/mediaRecovery";
 
 const url = (i: number) => "http://127.0.0.1:5241/kuma/" + "a".repeat(32) + "/image" + String(i).padStart(96, "0") + "/file.jpg";
 const jpeg = () => new Uint8Array([255, 216, 255, 217]).buffer;
@@ -370,4 +371,44 @@ it("缩图读取正在等待重试时，主动点开原图不等后台退避计�
   await vi.advanceTimersByTimeAsync(2_000);
   expect(read).toHaveBeenCalledTimes(2);
   close(); stop();
+});
+
+it("断网重试耗尽后，网关恢复只补已挂载的缩图，同图多个视图只读一次", async () => {
+  const offline = new Error("offline");
+  read.mockRejectedValueOnce(offline).mockRejectedValueOnce(offline).mockRejectedValueOnce(offline);
+  const a = vi.fn(), b = vi.fn();
+  const first = preview(url(1), a);
+  const second = preview(url(1), b);
+  await tick();
+  await vi.advanceTimersByTimeAsync(3000);
+  expect(read).toHaveBeenCalledTimes(3);
+  expect(a).toHaveBeenCalledExactlyOnceWith(null, false);
+  read.mockRejectedValueOnce(offline);
+  const warm = prepareWorkImages([{ url: url(2) }]);
+  await tick();
+  window.dispatchEvent(new CustomEvent(gatewayReady, {detail: {reason: "online"}}));
+  await tick();
+  expect(read).toHaveBeenCalledTimes(5);
+  expect(read).toHaveBeenLastCalledWith(url(1));
+  expect(a).toHaveBeenLastCalledWith("blob:work/1", false);
+  expect(b.mock.calls).toEqual(a.mock.calls);
+  first(); second(); warm();
+});
+
+it("收到原图更新后无需等重试，清除旧计时，保留其它图片的重试延迟", async () => {
+  read.mockRejectedValueOnce("offline").mockRejectedValueOnce("offline");
+  const a = vi.fn(), b = vi.fn();
+  const first = preview(url(1), a);
+  const second = preview(url(2), b);
+  await tick();
+  expect(read).toHaveBeenCalledTimes(2);
+  updateWorkImages("1".padStart(64, "0"));
+  await tick();
+  expect(a).toHaveBeenCalledExactlyOnceWith("blob:work/1", false);
+  expect(b).not.toHaveBeenCalled();
+  expect(vi.getTimerCount()).toBe(1);
+  await vi.advanceTimersByTimeAsync(3000);
+  expect(read).toHaveBeenCalledTimes(4);
+  expect(b).toHaveBeenCalledExactlyOnceWith("blob:work/2", false);
+  first(); second();
 });

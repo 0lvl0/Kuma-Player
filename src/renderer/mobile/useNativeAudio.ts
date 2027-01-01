@@ -2,13 +2,19 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import type { AudioControl, NativeAudioState, NativeRequest } from "../../shared/nativeAudio";
 import type { usePlaybackSession, PlaybackSession } from "../hooks/usePlaybackSession";
 import { gatewayReady } from "../tauri/mediaRecovery";
-import { nativeHistory, occurrence } from "../playbackHistory";
+import { matchingPlaybackEntry, nativeHistory } from "../playbackHistory";
+import { queueRowKey } from "../queueRowKey";
 import { audioClock } from "./audioClock";
 import { audioIdentity, liveSession, queueDifference, queueTracks, type LiveSession } from "./nativeQueue";
 
 type Playback = ReturnType<typeof usePlaybackSession>;
+function decoderIdentity(session: PlaybackSession, index = session.queueIndex) {
+  return index === session.queueIndex && session.retainedEntry
+    ? session.retainedEntry : queueRowKey(session.queue[index]);
+}
+
 type Status = Pick<NativeAudioState, "phase" | "autoplay" | "canPrevious" | "canNext" | "durationMs" | "volume" | "code">
-  & { pendingVideo?: string };
+  & { pendingVideo?: string; pausedRow?: { id: number; key: string } };
 interface PendingSelection {
   index?: number;
   latest?: NativeAudioState;
@@ -21,11 +27,21 @@ interface Binding {
   index: number;
   sequence: number;
   intentSequence?: number;
-  seeking: number;
+  seeking?: { positionMs?: number; bufferEnd?: number };
   selection?: PendingSelection;
   // Outstanding edit revisions for this decoder chain only. Never hold
   // previous sessions or media rows here.
   revisions: Set<number>;
+}
+
+function samePlaybackRow({ session, index }: Binding, next: PlaybackSession) {
+  if (audioIdentity(session, index) !== audioIdentity(next)) return false;
+  // A reordered namesake can inherit the old ordinal. An update would
+  // keep that old decoder even if the user explicitly chose another row.
+  if (next.work.sourceType !== "kikoeru") return true;
+  const previous = session.queue[index];
+  const owner = session.owners?.get(previous) ?? session.work;
+  return owner.mediaFiles === next.work.mediaFiles || matchingPlaybackEntry(owner, previous, next.work) === next.track;
 }
 
 let revision = 0;
@@ -56,14 +72,6 @@ function errorText(code: NativeAudioState["code"]) {
   return "系统播放器暂时无法播放此音轨，请重试。";
 }
 
-// A handoff belongs to one directory entry, even when two rows share a
-// relative name and media ID. Signed URLs and queue order can both change.
-function handoffKey(session: PlaybackSession, index = session.queueIndex) {
-  const item = session.queue[index];
-  const owner = session.owners?.get(item) ?? session.work;
-  return audioIdentity(session, index) + "\0" + occurrence(owner.mediaFiles, item);
-}
-
 // The queue visible in React mirrors the native selection. A state report
 // (including one from the lock screen) must never trigger a second load.
 export function useNativeAudio(playback: Playback, options: {
@@ -77,15 +85,11 @@ export function useNativeAudio(playback: Playback, options: {
   const bridge = window.dlsitePlayer?.isMobile ? window.dlsitePlayer.nativeAudio : undefined;
   const { session } = playback;
   const binding = useRef<Binding | null>(null);
+  const lastNotification = useRef<NativeAudioState | null>(null);
   const [fallback, setFallback] = useState<{ key: string; positionMs: number; autoplay: boolean } | null>(null);
   const [status, setStatus] = useState<Status | null>(null);
   const [startedKey, setStartedKey] = useState("");
   const previous = useRef<Status | null>(null);
-  const clearStatus = useCallback(() => {
-    previous.current = null;
-    setStartedKey("");
-    setStatus(null);
-  }, []);
   const [delayed, setDelayed] = useState(false);
   const issueRef = useRef<(action: AudioControl) => void>(() => {});
   const latest = useRef({ playback, options });
@@ -97,14 +101,19 @@ export function useNativeAudio(playback: Playback, options: {
     if (pending) pending.offsetsMs.length = 0;
     latest.current.options.onPlaybackIntent?.();
   }), []);
-  const key = bridge && session ? audioIdentity(session) : "";
-  const entry = session && (fallback || status?.pendingVideo) ? handoffKey(session) : null;
-  const useWeb = !!fallback && fallback.key === entry;
+  const clearStatus = useCallback(() => {
+    clock.clearBuffer();
+    previous.current = null;
+    setStartedKey("");
+    setStatus(null);
+  }, [clock]);
+  const key = bridge && session ? decoderIdentity(session) : "";
+  const useWeb = fallback?.key === key;
   const active = !!bridge && !!key && !!session && !session.work.id.startsWith("voice-comic:") && !useWeb
-    && (session.track.type === "audio" || status?.pendingVideo === entry);
+    && (session.track.type === "audio" || status?.pendingVideo === key);
   const mounted = useRef(false);
 
-  const receive = useCallback((state: NativeAudioState | null) => {
+  const receive = useCallback((state: NativeAudioState | null, restoredSkip = false) => {
     const link = binding.current;
     if (!state || !link || !mounted.current || state.revision !== link.revision || state.sequence <= link.sequence) return;
     // A selection can defer applying this state and replay it on acknowledgement.
@@ -134,12 +143,12 @@ export function useNativeAudio(playback: Playback, options: {
     }
     if (options.volume && Number.isFinite(state.volume)) options.volume.current = state.volume;
     if (!link.session.queue[state.index]) return;
-    const changedTrack = state.index !== link.index;
+    const changedTrack = restoredSkip || state.index !== link.index;
     if (changedTrack) {
       link.index = state.index;
-      link.seeking = 0;
+      link.seeking = undefined;
       clock.transport.preview(null);
-      playback.playAt(state.index);
+      if (!restoredSkip) playback.playAt(state.index);
     }
     if (state.phase === "web") {
       // The host has released the decoder. Only an explicit handoff can
@@ -148,23 +157,36 @@ export function useNativeAudio(playback: Playback, options: {
       binding.current = null;
       clearStatus();
       void bridge?.command({ op: "stop", revision: link.revision }).catch(() => {});
-      setFallback({ key: handoffKey(link.session, state.index), positionMs: state.positionMs, autoplay: state.autoplay });
+      setFallback({ key: decoderIdentity(link.session, state.index), positionMs: state.positionMs, autoplay: state.autoplay });
       return;
     }
-    if (!link.seeking) clock.update(state.positionMs / 1000);
+    const bufferEnd = state.phase !== "error" && state.phase !== "ended" &&
+      state.bufferedMs !== undefined && Number.isFinite(state.bufferedMs)
+      ? Math.min(state.bufferedMs, state.durationMs ?? Infinity) / 1000 : undefined;
+    if (link.seeking) {
+      link.seeking.positionMs = state.positionMs;
+      link.seeking.bufferEnd = bufferEnd;
+    } else clock.update(state.positionMs / 1000, bufferEnd);
     // The host advances the cursor before checking the next video's grant.
     // Keep its controls on failure until a retry explicitly yields "web".
-    const pendingVideo = link.session.queue[state.index].type === "video" ? handoffKey(link.session, state.index) : undefined;
-    if (state.phase === "playing") setStartedKey(audioIdentity(link.session, state.index));
+    const pendingVideo = link.session.queue[state.index].type === "video" ? decoderIdentity(link.session, state.index) : undefined;
+    if (state.phase === "playing") setStartedKey(decoderIdentity(link.session, state.index));
     else if (changedTrack) setStartedKey("");
-    if (!changedTrack && matches(previous.current, state) && previous.current?.pendingVideo === pendingVideo) return;
+    // A paused snapshot can identify the live row without announcing a new
+    // play. Keep that hint across same-decoder edits, never across a skip.
+    const lastPause = previous.current?.pausedRow;
+    const pausedRow = state.phase !== "paused" || state.code ? undefined
+      : state.pausedAfterStart ? { id: state.id, key: decoderIdentity(link.session, state.index) }
+      : !changedTrack && lastPause?.id === state.id ? lastPause : undefined;
+    if (!changedTrack && matches(previous.current, state) && previous.current?.pendingVideo === pendingVideo &&
+        lastPause?.id === pausedRow?.id && lastPause?.key === pausedRow?.key) return;
     if (state.phase === "playing") {
       if (link.session.waitingForPlay) playback.markPlaying();
       options.onError(null);
     } else if (state.phase === "error") options.onError(errorText(state.code));
     previous.current = {
       phase: state.phase, autoplay: state.autoplay, durationMs: state.durationMs, volume: state.volume,
-      canPrevious: state.canPrevious, canNext: state.canNext, code: state.code, pendingVideo,
+      canPrevious: state.canPrevious, canNext: state.canNext, code: state.code, pendingVideo, pausedRow,
     };
     setStatus(previous.current);
   }, [bridge, clearStatus, clock]);
@@ -174,6 +196,16 @@ export function useNativeAudio(playback: Playback, options: {
   // a new decoder. Reuse the previous queue unless several edits raced.
   const reconnect = useCallback(async (valid: () => boolean, pending?: Binding, prior?: Binding) => {
     if (!bridge || !valid()) return;
+    // During restore or rollback the real revision has no binding yet. A
+    // lock-screen action can arrive before an older IPC reply is delivered.
+    const keepPause = (snapshot: NativeAudioState, next: NativeAudioState) =>
+      snapshot.pausedAfterStart && next.phase === "paused" && next.id === snapshot.id
+        ? { ...next, pausedAfterStart: true } : next;
+    const newest = (reply: NativeAudioState | null) => {
+      const event = lastNotification.current;
+      return reply && event?.revision === reply.revision && event.sequence > reply.sequence
+        ? keepPause(reply, event) : reply;
+    };
     let saved = await bridge.command(prior ? { op: "snapshot" } : { op: "snapshot", catalog: true });
     if (!valid() || !saved) return;
     if (prior && saved.revision !== prior.revision && saved.revision !== pending?.revision &&
@@ -183,14 +215,15 @@ export function useNativeAudio(playback: Playback, options: {
     }
     revision = Math.max(revision, saved.revision);
     if (saved.revision === pending?.revision) return receive(saved);
-    if (saved.phase === "stopped") {
-      if (pending) {
-        binding.current = null;
-        clearStatus();
-        latest.current.options.onStopped();
-      }
-      return;
-    }
+    // A stop for the host's old revision bypasses the pending UI binding.
+    // Honor it at each point where we recheck what is still playing.
+    const clearPending = () => {
+      if (!pending) return;
+      binding.current = null;
+      clearStatus();
+      latest.current.options.onStopped();
+    };
+    if (saved.phase === "stopped") return clearPending();
     if (!pending && (!saved.catalog?.length || saved.phase === "web")) return;
     const cached = prior?.revision === saved.revision ? prior.session : null;
     let restored: LiveSession | null = cached;
@@ -198,7 +231,7 @@ export function useNativeAudio(playback: Playback, options: {
     if (!restored) {
       const sourceRevision = saved.revision;
       const recheckIndex = async () => {
-        const actual = valid() ? await bridge.command({ op: "snapshot" }) : null;
+        const actual = valid() ? newest(await bridge.command({ op: "snapshot" })) : null;
         return actual?.revision === sourceRevision ? actual.index : undefined;
       };
       try {
@@ -212,16 +245,12 @@ export function useNativeAudio(playback: Playback, options: {
       }
     }
     if (!valid()) return;
-    let current = cached ? saved : await bridge.command({ op: "snapshot" });
-    if (!valid() || !current || current.revision !== saved.revision || current.phase === "stopped" ||
-        (!pending && current.phase === "web")) return;
+    let current = newest(cached ? saved : await bridge.command({ op: "snapshot" }));
+    if (!valid() || !current || current.revision !== saved.revision || (!pending && current.phase === "web")) return;
+    if (current.phase === "stopped") return clearPending();
     const unavailable = (state: NativeAudioState, message?: string) => {
       void bridge.command({ op: "stop", revision: state.revision }).catch(() => {});
-      if (pending) {
-        binding.current = null;
-        clearStatus();
-        latest.current.options.onStopped();
-      }
+      clearPending();
       latest.current.options.onError(message ?? (state.code === "permission" ? errorText(state.code) : readFailed
         ? "暂时无法读取后台队列，请重新打开作品继续播放。"
         : "后台音轨已不在资料库中，请重新打开作品。"));
@@ -233,14 +262,17 @@ export function useNativeAudio(playback: Playback, options: {
       // Never bind compacted UI positions to the old native revision. The
       // decoder can still move during this edit, so trust its returned index.
       const next = advanceRevision();
+      // A user stop can race the acknowledgement of this edit.
+      pending?.revisions.add(next);
       const changed = await bridge.command({
         op: "edit", baseRevision: current.revision, revision: next, retain: retained,
         repeatMode: compact.repeatMode,
         ...(window.dlsitePlayer?.queueHistory ? { history: nativeHistory(compact, false) } : {}),
       }).catch(() => null);
       if (!valid()) return;
-      const confirmed = changed ?? await bridge.command({ op: "snapshot" });
-      if (!valid() || !confirmed || confirmed.phase === "stopped" || (!pending && confirmed.phase === "web")) return;
+      const confirmed = newest(changed ?? await bridge.command({ op: "snapshot" }));
+      if (!valid() || !confirmed || (!pending && confirmed.phase === "web")) return;
+      if (confirmed.phase === "stopped") return clearPending();
       if (confirmed.revision === saved.revision) {
         // The decoder may have advanced into a missing row and rejected the edit.
         if (!retained.includes(confirmed.index) || confirmed.code === "permission") return unavailable(confirmed);
@@ -250,15 +282,23 @@ export function useNativeAudio(playback: Playback, options: {
       if (confirmed.queueLength !== compact.queue.length) return unavailable(confirmed, "暂时无法同步后台队列，请重新打开作品。");
       if (confirmed.code === "permission") return unavailable(confirmed);
       restored = compact;
-      current = confirmed;
+      current = keepPause(current, confirmed);
     }
     const track = restored.queue[current.index];
     if (!track) return unavailable(current);
     const session = { ...restored, queueIndex: current.index, track, work: restored.owners?.get(track) ?? restored.work };
-    binding.current = { session, index: current.index, revision: current.revision, seeking: 0, sequence: 0,
+    // Reconnect selects the row atomically. A background skip still needs
+    // normal track-change cleanup, including pins from a directory refresh.
+    const restoredSkip = track !== restored.track;
+    if (restoredSkip) {
+      session.waitingForPlay = false;
+      session.webSource = undefined;
+      session.retainedEntry = undefined;
+    }
+    binding.current = { session, index: current.index, revision: current.revision, sequence: 0,
       revisions: new Set([current.revision]) };
     latest.current.playback.reconnect(session, pending?.session);
-    receive(current);
+    receive(current, restoredSkip);
     if (pending && current.phase !== "error") latest.current.options.onError("队列变更未生效，已同步当前播放。");
   }, [bridge, clearStatus, receive]);
 
@@ -275,21 +315,33 @@ export function useNativeAudio(playback: Playback, options: {
     }
     if (action.op === "select" && prior) {
       link.index = action.index;
-      link.seeking = 0;
+      link.seeking = undefined;
       clock.transport.preview(null);
     }
-    const seek = action.op === "seek";
-    if (seek) link.seeking++;
+    const seek: Binding["seeking"] = action.op === "seek" ? {} : undefined;
+    if (seek || pending) clock.clearBuffer();
+    if (seek) link.seeking = seek;
+    const sentAt = link.sequence;
     void bridge.command(action).catch(error => {
       if (prior) return null;
       throw error;
     }).then(result => {
-      if (seek && link.seeking) link.seeking--;
+      if (seek && link.seeking === seek) {
+        link.seeking = undefined;
+        // The transport may publish the reply (or a later headset seek)
+        // before this callback. A paused decoder won't send another tick.
+        if (mounted.current && link === binding.current && !link.selection && seek.positionMs !== undefined &&
+            result?.revision === link.revision && result.sequence <= link.sequence) clock.update(seek.positionMs / 1000, seek.bufferEnd);
+      }
       if (pending) {
         if (!mounted.current || pending !== link.selection || link !== binding.current) return;
         link.selection = undefined;
       }
-      if (!result && prior) return reconnect(() => mounted.current && link === binding.current && !link.selection, link, prior);
+      if (!result && prior) {
+        // A new selection can supersede another selection. It cannot cancel
+        // rollback of a rejected edit: it targets that same invalid revision.
+        return reconnect(() => mounted.current && link === binding.current && (!pending || !link.selection), link, prior);
+      }
       const before = link.sequence;
       const state = pending?.latest && (!result || pending.latest.sequence > result.sequence) ? pending.latest : result;
       receive(state);
@@ -305,6 +357,8 @@ export function useNativeAudio(playback: Playback, options: {
       }
     }).catch(() => {
       if (!mounted.current || link !== binding.current) return;
+      // A failed background check cannot invalidate newer decoder evidence.
+      if ((action.op === "snapshot" || action.op === "recover") && link.sequence !== sentAt) return;
       if (pending && !prior) {
         if (link.selection !== pending) return;
         link.selection = undefined;
@@ -314,7 +368,18 @@ export function useNativeAudio(playback: Playback, options: {
           if (remote || link !== binding.current || pending.latest.phase === "error") return;
         }
       }
-      if (seek && link.seeking) link.seeking--;
+      if (seek) {
+        if (link.seeking !== seek) return;
+        link.seeking = undefined;
+        // A rejected seek cannot override a newer decoder or headset state.
+        // Its position was held while the requested position was displayed.
+        if (link.selection) return;
+        if (seek.positionMs !== undefined) {
+          clock.update(seek.positionMs / 1000, seek.bufferEnd);
+          return;
+        }
+      }
+      clock.clearBuffer();
       latest.current.options.onError(errorText("other"));
       previous.current = null;
       setStatus(current => ({ phase: "error", code: "other", autoplay: false, durationMs: null, volume: 1,
@@ -356,22 +421,35 @@ export function useNativeAudio(playback: Playback, options: {
   useEffect(() => {
     if (!bridge) return;
     let live = true;
-    const off = bridge.onState(receive);
+    const off = bridge.onState(state => {
+      // The host sequences notifications across revisions. Only snapshot
+      // replies carry a catalog, so retaining one notification stays bounded.
+      if (state.sequence > (lastNotification.current?.sequence ?? -1)) lastNotification.current = state;
+      receive(state);
+    });
+    // A reloaded WebView can lose its first IPC reply while audio continues.
+    // Retry only that failed restore, never an empty queue or a later session.
+    let retryRevision: number | undefined;
+    const restore = () => {
+      const valid = () => live && !binding.current && !latest.current.playback.session;
+      if (!valid()) return;
+      retryRevision = undefined;
+      void reconnect(valid).catch(() => { if (valid()) retryRevision = revision; });
+    };
     const sync = () => {
+      if (document.hidden) return;
       const link = binding.current;
-      if (!link || document.hidden) return;
-      send(link, { op: "snapshot" });
+      if (link) send(link, { op: "snapshot" });
+      else if (retryRevision === revision) restore();
     };
     const recover = () => issue({ op: "recover" });
     window.addEventListener(gatewayReady, recover);
     document.addEventListener("visibilitychange", sync);
-    // A killed/reloaded WebView loses its JS queue, but not the audio process.
-    if (!binding.current && !latest.current.playback.session) {
-      void reconnect(() => live && !binding.current && !latest.current.playback.session).catch(() => {});
-    }
+    restore();
     return () => {
       live = false;
       off();
+      lastNotification.current = null;
       window.removeEventListener(gatewayReady, recover);
       document.removeEventListener("visibilitychange", sync);
     };
@@ -403,12 +481,17 @@ export function useNativeAudio(playback: Playback, options: {
       return;
     }
     const index = session.queueIndex;
-    const keepTrack = current && audioIdentity(current.session, current.index) === key;
-    const diff = current ? queueDifference(current.session, session) : "update";
+    const sameEntry = current && samePlaybackRow(current, session);
+    const keepTrack = current && (sameEntry || (session.retainedEntry && decoderIdentity(current.session, current.index) === key));
+    // A passive remap needs a full snapshot. Keep the decoder and let Rust
+    // verify the new directory identity against the actual background cursor.
+    const diff = current && (sameEntry || !keepTrack) ? queueDifference(current.session, session) : "update";
     const layoutUnchanged = current && session.queueMode === current.session.queueMode
       && !!session.fromFileTree === !!current.session.fromFileTree
       && session.beforeShuffle === current.session.beforeShuffle;
-    if (current && diff === "same" && layoutUnchanged && session.repeatMode === current.session.repeatMode) {
+    // Two distinct source paths can share the same gateway URL and native row.
+    if (current && diff === "same" && (keepTrack || current.index !== index) &&
+        layoutUnchanged && session.repeatMode === current.session.repeatMode) {
       current.session = session;
       if (current.index !== index) {
         send(current, { op: "select", index, revision: current.revision }, current);
@@ -416,7 +499,7 @@ export function useNativeAudio(playback: Playback, options: {
       return;
     }
     const revisions = keepTrack ? current.revisions : new Set<number>();
-    const next: Binding = { session, index, revision: advanceRevision(), sequence: 0, seeking: 0, revisions };
+    const next: Binding = { session, index, revision: advanceRevision(), sequence: 0, revisions };
     revisions.add(next.revision);
     binding.current = next;
     const memory = window.dlsitePlayer?.queueHistory
@@ -461,6 +544,9 @@ export function useNativeAudio(playback: Playback, options: {
   }, [clock, seek]);
   return {
     active, key, clock, issue, playAt, toggle, seek, seekBy, playing, ended: active && status?.phase === "ended", started: active && startedKey === key, busy: busy && delayed, failed: active && status?.phase === "error",
+    // The queue needs the actual phase even before the delayed spinner appears.
+    phase: active && !session?.waitingForPlay ? status?.phase ?? "loading" : undefined,
+    pausedAfterStart: active && status?.pausedRow?.key === key,
     networkError: active && status?.phase === "error" && status.code === "network",
     duration: (status?.durationMs ?? 0) / 1000, volume: status?.volume ?? options.volume?.current ?? 1,
     canPrevious: status?.canPrevious ?? playback.canPrevious, canNext: status?.canNext ?? playback.canNext,

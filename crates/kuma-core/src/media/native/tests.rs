@@ -142,6 +142,37 @@ async fn native_local_and_prefetched_remote_serve_exact_long_ranges_and_cold_see
 }
 
 #[tokio::test]
+async fn media_names_route_ogg_by_the_file_extension_only() {
+    let temp = tempfile::tempdir().unwrap();
+    let core = Core::open(temp.path().into()).unwrap();
+    core.start_media().await.unwrap();
+    let remote = Some("fixture");
+    let opaque = "http://127.0.0.1:12345/media?filename=take.ogg#clip.ogg";
+    for (source, scope, relative, ext, convert) in [
+        (opaque, remote, Some("本篇 #1/旁白 ? 试音.OGG"), "wav", true),
+        (opaque, remote, Some("第一话 #1/旁白.mp3"), "mp3", false),
+        (opaque, remote, Some("没有扩展名"), "bin", false),
+        (opaque, remote, None, "bin", false),
+        (
+            "http://127.0.0.1:12345/track.ogg?token=a.b#c",
+            remote,
+            None,
+            "wav",
+            true,
+        ),
+        ("本机 #1/音声 ?.ogg", None, None, "wav", true),
+    ] {
+        let track = json!({"relativePath":relative});
+        let (url, lease) = core.native_route(source, scope, true, &track);
+        assert!(
+            url.ends_with(&format!("/file.{ext}")),
+            "{relative:?} {source}"
+        );
+        assert_eq!(lease.vorbis.is_some(), convert);
+    }
+}
+
+#[tokio::test]
 async fn late_decoder_requests_are_rejected_without_recording_a_playback_failure() {
     let temp = tempfile::tempdir().unwrap();
     let core = Core::open(temp.path().into()).unwrap();

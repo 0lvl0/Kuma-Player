@@ -10,6 +10,23 @@ static CORE: OnceLock<Weak<Core>> = OnceLock::new();
 static NETWORK: AtomicI32 = AtomicI32::new(0);
 type Appearance = extern "C" fn(*mut std::ffi::c_void, i32);
 static APPEARANCE: OnceLock<Appearance> = OnceLock::new();
+type VideoStatusBar = extern "C" fn(*mut std::ffi::c_void, bool);
+static VIDEO_STATUS_BAR: OnceLock<VideoStatusBar> = OnceLock::new();
+
+#[no_mangle]
+pub extern "C" fn kuma_register_video_status_bar(callback: VideoStatusBar) {
+    let _ = VIDEO_STATUS_BAR.set(callback);
+}
+
+pub fn set_video_status_bar_hidden(
+    window: &tauri::WebviewWindow,
+    hidden: bool,
+) -> Result<(), String> {
+    let callback = *VIDEO_STATUS_BAR.get().ok_or("系统状态栏尚未就绪。")?;
+    window
+        .with_webview(move |view| callback(view.view_controller(), hidden))
+        .map_err(super::message)
+}
 
 #[no_mangle]
 pub extern "C" fn kuma_register_appearance(callback: Appearance) {

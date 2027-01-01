@@ -45,7 +45,7 @@ try {
     const home="http://127.0.0.1:54603/";
     let versions=[0,0],images;
     const reads=[0,0];
-    await page.route("**/*",async route=>{
+    await page.route(/^https?:/,async route=>{
       const url=route.request().url();
       if (url===home) return route.fulfill({body:"<html><body></body></html>",contentType:"text/html"});
       const i=url.includes("2222222222222222.")?1:0;

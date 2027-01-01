@@ -10,10 +10,10 @@ export const localRead = { networkMode: "always", retry: false } as const;
 
 type Detail = { album?: OfflineAlbum; availableBytes: number | null };
 
-export function summarize({ work, files }: OfflineAlbum): OfflineSummary {
+export function summarize({ work, files, coverBytes = 0 }: OfflineAlbum): OfflineSummary {
   return {
     work, fileCount: files.length,
-    sizeBytes: files.reduce((sum, file) => sum + (file.missing ? 0 : file.sizeBytes), 0),
+    sizeBytes: files.reduce((sum, file) => sum + (file.missing ? 0 : file.sizeBytes), coverBytes),
     missing: files.some(file => file.missing),
   };
 }
@@ -137,7 +137,10 @@ export function watchOfflineFiles(client: QueryClient) {
   };
 }
 
-export type OfflineOperation = { download: Parameters<OfflineStore["download"]>[0] } | { id: string; paths: string[] };
+export type OfflineOperation = {
+  download: Parameters<OfflineStore["download"]>[0];
+  previous?: { id: string; missingCover: boolean };
+} | { id: string; paths: string[] };
 
 // An interrupted download may have committed some of its files. Reconcile just
 // this album even if the picker was closed, without refreshing unrelated works.
@@ -169,9 +172,14 @@ export async function reconcileAlbum(client: QueryClient, store: OfflineStore, o
     return { id };
   }
   if (!knownId) {
+    // A failed append can still repair the artwork. The same remote ID and
+    // paths may belong to a different account by the time the read finishes.
+    const previous = "download" in op ? op.previous : undefined;
+    if (previous && previous.id !== id) return {};
+    const addedCover = previous?.missingCover && (album?.coverBytes ?? 0) > 0;
     const files = new Map(album?.files.map(file => [file.relativePath, file]));
     const changed = "download" in op
-      ? op.download.selected.some(file => files.has(file.relativePath) && !files.get(file.relativePath)?.missing)
+      ? addedCover || op.download.selected.some(file => files.has(file.relativePath) && !files.get(file.relativePath)?.missing)
       : op.paths.some(path => !files.has(path));
     if (!changed) return {};
   }

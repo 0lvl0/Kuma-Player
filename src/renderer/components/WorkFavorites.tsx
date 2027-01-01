@@ -1,6 +1,6 @@
 import { Heart } from "@phosphor-icons/react";
 import { replaceEqualDeep, useQuery, useQueryClient } from "@tanstack/react-query";
-import { createContext, useCallback, useContext, useMemo, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { channels } from "../../main/ipc/channels";
 import { isAsmrServerUrl } from "../../shared/kikoeruProvider";
 import type { FavoriteWork, LibraryRootSummary, LibraryWorkSummary } from "../../shared/types";
@@ -13,6 +13,7 @@ type FavoriteEdit = (entries: FavoriteWork[]) => FavoriteWork[];
 type FavoriteRead = { result?: FavoriteWork[]; edits: FavoriteEdit[] };
 const queryKey = [channels.favoriteList];
 const empty: FavoriteWork[] = [];
+const saveFailure = "未能保存喜欢的作品，请重试。";
 
 // ASMR.one nodes share the same catalog. Private Kikoeru servers have separate IDs.
 function favoriteId(work: Card) {
@@ -48,9 +49,10 @@ export function resolveFavorites(entries: FavoriteWork[], library: LibraryWorkSu
   });
 }
 
-export function useWorkFavorites(reportError: (message: string) => void) {
+export function useWorkFavorites(setMessage: Dispatch<SetStateAction<string | null>>) {
   const client = useQueryClient();
   const pending = useRef(new Set<string>());
+  const failedId = useRef<string | null>(null);
   const reading = useRef<FavoriteRead | null>(null);
   const { data, isError, isPending, refetch } = useQuery({
     queryKey, staleTime: Infinity, retry: false, networkMode: "always",
@@ -92,12 +94,17 @@ export function useWorkFavorites(reportError: (message: string) => void) {
       };
       reading.current?.edits.push(edit);
       client.setQueryData<FavoriteWork[]>(queryKey, edit);
+      if (failedId.current === id) {
+        failedId.current = null;
+        setMessage(current => current === saveFailure ? null : current);
+      }
     } catch {
-      reportError("未能保存喜欢的作品，请重试。");
+      failedId.current = id;
+      setMessage(saveFailure);
     } finally {
       pending.current.delete(id);
     }
-  }, [client, reportError]);
+  }, [client, setMessage]);
   const controls = useMemo(() => ({
     ids: new Set(entries.map(entry => entry.id)), toggle, disabled: !data,
   }), [entries, toggle, data]);

@@ -103,10 +103,26 @@ fn media_key(scope: &str, url: &str, track: &Value) -> String {
     }
 }
 
+fn url_path(url: &str) -> &str {
+    url.split(['?', '#']).next().unwrap_or(url)
+}
+
+// A catalog entry is a filename, where '?' and '#' can be literal characters.
+// Strip the query and fragment only when the supplied name is itself a URL.
+fn track_name(track: &Value) -> Option<&str> {
+    let name = track["relativePath"]
+        .as_str()
+        .filter(|name| !name.is_empty())?;
+    let is_url = name.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+    });
+    Some(if is_url { url_path(name) } else { name })
+}
+
 impl Remote {
     fn from_track(url: &str, scope: &str, cache: bool, track: &Value) -> Self {
-        let name = track["relativePath"].as_str().unwrap_or(url);
-        let mime = mime_guess::from_path(name.split(['?', '#']).next().unwrap_or_default())
+        let name = track_name(track).unwrap_or_else(|| url_path(url));
+        let mime = mime_guess::from_path(name)
             .first_raw()
             .filter(|s| s.starts_with("audio/") || s.starts_with("video/"));
         Self {
@@ -387,12 +403,10 @@ impl Gateway {
         if !scope.starts_with("kikoeru:") && !scope.starts_with("voice-comic:") {
             source.token = token.map(str::to_string);
         }
-        let name = if source.mime.is_some() {
-            track["relativePath"].as_str().unwrap_or(url)
-        } else {
-            url
-        };
-        let name = name.split(['?', '#']).next().unwrap_or(name);
+        let name = source
+            .mime
+            .and_then(|_| track_name(track))
+            .unwrap_or_else(|| url_path(url));
         Some(self.route(&self.web.issue(&source, name)?, name))
     }
     fn lookup(&self, url: &str) -> Option<Source> {

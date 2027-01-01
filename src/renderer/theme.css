@@ -27,6 +27,7 @@
   --fs-play-hover: #ffcb99;
   --fs-on-play: #271e2d;
   --fs-progress: #ffba7a;
+  --buffer-tint: rgb(255 195 143 / 46%);
   --fs-track: #565c71;
   --fs-thumb: #fff9f4;
   --fs-dock: #21273b;
@@ -69,6 +70,7 @@
   --fs-play: #ffb572;
   --fs-play-hover: #ffa560;
   --fs-progress: #c55e1c;
+  --buffer-tint: rgb(205 105 41 / 42%);
   --fs-track: #dadce8;
   --fs-thumb: #fff;
   --fs-dock: #fffdfb;
@@ -137,6 +139,7 @@
   --fs-play-hover: var(--fs-accent-hover);
   --fs-on-play: var(--fs-on-accent);
   --fs-progress: var(--fs-accent);
+  --buffer-tint: rgb(255 195 143 / 46%);
   --fs-track: rgb(255 255 255 / 25%);
   --fs-thumb: var(--fs-text);
   accent-color: var(--fs-accent);

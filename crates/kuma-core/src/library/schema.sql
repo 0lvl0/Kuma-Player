@@ -39,6 +39,11 @@ CREATE TABLE IF NOT EXISTS works (
 CREATE INDEX IF NOT EXISTS works_by_root ON works(root_id);
 CREATE INDEX IF NOT EXISTS works_by_location ON works(root_id,work_path);
 CREATE INDEX IF NOT EXISTS works_by_cover ON works(cover_path);
+-- The offline thumbnail belongs to the album, not to the list of user-selected files.
+CREATE TABLE IF NOT EXISTS offline_artwork (
+  work_id INTEGER PRIMARY KEY REFERENCES works(id) ON DELETE CASCADE,
+  name TEXT NOT NULL UNIQUE, size_bytes INTEGER NOT NULL
+);
 -- Older catalogs acquire these fingerprints on the first verified scan.
 -- Leave path spelling and the public stable ids intact.
 CREATE TABLE IF NOT EXISTS local_root_identity (

@@ -8,6 +8,7 @@ use crate::queue_history::{self, Head, Layout};
 pub(in crate::playback) enum History {
     Selection,
     FileTree,
+    OneOff { index: u32 },
     Natural,
     Manual,
     Shuffled { manual: Option<Vec<String>> },
@@ -39,6 +40,10 @@ impl Queue {
             return;
         }
         self.started = true;
+        if self.from_file_tree || self.one_off_index.is_some() {
+            self.remember_folder_track(core).await;
+            return;
+        }
         let mode = self
             .pending_history
             .take()
@@ -46,11 +51,38 @@ impl Queue {
         self.remember(core, mode).await;
     }
 
+    async fn remember_folder_track(&self, core: &Arc<Core>) {
+        let Some(item) = self.current() else { return };
+        let work = item.work.work_id.clone();
+        // Appending a second work turns a folder into a mixed session.
+        if self.tracks.iter().any(|row| row.work.work_id != work) {
+            return;
+        }
+        let scope = self.scope(item).unwrap_or_default();
+        let track = item.history_key();
+        let core = core.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            queue_history::write_track(&core, &scope, &work, &track)
+        })
+        .await;
+    }
+
     pub(in crate::playback) async fn remember(&mut self, core: &Arc<Core>, mode: Option<History>) {
         let Some(mode) = mode else { return };
-        if matches!(mode, History::Selection | History::FileTree) {
+        if matches!(
+            mode,
+            History::Selection | History::FileTree | History::OneOff { .. }
+        ) {
+            // A file click can narrow a queue without restarting its decoder.
+            if self.started && !self.from_file_tree && matches!(mode, History::FileTree) {
+                self.remember_folder_track(core).await;
+            }
             self.from_file_tree = matches!(mode, History::FileTree);
-            self.temporary = true;
+            self.one_off_index = match mode {
+                History::OneOff { index } if (index as usize) < self.tracks.len() => Some(index),
+                _ => None,
+            };
+            self.temporary = self.one_off_index.is_none();
             self.pending_history = None;
             self.persistent = false;
             return;
@@ -60,6 +92,7 @@ impl Queue {
             return;
         }
         self.from_file_tree = false;
+        self.one_off_index = None;
         let Some(item) = self.tracks.get(self.index as usize) else {
             return;
         };
@@ -103,7 +136,7 @@ impl Queue {
                     manual: None,
                     shuffled: None,
                 }),
-                History::Selection | History::FileTree => unreachable!(),
+                History::Selection | History::FileTree | History::OneOff { .. } => unreachable!(),
             };
             queue_history::write(
                 &core,

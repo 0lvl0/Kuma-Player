@@ -23,8 +23,10 @@ export interface NativeAudioState {
   progressWorkId?: string;
   progress?: number;
   // Only requested when the WebView is recreated around a running process.
+  pausedAfterStart?: boolean;
   temporary?: boolean;
   fromFileTree?: boolean;
+  oneOffIndex?: number;
   catalog?: [workId: string, relativePath: string, type?: QueueTrack["type"], mediaId?: string | null, occurrence?: number][];
   repeatMode?: PlaybackSnapshot["repeatMode"];
 }

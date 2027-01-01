@@ -57,6 +57,25 @@ it("shares a conversion, publishes segments first and invalidates changed files"
   expect((await fs.readdir(dir)).some(name => name.startsWith(".build-"))).toBe(false);
 });
 
+it.each(["missing segment", "truncated playlist"])("rebuilds a cached video with a %s", async damage => {
+  const file = await video("sample");
+  const build = () => ensureHlsManifest(file, { cacheDir });
+  const first = build();
+  await vi.waitFor(() => expect(jobs).toHaveLength(1));
+  await complete(0);
+  const { manifestPath } = await first;
+  const segment = path.join(path.dirname(manifestPath), path.basename(jobs[0]!.segment));
+  const playlist = await fs.readFile(manifestPath, "utf8");
+  if (damage === "missing segment") await fs.unlink(segment);
+  else await fs.writeFile(manifestPath, playlist.split("#EXT-X-ENDLIST")[0]!);
+  const retry = build();
+  await vi.waitFor(() => expect(jobs).toHaveLength(2));
+  await complete(1);
+  expect((await retry).generated).toBe(true);
+  expect(await fs.readFile(segment, "utf8")).toBe("complete");
+  expect(await fs.readFile(manifestPath, "utf8")).toBe(playlist);
+});
+
 it("bounds active processes and cleans up failures before accepting retries", async () => {
   const [a, b, c] = await Promise.all(["a", "b", "c"].map(video));
   const build = (file: ServerMediaFile) => ensureHlsManifest(file, { cacheDir });

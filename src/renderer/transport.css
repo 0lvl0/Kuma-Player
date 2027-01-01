@@ -184,7 +184,8 @@
   .playback-range::-webkit-slider-runnable-track {
     height: 4px;
     border-radius: 4px;
-    background: linear-gradient(to right, var(--fs-progress) var(--range-fill), var(--fs-track) var(--range-fill));
+    background: linear-gradient(to right, var(--fs-progress) var(--range-fill), transparent var(--range-fill)),
+      var(--buffered-ranges, none), var(--fs-track);
   }
   .playback-range::-webkit-slider-thumb {
     appearance: none;

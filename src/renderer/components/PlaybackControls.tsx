@@ -19,6 +19,8 @@ import { audioExtensions } from "../../shared/mediaTypes";
 import type { LibraryMediaItem } from "../../shared/types";
 import type { QueueActions } from "../hooks/usePlaybackSession";
 import { useScrubGesture, type ScrubTransport } from "../hooks/usePlaybackScrub";
+import { useBufferedRanges } from "../hooks/useBufferedRanges";
+import { queueRowKey } from "../queueRowKey";
 
 export function formatTime(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds < 0) return "0:00";
@@ -27,6 +29,15 @@ export function formatTime(seconds: number): string {
   const minutes = String(Math.floor(total / 60) % 60);
   const rest = String(total % 60).padStart(2, "0");
   return hours > 0 ? `${hours}:${minutes.padStart(2, "0")}:${rest}` : `${minutes}:${rest}`;
+}
+
+// The catalog can round a track to whole seconds. Use the timeline's value
+// for the active row only, without changing the indexed duration or seek range.
+export function formatTrackDuration(catalogMs?: number | null, measuredSeconds?: number) {
+  if (measuredSeconds != null && Number.isFinite(measuredSeconds) && measuredSeconds > 0) {
+    return formatTime(measuredSeconds);
+  }
+  return catalogMs != null && Number.isFinite(catalogMs) && catalogMs >= 0 ? formatTime(catalogMs / 1000) : null;
 }
 
 export function rangeFill(fraction: number): CSSProperties {
@@ -45,6 +56,7 @@ export function PlaybackTimeline({ video = false, position, duration, onSeek, sc
   const [hover, setHover] = useState<number | null>(null);
   const total = Number.isFinite(duration) && duration > 0 ? duration : 0;
   const { draft, begin, change, mediaUrl, inputRevision } = useScrubGesture(total, onSeek, scrub);
+  const buffered = useBufferedRanges(total);
   const elapsed = draft ?? (Number.isFinite(position) ? Math.max(0, position) : 0);
   const fraction = total ? Math.min(1, elapsed / total) : 0;
   const preview = draft === null ? hover : fraction;
@@ -78,7 +90,7 @@ export function PlaybackTimeline({ video = false, position, duration, onSeek, sc
           onPointerLeave={() => setHover(null)}
           onPointerCancel={() => setHover(null)}
           step="0.1"
-          style={begin ? { ...rangeFill(fraction), touchAction: "none" } : rangeFill(fraction)}
+          style={{ ...rangeFill(fraction), ...buffered, touchAction: begin ? "none" : undefined }}
           type="range"
           value={Math.min(elapsed, total)}
         />
@@ -337,7 +349,7 @@ export const PlaybackQueue = memo(function PlaybackQueue({ queue, queueIndex, pa
             const detail = [work?.label, format, chapter?.toUpperCase() === format ? null : chapter].filter(Boolean).join(" · ");
             return (
               <li
-                key={`${work?.id ?? ""}\0${item.path}:${item.relativePath}`}
+                key={queueRowKey(item)}
                 data-menu-open={menuIndex === index || undefined}
                 onContextMenu={canMove || onPlay ? event => setMenu({ item, ...menuPoint(event) }) : undefined}
                 className={dragFrom === index ? "dragging" : dragFrom !== null && dragOver === index

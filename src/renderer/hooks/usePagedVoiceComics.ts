@@ -1,4 +1,4 @@
-import { type InfiniteData, onlineManager, useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
+import { type InfiniteData, type QueryClient, onlineManager, useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { channels } from "../../main/ipc/channels";
 import type { LibraryWorkSummary } from "../../shared/types";
@@ -9,7 +9,15 @@ import { tauriDefaultPageSize } from "./useLibraryPageSize";
 import type { ScrollFeed } from "./useScrollFeed";
 
 type Work = LibraryWorkSummary;
-type Page = { items: Work[]; nextCursor: string | null; totalCount?: number | null; indexedAt?: number };
+type Page = { items: Work[]; nextCursor: string | null; totalCount?: number | null; revision: number };
+type Snapshot = {
+  key: readonly unknown[];
+  revision: number;
+  ids: Set<string>;
+  selection?: Work[];
+  matches?: InfiniteData<Page>;
+  updates: Map<string, { work: Work; revision: number }>;
+};
 type Filters = {
   query: string;
   tag: string | null;
@@ -34,10 +42,52 @@ function unique(pages?: Page[]) {
   return Array.from(saved.values());
 }
 
+// Project refreshed rows onto the cached pages. Do not rewrite an infinite
+// query during fetchNextPage: the in-flight read still owns its original pages.
+function reconcile(rows: Work[], revision: number, snapshot?: Snapshot, newer?: Map<string, Work>) {
+  const index = snapshot && revision < snapshot.revision ? snapshot : undefined;
+  if (!index && !newer) return rows;
+  let changed: Work[] | undefined;
+  for (let i = 0; i < rows.length; i++) {
+    const work = rows[i];
+    let next = newer?.get(work.id);
+    if (!next && (!index || index.ids.has(work.id))) {
+      const update = index?.updates.get(work.id);
+      next = update && update.revision > revision ? update.work : work;
+    }
+    if (work !== next && !changed) changed = rows.slice(0, i);
+    if (next && changed) changed.push(next);
+  }
+  return changed ?? rows;
+}
+
+// When leaving a list or filter, retain replacements only for older rows
+// still in the page cache, including pages prepared but not yet displayed.
+function mergeSnapshot(client: QueryClient, prior: Snapshot | undefined, next: Omit<Snapshot, "updates">): Snapshot {
+  const { revision, ids, matches, selection } = next;
+  const updates: Snapshot["updates"] = new Map();
+  if (prior?.updates.size) {
+    for (const [, data] of client.getQueriesData<InfiniteData<Page>>({ queryKey: next.key })) {
+      for (const page of data?.pages ?? []) {
+        if (page.revision >= revision) continue;
+        for (const work of page.items) {
+          const update = prior.updates.get(work.id);
+          if (update && update.revision > page.revision && ids.has(work.id)) updates.set(work.id, update);
+        }
+      }
+    }
+  }
+  for (const page of matches?.pages ?? []) {
+    if (page.revision === revision) for (const work of page.items) updates.set(work.id, { work, revision });
+  }
+  for (const work of selection ?? empty) updates.set(work.id, { work, revision });
+  return { ...next, updates };
+}
+
 // The NAS accepts only its most recent cursor. Let the same infinite query
 // own both speculative and visible pages, including during a separate search.
-function usePageWindow(queryKey: readonly unknown[], { batch, initial = 1, detailId }: {
-  batch?: number; initial?: number; detailId?: string;
+function usePageWindow(queryKey: readonly unknown[], { batch, initial = 1, detailId, snapshot }: {
+  batch?: number; initial?: number; detailId?: string; snapshot?: Snapshot;
 }) {
   const key = JSON.stringify(queryKey);
   const [bounds, setBounds] = useState({ key, visible: initial, target: initial });
@@ -52,18 +102,22 @@ function usePageWindow(queryKey: readonly unknown[], { batch, initial = 1, detai
     let buffered: Work | undefined;
     const shown: Page[] = [];
     for (const page of pages) {
+      const items = reconcile(page.items, page.revision, snapshot);
       const left = visible * batch - count;
-      if (left > 0) shown.push(left >= page.items.length ? page : { ...page, items: page.items.slice(0, left) });
+      if (left > 0) {
+        const visible = left >= items.length ? items : items.slice(0, left);
+        shown.push(visible === page.items ? page : { ...page, items: visible });
+      }
       // A new row can move the open work just beyond the visible boundary.
       // Consult the already loaded buffer before asking for a full index.
-      if (detailId && left < page.items.length && !buffered) {
-        buffered = page.items.find((item, i) => i >= left && item.id === detailId);
+      if (detailId && left < items.length && !buffered) {
+        buffered = items.find((item, i) => i >= left && item.id === detailId);
       }
-      count += page.items.length;
+      count += items.length;
     }
     const fetched = pages.at(-1)?.nextCursor ? Math.floor(count / batch) : Math.ceil(count / batch);
     return { pages: shown, fetched, buffered, count };
-  }, [visible, batch, detailId]);
+  }, [visible, batch, detailId, snapshot]);
   function extend(show: number, read = show) {
     setBounds(old => old.key !== key || (old.visible >= show && old.target >= read) ? old : {
       key, visible: Math.max(old.visible, show), target: Math.max(old.target, read),
@@ -73,7 +127,7 @@ function usePageWindow(queryKey: readonly unknown[], { batch, initial = 1, detai
 }
 
 export function usePagedVoiceComics(enabled: boolean, batchSize: number | undefined, collection: string[], readCatalog = true,
-  selectedWork?: Work | null, showCatalog = true) {
+  selectedWork?: Work | null, showCatalog = true, unresolved = collection) {
   const client = useQueryClient();
   const online = useSyncExternalStore(onlineManager.subscribe, () => onlineManager.isOnline());
   const size = batchSize ?? tauriDefaultPageSize;
@@ -83,7 +137,7 @@ export function usePagedVoiceComics(enabled: boolean, batchSize: number | undefi
   const [official, setOfficial] = useState(() => new Map<string, VoiceComicDlsiteTag[]>());
   // A translation arriving in an open detail may add matches on earlier pages.
   // Apply it at the next filter interaction, never underneath the open dialog.
-  const [{ tags: searchTags, revision }, setSearchTags] = useState({ tags: official, revision: 0 });
+  const [{ tags: searchTags, revision: tagRevision }, setSearchTags] = useState({ tags: official, revision: 0 });
   const applyTranslations = () => setSearchTags(current => current.tags === official ? current
     : { tags: official, revision: current.revision + 1 });
   const [refreshRequested, requestRefresh] = useState(false);
@@ -116,14 +170,21 @@ export function usePagedVoiceComics(enabled: boolean, batchSize: number | undefi
   const ready = active && readCatalog && Boolean(sourceId);
   const key = ["voice-comic", "paged", generation, sourceId] as const;
   const pageKey = useMemo(() => [...key, size], [generation, sourceId, size]);
-  const browseWindow = usePageWindow(pageKey, { batch: size, detailId: current?.id });
+  // Compare request order, like the native catalog. Completion timestamps can
+  // tie or arrive out of order when the page and full index refresh together.
+  const sequence = useRef(0);
+  const [saved, setSaved] = useState<Snapshot>();
+  const snapshot = saved?.key === pageKey ? saved : undefined;
+  const browseWindow = usePageWindow(pageKey, { batch: size, detailId: current?.id, snapshot });
   const positions = useMemo(() => new Map<string, { id: string; top: number }>(), [generation, sourceId, size]);
   // Keep the browsing cursor alive while a separate search is displayed.
+  const catalogKey = [...pageKey, "catalog"];
   const catalog = useInfiniteQuery({
-    ...policy, queryKey: [...pageKey, "catalog"], enabled: ready, select: browseWindow.select,
+    ...policy, queryKey: catalogKey, enabled: ready, select: browseWindow.select,
     initialPageParam: null as string | null,
     queryFn: async ({ pageParam, signal }): Promise<Page> => {
-      const page = await api.invoke<Page>(channels.voiceComicListWorks, {
+      const revision = ++sequence.current;
+      const page = await api.invoke<Omit<Page, "revision">>(channels.voiceComicListWorks, {
         mode: "page", sourceId, cursor: pageParam,
         // Keep the first page small. For subsequent cursors combine reads
         // within the existing 12/20/40/60 API, without changing the UI batch.
@@ -131,12 +192,13 @@ export function usePagedVoiceComics(enabled: boolean, batchSize: number | undefi
       });
       if (signal.aborted || !page || (page.nextCursor !== null && (typeof page.nextCursor !== "string"
         || !page.nextCursor || page.nextCursor === pageParam || !page.items?.length))) throw new Error(invalid);
-      return { ...page, items: checked(page.items) };
+      return { ...page, items: checked(page.items), revision };
     },
     getNextPageParam: last => last.nextCursor,
   });
   const browsing = useMemo(() => unique(catalog.data?.pages), [catalog.data?.pages]);
-  const total = catalog.data?.pages[0]?.totalCount;
+  const first = catalog.data?.pages[0];
+  const total = snapshot && first && first.revision < snapshot.revision ? snapshot.ids.size : first?.totalCount;
   const wholeCatalog = catalog.isSuccess && !catalog.isFetching && !catalog.hasNextPage
     && (total == null || catalog.data.count >= total);
   const buffered = catalog.data?.buffered;
@@ -150,44 +212,50 @@ export function usePagedVoiceComics(enabled: boolean, batchSize: number | undefi
   }, [query]);
   const filtering = Boolean(query || filters.tag || filters.edition !== "all" || filters.sort !== "catalog");
   const { tag, sort, edition } = filters;
-  const translation = tag || query ? revision : 0;
+  const translation = tag || query ? tagRevision : 0;
   const matchesKey = useMemo(() => [...pageKey, "matches", query, tag, sort, edition, translation],
     [pageKey, query, tag, sort, edition, translation]);
   const retained = client.getQueryData<InfiniteData<Page>>(matchesKey);
   const typing = Boolean(query && query !== search && !retained);
+  const members = useMemo(() => sourceId
+    ? collection.filter(id => id.startsWith(`voice-comic:${sourceId}:work:`)) : [], [collection, sourceId]);
   const missing = useMemo(() => {
-    if (!collection.length || !sourceId || catalog.isPending) return [];
+    // A paused first page is not evidence that an offline member was removed.
+    if (!sourceId || !unresolved.length || (catalog.isPending && online)) return false;
     const loaded = new Set(browsing.map(w => w.id));
-    return collection.filter(id => !loaded.has(id) && id.startsWith(`voice-comic:${sourceId}:work:`));
-  }, [collection, browsing, sourceId, catalog.isPending]);
+    return unresolved.some(id => id.startsWith(`voice-comic:${sourceId}:work:`) && !loaded.has(id));
+  }, [unresolved, sourceId, browsing, catalog.isPending, online]);
 
   // The existing NAS exposes cursor reads but no global tag, edition or sort
   // endpoint. Request a compact index once, only when these features are used.
   // Do not enqueue a paused query. It would resume on reconnect even if the
   // filter was cleared or the picker closed. Cached selections are local.
   const searchActive = showCatalog && filtering && !typing;
-  const needsIndex = searchActive || (showCatalog && tagsOpen) || missing.length > 0
+  const needsIndex = searchActive || (showCatalog && tagsOpen) || missing
     || Boolean(outsideCatalog && !wholeCatalog && catalog.isSuccess && !catalog.isFetching);
   const index = useQuery({
     ...policy, queryKey: [...key, "index"],
     enabled: ready && online && needsIndex,
     queryFn: async () => {
+      const revision = ++sequence.current;
       const rows = await api.invoke<Work[]>(channels.voiceComicListWorks, { mode: "index", sourceId });
       if (!Array.isArray(rows)) throw new Error(invalid);
-      return mapServerWorks(rows).displayWorks;
+      return { revision, rows: mapServerWorks(rows).displayWorks };
     },
   });
+  const indexRevision = index.data?.revision ?? 0;
+  const indexedIds = useMemo(() => new Set(index.data?.rows.map(work => work.id)), [index.data?.rows]);
   const indexOffline = ready && !online && !index.data;
   const labels = useMemo(() => {
     const out = new Map<string, string>();
     for (const tags of searchTags.values()) for (const tag of tags) out.set(fold(tag.original), tag.label);
     return out;
   }, [searchTags]);
-  const entries = useMemo(() => (index.data ?? []).map(work => {
+  const entries = useMemo(() => (index.data?.rows ?? []).map(work => {
     const tags = new Set(work.tags.map(fold));
     for (const extra of searchTags.get(work.code?.toUpperCase() ?? "") ?? []) tags.add(fold(extra.original));
     return { work, tags, text: fold([work.title, work.code, work.circle, ...tags, ...Array.from(tags, tag => labels.get(tag))].join(" ")) };
-  }), [index.data, searchTags, labels]);
+  }), [index.data?.rows, searchTags, labels]);
   const tags = useMemo(() => {
     const counts = new Map<string, number>();
     for (const entry of entries) for (const tag of entry.tags) counts.set(tag, (counts.get(tag) ?? 0) + 1);
@@ -219,15 +287,23 @@ export function usePagedVoiceComics(enabled: boolean, batchSize: number | undefi
     queryKey: matchesKey, select: matchesWindow.select,
     initialPageParam: 0,
     queryFn: async ({pageParam}) => ({
-      items: await select(ids.slice(pageParam, pageParam + size)), nextCursor: null, indexedAt: index.dataUpdatedAt,
+      items: await select(ids.slice(pageParam, pageParam + size)), nextCursor: null, revision: indexRevision,
     }),
     getNextPageParam: (_, pages) => pages.length * size < ids.length ? pages.length * size : undefined,
   });
   // Only selections are independently reusable. Replaying an old browsing
   // query would send a cursor the native connector has already consumed.
+  const previousPageKey = useRef(pageKey);
   const recentFilters = useRef<(typeof matchesKey)[]>([]);
   useEffect(() => {
     const cache = client.getQueryCache();
+    // gcTime: 0 still uses a timer. A quick size round trip can otherwise
+    // revive a cursor superseded by the intervening first page.
+    if (previousPageKey.current !== pageKey) {
+      const old = cache.find({ queryKey: [...previousPageKey.current, "catalog"], exact: true });
+      if (old && !old.getObserversCount()) cache.remove(old);
+      previousPageKey.current = pageKey;
+    }
     const keep = [matchesKey];
     let remaining = window.dlsitePlayer?.isMobile ? 120 : 240;
     for (const previous of recentFilters.current) {
@@ -260,20 +336,38 @@ export function usePagedVoiceComics(enabled: boolean, batchSize: number | undefi
   // Leave the last readable grid mounted, with its own scroll key, until the
   // requested selection is ready. Never carry rows across sources or resets.
   const resetKey = JSON.stringify([pageKey, query, tag, sort, edition]);
-  const previous = useRef<{ page: typeof pageKey; works: Work[]; filters: Filters; resetKey: string } | null>(null);
+  const previous = useRef<{ page: typeof pageKey; works: Work[]; filters: Filters; resetKey: string; revision: number } | null>(null);
   const retainedGrid = filtering && !results.data && previous.current?.page === pageKey ? previous.current : null;
-  const shown = retainedGrid?.works ?? (filtering ? selected : browsing);
+  const gridRevision = filtering ? retainedGrid?.revision ?? results.data?.pages[0]?.revision ?? indexRevision : indexRevision;
+  // A page (even a buffered one) can be newer than the displayed selection.
+  // Only resolve rows already needed by a filter, a list or an open detail.
+  const loaded = indexRevision && (filtering || members.length || current)
+    ? client.getQueryData<InfiniteData<Page>>(catalogKey) : undefined;
+  const newer = useMemo(() => {
+    if (!loaded) return;
+    const rows = new Map<string, Work>();
+    for (const page of loaded.pages) {
+      if (page.revision <= gridRevision) continue;
+      for (const work of reconcile(page.items, page.revision, snapshot)) rows.set(work.id, work);
+    }
+    return rows.size ? rows : undefined;
+  }, [loaded, gridRevision, snapshot]);
+  const shown = useMemo(() => filtering
+    ? reconcile(retainedGrid?.works ?? selected, gridRevision, snapshot, newer)
+    : browsing, [filtering, retainedGrid, selected, gridRevision, snapshot, newer, browsing]);
   useLayoutEffect(() => {
-    if (!retainedGrid) previous.current = shown.length ? { page: pageKey, works: shown, filters, resetKey } : null;
-  }, [retainedGrid, pageKey, shown, filters, resetKey]);
+    if (!retainedGrid) previous.current = shown.length ? { page: pageKey, works: shown, filters, resetKey, revision: gridRevision } : null;
+  }, [retainedGrid, pageKey, shown, filters, resetKey, gridRevision]);
   const absent = Boolean(current && outsideCatalog && !shown.some(w => w.id === current.id));
   // A partial page is never evidence of removal. When a scan moved the open
   // work past the last loaded page, verify its ID against the independent index.
-  const indexed = current && absent && index.data?.some(work => work.id === current.id);
+  const indexed = current && absent && indexedIds.has(current.id);
   const detailRemoved = absent && !refreshRequested && !catalog.isFetching && !index.isFetching
     && (wholeCatalog || (index.isSuccess && !indexed));
-  const extraIds = current && indexed && !detailRemoved && !missing.includes(current.id)
-    ? [...missing, current.id] : missing;
+  // Missing rows trigger an index read. Once indexed, observe the same selection
+  // as refreshCollection so refreshed members supersede older browsing pages.
+  const extraIds = current && indexed && !detailRemoved && !members.includes(current.id)
+    ? [...members, current.id] : members;
   const collectionQuery = (ids: string[], updated: number) => ({
     ...policy, networkMode: "always" as const, queryKey: [...key, "collection", ids, size, updated],
     queryFn: async ({ signal }: {signal: AbortSignal}) => {
@@ -285,40 +379,77 @@ export function usePagedVoiceComics(enabled: boolean, batchSize: number | undefi
     },
   });
   const extras = useQuery({
-    ...collectionQuery(extraIds, index.dataUpdatedAt),
-    enabled: ready && Boolean(index.data && extraIds.length),
+    ...collectionQuery(extraIds, indexRevision),
+    // A manual list refresh can supply a local selection on mobile without
+    // starting a separate browsing cursor for works already in history.
+    enabled: active && Boolean(index.data && extraIds.length),
   });
+  if (!index.data && saved) setSaved(undefined);
+  else if (index.data && (indexRevision !== snapshot?.revision || snapshot.selection !== extras.data
+    || snapshot.matches !== retained)) {
+    setSaved(mergeSnapshot(client, snapshot, {
+      key: pageKey, ids: indexedIds, revision: indexRevision, selection: extras.data, matches: retained,
+    }));
+  }
   async function refreshCollection(memberIds: string[]) {
-    if (!ready) throw new Error("音声漫画资料库尚未配置。");
+    if (!active || !sourceId) throw new Error("音声漫画资料库尚未配置。");
     if (!onlineManager.isOnline()) throw new Error("网络已断开，恢复后请重新刷新列表。");
-    const updated = await index.refetch({cancelRefetch: false, throwOnError: true});
     const localIds = memberIds.filter(id => id.startsWith(`voice-comic:${sourceId}:work:`));
-    await client.fetchQuery(collectionQuery(localIds, updated.dataUpdatedAt));
+    if (!localIds.length) return;
+    const updated = await index.refetch({cancelRefetch: false, throwOnError: true});
+    if (!updated.data) throw new Error(invalid);
+    await client.fetchQuery(collectionQuery(localIds, updated.data.revision));
   }
   const feed = filtering ? results : catalog;
   // Capture an out-of-window work once. The app overlays recent playback on
   // libraryWorks and reconciles the selected card from that merged list.
-  const snapshot = useMemo(() => absent && !detailRemoved ? current : null, [current?.id, absent, detailRemoved]);
-  const extraDetail = buffered ?? snapshot;
-  const mapped = useMemo(() => ({
-    displayWorks: mapServerWorks(shown).displayWorks,
-    libraryWorks: unique([{items: extraDetail ? [extraDetail] : empty, nextCursor:null},
-      {items: browsing, nextCursor:null}, {items: extras.data ?? empty, nextCursor:null}, {items: shown, nextCursor:null}]),
-  }), [browsing, shown, extras.data, extraDetail]);
+  const fallback = useMemo(() => absent && !detailRemoved ? current : null, [current?.id, absent, detailRemoved]);
+  const extraDetail = buffered ?? fallback;
+  const displayWorks = useMemo(() => mapServerWorks(shown).displayWorks, [shown]);
+  const libraryWorks = useMemo(() => {
+    const works = new Map<string, Work>();
+    if (extraDetail) works.set(extraDetail.id, extraDetail);
+    for (const work of browsing) works.set(work.id, work);
+    for (const work of shown) works.set(work.id, work);
+    for (const work of extras.data ?? empty) {
+      if (!works.has(work.id) || works.get(work.id) === fallback) works.set(work.id, newer?.get(work.id) ?? work);
+    }
+    return Array.from(works.values());
+  }, [browsing, shown, extras.data, extraDetail, fallback, newer]);
+  const removedMembers = useMemo(() => {
+    if (!indexRevision || !members.length) return;
+    const removed = new Set(members.filter(id => !indexedIds.has(id)));
+    if (removed.size) for (const work of libraryWorks) removed.delete(work.id);
+    return removed.size ? removed : undefined;
+  }, [members, indexRevision, indexedIds, libraryWorks]);
   const detail = useMemo(() => {
     if (!current) return;
-    const work = mapped.libraryWorks.find(work => work.id === current.id) ?? current;
+    const work = libraryWorks.find(work => work.id === current.id) ?? current;
     return mapServerWorks([work]).displayWorks[0];
-  }, [current, mapped.libraryWorks]);
-  const waitingForNetwork = filtering ? indexOffline : ready && !online && catalog.isPending;
-  const failed = config.isError || (filtering && !indexOffline && index.isError) || (feed.isError && !feed.isFetchNextPageError);
-  const pending = !failed && !waitingForNetwork && !retainedGrid && (config.isPending || (ready && (typing || feed.isPending)));
+  }, [current, libraryWorks]);
+  // If a newer index removes every cached row, even a next-page read now fills the empty view.
+  const replacing = showCatalog && !filtering && !displayWorks.length && !!first
+    && first.revision < indexRevision && indexedIds.size > 0;
+  const waitingForNetwork = filtering ? indexOffline : ready && !online && (catalog.isPending || replacing);
+  const failed = config.isError || (filtering && !indexOffline && index.isError)
+    || (feed.isError && (replacing ? online && !feed.isFetching : !feed.isFetchNextPageError));
+  const pending = !failed && !waitingForNetwork && !retainedGrid
+    && (config.isPending || (ready && (typing || feed.isPending || replacing)));
   const { visible, target, extend } = filtering ? matchesWindow : browseWindow;
   const fetched = feed.data?.fetched ?? 0;
   const { hasNextPage, isFetching, isError, fetchNextPage } = feed;
   const canRead = ready && (!filtering || searchActive) && hasNextPage;
   const waiting = canRead && visible > fetched;
-  const updatingMatches = filtering && !!results.data && results.data.pages[0]?.indexedAt !== index.dataUpdatedAt;
+  const updatingMatches = filtering && !!results.data && results.data.pages[0]?.revision !== indexRevision;
+  // Only an exhausted cursor cannot reach additions behind the old end.
+  // Once re-read, the newer first page prevents repeated retries.
+  const missingTail = catalog.isSuccess && !catalog.hasNextPage && first && first.revision < indexRevision
+    && catalog.data.count < indexedIds.size;
+  useEffect(() => {
+    if (missingTail && showCatalog && ready && online && !refreshRequested && !catalog.isFetching && !index.isFetching) {
+      void catalog.refetch({ cancelRefetch: false });
+    }
+  }, [missingTail, showCatalog, ready, online, refreshRequested, catalog.isFetching, catalog.refetch, index.isFetching]);
   // Refresh in place. TanStack keeps all visible rows during the serial
   // read and publishes the new pages together, including on a deep return.
   // Let a requested next page finish first so neither request steals its cursor.
@@ -338,11 +469,13 @@ export function usePagedVoiceComics(enabled: boolean, batchSize: number | undefi
   }, [ready, searchActive, updatingMatches, results.isFetching, results.isRefetchError, results.refetch]);
   // A second read must wait for the first one's cursor. If scrolling overtakes
   // this loop, extending the visible range consumes the same in-flight request.
+  // Several short pages can share a timestamp without completing a display batch.
   useEffect(() => {
     if (canRead && fetched < target && !isFetching && !isError && !updatingMatches && (!refreshRequested || waiting)) {
       void fetchNextPage({ cancelRefetch: false });
     }
-  }, [canRead, fetched, target, isFetching, isError, fetchNextPage, feed.dataUpdatedAt, updatingMatches, refreshRequested, waiting]);
+  }, [canRead, fetched, target, isFetching, isError, fetchNextPage, feed.dataUpdatedAt, feed.data?.count,
+    updatingMatches, refreshRequested, waiting]);
   const scrollFeed: ScrollFeed = {
     batchSize: size,
     resetKey: retainedGrid?.resetKey ?? resetKey,
@@ -359,10 +492,10 @@ export function usePagedVoiceComics(enabled: boolean, batchSize: number | undefi
     },
   };
   return {
-    ...mapped, detail, refresh, reconnect, refreshCollection, reset, pending, failed, unconfigured: config.data === null,
+    displayWorks, libraryWorks, detail, refresh, reconnect, refreshCollection, removedMembers, reset, pending, failed, unconfigured: config.data === null,
     updating: refreshRequested || catalog.isRefetching || index.isRefetching || results.isRefetching,
-    available: Boolean(catalog.data), resolving: extras.isFetching || (missing.length > 0 && index.isFetching),
-    collectionError: extras.isError || (missing.length > 0 && (index.isError || indexOffline)),
+    available: Boolean(catalog.data), resolving: extras.isFetching || (missing && index.isFetching),
+    collectionError: extras.isError || (missing && (index.isError || indexOffline)),
     paging: {
       filters, positions, detailRemoved, change: (patch: Partial<Filters>) => {
         applyTranslations();

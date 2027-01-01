@@ -8,6 +8,23 @@ fn owned_name(path: &Path) -> bool {
         && classify(path).is_some()
 }
 
+// A replacement can appear while the transaction is in flight. Preserve both
+// it and the staged copy until recovery can restore to an unoccupied name.
+fn restore_removed(pending: PathBuf, target: &Path) -> Fallible<()> {
+    match fs::symlink_metadata(target) {
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
+    }
+    let mut staged = tempfile::TempPath::try_from_path(pending)?;
+    staged.disable_cleanup(true); // A failed restore must be retryable.
+    match staged.persist_noclobber(target) {
+        Ok(()) => Ok(()),
+        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e.error.into()),
+    }
+}
+
 // A kill during removal can happen on either side of the SQLite commit.
 // The index determines whether the moved file must be restored or discarded.
 pub(crate) fn recover(core: &Core) -> Fallible<()> {
@@ -21,7 +38,9 @@ pub(crate) fn recover(core: &Core) -> Fallible<()> {
     };
     let mut referenced = db.prepare(
         "SELECT 1 FROM media_files f JOIN works w ON w.id=f.work_id
-        WHERE w.root_id=? AND f.path=?",
+        WHERE w.root_id=?1 AND f.path=?2
+        UNION ALL SELECT 1 FROM offline_artwork a JOIN works w ON w.id=a.work_id
+        WHERE w.root_id=?1 AND w.cover_path=?2",
     )?;
     for file in fs::read_dir(&dir)?.flatten() {
         if !file.file_type()?.is_file() {
@@ -37,9 +56,7 @@ pub(crate) fn recover(core: &Core) -> Fallible<()> {
                 continue;
             }
             if referenced.exists(params![root, target.to_str()])? {
-                if !target.try_exists()? {
-                    fs::rename(file.path(), target)?;
-                }
+                restore_removed(file.path(), &target)?;
             } else {
                 let _ = fs::remove_file(file.path());
             }
@@ -72,8 +89,10 @@ fn entries(db: &Connection, stable: &str) -> Fallible<Vec<IndexedFile>> {
 // paths, or per-album queries are needed for the grid.
 pub(super) fn summary(core: &Core, db: &Connection) -> Fallible<Value> {
     let mut query = db.prepare(
-        "SELECT w.*, COUNT(f.work_id) AS file_count, COALESCE(SUM(f.size_bytes),0) AS bytes
+        "SELECT w.*, COUNT(f.work_id) AS file_count,
+         COALESCE(SUM(f.size_bytes),0) + COALESCE(a.size_bytes,0) AS bytes
          FROM works w JOIN library_roots r ON r.id=w.root_id
+         LEFT JOIN offline_artwork a ON a.work_id=w.id
          LEFT JOIN media_files f ON f.work_id=w.id
          WHERE w.root_id IN (SELECT root_id FROM offline_roots) AND r.status!='removed'
          GROUP BY w.id ORDER BY w.id DESC",
@@ -108,16 +127,20 @@ pub(super) fn list(core: &Core, filter: Option<String>, summary: bool) -> Fallib
     };
     let mut albums = vec![];
     for mut work in works {
-        let entries = {
+        let (entries, art) = {
             let db = lock(&core.db)?;
-            entries(&db, required(&work["id"], 512)?)?
+            let id = required(&work["id"], 512)?;
+            (entries(&db, id)?, artwork(&db, id)?)
         };
         if entries.is_empty() {
             continue; // Removed since the initial snapshot.
         }
         let mut files = vec![];
         let mut counts = HashMap::new();
-        let mut bytes = 0u64;
+        let cover_bytes = art
+            .filter(|f| present(&f.path, f.size))
+            .map_or(0, |f| f.size);
+        let mut bytes = cover_bytes;
         let mut incomplete = false;
         for f in &entries {
             let missing = !present(&f.path, f.size);
@@ -138,7 +161,7 @@ pub(super) fn list(core: &Core, filter: Option<String>, summary: bool) -> Fallib
         if summary {
             albums.push(json!({"work":work,"fileCount":entries.len(),"sizeBytes":bytes,"missing":incomplete}));
         } else {
-            albums.push(json!({"work":work,"files":files}));
+            albums.push(json!({"work":work,"files":files,"coverBytes":cover_bytes}));
         }
     }
     if summary {
@@ -151,7 +174,7 @@ pub(super) fn prepare(
     core: &Core,
     id: &str,
     cancel: &CancellationToken,
-) -> Fallible<(PathBuf, Vec<IndexedFile>)> {
+) -> Fallible<(PathBuf, Vec<IndexedFile>, HashSet<String>)> {
     let dir = directory(core)?;
     for component in [dir.parent().ok_or("离线目录无效。")?, &dir] {
         if !component.exists() {
@@ -177,10 +200,17 @@ pub(super) fn prepare(
     }
     managed_root(&tx, base)?;
     tx.commit()?;
-    let mut saved = entries(&db, id)?;
+    let saved = entries(&db, id)?;
     drop(db);
-    saved.retain(|f| !cancel.is_cancelled() && present(&f.path, f.size));
-    Ok((dir, saved))
+    // A partial repair must not discard other missing entries, even if the
+    // download stops before the next file is published.
+    let missing = saved
+        .iter()
+        .take_while(|_| !cancel.is_cancelled())
+        .filter(|f| !present(&f.path, f.size))
+        .map(|f| f.relative.clone())
+        .collect();
+    Ok((dir, saved, missing))
 }
 
 fn managed_root(db: &Connection, path: &str) -> Fallible<u64> {
@@ -192,17 +222,109 @@ fn managed_root(db: &Connection, path: &str) -> Fallible<u64> {
     )?)
 }
 
+// Only the generated basename is durable across mobile container moves.
+fn artwork(db: &Connection, stable: &str) -> Fallible<Option<IndexedFile>> {
+    let row = db.query_row(
+        "SELECT w.work_path,a.name,a.size_bytes FROM offline_artwork a JOIN works w ON w.id=a.work_id
+         JOIN offline_roots o ON o.root_id=w.root_id WHERE w.stable_id=?",
+        [stable],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, u64>(2)?)),
+    ).optional()?;
+    let Some((base, name, size)) = row else {
+        return Ok(None);
+    };
+    let file = Path::new(&name);
+    if file.file_name() != Some(file.as_os_str())
+        || !owned_name(file)
+        || classify(file) != Some("image")
+    {
+        return Err("离线封面路径无效。".into());
+    }
+    Ok(Some(IndexedFile {
+        path: Path::new(&base)
+            .join(name)
+            .to_str()
+            .ok_or("离线目录无效。")?
+            .into(),
+        kind: "image".into(),
+        size,
+        ..Default::default()
+    }))
+}
+
+pub(super) fn has_artwork(db: &Connection, stable: &str) -> Fallible<bool> {
+    Ok(artwork(db, stable)?.is_some_and(|f| present(&f.path, f.size)))
+}
+
+pub(super) fn save_artwork(
+    core: &Core,
+    db: &Connection,
+    stable: &str,
+    bytes: &[u8],
+) -> Fallible<()> {
+    use std::io::Write;
+    let dir = directory(core)?;
+    if !is_bound_path(&dir) {
+        return Err("离线目录已变化。".into());
+    }
+    let root = managed_root(db, dir.to_str().ok_or("离线目录无效。")?)?;
+    let row: u64 = db
+        .query_row(
+            "SELECT id FROM works WHERE root_id=? AND stable_id=?
+         AND EXISTS(SELECT 1 FROM media_files WHERE work_id=works.id)",
+            params![root, stable],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or("离线作品不存在，请先下载音频或视频。")?;
+    let ext = match image::guess_format(bytes)? {
+        image::ImageFormat::Jpeg => "jpg",
+        image::ImageFormat::Png => "png",
+        _ => return Err("离线封面格式无效。".into()),
+    };
+    transfer::check_space(&dir, bytes.len() as u64)?;
+    let name = format!("{}.{ext}", uuid::Uuid::new_v4().simple());
+    let path = dir.join(&name);
+    let mut temp = tempfile::Builder::new()
+        .prefix(".kuma-part-")
+        .tempfile_in(&dir)?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    let tx = db.unchecked_transaction()?;
+    tx.execute(
+        "UPDATE works SET cover_path=? WHERE id=?",
+        params![path.to_str().ok_or("离线目录无效。")?, row],
+    )?;
+    tx.execute(
+        "INSERT INTO offline_artwork(work_id,name,size_bytes) VALUES(?,?,?)
+         ON CONFLICT(work_id) DO UPDATE SET name=excluded.name,size_bytes=excluded.size_bytes",
+        params![row, name, bytes.len()],
+    )?;
+    temp.into_temp_path().persist_noclobber(&path)?;
+    if let Err(error) = tx.commit() {
+        let _ = fs::remove_file(path);
+        return Err(error.into());
+    }
+    Ok(())
+}
+
 fn index(
     db: &Connection,
     base: &str,
     stable: &str,
     work: &Value,
     files: &[IndexedFile],
+    publishing: Option<&str>,
 ) -> Fallible<()> {
     let root = managed_root(db, base)?;
-    let cover = files
+    // The new image is still in its temporary file until the index is ready.
+    let art = artwork(db, stable)?.filter(|f| present(&f.path, f.size));
+    let cover = art
         .iter()
-        .find(|f| f.kind == "image")
+        .chain(files)
+        .find(|f| {
+            f.kind == "image" && (publishing == Some(f.path.as_str()) || present(&f.path, f.size))
+        })
         .map(|f| f.path.as_str());
     let row = files::store(
         db,
@@ -228,6 +350,50 @@ fn index(
             work["creator"].as_str().filter(|s| s.len() <= 2048),
             row
         ],
+    )?;
+    Ok(())
+}
+
+// The offline work id binds the source and account. The offline catalog has
+// no upstream media id, so never infer a match from the track name alone.
+fn restore_repair_position(
+    db: &Connection,
+    dir: &Path,
+    stable: &str,
+    saved: &[IndexedFile],
+    file: &IndexedFile,
+) -> Fallible<()> {
+    if !matches!(file.kind.as_str(), "audio" | "video")
+        || file.size == 0
+        || file.duration.unwrap_or_default() == 0
+    {
+        return Ok(());
+    }
+    let mut matches = saved.iter().filter(|f| f.relative == file.relative);
+    let Some(old) = matches.next() else {
+        return Ok(());
+    };
+    let path = Path::new(&old.path);
+    if matches.next().is_some()
+        || old.kind != file.kind
+        || old.size != file.size
+        || old.duration != file.duration
+        || path.parent() != Some(dir)
+        || !owned_name(path)
+        || classify(path) != Some(&file.kind)
+        || !matches!(fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Ok(());
+    }
+    // Move before index() recomputes the card, in the same transaction as
+    // publication. Never take another entry's checkpoint or overwrite one.
+    db.execute(
+        "UPDATE OR IGNORE playback_positions SET file_path=?1 WHERE file_path=?2
+         AND (SELECT count(*) FROM media_files WHERE path=?2)=1
+         AND EXISTS (SELECT 1 FROM media_files f JOIN works w ON w.id=f.work_id
+         JOIN offline_roots o ON o.root_id=w.root_id
+         WHERE f.path=?2 AND w.stable_id=?3 AND f.relative_path=?4)",
+        params![file.path, old.path, stable, file.relative],
     )?;
     Ok(())
 }
@@ -283,9 +449,13 @@ pub(super) fn commit(
         tx.execute("DELETE FROM file_search WHERE work_id=?", [row])?;
         saved.push(file);
     } else {
+        // The download plan already skipped intact entries. A repair takes
+        // the old row's place only when its new copy is ready to publish.
+        restore_repair_position(&tx, &dir, stable, &saved, &file)?;
+        saved.retain(|f| f.relative != file.relative);
         saved.push(file);
         saved.sort_by_key(rank);
-        index(&tx, base, stable, work, &saved)?;
+        index(&tx, base, stable, work, &saved, path.to_str())?;
     }
     temp.persist_noclobber(&path)
         .map_err(|_| "保存文件失败，请检查可用空间。")?;
@@ -294,6 +464,26 @@ pub(super) fn commit(
         return Err(e.into());
     }
     Ok(saved)
+}
+
+// Never rename a replacement directory or follow a link, including a dangling
+// one. A metadata failure must not be mistaken for an absent file.
+fn check_entry_for_removal(
+    path: &Path,
+    kind: fn(&fs::Metadata) -> bool,
+) -> Fallible<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if kind(&meta) && is_bound_path(path) => Ok(Some(meta)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        _ => Err("离线文件路径无效，未执行移除。".into()),
+    }
+}
+
+fn matches_download(item: &IndexedFile) -> Fallible<bool> {
+    Ok(
+        check_entry_for_removal(Path::new(&item.path), fs::Metadata::is_file)?
+            .is_some_and(|meta| meta.len() == item.size),
+    )
 }
 
 pub(super) fn remove(core: &Core, db: &Connection, p: &Value) -> Fallible<Value> {
@@ -310,21 +500,31 @@ pub(super) fn remove(core: &Core, db: &Connection, p: &Value) -> Fallible<Value>
     let base = dir.to_str().ok_or("离线目录无效。")?;
     let tx = db.unchecked_transaction()?;
     let root = managed_root(&tx, base)?;
-    let (remove, keep): (Vec<_>, Vec<_>) = entries(&tx, stable)?
+    let (mut remove, keep): (Vec<_>, Vec<_>) = entries(&tx, stable)?
         .into_iter()
         .partition(|f| wanted.contains(f.relative.as_str()));
-    if !stable.starts_with("local:offline:") || remove.len() != wanted.len() || !is_bound_path(&dir)
-    {
+    if !stable.starts_with("local:offline:") || remove.len() != wanted.len() {
         return Err("离线文件已变化，请刷新后重试。".into());
     }
+    if keep.is_empty() {
+        if let Some(art) = artwork(&tx, stable)? {
+            remove.push(art);
+        }
+    }
+    let imports = dir.parent().ok_or("离线目录无效。")?;
+    let on_disk = check_entry_for_removal(imports, fs::Metadata::is_dir)?.is_some()
+        && check_entry_for_removal(&dir, fs::Metadata::is_dir)?.is_some();
+    let mut index_only = HashSet::new();
     for item in &remove {
         let path = Path::new(&item.path);
         if path.parent() != Some(dir.as_path())
             || !owned_name(path)
             || classify(path) != Some(&item.kind)
-            || (path.exists() && !is_bound_path(path))
         {
             return Err("离线文件路径无效，未执行移除。".into());
+        }
+        if on_disk && !matches_download(item)? {
+            index_only.insert(item.path.as_str());
         }
     }
     if keep.is_empty() {
@@ -341,7 +541,7 @@ pub(super) fn remove(core: &Core, db: &Connection, p: &Value) -> Fallible<Value>
             "creator":r.get::<_,Option<String>>(1)?,"rjCode":r.get::<_,Option<String>>(2)?}))
             },
         )?;
-        index(&tx, base, stable, &work, &keep)?;
+        index(&tx, base, stable, &work, &keep, None)?;
     }
     // Rename inside our own directory first. If an open file cannot be moved
     // (e.g. Windows) or the transaction fails, put previous names back.
@@ -352,13 +552,21 @@ pub(super) fn remove(core: &Core, db: &Connection, p: &Value) -> Fallible<Value>
                 "DELETE FROM playback_positions WHERE file_path=?",
                 [&item.path],
             )?;
+            if !on_disk {
+                continue;
+            }
             let name = Path::new(&item.path)
                 .file_name()
                 .and_then(|name| name.to_str())
                 .ok_or("文件名无效。")?;
             let pending = dir.join(format!(".kuma-remove-{name}"));
-            if pending.try_exists()? {
+            if check_entry_for_removal(&pending, fs::Metadata::is_file)?.is_some() {
                 return Err("请重新打开应用以恢复上次操作。".into());
+            }
+            // A different size is shown as missing in the manager. Leave those
+            // bytes at their original path, outside recovery's cleanup names.
+            if index_only.contains(item.path.as_str()) || !matches_download(item)? {
+                continue;
             }
             match fs::rename(&item.path, &pending) {
                 Ok(()) => moved.push((pending, &item.path)),
@@ -371,7 +579,7 @@ pub(super) fn remove(core: &Core, db: &Connection, p: &Value) -> Fallible<Value>
     })();
     if let Err(e) = result {
         for (pending, original) in moved {
-            fs::rename(pending, original)?;
+            restore_removed(pending, Path::new(original))?;
         }
         return Err(e);
     }

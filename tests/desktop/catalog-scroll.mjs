@@ -290,6 +290,27 @@ try {
       assert.deepEqual(edges, [true, true], mode + " " + width + "px");
     }
   }
+  // A tablet can have less room for the input than a phone once the
+  // filter buttons move into the search row.
+  for (const mode of ["comic", "online", "local"]) {
+    await page.evaluate(mode => window.show(mode, 12), mode);
+    await page.locator(mode === "comic" ? ".voice-comic-library" :
+      mode === "online" ? ".fs-library-results" : ".local-library-body").waitFor();
+    const field = page.locator(".catalog-page .library-header-search input");
+    await field.waitFor();
+    const full = await field.getAttribute("placeholder");
+    for (const width of [744, 320, 1024]) {
+      await resize(width, 840);
+      const hint = await field.evaluate(el => {
+        const style = getComputedStyle(el);
+        const ctx = document.createElement("canvas").getContext("2d");
+        ctx.font = style.fontWeight + " " + style.fontSize + " " + style.fontFamily;
+        return { text: el.placeholder, width: ctx.measureText(el.placeholder).width, room: el.clientWidth };
+      });
+      assert.ok(hint.text && hint.width <= hint.room, mode + " search hint clipped at " + width);
+      if (width === 1024) assert.equal(hint.text, full, "restore the full hint when space returns");
+    }
+  }
   await page.evaluate(() => {
     window.dlsitePlayer.isMobile = false;
     window.dlsitePlayer.platform = "win32";
@@ -335,6 +356,20 @@ try {
     await card(1).waitFor();
     assert.ok(await cards.count() < 200);
     if (mode === "online") assert.equal(await cards.first().getAttribute("aria-setsize"), "2401");
+    // A jump beyond the rendered buffer should never paint an empty viewport.
+    const populated = await list.evaluate(async el => {
+      for (const fraction of [.5, 1, 0]) {
+        el.scrollTop = fraction * (el.scrollHeight - el.clientHeight);
+        await new Promise(requestAnimationFrame);
+        const view = el.getBoundingClientRect();
+        if (![...el.querySelectorAll("article")].some(card => {
+          const rect = card.getBoundingClientRect();
+          return rect.top < view.bottom && rect.bottom > view.top;
+        })) return false;
+      }
+      return true;
+    });
+    assert.ok(populated, platform + " " + mode + " blank after jump");
     // Keep a stationary mouse over moving rows. Track identity as well as
     // screen coordinates: advancing exactly one pitch looks like a still frame.
     const point = await cards.first().boundingBox();
@@ -377,6 +412,7 @@ try {
     }
     await page.mouse.move(10, 10);
     if (mode === "online") {
+      const expandedHeight = await list.evaluate(el => el.scrollHeight);
       const changes = await list.evaluate(async el => {
         const widths = new Set();
         const observer = new ResizeObserver(() => widths.add(el.clientWidth));
@@ -388,8 +424,26 @@ try {
         return widths.size;
       });
       assert.equal(changes, 2, "sidebar must not resize the catalog on each animation frame");
+      // Hold the crossfade open so the wheel cannot arrive after the animation.
+      const hold = platform === "win32"
+        ? await page.addStyleTag({ content: "::view-transition-group(root) { animation-play-state: paused; }" })
+        : null;
       await page.locator(".sidebar-toggle").click();
       await page.waitForSelector(".app-shell:not(.sidebar-collapsed)");
+      // The sidebar class changes before the virtual grid commits its new
+      // row height. Compute the halfway offset from the expanded grid.
+      await page.waitForFunction(h => document.querySelector(".fs-library-results")?.scrollHeight === h,
+        expandedHeight, { timeout: 3000 });
+      if (hold) {
+        const beforeWheel = await list.evaluate(el => el.scrollTop);
+        await page.mouse.click(point.x + 50, point.y + 60);
+        assert.equal(await page.locator("#back").count(), 0, "the snapshot must not open a covered work");
+        await page.mouse.wheel(0, 240);
+        await page.waitForFunction(y => document.querySelector(".fs-library-results")?.scrollTop > y,
+          beforeWheel, { timeout: 3000 });
+        assert.ok(await page.evaluate(() => document.documentElement.matches(":active-view-transition")));
+        await hold.evaluate(node => node.remove());
+      }
     }
     await scroll(.5);
     await card(1000).waitFor();
@@ -456,6 +510,10 @@ try {
   await focused.evaluate(button => {
     button.scrollIntoView({ block: "center" });
     button.focus({ preventScroll: true });
+    // scrollIntoView's scroll event can arrive after the breakpoint changes
+    // but before ResizeObserver runs. Exercise that order on fast machines too.
+    const box = button.closest(".local-library-body");
+    window.addEventListener("resize", () => box.dispatchEvent(new Event("scroll")), { once: true });
   });
   const offset = () => focused.evaluate(button => button.getBoundingClientRect().top -
     button.closest(".local-library-body").getBoundingClientRect().top);

@@ -10,6 +10,7 @@ mod pages;
 pub(super) use pages::Catalog;
 
 const INVALID: &str = "音声漫画服务数据格式不兼容，请刷新后重试。";
+const OVERSIZED: &str = "音声漫画服务单次返回的数据超过 8 MiB，无法读取。";
 const UNAVAILABLE: &str = "音声漫画服务暂时无法读取，请稍后重试。";
 const OFFLINE: &str = "无法连接音声漫画服务，请检查网络和配置。";
 const SCAN_CLOSED: &str = "当前音声漫画服务没有开放扫描。";
@@ -103,8 +104,16 @@ pub(super) async fn dispatch(
         "recentWorks" => {
             let p = p.clone();
             core.blocking(move |core| {
-                let mut works = super::history::recent(core, &p)?;
-                attach_all(core, &p, &mut works)?;
+                let mut works = {
+                    let catalog = core.services.catalog.lock().map_err(|_| CHANGED)?;
+                    current(core, &p)?;
+                    super::history::recent(core, &p, &catalog)?
+                };
+                // A malformed offline resource invalidates its snapshot, not
+                // other recent works. Keep the active profile check strict.
+                let scope = p.scope();
+                works.retain_mut(|work| attach_resources(core, &p, &scope, work).is_ok());
+                current(core, &p)?;
                 Ok(Value::Array(works))
             })
             .await
@@ -114,7 +123,7 @@ pub(super) async fn dispatch(
             core.blocking(move |core| {
                 let catalog = core.services.catalog.lock().map_err(|_| CHANGED)?;
                 current(core, &p)?;
-                super::history::remember(core, &p, &payload, &catalog.works)
+                super::history::remember(core, &p, &payload, &catalog)
             })
             .await
         }
@@ -267,7 +276,7 @@ async fn request_at(
     }
     let bytes = read_bytes(response, MAX_JSON).await.map_err(|e| match e {
         super::ReadError::Network(_) => OFFLINE,
-        super::ReadError::Limit => INVALID,
+        super::ReadError::Limit => OVERSIZED,
     })?;
     let profile = p.clone();
     core.blocking(move |core| {

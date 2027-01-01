@@ -11,6 +11,7 @@ import {
   Folder,
   Headphones,
   SlidersHorizontal,
+  Trash,
   Waveform,
   WindowsLogo,
 } from "@phosphor-icons/react";
@@ -95,6 +96,7 @@ interface SettingsViewProps extends AsmrSettingsOptions, KikoeruVisibility {
   asmrConnectionError?: string | null;
   focusServer?: "asmr" | SetupService;
   onConnectKikoeru?: ConnectServer;
+  onRemoveKikoeru?: (serverUrl: string) => Promise<void>;
   voiceComicConnection?: VoiceComicConnectionSettings;
   voiceComicEnabled?: boolean;
   voiceComicPreferencePending?: boolean;
@@ -112,6 +114,7 @@ interface ServerSettingsProps extends KikoeruVisibility {
   isConnecting: boolean;
   connectionError: string | null;
   onConnect: ConnectServer;
+  onRemove?: SettingsViewProps["onRemoveKikoeru"];
   focusAccount: boolean;
   asmrOptions?: AsmrSettingsOptions;
   onSaved?: () => void;
@@ -123,6 +126,7 @@ function ServerSettings({
   isConnecting,
   connectionError: remoteConnectionError,
   onConnect,
+  onRemove,
   focusAccount,
   asmrOptions,
   onSaved,
@@ -149,8 +153,8 @@ function ServerSettings({
     onSelectAsmrServer,
     deferNode, nextNode,
   } = asmrOptions ?? {};
-  const [editing, setEditing] = useState<string | null>(focusAccount && (isAsmrAccount || !savedServerUrl) ? savedServerUrl : null);
   const [failedUrl, setFailedUrl] = useState("");
+  const [removal, setRemoval] = useState<{ url: string; failed?: boolean } | null>(null);
   const [serverUrl, setServerUrl] = useState(savedServerUrl || defaultServerUrl);
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
@@ -168,7 +172,8 @@ function ServerSettings({
   const previousServerUrl = useRef(resolved);
   const serverKey = hasHttpScheme(resolved) ? accountServerKey(resolved) : null;
   const blockedAddress = !isAsmrAccount && serverKey !== null && !allowsKikoeruTransport(new URL(serverKey));
-  const current = accountServerKey(savedServerUrl) ?? "";
+  const savedKey = accountServerKey(savedServerUrl) ?? "";
+  const current = !isAsmrAccount && isAsmrServerUrl(savedKey) ? "" : savedKey;
   const servers = useMemo(() => {
     const profiles = new Map<string, KikoeruAccountSummary | undefined>();
     if (current) profiles.set(current, undefined);
@@ -178,6 +183,8 @@ function ServerSettings({
     }
     return profiles;
   }, [accounts, current, isAsmrAccount]);
+  const startEditing = isAsmrAccount || (showKikoeru && !savedServerUrl && !servers.size);
+  const [editing, setEditing] = useState<string | null>(focusAccount && startEditing ? savedServerUrl : null);
   const savedAccount = (isAsmrAccount && isAsmrServerUrl(serverKey ?? "") ? servers.get(current) : undefined)
     ?? servers.get(serverKey ?? "");
   const savedUsername = savedAccount?.username ?? "";
@@ -209,11 +216,14 @@ function ServerSettings({
   }, [editing, onMeasureAsmr]);
   useEffect(() => setServerUrl(savedServerUrl || defaultServerUrl), [savedServerUrl, defaultServerUrl]);
   useEffect(() => {
+    if (removal && !servers.has(removal.url)) setRemoval(null);
+  }, [removal, servers]);
+  useEffect(() => {
     if (!focusAccount) return;
-    if (isAsmrAccount || !savedServerUrl) setEditing(savedServerUrl);
+    if (startEditing) setEditing(savedServerUrl);
     formRef.current?.scrollIntoView?.({ block: "start" });
     formRef.current?.querySelector("select")?.focus({ preventScroll: true });
-  }, [focusAccount, isAsmrAccount, savedServerUrl]);
+  }, [focusAccount, startEditing, savedServerUrl]);
   useEffect(() => {
     if (editing === null || window.dlsitePlayer?.isMobile) return;
     const target = isAsmrAccount || editing ? usernameRef.current : formRef.current?.querySelector<HTMLInputElement>('input[type="text"]');
@@ -247,6 +257,30 @@ function ServerSettings({
     } catch {
       setConnectionError("切换失败，请检查网络或登录信息。");
       setFailedUrl(url);
+    } finally {
+      setIsSubmittingConnection(false);
+    }
+  };
+
+  const removalUrl = servers.has(failedUrl) ? failedUrl : current || servers.keys().next().value;
+  const removeAction = !isAsmrAccount && onRemove && removalUrl && (
+    <button type="button" className="settings-secondary-button settings-remove" aria-label="移除Kikoeru 服务器"
+      disabled={connectionBusy} onClick={() => setRemoval({ url: removalUrl })}>
+      <Trash aria-hidden="true" size={16} />移除
+    </button>
+  );
+  const removeServer = async () => {
+    if (!onRemove || !removal || !servers.has(removal.url) || connectionBusy || isAsmrAccount) return;
+    setIsSubmittingConnection(true);
+    setRemoval({ url: removal.url });
+    try {
+      await onRemove(removal.url);
+      setRemoval(null);
+      setConnectionError(null);
+      setFailedUrl("");
+      onSaved?.();
+    } catch {
+      setRemoval({ url: removal.url, failed: true });
     } finally {
       setIsSubmittingConnection(false);
     }
@@ -366,7 +400,7 @@ function ServerSettings({
           {onKikoeruVisibilityChange && (
             <label className="settings-toggle-field" title={window.dlsitePlayer?.isMobile ? "显示 Kikoeru 入口" : "在侧栏显示 Kikoeru"}>
               <input className="visually-hidden" aria-label="显示 Kikoeru 入口" type="checkbox" role="switch"
-                checked={showKikoeru} disabled={connectionBusy}
+                checked={showKikoeru} disabled={connectionBusy || !!removal}
                 onChange={event => {
                   const visible = event.target.checked;
                   try {
@@ -382,9 +416,12 @@ function ServerSettings({
             </label>
           )}
         </div>
-        {!showKikoeru && <span className="settings-field-hint">
-          {!window.dlsitePlayer?.isMobile && "侧栏"}入口已隐藏{servers.size > 0 && "，连接设置已保留"}
-        </span>}
+        {!showKikoeru && !removal && <>
+          <span className="settings-field-hint">
+            {!window.dlsitePlayer?.isMobile && "侧栏"}入口已隐藏{servers.size > 0 && "，连接设置已保留"}
+          </span>
+          {removeAction}
+        </>}
         {editing !== null && <span className="settings-field-hint">
           {isAsmrAccount ? "账号与节点" : editing ? "编辑连接" : "添加连接"}
         </span>}
@@ -397,13 +434,31 @@ function ServerSettings({
             <SlidersHorizontal aria-hidden="true" size={16} />账号与节点
           </button>
         </>}
-        {editing === null && !isAsmrAccount && showKikoeru && <ConnectionPicker name="Kikoeru 服务器" current={current} disabled={connectionBusy}
+        {editing === null && !isAsmrAccount && showKikoeru && !removal && <ConnectionPicker name="Kikoeru 服务器" current={current} disabled={connectionBusy}
           options={[...servers].map(([url, account]) => ({ url, username: account?.username }))}
-          onEdit={edit} onSelect={url => void switchServer(url)} />}
+          onEdit={edit} onSelect={url => void switchServer(url)} removeAction={removeAction} />}
+        {removal && servers.size > 1 && <select aria-label="要移除的 Kikoeru 连接" value={removal.url} disabled={connectionBusy}
+          onChange={event => setRemoval({ url: event.target.value })}>
+          {[...servers].map(([url, account]) => <option key={url} value={url}>
+            {url}{account?.username && ` · ${account.username}`}{url === current && "（当前）"}
+          </option>)}
+        </select>}
       </header>
+      {removal && <>
+        <p className="settings-field-hint">移除连接 <strong>{removal.url}</strong>？</p>
+        <p className="settings-field-hint">仅移除本机保存的连接和凭据，保留离线文件和播放记录。
+          {removal.url === current && "移除当前连接会停止该服务的播放和下载。"}
+        </p>
+        {removal.failed && <p className="settings-error" role="alert">移除失败，请重试。</p>}
+        <div className="settings-card-footer">
+          <button type="button" className="settings-secondary-button" disabled={connectionBusy} onClick={() => setRemoval(null)}>取消</button>
+          <button type="button" className="settings-secondary-button settings-remove" disabled={connectionBusy || !servers.has(removal.url)}
+            onClick={() => void removeServer()}>{isSubmittingConnection ? "正在移除…" : "确认移除"}</button>
+        </div>
+      </>}
       {!isAsmrAccount && showKikoeru && editing === null && current && (allowsKikoeruTransport(new URL(current))
-        ? <ServiceRoutes key={current} primary={current} service="kikoeru" disabled={connectionBusy} />
-        : <p className="settings-error">请编辑已保存的连接。{kikoeruTransportHint}</p>)}
+        ? <ServiceRoutes key={current} primary={current} service="kikoeru" disabled={connectionBusy || !!removal} />
+        : !removal && <p className="settings-error">请编辑已保存的连接。{kikoeruTransportHint}</p>)}
       {!isAsmrAccount && preferenceError && <p className="settings-error" role="alert">{preferenceError}</p>}
       {switchingNode && <div className="settings-node-switch" role="status">
         <ArrowsClockwise className="fs-spin" aria-hidden="true" size={17} />
@@ -429,7 +484,7 @@ function ServerSettings({
         <button type="button" className="settings-secondary-button" disabled={connectionBusy || preferenceBusy}
           onClick={() => void selectAsmrServer(nextNode, true)}>立即切换</button>
       </div>}
-      {editing === null && connectionBusy && <p className="settings-field-hint" role="status">正在连接…</p>}
+      {editing === null && !removal && connectionBusy && <p className="settings-field-hint" role="status">正在连接…</p>}
       {editing !== null && <>
       <div className={hasAsmrPicker ? "settings-server-address-row" : undefined}>
         <label>
@@ -539,10 +594,10 @@ function ServerSettings({
       ) : null}
       </>}
       {editing !== null && blockedAddress ? <p className="settings-error" role="alert">{kikoeruTransportHint}</p>
-        : connectionError && <p className="settings-error" role="alert">
+        : !removal && connectionError && <p className="settings-error" role="alert">
         {failedUrl && `无法切换到 ${failedUrl}。`}{remoteConnectionError || connectionError} {savedServerUrl && "原地址未更改。"}
       </p>}
-      {failedUrl && <button type="button" className="settings-secondary-button" onClick={() => edit(failedUrl)}>编辑未连上的配置</button>}
+      {!removal && failedUrl && <button type="button" className="settings-secondary-button" onClick={() => edit(failedUrl)}>编辑未连上的配置</button>}
       {editing !== null &&
       <div className="settings-card-footer">
         <button className="settings-save-button" type="submit" disabled={submitBlocked}>
@@ -575,6 +630,7 @@ export function SettingsView({
   mobileSection: section = focusServer,
   onMobileSectionChange,
   onConnectKikoeru,
+  onRemoveKikoeru,
   voiceComicConnection,
   voiceComicEnabled = false,
   voiceComicPreferencePending = false,
@@ -715,6 +771,7 @@ export function SettingsView({
           isConnecting={isConnectingKikoeru}
           connectionError={kikoeruConnectionError}
           onConnect={onConnectKikoeru}
+          onRemove={onRemoveKikoeru}
           focusAccount={focusServer === "kikoeru"}
         />}
         {onConnectKikoeru && showSection("asmr") && <ServerSettings

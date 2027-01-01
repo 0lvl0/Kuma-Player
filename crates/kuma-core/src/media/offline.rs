@@ -40,6 +40,78 @@ pub(crate) fn check_space(dir: &Path, bytes: u64) -> Result<(), String> {
     Ok(())
 }
 
+// Probe the original, not a potentially transcoded playback stream. Some
+// servers implement GET but omit the length on HEAD or reject HEAD entirely.
+pub(crate) async fn size(core: &Arc<Core>, scope: &str, track: &Value) -> Option<u64> {
+    if let Some(size) = track["sizeBytes"].as_u64().filter(|n| *n > 0) {
+        return Some(size);
+    }
+    let source = Remote::from_track(track["path"].as_str()?, scope, false, track);
+    let probe = async {
+        let head = stream::fetch(core, &source, None, Method::HEAD)
+            .await
+            .ok()?;
+        match head.status() {
+            StatusCode::OK => {
+                if !valid_size_headers(&head) {
+                    return None;
+                }
+                if let Some(n) = declared_length(&head) {
+                    return Some(n);
+                }
+            }
+            StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED => {}
+            _ => return None,
+        }
+        drop(head);
+        // Read headers only, even if the server ignores Range and sends 200.
+        let response = stream::fetch(core, &source, Some("bytes=0-0"), Method::GET)
+            .await
+            .ok()?;
+        if !valid_size_headers(&response) {
+            return None;
+        }
+        match response.status() {
+            StatusCode::OK => declared_length(&response),
+            StatusCode::PARTIAL_CONTENT => match stream::partial_bounds(&response)? {
+                (0, 0, total) => total,
+                _ => None,
+            },
+            _ => None,
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(2), probe)
+        .await
+        .ok()?
+        .filter(|n| (1..=9_007_199_254_740_991).contains(n))
+}
+
+fn valid_size_headers(response: &reqwest::Response) -> bool {
+    let headers = response.headers();
+    headers
+        .get_all(header::CONTENT_ENCODING)
+        .iter()
+        .all(|v| v.as_bytes().eq_ignore_ascii_case(b"identity"))
+        && !headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(cache::error_document)
+}
+
+fn declared_length(response: &reqwest::Response) -> Option<u64> {
+    let headers = response.headers();
+    if headers.contains_key(header::CONTENT_RANGE) {
+        return None;
+    }
+    headers
+        .get(header::CONTENT_LENGTH)?
+        .to_str()
+        .ok()?
+        .parse::<u64>()
+        .ok()
+        .filter(|n| *n > 0)
+}
+
 pub(crate) async fn save(
     core: &Arc<Core>,
     scope: &str,

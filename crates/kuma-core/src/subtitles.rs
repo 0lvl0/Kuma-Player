@@ -81,13 +81,20 @@ fn decode(data: &[u8]) -> std::borrow::Cow<'_, str> {
     // provide a useful run of ASCII digits even for non-Latin text.
     if data.len().is_multiple_of(2) {
         let pairs = data.as_chunks::<2>().0;
-        for side in [0, 1] {
+        // Prefer the order indicated by the first ASCII character. In LE,
+        // the common character 一 (U+4E00) resembles a BE ASCII 'N'.
+        let prefix = pairs.first().copied().unwrap_or_default();
+        let first = usize::from(prefix[1] == 0 && prefix[0].is_ascii_graphic());
+        for side in [first, 1 - first] {
+            // A single [0:00] lyric can have just six ASCII characters.
+            let bracket = prefix[side] == 0 && prefix[1 - side] == b'[';
+            let min_ascii = if bracket { 6 } else { 8 };
             if pairs
                 .iter()
                 .take(128)
                 .filter(|b| b[side] == 0 && b[1 - side].is_ascii_graphic())
                 .count()
-                >= 8
+                >= min_ascii
             {
                 let enc = if side == 0 {
                     encoding_rs::UTF_16BE
@@ -195,14 +202,34 @@ impl CueGroups {
     }
 }
 
+fn timing_line(line: &str) -> Option<(u64, u64)> {
+    let (from, to) = line.split_once("-->")?;
+    Some((millis(from)?, millis(to)?))
+}
+
 fn parse(path: &str, text: &str) -> Result<Value, String> {
-    let clean = text.trim_start_matches('\u{feff}').replace('\r', "");
+    // Removing a bare CR would join the next cue to the current dialogue.
+    static CR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\r\n?").unwrap());
+    let clean = CR.replace_all(text.trim_start_matches('\u{feff}'), "\n");
     let ext = extension(path);
-    // Only infer the format for opaque downloads. A lyric may literally
-    // contain a timing arrow or an ASS dialogue marker.
-    let infer = !matches!(ext.as_str(), "lrc" | "srt" | "vtt" | "ass");
+    // Opaque Kikoeru URLs have no extension. A lyric can contain an arrow
+    // and an SRT cue can start with "Dialogue:", so honor the first timing line.
+    let format = match ext.as_str() {
+        "ass" | "srt" | "vtt" | "lrc" => ext.as_str(),
+        _ if clean.split_whitespace().next() == Some("WEBVTT") => "vtt",
+        _ => clean
+            .lines()
+            .find_map(|line| {
+                if line.starts_with("Dialogue:") {
+                    Some("ass")
+                } else {
+                    timing_line(line).map(|_| "srt")
+                }
+            })
+            .unwrap_or("lrc"),
+    };
     let mut cues = CueGroups::default();
-    if ext == "ass" || (infer && clean.lines().any(|l| l.starts_with("Dialogue:"))) {
+    if format == "ass" {
         static STYLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\{[^}]*\}").unwrap());
         for line in clean.lines().filter_map(|s| s.strip_prefix("Dialogue:")) {
             let f: Vec<_> = line.splitn(10, ',').collect();
@@ -216,14 +243,15 @@ fn parse(path: &str, text: &str) -> Result<Value, String> {
                 }
             }
         }
-    } else if matches!(ext.as_str(), "srt" | "vtt") || (infer && clean.contains("-->")) {
-        static SEPARATOR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\n\s*\n").unwrap());
+    } else if matches!(format, "srt" | "vtt") {
+        static SEPARATOR: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"\n[\s\p{Cc}\p{Cf}]*\n").unwrap());
         for block in SEPARATOR.split(&clean) {
-            let mut lines = block.lines().map(str::trim).filter(|s| !s.is_empty());
-            let Some((from, to)) = lines.find_map(|l| l.split_once("-->")) else {
+            if format == "vtt" && block.split_whitespace().next() == Some("NOTE") {
                 continue;
-            };
-            if let (Some(a), Some(b)) = (millis(from), millis(to)) {
+            }
+            let mut lines = block.lines().map(str::trim).filter(|s| !s.is_empty());
+            if let Some((a, b)) = lines.find_map(timing_line) {
                 let body = lines.collect::<Vec<_>>().join("\n");
                 if !body.is_empty() {
                     cues.push(a, b, body)
@@ -235,13 +263,13 @@ fn parse(path: &str, text: &str) -> Result<Value, String> {
             Regex::new(r"^\[((?:\d{1,3}:)?\d{1,3}:\d\d(?:\.\d{1,3})?)\]").unwrap()
         });
         let mut starts = vec![];
-        for mut line in clean.lines() {
+        for mut line in clean.lines().map(str::trim_start) {
             let mut times = vec![];
             while let Some(m) = STAMP.captures(line) {
                 if let Some(t) = millis(&m[1]) {
                     times.push(t)
                 }
-                line = &line[m[0].len()..];
+                line = line[m[0].len()..].trim_start();
             }
             if !line.trim().is_empty() {
                 starts.extend(times.into_iter().map(|t| (t, line.trim())))
@@ -318,7 +346,7 @@ mod tests {
     fn lrc_merges_matching_starts_before_computing_durations() {
         let rows = parse(
             "lyrics.lrc",
-            "[00:01][00:03]おはよう\n[00:03]早安\n[00:01.00]早安\n[00:01]早安",
+            "[00:01][00:03]おはよう\r\n  [00:03] [00:01.00] 早安\r[00:01]早安",
         )
         .unwrap();
         assert_eq!(rows.as_array().unwrap().len(), 2);
@@ -336,7 +364,7 @@ mod tests {
             let rows = parse(
                 path,
                 "1\r\n00:00:01.000 --> 00:00:02.000\r\n原文\r\n \r\n\
-                 2\r\n00:00:01.000 --> 00:00:02.000\r\n译文\r\n\t\r\n\
+                 2\r\n00:00:01.000 --> 00:00:02.000\r\n译文\r\n\t\u{200b}\r\n\
                  3\r\n00:00:12.000 --> 00:00:15.000\r\n下一句",
             )
             .unwrap();
@@ -344,6 +372,15 @@ mod tests {
             assert_eq!(rows[0]["sourceText"], "原文");
             assert_eq!(rows[0]["translatedText"], "译文");
             assert_eq!(rows[1], cue(12000, 15000, "下一句"));
+        }
+    }
+
+    #[test]
+    fn webvtt_comments_are_not_dialogue() {
+        let text = "WEBVTT\n\nNOTE 草稿\n00:01.000 --> 00:04.000\n弃用\n\n\
+                    NOTEWORTHY\n00:04.000 --> 00:09.000\n正文";
+        for path in ["track.vtt", "https://example.test/api/media/42"] {
+            assert_eq!(parse(path, text).unwrap(), json!([cue(4000, 9000, "正文")]));
         }
     }
 
@@ -364,12 +401,32 @@ mod tests {
                 dialogue(3, "早安"),
             ]
             .join("\n");
-            let rows = parse(&format!("track.{ext}"), &text).unwrap();
+            let path = format!("track.{ext}");
+            let rows = parse(&path, &text).unwrap();
+            assert_eq!(
+                parse(&path, &text.replace('\n', "\r")).unwrap(),
+                rows,
+                "{ext}"
+            );
             assert_eq!(rows.as_array().unwrap().len(), 2, "{ext}");
             assert_eq!(rows[0]["sourceText"], "おはよう");
             assert_eq!(rows[0]["translatedText"], "早安");
             assert_eq!(rows[0]["endMs"], 3000);
             assert_eq!(rows[1], cue(1000, 4000, "重叠"));
+        }
+    }
+
+    #[test]
+    fn utf16_lyrics_without_bom_respect_short_timestamps_and_byte_order() {
+        for text in [
+            "[0:01]雨",
+            "[00:01]あ",
+            "[00:01]一分一秒，一朝一夕，一点一滴，一言一语。",
+        ] {
+            let le: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let be: Vec<u8> = text.encode_utf16().flat_map(u16::to_be_bytes).collect();
+            assert_eq!(decode(&le), text);
+            assert_eq!(decode(&be), text);
         }
     }
 
@@ -408,6 +465,9 @@ mod tests {
             cue(1000, 3500, "Dialogue: hello")
         );
         let opaque = "https://example.org/api/download/42";
+        for (path, text) in [("a.lrc", line), ("a.srt", srt)] {
+            assert_eq!(parse(opaque, text).unwrap(), parse(path, text).unwrap());
+        }
         assert_eq!(
             parse(opaque, "[00:01]歌词").unwrap()[0],
             cue(1000, 6000, "歌词")

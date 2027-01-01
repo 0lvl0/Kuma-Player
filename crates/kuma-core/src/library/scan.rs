@@ -1,6 +1,7 @@
 use super::*;
 use files::{Entry, IndexedFile};
 use std::{
+    collections::{HashMap, HashSet},
     fs, io,
     sync::{Condvar, LazyLock},
     time::{Instant, SystemTime},
@@ -261,7 +262,7 @@ pub(super) async fn start(core: &Arc<Core>, payload: &Value) -> Fallible<Value> 
         finished.cancelled().await;
     }
     let (guard, granted) = Running::begin(core, Some(Path::new(raw)))?;
-    run(guard, raw, kind, depth, granted).await
+    run(guard, raw, kind, depth, granted, None).await
 }
 
 pub(super) async fn run(
@@ -270,6 +271,7 @@ pub(super) async fn run(
     kind: &str,
     depth: u8,
     granted: bool,
+    expected_import: Option<HashMap<PathBuf, u64>>,
 ) -> Fallible<Value> {
     let core = &guard.core;
     let batch = guard.batch;
@@ -343,12 +345,19 @@ pub(super) async fn run(
         if local {
             core.set_setting("library.rootPath", &json!(path))?;
         }
+        {
+            let db = lock(&core.db)?;
+            let store = lock(&core.store)?;
+            crate::queue_history::recover(&db, &store, Some(root))
+                .map_err(|_| "无法恢复上次扫描的播放队列，请稍后重试。")?;
+        }
         let mut scan = Scanner {
             source: identity::Source::load(core, root, &path)?,
             core,
             root,
             batch,
             base: path,
+            expected_import,
             dirs: 0,
             visited: 0,
             ignored: vec![],
@@ -389,6 +398,7 @@ struct Scanner<'a> {
     root: u64,
     batch: u64,
     base: PathBuf,
+    expected_import: Option<HashMap<PathBuf, u64>>,
     dirs: usize,
     visited: usize,
     ignored: Vec<PathBuf>,
@@ -424,55 +434,78 @@ impl Scanner<'_> {
         if canonical(&base)? != base {
             return Err("资料库目录已变更，请重新选择。".into());
         }
+        let mut recovery_stamp = None;
         if depth == 0 {
             if !self.stopped()? {
                 self.folder(&base)?;
             }
         } else {
             self.dirs += 1;
-            for (path, is_dir, entry) in read(&base)? {
+            let stamp = modified(&base)?;
+            let entries = read(&base)?;
+            let mut vanished = HashSet::new();
+            let mut empty = Vec::new();
+            for (path, is_dir, entry) in &entries {
                 if self.stopped()? {
                     break;
                 }
-                if is_dir {
-                    if let Err(err) = self.folder(&path) {
-                        // A top-level work may disappear after enumeration. Never
-                        // reconcile a partial work or a disconnected root.
-                        if err
-                            .downcast_ref::<io::Error>()
-                            .is_some_and(|e| e.kind() == io::ErrorKind::NotFound)
-                            && fs::symlink_metadata(&path)
-                                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
-                            && fs::symlink_metadata(&base).is_ok_and(|m| m.is_dir())
-                        {
-                            self.ignored.push(path);
-                            continue;
-                        }
-                        return Err(err);
+                let before = self.works.len() + self.replacements.len();
+                if let Err(err) = self.visit(path, *is_dir, entry) {
+                    // A top-level work may disappear after enumeration. Never
+                    // reconcile a partial work or a disconnected root.
+                    if err
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(|e| e.kind() == io::ErrorKind::NotFound)
+                        && fs::symlink_metadata(path)
+                            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+                        && fs::symlink_metadata(&base).is_ok_and(|m| m.is_dir())
+                    {
+                        vanished.insert(path.clone());
+                        continue;
                     }
-                } else {
-                    self.visited += 1;
-                    if let Some(kind @ ("audio" | "video")) = classify(&path) {
-                        let item = indexed_file(&base, &path, kind, file_info(&entry, kind)?)?;
-                        self.index_work(&path, true, vec![item], false)?;
-                    } else {
-                        self.ignored.push(path.clone());
-                    }
+                    return Err(err);
                 }
-                self.report("scanning", Some(&path));
+                if *is_dir && before == self.works.len() + self.replacements.len() {
+                    empty.push(path.as_path());
+                }
+                self.report("scanning", Some(path));
             }
+            if !self.stopped()? {
+                let current = modified(&base)?;
+                if stamp != current
+                    || !vanished.is_empty()
+                    || !self.replacements.is_empty()
+                    || self.previously_indexed(&empty)?
+                {
+                    self.recover_renames(entries, &mut vanished)?;
+                    recovery_stamp = Some(current);
+                }
+            }
+            self.ignored.extend(vanished);
         }
+        // A second change can invalidate the retry itself. Check before
+        // overwriting an identity as well as before deleting unmatched rows.
+        let check_recovery = || -> Fallible<()> {
+            if let Some(stamp) = &recovery_stamp {
+                if *stamp != modified(&base)? {
+                    return Err("扫描期间目录发生变化，请重新扫描。".into());
+                }
+            }
+            Ok(())
+        };
         // If A moved to Z and another A was added before this scan, Z must
         // reclaim the old ID before we process the replacement at A.
         for (work, single, files) in std::mem::take(&mut self.replacements) {
             if self.stopped()? {
                 break;
             }
+            check_recovery()?;
             self.index_work(&work, single, files, true)?;
         }
         let stopped = self.stopped()?;
         if !stopped {
             // Only a complete, still readable scan can reconcile stale rows.
+            check_recovery()?;
             if canonical(&base)? != base || !base.is_dir() {
                 return Err("扫描期间资料库目录已变更。".into());
             }
@@ -489,8 +522,9 @@ impl Scanner<'_> {
             )?;
             tx.commit()?;
         }
-        self.report("completed", None);
         self.ignored.sort();
+        self.ignored.dedup();
+        self.report("completed", None);
         let mut response =
             json!({"rootPath":base,"cancelled":false,"unclassifiedPaths":self.ignored});
         response["works"] = Value::Array(std::mem::take(&mut self.works));
@@ -498,6 +532,130 @@ impl Scanner<'_> {
             response["stopped"] = json!(true);
         }
         Ok(response)
+    }
+
+    // A rename can leave an empty or notes-only folder at the old path.
+    // Check these names in one indexed query even on coarse-timestamp shares.
+    fn previously_indexed(&self, empty: &[&Path]) -> Fallible<bool> {
+        if empty.is_empty() {
+            return Ok(false);
+        }
+        let paths = serde_json::to_string(empty)?;
+        let db = lock(&self.core.db)?;
+        let mut query = db.prepare_cached(
+            "SELECT 1 FROM works WHERE root_id=? AND work_path IN (SELECT value FROM json_each(?)) LIMIT 1",
+        )?;
+        Ok(query.exists(params![self.root, paths])?)
+    }
+
+    fn visit(&mut self, path: &Path, is_dir: bool, entry: &fs::DirEntry) -> Fallible<()> {
+        if is_dir {
+            return self.folder(path);
+        }
+        self.visited += 1;
+        if let Some(kind @ ("audio" | "video")) = classify(path) {
+            let item = indexed_file(&self.base, path, kind, file_info(entry, kind)?)?;
+            self.index_work(path, true, vec![item], false)?;
+        } else {
+            self.ignored.push(path.to_owned());
+        }
+        Ok(())
+    }
+
+    // A work may have moved to a new name after enumeration, even if another
+    // file already occupies its old path. Retry once before reconciling IDs.
+    fn recover_renames(
+        &mut self,
+        entries: Vec<(PathBuf, bool, fs::DirEntry)>,
+        vanished: &mut HashSet<PathBuf>,
+    ) -> Fallible<()> {
+        let mut old: HashMap<_, _> = entries
+            .into_iter()
+            .map(|(path, dir, entry)| (path, (dir, entry)))
+            .collect();
+        // A deferred replacement can itself have moved. Use a fresh listing,
+        // never the file identities captured under its previous name.
+        let pending: HashSet<_> = std::mem::take(&mut self.replacements)
+            .into_iter()
+            .map(|(path, _, _)| path)
+            .collect();
+        let first_retry = self.works.len();
+        let mut unchanged = HashMap::new();
+        let mut changed = Vec::new();
+        let mut replacements = Vec::new();
+        let retry = read(&self.base)?;
+        for (path, dir, entry) in &retry {
+            let path = path.as_path();
+            let dir = *dir;
+            if self.stopped()? {
+                break;
+            }
+            let returned = vanished.remove(path);
+            if pending.contains(path) {
+                replacements.push((path, dir, entry));
+            } else if let Some((was_dir, before)) = old.remove(path).filter(|_| !returned) {
+                if dir == was_dir && same_entry(&before, entry) {
+                    unchanged.insert(path, (dir, entry));
+                } else {
+                    changed.push((path, dir, entry));
+                }
+            } else {
+                self.visit(path, dir, entry)?;
+            }
+        }
+        // A -> Z followed by B -> A must reclaim A's ID at Z before
+        // re-reading A. Trust a confirmed move over directory entry hints.
+        let recovered: HashSet<_> = self.works[first_retry..].iter().map(|w| &w["id"]).collect();
+        for work in &self.works[..first_retry] {
+            if recovered.contains(&work["id"]) {
+                let path = Path::new(work["rootPaths"][0].as_str().ok_or("路径无效。")?);
+                if let Some((path, (dir, entry))) = unchanged.remove_entry(path) {
+                    changed.push((path, dir, entry));
+                }
+            }
+        }
+        for (path, dir, entry) in changed.into_iter().chain(replacements) {
+            if self.stopped()? {
+                break;
+            }
+            self.visit(path, dir, entry)?;
+        }
+        // Drop the cards for removed or re-read paths, keeping the latest card
+        // for a moved identity even if its original path was reused.
+        let stopped = self.stopped()?;
+        let recovered = self.works.split_off(first_retry);
+        let ids: HashSet<_> = recovered.iter().map(|w| &w["id"]).collect();
+        self.works.retain(|w| {
+            !ids.contains(&w["id"])
+                && (stopped
+                    || w["rootPaths"][0]
+                        .as_str()
+                        .is_some_and(|p| unchanged.contains_key(Path::new(p))))
+        });
+        self.works.extend(recovered);
+        // A coarse timestamp may hide a second rename. Only if old rows are
+        // still at risk, verify the top-level listing before replacing them.
+        if !stopped {
+            let indexed: usize = lock(&self.core.db)?.query_row(
+                "SELECT count(*) FROM works WHERE root_id=?",
+                [self.root],
+                |r| r.get(0),
+            )?;
+            if !self.replacements.is_empty() || indexed > self.works.len() {
+                let live = read(&self.base)?;
+                if live.len() != retry.len()
+                    || retry
+                        .iter()
+                        .zip(live)
+                        .any(|((p, dir, entry), (path, is_dir, current))| {
+                            p != &path || *dir != is_dir || !same_entry(entry, &current)
+                        })
+                {
+                    return Err("扫描期间目录发生变化，请重新扫描。".into());
+                }
+            }
+        }
+        Ok(())
     }
 
     fn folder(&mut self, work: &Path) -> Fallible<()> {
@@ -576,6 +734,21 @@ impl Scanner<'_> {
                 )?;
             }
         }
+        // Only the picker supplies a manifest. Files can change between its
+        // last copy and this scan, so check the rows before committing any.
+        if let Some(expected) = &self.expected_import {
+            if files.len() != expected.len()
+                || files
+                    .iter()
+                    .any(|f| expected.get(Path::new(&f.relative)) != Some(&f.size))
+            {
+                return Err("导入文件已变化，请重新选择。".into());
+            }
+        }
+        #[cfg(any(target_os = "ios", target_os = "android", test))]
+        if work == self.base && self.expected_import.is_none() {
+            imports::verify_rescan(self.core, work, &files)?;
+        }
         if !files.is_empty() && !self.stopped()? {
             files.sort_by(|a, b| a.relative.cmp(&b.relative));
             self.index_work(work, false, files, false)?;
@@ -635,10 +808,10 @@ impl Scanner<'_> {
         };
         let manifest = identity::Manifest::read(work, single, &files)?;
         self.source.check(self.core, &self.base)?;
-        let (card, queued) = {
+        let (card, queued, moves, history_commit) = {
             let db = lock(&self.core.db)?;
             let tx = db.unchecked_transaction()?;
-            let Some(row) = manifest.store(&tx, entry, &location, retry)? else {
+            let Some((row, moves)) = manifest.store(&tx, entry, &location, retry)? else {
                 self.replacements.push((work.to_owned(), single, files));
                 return Ok(());
             };
@@ -651,14 +824,35 @@ impl Scanner<'_> {
                     params![row, self.batch],
                 )?;
             }
-            tx.commit()?;
-            (card, queued)
+            let renames = moves.history;
+            let history_commit = if renames.is_empty() {
+                tx.commit()?;
+                Ok(())
+            } else {
+                // Hold the catalog and queue locks in that order until both
+                // commits have been attempted.
+                let store = lock(&self.core.store)?;
+                let id = card["id"].as_str().ok_or("作品编号无效。")?;
+                let history = renames.stage(&tx, &store, id, None)?;
+                tx.commit()?;
+                history.commit()
+            };
+            (card, queued, moves.files, history_commit)
         };
-        self.core.emit("library:workFound", card.clone());
+        let mut found = card.clone();
+        if !moves.is_empty() {
+            // The renderer may still have the old directory open. Only this
+            // notification needs the move, never an ordinary catalog read.
+            found["localTrackRenames"] = json!(moves);
+        }
+        self.core.emit("library:workFound", found);
         if queued {
             metadata::wake(self.core);
         }
         self.works.push(card);
+        // A failed queue commit is recoverable. The catalog move has already
+        // committed, so tell the live decoder before returning the scan error.
+        history_commit?;
         Ok(())
     }
 }
@@ -751,6 +945,23 @@ fn read(path: &Path) -> Fallible<Vec<(PathBuf, bool, fs::DirEntry)>> {
     })?;
     entries.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
     Ok(entries)
+}
+
+// Compare the two cheap directory snapshots, without statting every file
+// on a share. Actual work and progress binding still uses Manifest::store.
+#[cfg(unix)]
+fn same_entry(before: &fs::DirEntry, after: &fs::DirEntry) -> bool {
+    use std::os::unix::fs::DirEntryExt;
+    before.ino() != 0 && before.ino() == after.ino()
+}
+
+#[cfg(not(unix))]
+fn same_entry(before: &fs::DirEntry, after: &fs::DirEntry) -> bool {
+    let stamp = |entry: &fs::DirEntry| {
+        let meta = entry.metadata().ok()?;
+        Some((meta.created().ok()?, meta.modified().ok()?, meta.len()))
+    };
+    stamp(before).is_some_and(|s| Some(s) == stamp(after))
 }
 
 fn modified(dir: &Path) -> Fallible<String> {

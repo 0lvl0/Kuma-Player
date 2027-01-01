@@ -12,8 +12,9 @@ export const galleryPan = "kuma:gallery-pan";
 export const galleryMagnify = "kuma:gallery-magnify";
 export type GalleryMagnify = { x: number; y: number; factor: number };
 export type GalleryPan = { phase: "start" | "move" | "end" | "cancel"; distance: number };
-export type GallerySwipe = [number, number, number, 0 | 1 | 2 | "magnify" | GalleryPan["phase"]];
+export type GallerySwipe = [number, number, number, 0 | 1 | 2 | "magnify" | "pull" | "wheel-y" | GalleryPan["phase"]];
 export const workspacePan = "kuma:workspace-pan";
+export const searchPan = "kuma:search-pan";
 export type WorkspacePan = GalleryPan & { origin: Element; y: number };
 
 export function macTrackpad() {
@@ -38,7 +39,7 @@ export function trackpadBlocked(origin?: Element) {
 export function gallerySwipeRouter() {
   let send: ((phase: GalleryPan["phase"], distance: number) => void) | undefined;
   return ([x, y, distance, mode]: GallerySwipe) => {
-    if (mode === "start" || mode === "magnify" || typeof mode === "number") {
+    if (mode === "start" || mode === "pull" || mode === "wheel-y" || mode === "magnify" || typeof mode === "number") {
       const top = window.innerHeight - y;
       const target = document.elementFromPoint(x, top);
       if (mode === "magnify") {
@@ -46,6 +47,13 @@ export function gallerySwipeRouter() {
         viewer?.dispatchEvent(new CustomEvent<GalleryMagnify>(galleryMagnify, {
           detail: { x, y: top, factor: 1 + distance },
         }));
+        return;
+      }
+      if (mode === "wheel-y") {
+        // Only phase-less mouse wheels need the quiet-period fallback.
+        if (target?.closest("[data-search-pull]")) {
+          target.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: distance }));
+        }
         return;
       }
       const stage = target?.closest(".work-detail-cover-frame, .now-playing-gallery-stage");
@@ -56,6 +64,15 @@ export function gallerySwipeRouter() {
       send?.("cancel", 0);
       send = undefined;
       if (!target || target.closest("[inert]") || trackpadBlocked(target)) return;
+      if (mode === "pull") {
+        // Retain the scroll surface even if the original cover is recycled.
+        const list = target.closest("[data-search-pull]");
+        if (!list) return;
+        send = (phase, distance) => list.dispatchEvent(
+          new CustomEvent<GalleryPan>(searchPan, { detail: { phase, distance } }));
+        send("start", distance);
+        return;
+      }
       const reel = stage?.querySelector(".gallery-reel[data-paged]");
       if (reel) {
         send = (phase, distance) => {

@@ -1,4 +1,6 @@
-use super::{attach_all, current, parse_work, request, verify, Core, Profile, CHANGED, INVALID};
+use super::{
+    attach_all, current, parse_work, request, verify, Core, Profile, CHANGED, INVALID, OVERSIZED,
+};
 use crate::services::history;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -12,20 +14,40 @@ use std::{
 // endpoints. A search must not consume or reset the normal browsing cursor.
 #[derive(Default)]
 pub(in crate::services) struct Catalog {
-    pub(super) works: HashMap<String, Value>,
+    works: HashMap<String, Cached>,
     indexed: HashSet<String>,
     feed: Feed,
     page_revision: u64,
     index_revision: u64,
+    last_index_commit: u64,
+}
+
+// Browsing and index requests run independently. Keep their cursors separate,
+// but compare request order for a work returned by both during a refresh.
+struct Cached {
+    revision: u64,
+    work: Arc<Value>,
+    // A transient database failure must not make an unchanged refresh
+    // skip repairing the offline history snapshot.
+    history_dirty: bool,
 }
 
 impl Catalog {
+    fn next_revision(&self) -> u64 {
+        self.page_revision.max(self.index_revision) + 1
+    }
+
+    pub(in crate::services) fn get(&self, id: &str) -> Option<&Value> {
+        self.works.get(id).map(|entry| entry.work.as_ref())
+    }
+
     pub(in crate::services) fn clear(&mut self) {
         self.works = HashMap::new();
         self.indexed = HashSet::new();
         self.feed = Feed::default();
         self.page_revision += 1;
         self.index_revision += 1;
+        self.last_index_commit = 0;
     }
 }
 
@@ -76,22 +98,30 @@ impl Feed {
 async fn fetch(
     core: &Arc<Core>,
     p: &Profile,
-    limit: usize,
+    limit: &mut usize,
     cursor: Option<&str>,
 ) -> Result<Page, String> {
-    let mut path = format!("/api/works?limit={limit}");
-    if let Some(cursor) = cursor {
-        path.push('&');
-        path.push_str(
-            &url::form_urlencoded::Serializer::new(String::new())
-                .append_pair("cursor", cursor)
-                .finish(),
-        );
-    }
-    let data = request(core, p, &path, true).await?;
+    let cursor = cursor.map(|s| {
+        url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("cursor", s)
+            .finish()
+    });
+    // Large image sets can exceed the JSON cap. Only a local size limit is
+    // retryable here. Keep the cursor unchanged and stop at a single work.
+    let data = loop {
+        let mut path = format!("/api/works?limit={limit}");
+        if let Some(cursor) = &cursor {
+            path.push('&');
+            path.push_str(cursor);
+        }
+        match request(core, p, &path, true).await {
+            Err(error) if error == OVERSIZED && *limit > 1 => *limit /= 2,
+            result => break result?,
+        }
+    };
     let raw = data["items"]
         .as_array()
-        .filter(|rows| rows.len() <= limit)
+        .filter(|rows| rows.len() <= *limit)
         .ok_or(INVALID)?;
     let next = match &data["nextCursor"] {
         Value::Null => None,
@@ -164,7 +194,7 @@ pub(super) async fn list(
 async fn page(
     core: &Arc<Core>,
     p: &Profile,
-    limit: usize,
+    mut limit: usize,
     cursor: Option<&str>,
 ) -> Result<Value, String> {
     let profile = p.clone();
@@ -175,7 +205,7 @@ async fn page(
             if requested.is_some() && requested != saved.feed.next {
                 return Err(INVALID.into());
             }
-            saved.page_revision += 1;
+            saved.page_revision = saved.next_revision();
             Ok(saved.page_revision)
         })
         .await?;
@@ -184,18 +214,26 @@ async fn page(
     } else {
         None
     };
-    let batch = fetch(core, p, limit, cursor).await?;
+    let mut batch = fetch(core, p, &mut limit, cursor).await?;
     let first = cursor.is_none();
     let profile = p.clone();
     core.blocking(move |core| {
         let p = &profile;
-        let mut items = batch.items.clone();
-        history::merge(core, p, &mut items)?;
-        let (next, total) = {
+        let (mut items, next, total) = {
             let mut saved = catalog(core, p)?;
             if revision != saved.page_revision {
                 return Err(CHANGED.into());
             }
+            let superseded = saved.last_index_commit > revision;
+            if superseded {
+                for work in &mut batch.items {
+                    if let Some(newer) = saved.get(work["id"].as_str().ok_or(INVALID)?) {
+                        *work = newer.clone();
+                    }
+                }
+            }
+            let mut items = batch.items.clone();
+            history::merge(core, p, &mut items)?;
             let fresh = if first {
                 let mut feed = Feed {
                     total,
@@ -209,15 +247,23 @@ async fn page(
             } else {
                 saved.feed.accept(batch)?
             };
-            // The page cursor has advanced. A read-only history database must
-            // not prevent browsing this page or fetching the next one.
-            let _ = history::refresh_snapshots(core, p, fresh.iter());
-            for work in fresh {
-                saved
-                    .works
-                    .insert(work["id"].as_str().ok_or(INVALID)?.to_owned(), work);
+            // Preserve the independent cursor and page shape, but never let
+            // an older response reinsert rows a completed index has removed.
+            if !superseded {
+                let history_dirty = history::refresh_snapshots(core, p, fresh.iter()).is_err();
+                for work in fresh {
+                    let id = work["id"].as_str().ok_or(INVALID)?;
+                    saved.works.insert(
+                        id.to_owned(),
+                        Cached {
+                            revision,
+                            work: Arc::new(work),
+                            history_dirty,
+                        },
+                    );
+                }
             }
-            (saved.feed.next.clone(), saved.feed.total)
+            (items, saved.feed.next.clone(), saved.feed.total)
         };
         attach_all(core, p, &mut items)?;
         let mut result = json!({"nextCursor":next, "totalCount":total});
@@ -236,7 +282,7 @@ fn selection(core: &Core, p: &Profile, ids: Vec<String>) -> Result<Value, String
             if !seen.insert(id) {
                 return Err(INVALID.into());
             }
-            if let Some(work) = saved.works.get(id) {
+            if let Some(work) = saved.get(id) {
                 items.push(work.clone());
             }
         }
@@ -283,19 +329,20 @@ async fn full(core: &Arc<Core>, p: &Profile, index: bool) -> Result<Value, Strin
     let revision = core
         .blocking(move |core| {
             let mut saved = catalog(core, &profile)?;
-            saved.index_revision += 1;
+            saved.index_revision = saved.next_revision();
             Ok(saved.index_revision)
         })
         .await?;
-    verify(core, p, true).await?;
+    let expected = verify(core, p, true).await?;
     let mut feed = Feed::default();
-    let mut updates = HashMap::new();
+    let mut staged = Vec::new();
     let mut output = Vec::new();
+    let mut limit = 200;
     for _ in 0..1000 {
-        let batch = fetch(core, p, 200, feed.next.as_deref()).await?;
+        let batch = fetch(core, p, &mut limit, feed.next.as_deref()).await?;
         let items = feed.accept(batch)?;
         let profile = p.clone();
-        (updates, output) = core
+        (staged, output) = core
             .blocking(move |core| {
                 let saved = catalog(core, &profile)?;
                 if saved.index_revision != revision {
@@ -303,46 +350,89 @@ async fn full(core: &Arc<Core>, p: &Profile, index: bool) -> Result<Value, Strin
                 }
                 for work in items {
                     let id = work["id"].as_str().ok_or(INVALID)?;
-                    // A concurrent first-page refresh may evict a browsing-only
-                    // entry. Keep it staged until this index is committed.
-                    let changed = !saved.indexed.contains(id) || saved.works.get(id) != Some(&work);
+                    // Retain a shared reference for unchanged originals. Even
+                    // indexed rows can be replaced while later pages load.
+                    let cached = saved
+                        .works
+                        .get(id)
+                        .filter(|entry| entry.work.as_ref() == &work)
+                        .map(|entry| Arc::clone(&entry.work));
                     if index {
                         output.push(index_entry(&work)?);
-                        if changed {
-                            updates.insert(id.to_owned(), work);
-                        }
+                        staged.push(cached.unwrap_or_else(|| Arc::new(work)));
                     } else {
-                        if changed {
-                            updates.insert(id.to_owned(), work.clone());
-                        }
+                        staged.push(cached.unwrap_or_else(|| Arc::new(work.clone())));
                         output.push(work);
                     }
                 }
-                Ok((updates, output))
+                Ok((staged, output))
             })
             .await?;
         if feed.next.is_none() {
+            // An incomplete or changing index is not evidence of removal.
+            if expected.is_some_and(|total| total != feed.ids.len() as u64) {
+                return Err(INVALID.into());
+            }
             let profile = p.clone();
             return core
                 .blocking(move |core| {
                     let p = &profile;
-                    if !index {
-                        history::merge(core, p, &mut output)?;
-                        attach_all(core, p, &mut output)?;
-                    }
                     let mut saved = catalog(core, p)?;
                     if saved.index_revision != revision {
                         return Err(CHANGED.into());
                     }
-                    let _ = history::refresh_snapshots(core, p, updates.values());
+                    // Reconcile both the response and pending writes. An older
+                    // page can complete mid-scan, or a newer one can win first.
+                    let mut updates = Vec::new();
+                    for (work, row) in staged.into_iter().zip(&mut output) {
+                        let id = work["id"].as_str().ok_or(INVALID)?;
+                        if let Some(entry) = saved.works.get(id) {
+                            if !entry.history_dirty && Arc::ptr_eq(&entry.work, &work) {
+                                continue;
+                            }
+                            if entry.revision > revision {
+                                *row = if index {
+                                    index_entry(&entry.work)?
+                                } else {
+                                    entry.work.as_ref().clone()
+                                };
+                                continue;
+                            }
+                        }
+                        updates.push(work);
+                    }
+                    if !index {
+                        history::merge(core, p, &mut output)?;
+                    }
+                    let history_dirty =
+                        history::refresh_snapshots(core, p, updates.iter().map(Arc::as_ref))
+                            .is_err();
                     let Catalog {
                         works,
                         feed: browsing,
                         ..
                     } = &mut *saved;
-                    works.retain(|id, _| feed.ids.contains(id) || browsing.ids.contains(id));
-                    works.extend(updates);
+                    works.retain(|id, entry| {
+                        feed.ids.contains(id)
+                            || (entry.revision > revision && browsing.ids.contains(id))
+                    });
+                    for work in updates {
+                        let id = work["id"].as_str().ok_or(INVALID)?;
+                        works.insert(
+                            id.to_owned(),
+                            Cached {
+                                revision,
+                                work,
+                                history_dirty,
+                            },
+                        );
+                    }
                     saved.indexed = feed.ids;
+                    saved.last_index_commit = revision;
+                    drop(saved);
+                    if !index {
+                        attach_all(core, p, &mut output)?;
+                    }
                     Ok(Value::Array(output))
                 })
                 .await;

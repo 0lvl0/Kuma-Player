@@ -185,7 +185,7 @@ export function KikoeruLibraryView({
   }, [position, works, replacing]);
 
   useLayoutEffect(() => {
-    const position = remountPosition(returnPosition);
+    const position = remountPosition(results, returnPosition);
     if (!returnPosition || !position || !results.current || status !== "ready" || replacing) return;
     returnPosition.current = null;
     const card = Array.from(results.current.querySelectorAll<HTMLButtonElement>(".fs-work-card-button"))
@@ -199,7 +199,13 @@ export function KikoeruLibraryView({
   const canSearch = !needsConnection && !authRequired;
   const showBrowseControls = canSearch && !hideLibraryFilters;
   const showRefresh = showBrowseControls && root && scrollFeed && onRetry;
-  const refresh = useLibraryRefresh("刷新");
+  // Refreshing replaces the scroll session. Keep feedback for the same
+  // committed filters, but never carry its busy state into another search.
+  const refreshScope = scrollFeed && JSON.stringify([
+    sourceScope, root?.id, root?.path, scrollFeed.batchSize, scrollFeed.committedSearch,
+    sortMode, subtitleFilter, activeTags.map(tag => tag.id).sort((a, b) => a - b),
+  ]);
+  const refresh = useLibraryRefresh("刷新", refreshScope);
   const showAccount = isAsmrLibrary && onOpenAsmrAccount;
   const showPlaylists = isAsmrLibrary && onOpenAsmrPlaylists && !authRequired;
   const showActions = headerActions || showRefresh || showAccount || showPlaylists || onConfigureServer;
@@ -264,6 +270,7 @@ export function KikoeruLibraryView({
             value={searchQuery}
             onChange={onSearchQueryChange}
             label={hideLibraryFilters ? "搜索此播放列表" : "搜索作品、社团、声优或标签"}
+            shortPlaceholder={hideLibraryFilters ? "搜索列表作品" : "搜索作品"}
             placeholder={hideLibraryFilters ? "搜索列表内的作品、社团、声优或标签"
               : compact && supportsSubtitleFilter ? "搜索作品" : "搜索作品、社团、声优或标签"}
           />
@@ -329,7 +336,7 @@ export function KikoeruLibraryView({
           actionLabel="重新登录" onAction={isAsmrLibrary && onOpenAsmrAccount ? onOpenAsmrAccount : onConfigureServer} />
         : <LibraryResults
           key={scrollFeed?.resetKey}
-          restore={remountPosition(returnPosition) ?? position?.current ?? undefined}
+          restore={remountPosition(results, returnPosition) ?? position?.current ?? undefined}
           totalCount={totalCount}
           hasTagFilter={activeTags.length > 0}
           subtitlesOnly={subtitlesOnly}

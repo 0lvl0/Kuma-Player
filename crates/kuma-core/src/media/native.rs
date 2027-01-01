@@ -69,8 +69,13 @@ impl Core {
             }
             None => Source::Local(path.into()),
         };
-        let name = track["relativePath"].as_str().unwrap_or(path);
-        let name = name.split(['?', '#']).next().unwrap_or(name);
+        let name = super::track_name(track).unwrap_or_else(|| {
+            if scope.is_some() {
+                super::url_path(path)
+            } else {
+                path
+            }
+        });
         // Bind the conversion to this decoder's authorized handle, never to
         // a suffix chosen by an HTTP caller. The WebView keeps the original.
         #[cfg(any(target_os = "ios", test))]

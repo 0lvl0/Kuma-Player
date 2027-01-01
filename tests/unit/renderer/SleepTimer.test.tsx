@@ -105,11 +105,55 @@ it("同一音频从系统解码切到网页时，保留单次定时至网页播�
   expect(result.current.finishWebTrack()).toBe(false);
 });
 
-it("移动端视频启用播完本轨时先取消后台倒计时，关闭面板不影响定时", async () => {
+it.each(["读取", "设置"])("%s本轨定时的答复晚于解码交接时，网页仍能消费一次", async operation => {
+  let resolve!: (timer: { track: true; id: number }) => void;
+  let cleared!: (id: number) => void;
+  const reply = new Promise<{ track: true; id: number }>(done => { resolve = done; });
+  window.dlsitePlayer.sleepTimer = {
+    read: async () => operation === "读取" ? reply : null,
+    set: () => reply,
+    onExpired: () => vi.fn(),
+    onTrackCleared(listener) { cleared = listener; return vi.fn(); },
+  };
+  const { result, rerender } = renderHook(native => useSleepTimer(vi.fn(), "audio", native), { initialProps: true });
+  if (operation === "设置") {
+    await act(async () => {});
+    act(() => { void result.current.change("track"); });
+  }
+  act(() => result.current.handoffWebTrack());
+  rerender(false);
+  if (operation === "读取") act(() => cleared(8));
+  await act(async () => resolve({ track: true, id: 8 }));
+  if (operation === "设置") act(() => cleared(8));
+  expect(result.current.timer).toEqual({ track: true });
+  act(() => { expect(result.current.finishWebTrack()).toBe(true); });
+  expect(result.current.finishWebTrack()).toBe(false);
+});
+
+it("交接网页前已被切歌清除的本轨定时不会被旧读取答复重新激活", async () => {
+  let resolve!: (timer: { track: true; id: number }) => void;
+  let cleared!: (id: number) => void;
+  window.dlsitePlayer.sleepTimer = {
+    read: () => new Promise(done => { resolve = done; }), set: vi.fn(),
+    onExpired: () => vi.fn(),
+    onTrackCleared(listener) { cleared = listener; return vi.fn(); },
+  };
+  const { result, rerender } = renderHook(track => useSleepTimer(vi.fn(), track, true), { initialProps: "a" });
+  act(() => cleared(8));
+  rerender("b");
+  act(() => result.current.handoffWebTrack());
+  await act(async () => resolve({ track: true, id: 8 }));
+  expect(result.current.timer).toBeNull();
+});
+
+it.each([true, false])("移动端视频启用播完本轨时先取消后台倒计时，初始状态读取成功 %s", async readable => {
   const stop = vi.fn();
   const set = vi.fn().mockResolvedValue(null);
   window.dlsitePlayer.sleepTimer = {
-    read: async () => ({ minutes: 15, deadline: Date.now() + 60_000 }), set,
+    read: async () => {
+      if (!readable) throw new Error("timer state unavailable");
+      return { minutes: 15, deadline: Date.now() + 60_000 };
+    }, set,
     onExpired: () => vi.fn(),
   };
   await act(async () => { render(<QuickTimer stop={stop} track="movie" />); });

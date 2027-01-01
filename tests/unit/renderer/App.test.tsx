@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "../../../src/renderer/App";
 import { channels } from "../../../src/main/ipc/channels";
 import type { KikoeruTrackResult } from "../../../src/shared/kikoeru";
-import type { NativeAudio } from "../../../src/shared/nativeAudio";
+import type { NativeAudio, NativeAudioState } from "../../../src/shared/nativeAudio";
 import type { LibraryRootSummary, LibraryWorkSummary } from "../../../src/shared/types";
 import { asmrAutoSelectSettingKey } from "../../../src/shared/asmrServers";
 
@@ -186,6 +186,131 @@ describe("App library scanning", () => {
     cleanup();
     vi.restoreAllMocks();
     localStorage.clear();
+  });
+
+  it.each(["目录", "音轨和旧名复用", "未收到新目录时切歌", "同大小音轨互换", "通知迟于点播"])("本地重扫改名后保持暂停位置、队列和后续选择：%s", async mode => {
+    const file = (folder: string, name: string) => ({
+      type: "audio" as const, relativePath: name, path: "/music/" + folder + "/" + name,
+      url: "file:///music/" + folder + "/" + name,
+    });
+    const delayed = mode === "未收到新目录时切歌";
+    const swap = mode === "同大小音轨互换";
+    const late = mode === "通知迟于点播";
+    const first = file("A", "a.wav");
+    const old = file("A", "b.wav");
+    const target = swap ? first : mode === "目录" ? file("B", "b.wav") : file("A", "c.wav");
+    const key = (row: typeof first) => "0:audio:" + row.relativePath;
+    const card = createKikoeruWork("本地重扫", {
+      id: "local:root-1:folder:A", sourceType: "local", rootPaths: ["/music/A"],
+      metadataJson: null, filesDeferred: true, audioCount: late ? 3 : 2, hasSubtitles: false,
+    });
+    let files = late ? [first, old, target] : [first, old];
+    let directory: Promise<void> | undefined;
+    let finish!: () => void;
+    let found!: (card: unknown) => void;
+    const save = vi.fn().mockResolvedValue(true);
+    const checkpoint = vi.fn().mockResolvedValue({ ok: true });
+    const invoke = vi.fn(async (channel: string, payload?: unknown) => {
+      if (channel === channels.libraryListWorks) return [card];
+      if (channel === channels.libraryWorkFiles) {
+        await directory;
+        return { mediaFiles: files, subtitleFiles: [] };
+      }
+      if (channel === channels.playbackSaveState) return checkpoint(payload);
+      if (channel === channels.collectionList || channel === channels.libraryListRoots) return [];
+      return null;
+    });
+    window.dlsitePlayer = {
+      isTauri: true, invoke: invoke as Window["dlsitePlayer"]["invoke"],
+      on: (channel, listener) => {
+        if (channel === channels.libraryWorkFound) found = listener;
+        return () => {};
+      },
+      queueHistory: { save, forget: vi.fn(), read: async () => ({ scope: "", saved: {
+        track: key(delayed ? first : old), repeatMode: "all", manual: [key(old), key(first)],
+      } }) },
+    };
+    vi.mocked(HTMLMediaElement.prototype.load).mockImplementation(function (this: HTMLMediaElement) { this.currentTime = 0; });
+    const { play } = installStatefulMediaMocks();
+    const { container } = renderLibrary("本地文件夹");
+    fireEvent.click(await screen.findByRole("button", { name: "打开作品 本地重扫" }));
+    fireEvent.click(await screen.findByRole("button", { name: delayed ? "播放音轨 a.wav" : "播放音轨 b.wav" }));
+    await waitFor(() => expect(save).toHaveBeenCalled());
+    const audio = container.querySelector("audio")!;
+    Object.defineProperty(audio, "duration", { configurable: true, value: 90 });
+    fireEvent.loadedMetadata(audio);
+    audio.currentTime = 35;
+    fireEvent.timeUpdate(audio);
+    if (!swap) await act(async () => audio.pause());
+    play.mockClear();
+    save.mockClear();
+    checkpoint.mockClear();
+
+    if (delayed) directory = new Promise(resolve => { finish = resolve; });
+    files = swap ? files.map(row => ({ ...row })) : mode === "目录" ? [file("B", "a.wav"), target] : [first, old, target];
+    await act(async () => found([{ ...card, audioCount: files.length, rootPaths: [mode === "目录" ? "/music/B" : "/music/A"],
+      localTrackRenames: { [key(old)]: [key(target), target.path],
+        ...(swap ? { [key(first)]: [key(old), old.path] } : {}) } }]));
+    if (late) {
+      await act(async () => {});
+      fireEvent.loadedMetadata(audio);
+      expect(audio.src).toBe(old.url);
+      expect(audio.paused).toBe(true);
+      expect(save).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole("button", { name: "列表循环，点击切换为单曲循环" }));
+      await waitFor(() => expect(save.mock.lastCall?.[2].track).toBe(key(old)));
+      return;
+    }
+    if (delayed) {
+      fireEvent.click(screen.getByRole("button", { name: "上一项" }));
+      await act(async () => {});
+      expect(audio.src).not.toBe(old.url);
+      expect(play).not.toHaveBeenCalled();
+      await act(async () => finish());
+      await waitFor(() => expect(save.mock.lastCall?.[2].track).toBe(key(target)));
+      expect(audio.src).toBe(target.url);
+      expect(play).toHaveBeenCalledTimes(1);
+      return;
+    }
+    await waitFor(() => expect(audio.src).toBe(target.url));
+    fireEvent.durationChange(audio);
+    fireEvent.loadedMetadata(audio);
+    fireEvent.seeked(audio);
+    expect(audio.currentTime).toBe(35);
+    if (swap) {
+      expect(play).toHaveBeenCalledTimes(1);
+      expect(audio.paused).toBe(false);
+      expect(checkpoint).toHaveBeenCalledWith({ filePath: target.path, positionMs: 35000, durationMs: 90000 });
+      expect(save).not.toHaveBeenCalled();
+      return;
+    }
+    expect(audio.paused).toBe(true);
+    expect(play).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
+    expect(checkpoint).not.toHaveBeenCalled();
+
+    // The decoder's own restore must not save, but a paused user seek must.
+    const slider = screen.getByRole("slider", { name: "播放进度" });
+    expect(slider).toBeEnabled();
+    fireEvent.input(slider, { target: { value: "36.5" } });
+    expect(audio.currentTime).toBe(36.5);
+    fireEvent.seeked(audio);
+    expect(audio.paused).toBe(true);
+    expect(checkpoint).toHaveBeenCalledTimes(1);
+    expect(checkpoint).toHaveBeenLastCalledWith({ filePath: target.path, positionMs: 36500, durationMs: 90000 });
+
+    fireEvent.click(screen.getByRole("button", { name: "列表循环，点击切换为单曲循环" }));
+    await waitFor(() => expect(save).toHaveBeenCalledWith(card.id, "", { track: key(target), repeatMode: "one" }, undefined));
+    await act(async () => audio.play());
+    fireEvent.playing(audio);
+    audio.currentTime = 38;
+    await act(async () => audio.pause());
+    expect(checkpoint).toHaveBeenLastCalledWith({ filePath: target.path, positionMs: 38000, durationMs: 90000 });
+    if (mode !== "目录") {
+      fireEvent.click(await screen.findByRole("button", { name: "播放音轨 b.wav" }));
+      await waitFor(() => expect(audio.src).toBe(old.url));
+      await waitFor(() => expect(save.mock.lastCall?.[2].track).toBe(key(old)));
+    }
   });
 
   it("loads scanned works from the desktop API", async () => {
@@ -1552,6 +1677,35 @@ describe("App library scanning", () => {
     expect(calls()).toEqual([initial,server.mediaFiles[1].url,server.mediaFiles[0].url]);
   });
 
+  it("暂停后刷新串流地址只更新目录，不把刷新当作一次新的播放", async () => {
+    const work = createKikoeruWork("暂停刷新");
+    let revision = 0;
+    const { invoke } = installKikoeruBridge({ work, extra: (channel, payload) => {
+      if (channel === channels.kikoeruGetTracks) {
+        const path = "https://example.invalid/track?v=" + ++revision;
+        return createKikoeruTracks({ mediaFiles: [{ ...createKikoeruTracks().mediaFiles[0], path, url: path }] });
+      }
+      if (channel === channels.playbackRememberWork) {
+        const indexOnly = (payload as { queueOnly?: boolean }).queueOnly;
+        return { ok: true, lastPlayedAt: indexOnly ? "2026-11-05T01:00:00Z" : "2026-11-05T02:00:00Z" };
+      }
+    } });
+    window.dlsitePlayer.isTauri = true;
+    const { play } = installStatefulMediaMocks();
+    renderLibrary("Kikoeru");
+    await openKikoeruWorkDetails(work.title!);
+    fireEvent.click(await screen.findByRole("button", { name: "播放音轨 track.mp3" }));
+    const pause = await screen.findByRole("button", { name: "暂停" });
+    const remembered = () => invoke.mock.calls.filter(([c]) => c === channels.playbackRememberWork);
+    await waitFor(() => expect(remembered()).toHaveLength(1));
+    fireEvent.click(pause);
+    fireEvent.click(screen.getByRole("button", { name: "刷新文件" }));
+    await waitFor(() => expect(remembered()).toHaveLength(2));
+    expect(remembered()[0][1]).not.toHaveProperty("queueOnly");
+    expect(remembered()[1][1]).toMatchObject({ queueOnly: true });
+    expect(play).toHaveBeenCalledTimes(1);
+  });
+
   it("refreshes Kikoeru files during playback without rebuilding, pausing, or resetting the audio transport", async () => {
     const work = createKikoeruWork("播放中刷新目录验收");
     const originalTracks = createKikoeruTracks({ subtitleFiles: [], hasSubtitles: false });
@@ -1764,6 +1918,135 @@ describe("App library scanning", () => {
     expect(button("下一项")).toBeEnabled();
     fireEvent.click(button("播放队列"));
     expect(screen.getAllByRole("button", { name: /^播放队列第/ })).toHaveLength(mediaFiles.length);
+  });
+
+  it.each(["手动选择", "自然结束", "同名重复"])("同一链接在目录中出现多次时，%s仍切到对应条目", async mode => {
+    const work = createKikoeruWork("共用链接");
+    const file = createKikoeruTracks().mediaFiles[0];
+    const second = { ...file, relativePath: mode === "同名重复" ? file.relativePath : "分支/相同内容.mp3" };
+    const tracks = createKikoeruTracks({ mediaFiles: [file, second], audioCount: 2 });
+    installKikoeruBridge({ work, tracks });
+    const { play } = installStatefulMediaMocks();
+    const { container } = renderLibrary("Kikoeru");
+    await openKikoeruWorkDetails(work.title!);
+    const rows = await screen.findAllByRole("button", { name: /^播放音轨 / });
+    expect(rows).toHaveLength(2);
+    fireEvent.click(rows[0]);
+    await screen.findByRole("button", { name: "暂停" });
+    const audio = container.querySelector("audio")!;
+    if (mode === "自然结束") fireEvent.ended(audio);
+    else fireEvent.click(rows[1]);
+    await waitFor(() => expect(play).toHaveBeenCalledTimes(2));
+    expect(rows[0]).not.toHaveAttribute("aria-current");
+    expect(rows[1]).toHaveAttribute("aria-current", "true");
+    expect(screen.getByRole("button", { name: /从第 2 轨继续/ })).toBeVisible();
+    expect(screen.getByRole("button", { name: "上一项" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "下一项" })).toBeDisabled();
+    fireEvent.click(rows[1]);
+    expect(play).toHaveBeenCalledTimes(2);
+    fireEvent.click(screen.getByRole("tab", { name: /文件/ }));
+    const files = within(document.getElementById("work-detail-files")!);
+    const current = files.getAllByRole("button", { current: true });
+    expect(current).toHaveLength(1);
+    expect(current[0]).toHaveAccessibleName(mode === "同名重复" ? "播放音轨 track.mp3" : "播放音轨 相同内容.mp3");
+  });
+
+  it.each([false, true])("同一链接分别加入队列时使用菜单对应的目录项，移动端 %s", async mobile => {
+    const work = createKikoeruWork("共用链接排队");
+    const file = createKikoeruTracks().mediaFiles[0];
+    const second = { ...file, relativePath: "分支/相同内容.mp3" };
+    const tracks = createKikoeruTracks({ mediaFiles: [file, second], audioCount: 2 });
+    installKikoeruBridge({ work, tracks });
+    Object.assign(window.dlsitePlayer, { isTauri: true, isMobile: mobile, platform: mobile ? "ios" : "darwin" });
+    const { play } = installStatefulMediaMocks();
+    renderLibrary("Kikoeru");
+    await openKikoeruWorkDetails(work.title!);
+    if (mobile) fireEvent.click(await screen.findByRole("button", { name: "更多音轨操作 相同内容.mp3" }));
+    else fireEvent.contextMenu(await screen.findByRole("button", { name: "播放音轨 相同内容.mp3" }));
+    fireEvent.click(await screen.findByRole(mobile ? "button" : "menuitem", { name: "下一首播放" }));
+    expect(play).not.toHaveBeenCalled();
+    fireEvent.click(await screen.findByRole("button", { name: "播放" }));
+    expect(await screen.findByRole("button", { name: "从第 2 轨继续 相同内容.mp3" })).toBeVisible();
+  });
+
+  it.each(["已暂停", "尚未开播", "播放失败", "已结束"])("重载后临时队列%s，详情续播区分实际播放项与保存的队列", async mode => {
+    const work = createKikoeruWork("后台暂停");
+    const file = createKikoeruTracks().mediaFiles[0];
+    const tracks = createKikoeruTracks({ audioCount: 2, mediaFiles: [file, { ...file }] });
+    const album = { ...work, ...tracks, mediaFiles: tracks.mediaFiles.map(row => ({ ...row })) };
+    const { invoke } = installKikoeruBridge({ work, tracks, extra: (channel, payload) => {
+      if (channel === channels.libraryListWorks && (payload as { queueWorkIds?: string[] })?.queueWorkIds) return [album];
+    } });
+    const paused = mode === "已暂停";
+    const saved: NativeAudioState = {
+      revision: 500, sequence: 3, serial: 1, id: 7, index: 1, queueLength: 2,
+      phase: mode === "播放失败" ? "error" : mode === "已结束" ? "ended" : "paused",
+      pausedAfterStart: paused || undefined, temporary: true, fromFileTree: true,
+      autoplay: false, positionMs: 37000, durationMs: 90000, volume: 1, canNext: false, canPrevious: true,
+      repeatMode: "off", catalog: [0, 1].map(i => [work.id, file.relativePath, "audio", file.id, i]),
+    };
+    const command = vi.fn<NativeAudio["command"]>(async request => request.op === "snapshot" ? saved : null);
+    const save = vi.fn();
+    Object.assign(window.dlsitePlayer, { isTauri: true, isMobile: true, platform: "ios",
+      nativeAudio: { command, onState: () => () => {} },
+      queueHistory: { save, read: async () => ({ scope: "", saved: { track: "0:audio:track.mp3", repeatMode: "off" } }) },
+    });
+    const { container } = renderLibrary("Kikoeru");
+    await waitFor(() => expect(container.querySelector('.mobile-mini[data-engine="system"]')).toBeTruthy());
+    await openKikoeruWorkDetails(work.title!);
+    const resume = await screen.findByRole("button", { name: "从第 " + (paused ? 2 : 1) + " 轨继续 track.mp3" });
+    const rows = screen.getAllByRole("button", { name: "播放音轨 track.mp3" });
+    expect(rows[1].getAttribute("aria-current")).toBe(paused ? "true" : null);
+    expect(save).not.toHaveBeenCalled();
+    expect(invoke.mock.calls.some(([channel]) => channel === channels.playbackRememberWork)).toBe(false);
+    if (paused) {
+      fireEvent.click(resume);
+      await waitFor(() => expect(command).toHaveBeenCalledWith({ op: "play", revision: saved.revision }));
+      expect(command.mock.calls.every(([request]) => request.op === "snapshot" || request.op === "play")).toBe(true);
+    }
+  });
+
+  it.each([false, true])("原生队列迟于详情恢复，重名音轨高亮、继续和切换使用正确条目，地址换序 %s", async reordered => {
+    const work = createKikoeruWork("恢复后台队列");
+    const file = createKikoeruTracks().mediaFiles[0];
+    const second = reordered ? { ...file, path: "second", url: file.url + "?2" } : { ...file };
+    const tracks = createKikoeruTracks({ audioCount: 2, mediaFiles: [file, second] });
+    const album = { ...work, ...tracks, mediaFiles: reordered ? [{ ...second }, { ...file }] : [{ ...file }, { ...second }] };
+    installKikoeruBridge({ work, tracks, extra: (channel, payload) => {
+      if (channel === channels.libraryListWorks && (payload as { queueWorkIds?: string[] })?.queueWorkIds) return [album];
+    } });
+    const saved: NativeAudioState = {
+      revision: 500, sequence: 3, serial: 1, id: 7, index: 1, queueLength: 2, phase: reordered ? "paused" : "playing",
+      temporary: reordered, pausedAfterStart: reordered, autoplay: !reordered, positionMs: 12345, durationMs: 90000, volume: 1, canNext: false, canPrevious: true,
+      repeatMode: "off", catalog: [0, 1].map(i => [work.id, file.relativePath, "audio", file.id, i]),
+    };
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const command = vi.fn<NativeAudio["command"]>(async request => {
+      if (request.op === "snapshot") { await gate; return saved; }
+      return { ...saved, revision: request.revision, sequence: 4, index: request.op === "select" ? request.index : 1 };
+    });
+    Object.assign(window.dlsitePlayer, { isTauri: true, isMobile: true, platform: "ios", nativeAudio: { command, onState: () => () => {} } });
+    renderLibrary("Kikoeru");
+    await openKikoeruWorkDetails(work.title!);
+    const rows = await screen.findAllByRole("button", { name: "播放音轨 track.mp3" });
+    await act(async () => release());
+    const active = reordered ? 0 : 1;
+    const resume = await screen.findByRole("button", { name: `从第 ${active + 1} 轨继续 track.mp3` });
+    expect(rows[1 - active]).not.toHaveAttribute("aria-current");
+    expect(rows[active]).toHaveAttribute("aria-current", "true");
+    if (reordered) {
+      fireEvent.click(screen.getAllByRole("button", { name: "更多音轨操作 track.mp3" })[active]);
+      fireEvent.click(await screen.findByRole("button", { name: "下一首播放" }));
+      expect(await screen.findByText("当前播放项已在队列中")).toBeVisible();
+      fireEvent.click(resume);
+      await waitFor(() => expect(command).toHaveBeenCalledWith({ op: "play", revision: saved.revision }));
+      expect(command.mock.calls.every(([request]) => request.op === "snapshot" || request.op === "play")).toBe(true);
+    } else {
+      fireEvent.click(rows[0]);
+      await waitFor(() => expect(command).toHaveBeenCalledWith(expect.objectContaining({ op: "select", index: 0 })));
+      expect(rows[0]).toHaveAttribute("aria-current", "true");
+    }
   });
 
   it("暂停后点击同一音轨或队列当前项从原位置恢复，不重复加载", async () => {
@@ -2488,6 +2771,56 @@ describe("App library scanning", () => {
     expect(await screen.findByText(/已连接到/)).toBeVisible();
     expect(invoke.mock.calls.filter(([channel]) => channel === channels.kikoeruListWorks)).toHaveLength(2);
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it.each(["当前", "未连接", "失败重试"])("移除自建连接只释放对应来源，保留其他地址与独立播放：%s", async mode => {
+    const work = createKikoeruWork("移除测试");
+    const active = "http://kikoeru.local:8888";
+    const other = "http://old.invalid:19001";
+    const target = mode === "未连接" ? other : active;
+    let reject = mode === "失败重试";
+    let saved = [active, other];
+    const { invoke, root } = installKikoeruBridge({ work, extra(channel, payload) {
+      if (channel === channels.kikoeruAccounts) return saved.map(serverUrl => ({ serverUrl, username: "", hasSavedPassword: false }));
+      if (channel === "kikoeru:removeConnection") {
+        if (reject) throw new Error("本机数据库忙");
+        saved = saved.filter(url => url !== (payload as {serverUrl: string}).serverUrl);
+        return saved.includes(active) ? [root] : [];
+      }
+    }});
+    const { play, pause } = installStatefulMediaMocks();
+    renderLibrary("Kikoeru");
+    fireEvent.click(await screen.findByRole("button", { name: "播放作品 移除测试" }));
+    await waitFor(() => expect(play).toHaveBeenCalled());
+    fireEvent.click(screen.getByRole("button", {name: "偏好设置"}));
+    const click = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+    const pauseCount = pause.mock.calls.length;
+    click("移除Kikoeru 服务器");
+    const select = screen.getByLabelText("要移除的 Kikoeru 连接");
+    fireEvent.change(select, {target: {value: target}});
+    click("确认移除");
+    if (reject) {
+      await screen.findByText(/移除失败/);
+      expect(pause).toHaveBeenCalledTimes(pauseCount);
+      expect(screen.getByLabelText("要移除的 Kikoeru 连接")).toHaveValue(target);
+      reject = false;
+      click("确认移除");
+    }
+    await waitFor(() => expect(screen.queryByRole("button", {name: "确认移除"})).toBeNull());
+    const picker = screen.getByLabelText("已保存的Kikoeru 服务器");
+    expect(within(picker).queryByRole("option", { name: target })).toBeNull();
+    expect(within(picker).getByRole("option", { name: target === active ? other : active })).toBeTruthy();
+    expect(invoke).toHaveBeenCalledWith("kikoeru:removeConnection", {serverUrl:target});
+    expect(invoke.mock.calls.some(([channel]) => channel === channels.kikoeruConnect || channel === channels.libraryClearRootIndex)).toBe(false);
+    if (target === active) {
+      await waitFor(() => expect(pause.mock.calls.length).toBeGreaterThan(pauseCount));
+      click("Kikoeru");
+      expect(await screen.findByRole("button", {name:"连接 Kikoeru"})).toBeVisible();
+      expect(screen.queryByRole("button", { name: "选择作品 移除测试" })).toBeNull();
+    } else {
+      expect(picker).toHaveValue(active);
+      expect(pause).toHaveBeenCalledTimes(pauseCount);
+    }
   });
 
   it("隐藏 Kikoeru 入口时保留连接与当前音轨，重启后不自动加载该目录", async () => {

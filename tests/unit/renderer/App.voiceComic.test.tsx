@@ -167,8 +167,9 @@ describe("App voice-comic playback", () => {
     expect(card.closest(".voice-comic-library")!.scrollTop).toBe(1100);
     const search = screen.getByLabelText("搜索音声漫画");
     fireEvent.change(search, { target: { value: "漫画作品12" } });
-    // The old grid also contains the matching work until filtering finishes.
-    await screen.findByText("1 部作品");
+    // The old grid also contains the target. Wait for the count in this
+    // search header without inspecting all of the previous cards on every poll.
+    await within(search.closest("header")!).findByText("1 部作品", { selector: '[aria-live="polite"]' });
     expect(screen.getByText("漫画作品12").closest(".voice-comic-library")!.scrollTop).toBe(0);
     fireEvent.change(search, { target: { value: "" } });
     expect(screen.getByText("漫画作品60 新标题").closest(".voice-comic-library")!.scrollTop).toBe(1100);
@@ -379,6 +380,47 @@ describe("App voice-comic playback", () => {
     expect(invoke).toHaveBeenCalledWith(channels.libraryListWorks);
     expect(invoke).toHaveBeenCalledWith(channels.voiceComicRecentWorks);
     expect(invoke.mock.calls.some(([channel]) => channel === channels.libraryScan)).toBe(false);
+  });
+
+  it("Tauri 列表刷新后首次点播换版漫画，写入历史时不切回旧视频", async () => {
+    const { invoke, work } = installBridge({ collected: true });
+    window.dlsitePlayer = { ...window.dlsitePlayer, isTauri: true };
+    work.id = "voice-comic:test:work:voice-comic:RJ01234567";
+    const release = (title: string, digest: string) => {
+      const url = `http://127.0.0.1:45678/kuma/${"a".repeat(32)}/${digest.repeat(64)}.${"x".repeat(96)}/file.mp4`;
+      work.metadataJson = { ...work.metadataJson, work_name: title };
+      work.mediaFiles = [{ ...work.mediaFiles[0], url, sizeBytes: 2000 }];
+      work.videoCount = 1;
+      return url;
+    };
+    release("扫描前", "b");
+    const original = invoke.getMockImplementation()!;
+    invoke.mockImplementation(async (name, payload) => {
+      if (name !== channels.voiceComicListWorks) return original(name, payload);
+      const items = [{ ...work }];
+      return (payload as { mode: string }).mode === "page" ? { items, nextCursor: null } : items;
+    });
+    const { unmount } = render(<App />);
+    try {
+      fireEvent.click(await screen.findByRole("button", { name: "周末看" }));
+      await screen.findByRole("button", { name: "打开作品 扫描前" });
+      const current = release("扫描后", "c");
+      fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+      await screen.findByText("列表已刷新。");
+      fireEvent.click(await screen.findByRole("button", { name: "打开作品 扫描后" }));
+      const video = await screen.findByLabelText("正在播放视频");
+      await waitFor(() => expect(invoke).toHaveBeenCalledWith(channels.voiceComicRememberWork,
+        { workId: work.id, mediaId: work.mediaFiles[0].id }));
+      fireEvent.click(screen.getByRole("button", { name: "返回" }));
+      fireEvent.click(screen.getByRole("button", { name: "最近播放" }));
+      const card = await screen.findByRole("button", { name: /打开作品 扫描/ });
+      expect(video).toHaveAttribute("src", current);
+      expect(card).toHaveAccessibleName("打开作品 扫描后");
+      expect(HTMLMediaElement.prototype.play).toHaveBeenCalledTimes(1);
+      expect(invoke.mock.calls.filter(([name]) => name === channels.voiceComicRememberWork)).toHaveLength(1);
+    } finally {
+      unmount();
+    }
   });
 
   it("loads the enabled comic catalog without connecting another server", async () => {

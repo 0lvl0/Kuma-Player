@@ -28,8 +28,18 @@
   padding: 0;
   accent-color: var(--fs-accent);
 }
-.offline-selection .nas-selection-footer p { font-weight: 600; }
-.offline-selection .nas-selection-footer small { font-size: 12px; line-height: 1.4; }
+/* Keep the query beside the total and reserve one line for warnings so
+   a size reply never recenters the file list under the user's finger. */
+.offline-selection .nas-selection-footer p {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: 8px;
+  line-height: 18px;
+  font-weight: 600;
+}
+.offline-selection .nas-selection-footer small { min-height: 1.4em; font-size: 12px; line-height: 1.4; }
+.offline-selection .nas-selection-footer p small { margin-top: 0; font-weight: 400; }
 .offline-selection .nas-selection-footer .offline-warning { color: var(--fs-danger); }
 .offline-selection :is(button, input, select):focus-visible { outline: 2px solid var(--fs-accent); outline-offset: -2px; }
 @media (pointer: coarse), (max-width: 740px) {
@@ -45,6 +55,6 @@
   .offline-selection .nas-selection-size { font-size: 11px; }
   .offline-selection .nas-selection-confirm { width: 100%; }
   .offline-selection .nas-selection-toolbar > span { font-size: 12px; }
-  .offline-selection .nas-selection-toolbar:has(.nas-download-actions > button + button) > span { display: none; }
+  .offline-selection .nas-selection-toolbar[data-matched] > span { display: none; }
   .offline-selection .nas-selection-row:has(select) label { flex-wrap: wrap; }
 }

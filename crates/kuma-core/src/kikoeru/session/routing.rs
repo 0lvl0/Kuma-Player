@@ -5,7 +5,7 @@ fn endpoint(base: &str) -> bool {
     !is_asmr(base) && normalize(base).as_deref() == Ok(base)
 }
 
-fn username(db: &Connection, base: &str) -> Result<Option<String>, String> {
+pub(super) fn username(db: &Connection, base: &str) -> Result<Option<String>, String> {
     db.query_row(
         "SELECT username FROM kikoeru_accounts WHERE base=?1",
         [base],
@@ -105,6 +105,13 @@ fn by_base(db: &Connection, base: &str) -> Result<Option<Root>, String> {
 }
 
 pub(crate) async fn route_for(core: &Arc<Core>, base: &str) -> Result<Option<Arc<Plan>>, String> {
+    Ok(active_plan(core, base).await?.map(|(_, plan)| plan))
+}
+
+pub(super) async fn active_plan(
+    core: &Arc<Core>,
+    base: &str,
+) -> Result<Option<(Root, Arc<Plan>)>, String> {
     if is_asmr(base) {
         return Ok(None);
     }
@@ -112,7 +119,7 @@ pub(crate) async fn route_for(core: &Arc<Core>, base: &str) -> Result<Option<Arc
     core.blocking(move |core| {
         let db = database(core)?;
         by_base(&db, &base)?
-            .map(|root| plan_in(core, &db, &root))
+            .map(|root| plan_in(core, &db, &root).map(|plan| (root, plan)))
             .transpose()
     })
     .await
@@ -159,6 +166,7 @@ pub(crate) async fn routes(
         .await?;
     if let Some(mut pref) = change {
         let mut prepared = None;
+        let mut alternate_revision = 0;
         if !pref.alternate.trim().is_empty() {
             pref.alternate = normalize(&pref.alternate)?;
             if pref.alternate == root.base || is_asmr(&pref.alternate) {
@@ -166,17 +174,19 @@ pub(crate) async fn routes(
             }
             let check = root.clone();
             let candidate = pref.alternate.clone();
-            let known = core
+            let (known, revision) = core
                 .blocking(move |core| {
                     let db = database(core)?;
                     check.check(&db)?;
                     if username(&db, &candidate)?.is_some_and(|name| Some(name) != check.username) {
                         return Err("备用地址已保存其他账号，请先检查连接。".into());
                     }
-                    Ok(choices(&db, &check)?.contains(&candidate)
-                        || preference(core, &db, &check)?.alternate == candidate)
+                    let known = choices(&db, &check)?.contains(&candidate)
+                        || preference(core, &db, &check)?.alternate == candidate;
+                    Ok((known, connections::revision(&db, &candidate)?))
                 })
                 .await?;
+            alternate_revision = revision;
             if !known {
                 if root.username.as_deref() != clean(&input["username"]) {
                     return Err("请使用和当前资料库相同的 Kikoeru 账号。".into());
@@ -192,6 +202,9 @@ pub(crate) async fn routes(
             let db = database(core)?;
             let tx = db.unchecked_transaction().map_err(db_error)?;
             current.check(&tx)?;
+            if !pref.alternate.is_empty() && connections::revision(&tx, &pref.alternate)? != alternate_revision {
+                return Err(routes::CHANGED.into());
+            }
             if let Some(account) = prepared {
                 if username(&tx, &pref.alternate)?.is_some() { return Err(routes::CHANGED.into()); }
                 account.save(core, &tx, &pref.alternate)?;

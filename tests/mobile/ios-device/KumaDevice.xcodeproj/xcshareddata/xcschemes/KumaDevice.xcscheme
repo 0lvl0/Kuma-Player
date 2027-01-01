@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Scheme version="1.7">
+  <BuildAction parallelizeBuildables="NO" buildImplicitDependencies="NO">
+    <BuildActionEntries>
+      <BuildActionEntry buildForTesting="YES" buildForRunning="NO" buildForProfiling="NO" buildForArchiving="NO" buildForAnalyzing="NO">
+        <BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="CAFE00000000000000000006" BuildableName="KumaDevice.xctest" BlueprintName="KumaDevice" ReferencedContainer="container:KumaDevice.xcodeproj"/>
+      </BuildActionEntry>
+    </BuildActionEntries>
+  </BuildAction>
+  <TestAction buildConfiguration="Debug" shouldUseLaunchSchemeArgsEnv="NO" codeCoverageEnabled="NO">
+    <Testables>
+      <TestableReference skipped="NO" parallelizable="NO">
+        <BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="CAFE00000000000000000006" BuildableName="KumaDevice.xctest" BlueprintName="KumaDevice" ReferencedContainer="container:KumaDevice.xcodeproj"/>
+      </TestableReference>
+    </Testables>
+    <MacroExpansion>
+      <BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="CAFE00000000000000000006" BuildableName="KumaDevice.xctest" BlueprintName="KumaDevice" ReferencedContainer="container:KumaDevice.xcodeproj"/>
+    </MacroExpansion>
+    <EnvironmentVariables>
+      <EnvironmentVariable key="KUMA_INSTALLED_ID" value="$(KUMA_INSTALLED_ID)" isEnabled="YES"/>
+    </EnvironmentVariables>
+  </TestAction>
+</Scheme>

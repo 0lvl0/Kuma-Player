@@ -36,6 +36,25 @@ pub fn may_prefetch() -> bool {
     MAY_PREFETCH.load(Ordering::Acquire)
 }
 
+pub fn set_video_status_bar_hidden(
+    window: &tauri::WebviewWindow,
+    hidden: bool,
+) -> Result<(), String> {
+    window
+        .with_webview(move |view| {
+            view.jni_handle().exec(move |env, activity, _| {
+                let args = [JValue::Bool(hidden.into())];
+                if env
+                    .call_method(activity, "setVideoStatusBarHidden", "(Z)V", &args)
+                    .is_err()
+                {
+                    let _ = env.exception_clear();
+                }
+            });
+        })
+        .map_err(super::message)
+}
+
 pub fn audio_command(json: &str) -> Result<(), String> {
     application("系统音频服务暂时不可用。", |env, app| {
         let command = env.new_string(json)?;
@@ -199,7 +218,9 @@ pub async fn check_local_network(
         _ => None,
     };
     let saved = match action {
-        "library:offline" if payload["op"] == "download" => Some("library:listRoots"),
+        "library:offline" if matches!(payload["op"].as_str(), Some("download" | "sizes")) => {
+            Some("library:listRoots")
+        }
         "kikoeru:listWorks" | "kikoeru:getWork" | "kikoeru:getTracks" | "kikoeru:listTags" => {
             Some("library:listRoots")
         }

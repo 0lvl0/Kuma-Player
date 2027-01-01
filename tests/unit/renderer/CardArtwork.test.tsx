@@ -349,3 +349,53 @@ it.each([true, false])("闲置封面先显示可用节点，再空闲校验，�
     delete document.body.dataset.catalogScrolling;
   }
 });
+
+it.each([true, false])("同一节点换图后，旧封面解码结果不会改变新图的加载状态（旧图成功=%s）", async success => {
+  vi.stubGlobal("dlsitePlayer", { isTauri: true, recoverGateway: vi.fn() });
+  const { container } = render(<CardArtwork url={address} alt="封面" eager />);
+  const node = container.querySelector("img")!;
+  let finish!: () => void;
+  const old = new Promise<void>((resolve, reject) => { finish = success ? resolve : () => reject(new Error("replaced")); });
+  node.decode = vi.fn().mockReturnValueOnce(old).mockResolvedValue(undefined);
+  fireEvent.load(node);
+  imageChanged("a".repeat(64));
+  expect(node.src).toContain("?rev=");
+  await act(async () => finish());
+  expect(container.querySelector("img")).toBe(node);
+  expect(node).toHaveAttribute("data-artwork", "loading");
+  await act(async () => { fireEvent.load(node); });
+  expect(node).toHaveAttribute("data-artwork", "ready");
+});
+
+it("服务确认删除漫画封面后立即移除旧图，无须再次回源", async () => {
+  vi.useFakeTimers();
+  vi.stubGlobal("dlsitePlayer", { isTauri: true, recoverGateway: vi.fn() });
+  const url = address.replace("a".repeat(96), "a".repeat(64) + "." + "c".repeat(50));
+  const { container } = render(<ComicCover url={url} title="封面" immediate />);
+  const node = container.querySelector("img")!;
+  await act(async () => { fireEvent.load(decoded(node)); });
+  expect(node).toHaveAttribute("data-ready", "true");
+  act(() => imageChanged({ removed: "a".repeat(64) }));
+  expect(container).toHaveTextContent("封面暂不可用");
+  await act(() => vi.advanceTimersByTimeAsync(60_000));
+  expect(container.querySelector("img")).toBeNull();
+  expect(peekCover(url)).toBeFalsy();
+});
+
+it("已显示的封面换图失败时，按原地址重试而不保留损坏的节点", async () => {
+  vi.useFakeTimers();
+  vi.stubGlobal("dlsitePlayer", { isTauri: true, recoverGateway: vi.fn() });
+  const { container } = render(<CardArtwork url={address} alt="封面" eager />);
+  const node = container.querySelector("img")!;
+  await act(async () => { fireEvent.load(node); });
+  expect(node).toHaveAttribute("data-artwork", "ready");
+  imageChanged("a".repeat(64));
+  fireEvent.error(node);
+  expect(container.querySelector("img")).toBeNull();
+  await act(() => vi.advanceTimersByTimeAsync(700));
+  const retried = container.querySelector("img")!;
+  expect(retried).not.toBe(node);
+  expect(retried).toHaveAttribute("src", cardPreview(address));
+  await act(async () => { fireEvent.load(retried); });
+  expect(retried).toHaveAttribute("data-artwork", "ready");
+});
