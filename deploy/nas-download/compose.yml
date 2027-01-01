@@ -18,6 +18,7 @@ services:
       NAS_STAGING_ROOT: /storage/.kuma-download-staging
       NAS_DATA_DIR: /data
       NAS_DOWNLOAD_TOKEN_FILE: /run/secrets/api-token
+      NAS_TRUSTED_PROXY_IP: "${NAS_TRUSTED_PROXY_IP:-}"
       NAS_DOWNLOAD_ALLOW_DIRECT: "${NAS_DOWNLOAD_ALLOW_DIRECT:-0}"
       NAS_DOWNLOAD_PROXY_URL: "${NAS_DOWNLOAD_PROXY_URL:-}"
       KIKOERU_URL: "${KIKOERU_URL:?Set KIKOERU_URL}"

@@ -1,4 +1,5 @@
 import { asmrServers } from "./asmrServers.js";
+import { isPrivateHttpHost } from "./serviceAddress.js";
 
 const asmrApiHosts = new Set<string>(asmrServers.map(({ serverUrl }) => new URL(serverUrl).hostname));
 const asmrMediaHosts = new Set([
@@ -13,8 +14,8 @@ const asmrWebsiteHosts = new Set([
   "asmr-300.com", "www.asmr-300.com",
 ]);
 
-/** A bare host:port is a convenient way to enter a LAN service. */
-export function normalizeKikoeruBaseUrl(value: string): string {
+/** Identify saved accounts for editing, including old HTTP addresses. */
+export function kikoeruAccountKey(value: string): string {
   const input = value.trim();
   const hostWithPort = /^(?:\[[0-9a-f:.]+\]|[a-z\d.-]+):\d+(?:\/|$)/i.test(input);
   const url = parseUrl(hostWithPort ? `http://${input}` : input);
@@ -27,6 +28,18 @@ export function normalizeKikoeruBaseUrl(value: string): string {
   }
   url.pathname = url.pathname.replace(/\/+$/, "").replace(/\/works$/, "");
   return url.href.replace(/\/$/, "");
+}
+
+export function allowsKikoeruTransport(url: URL): boolean {
+  return url.protocol === "https:" || (url.protocol === "http:" && isPrivateHttpHost(url.hostname));
+}
+
+export const kikoeruTransportHint = "公网和域名地址请使用 HTTPS。Kikoeru 的 HTTP 地址只接受局域网、回环或 Tailscale 私网 IP。";
+
+export function normalizeKikoeruBaseUrl(value: string): string {
+  const base = kikoeruAccountKey(value);
+  if (!allowsKikoeruTransport(new URL(base))) throw new Error(kikoeruTransportHint);
+  return base;
 }
 
 /** Only known ASMR Online website addresses are translated into API roots. */
@@ -58,7 +71,7 @@ export function kikoeruImageUrl(workId: string | null | undefined, source: strin
 export function isAllowedKikoeruResourceUrl(serverUrl: string, resourceUrl: string): boolean {
   const server = parseUrl(serverUrl);
   const resource = parseUrl(resourceUrl);
-  if (!server || !resource || !isHttpUrl(server) || !isHttpUrl(resource)
+  if (!server || !resource || !allowsKikoeruTransport(server) || !isHttpUrl(resource)
     || server.username || server.password || resource.username || resource.password) return false;
   if (resource.origin === server.origin) return true;
   return isAsmrServerUrl(serverUrl) && resource.protocol === "https:" && !resource.port

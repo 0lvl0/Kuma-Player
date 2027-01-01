@@ -9,7 +9,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use url::Url;
+use url::{Host, Url};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -35,6 +35,18 @@ pub(crate) struct Preference {
 }
 
 pub(crate) const CHANGED: &str = "连接或账号已更改，请重新打开线路设置。";
+
+/// Cleartext credentials require a literal IP. Route preference below also
+/// recognizes local names, but a name alone cannot guarantee a private IP.
+pub(crate) fn private_http_ip(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Ipv4(ip)) => {
+            ip.is_private() || ip.is_loopback() || matches!(ip.octets(), [100, 64..=127, ..])
+        }
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        _ => false,
+    }
+}
 
 pub(crate) fn local(base: &str) -> bool {
     let Ok(url) = Url::parse(base) else {

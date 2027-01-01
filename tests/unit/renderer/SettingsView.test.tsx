@@ -144,6 +144,30 @@ describe("SettingsView", () => {
     expect(onConnectKikoeru).not.toHaveBeenCalled();
   });
 
+  it.each([true, false])("lets old HTTP entries move to HTTPS with fresh credentials (current %s)", async current => {
+    const onConnectKikoeru = vi.fn();
+    const serverUrl = "http://library.example.test:8888";
+    render(<SettingsView kikoeruServerUrl={current ? serverUrl : "https://other.example.test"} onConnectKikoeru={onConnectKikoeru}
+      kikoeruAccounts={[{ serverUrl, username: "reader", hasSavedPassword: true }]} />);
+    if (current) fireEvent.click(screen.getByRole("button", { name: "编辑Kikoeru 服务器" }));
+    else fireEvent.change(screen.getByLabelText("已保存的Kikoeru 服务器"), { target: { value: serverUrl } });
+    expect(screen.getByLabelText("服务器地址")).toHaveValue(serverUrl);
+    expect(screen.getByRole("alert")).toHaveTextContent("HTTPS");
+    fireEvent.change(screen.getByLabelText("Kikoeru 密码"), { target: { value: "fixture" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存并连接" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("HTTPS");
+    expect(onConnectKikoeru).not.toHaveBeenCalled();
+    const next = "https://library.example.test/kikoeru";
+    fireEvent.change(screen.getByLabelText("服务器地址"), { target: { value: next } });
+    expect(screen.getByLabelText("Kikoeru 密码")).toHaveValue("");
+    expect(screen.queryByRole("alert")).toBeNull();
+    fireEvent.change(screen.getByLabelText("Kikoeru 用户名"), { target: { value: "reader" } });
+    fireEvent.change(screen.getByLabelText("Kikoeru 密码"), { target: { value: "new-password" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存并连接" }));
+    await waitFor(() => expect(onConnectKikoeru).toHaveBeenCalledTimes(1));
+    expect(onConnectKikoeru).toHaveBeenCalledWith(next, { username: "reader", password: "new-password" });
+  });
+
   it("requires a password when changing the saved username and preserves inputs after a failed login", async () => {
     const onConnectKikoeru = vi.fn().mockRejectedValue(new Error("login failed"));
     render(<SettingsView kikoeruServerUrl="https://nas.example" onConnectKikoeru={onConnectKikoeru}

@@ -1409,9 +1409,9 @@ describe("App library scanning", () => {
   });
 
   it.each(["first", "second"])("同服登录 %s 不让旧播放会话覆盖其他账号的顺序", async (next) => {
-    const work = createKikoeruWork("账号队列");
+    const serverUrl = "http://192.168.1.20:8888";
+    const work = createKikoeruWork("账号队列", { rootPaths: [`kikoeru:${serverUrl}`] });
     let user = "first";
-    const serverUrl = "http://kikoeru.local:8888";
     const {root} = installKikoeruBridge({work,serverUrl,extra:(channel,payload): unknown => {
       if (channel === channels.kikoeruAccounts) return [{serverUrl,username:user,hasSavedPassword:true}];
       if (channel === channels.kikoeruConnect) {
@@ -2262,19 +2262,19 @@ describe("App library scanning", () => {
     fireEvent.click(screen.getByRole("button", { name: "服务器设置" }));
     fireEvent.click(screen.getByRole("button", { name: "编辑Kikoeru 服务器" }));
     expect(screen.getByLabelText("服务器地址")).toHaveValue(root.path);
-    fireEvent.change(screen.getByLabelText("服务器地址"), { target: { value: "http://nas.example.test:8080" } });
+    fireEvent.change(screen.getByLabelText("服务器地址"), { target: { value: "https://nas.example.test:8080" } });
     fireEvent.click(screen.getByRole("button", { name: "保存并连接" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("原地址未更改");
     expect(screen.getByRole("alert")).toHaveTextContent("服务当前不可达");
     expect(screen.queryByText(/Error invoking remote method|KikoeruIpcError|KIKOERU_ERROR/)).toBeNull();
     expect(screen.getByText("当前已保存：http://old-nas.local:8080")).toBeTruthy();
-    expect(screen.getByLabelText("服务器地址")).toHaveValue("http://nas.example.test:8080");
+    expect(screen.getByLabelText("服务器地址")).toHaveValue("https://nas.example.test:8080");
     rejectConnection = false;
     fireEvent.click(screen.getByRole("button", { name: "保存并连接" }));
     await screen.findByRole("button", { name: "服务器设置" });
     fireEvent.click(screen.getByRole("button", { name: "服务器设置" }));
-    expect(screen.getByLabelText("已保存的Kikoeru 服务器")).toHaveValue("http://nas.example.test:8080");
-    expect(invoke).toHaveBeenCalledWith(channels.kikoeruConnect, { rootId: root.id, serverUrl: "http://nas.example.test:8080", switchSource: true });
+    expect(screen.getByLabelText("已保存的Kikoeru 服务器")).toHaveValue("https://nas.example.test:8080");
+    expect(invoke).toHaveBeenCalledWith(channels.kikoeruConnect, { rootId: root.id, serverUrl: "https://nas.example.test:8080", switchSource: true });
   });
 
   it("ASMR.ONE 翻页失败后保留原页，重试目标页成功前不显示已连接", async () => {
@@ -2461,7 +2461,7 @@ describe("App library scanning", () => {
 
   it.each([
     ["https://audio.example.test/kikoeru", "https://audio.example.test/kikoeru"],
-    ["nas.local:8080", "http://nas.local:8080"],
+    ["192.168.1.5:8080", "http://192.168.1.5:8080"],
   ])("connects only the self-hosted address entered on first use (%s)", async (input, serverUrl) => {
     const { invoke } = installKikoeruBridge({ work: createKikoeruWork("示例作品"),
       extra: async (channel) => channel === channels.libraryListRoots ? [] : undefined });

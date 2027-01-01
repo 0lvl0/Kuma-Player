@@ -27,7 +27,7 @@ python3.12 -m venv .venv
 | `NAS_DOWNLOAD_TOKEN` | 不使用密钥文件时的替代变量；兼容 `NAS_API_TOKEN[_FILE]` |
 | `NAS_DOWNLOAD_PROXY_URL` | 专用 HTTP/HTTPS 代理，必须显式包含端口，使用下载容器能访问的地址；支持 `_FILE` |
 | `NAS_DOWNLOAD_ALLOW_DIRECT` | 设为 `1` 时允许在无显式代理的情况下直连 ASMR.ONE |
-| `KIKOERU_URL` | NAS 现有 Kikoeru 根地址，可使用固定内网地址 |
+| `KIKOERU_URL` | Kikoeru 根地址。域名和公网地址必须用 HTTPS。HTTP 仅接受局域网 IPv4、回环 IP 或 `100.64.0.0/10` 内的 IP。原先用 Docker 服务名直连 HTTP 的部署须在升级前更改 |
 | `KIKOERU_USERNAME` | 扫描账号；Number178 当前版本要求 `admin`，不能用普通账号发起扫描 |
 | `KIKOERU_PASSWORD_FILE` | Kikoeru 密码文件；也支持 `KIKOERU_PASSWORD` |
 | `ASMR_TOKEN_FILE` | 可选，访问受登录限制内容的 ASMR token；不发送给独立媒体域名 |
@@ -46,9 +46,13 @@ python3.12 -m venv .venv
 
 除 `/health` 外，全部接口要求 `Authorization: Bearer <下载服务token>`。不启用浏览器 CORS，不记录请求路径、token、密码或代理详情。
 
+同一地址从首次失败起 60 秒内连续 8 次验证失败，后续请求会收到 HTTP 429，直到窗口结束。`Retry-After` 标明剩余秒数。限速期间即使填入正确令牌也需等待。
+
+默认按直连 IP 限速，同一反代后的用户会共享额度。可将 `NAS_TRUSTED_PROXY_IP` 设为下载服务实际看到的单个代理 IPv4 地址，让不同客户端分别计数。仅在此地址专属可信代理、且代理会将 `X-Forwarded-For` 覆盖为单个客户端 IP 时启用。缺失、无效、多值或来自其他连接的转发头均按直连 IP 计数。不要信任共享的 Docker 网关。此项与控制下载出站流量的 `NAS_DOWNLOAD_PROXY_URL` 相互独立。
+
 | 方法和路径 | 请求 / 返回 |
 |---|---|
-| `GET /health` | 无敏感信息的健康状态 |
+| `GET /health` | 仅返回 `{"ok":true}`。版本号请通过已认证的 `/api/status` 获取 |
 | `GET /api/status` | 缓存的代理、ASMR API、Kikoeru、目录和剩余空间状态，立即返回 |
 | `GET /api/jobs` | 直接返回任务数组 |
 | `POST /api/inventory` | `{ "workId": "RJ123456" }`，返回 NAS 目录、Kikoeru 收录情况和已有任务 |

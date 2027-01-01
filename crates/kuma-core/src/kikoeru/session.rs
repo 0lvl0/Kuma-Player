@@ -23,6 +23,9 @@ impl Session {
     }
 
     fn load(core: &Core, db: &Connection, base: &str) -> Result<Option<Self>, String> {
+        // Older databases can still contain public HTTP roots. Never unseal
+        // their credentials for a background renewal or a routed media read.
+        check_transport(&Url::parse(base).map_err(|_| invalid("服务地址无效。"))?)?;
         let row: Option<(String, Vec<u8>)> = db
             .query_row(
                 "SELECT username, credentials FROM kikoeru_accounts WHERE base=?1",
@@ -787,6 +790,24 @@ pub(super) async fn connect(core: &Arc<Core>, p: &Value) -> Result<Value, String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn legacy_http_accounts_cannot_supply_a_token_for_renewal_or_media() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::open(dir.path().into()).unwrap();
+        let base = "http://library.example.org";
+        Session {
+            username: "reader".into(),
+            token: "old".into(),
+            password: "fixture".into(),
+        }
+        .save(&core, &database(&core).unwrap(), base)
+        .unwrap();
+        assert!(fresh(&core, base, Instant::now())
+            .await
+            .is_err_and(|e| e.contains("HTTPS")));
+        assert!(token_for(&core, base).is_none());
+    }
 
     #[tokio::test]
     async fn expired_sessions_share_offline_failure_while_local_scope_uses_no_keychain() {

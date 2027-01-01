@@ -53,7 +53,7 @@ impl Site {
                     };
                     let call = Call {
                         method,
-                        path: uri.to_string(),
+                        path: uri.path_and_query().unwrap().as_str().to_owned(),
                         token: read(header::AUTHORIZATION),
                         range: read(header::RANGE),
                         if_none_match: read(header::IF_NONE_MATCH),
@@ -69,6 +69,42 @@ impl Site {
         let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         Self { base, calls, task }
     }
+}
+
+#[test]
+fn self_hosted_http_requires_a_private_ip_even_for_stored_resources() {
+    for base in [
+        "http://127.0.0.1",
+        "http://[::1]",
+        "http://10.0.0.2:8888",
+        "http://172.16.0.1",
+        "http://192.168.0.1/kikoeru",
+        "http://100.64.0.1",
+        "http://100.127.255.255",
+        "https://library.example.org/kikoeru",
+    ] {
+        assert_eq!(normalize(base).unwrap(), base);
+        assert!(api_resource(base, &format!("{base}/api/works")));
+        assert!(is_allowed_resource(base, &format!("{base}/media")));
+    }
+    for base in [
+        "http://library.example.org",
+        "http://nas.local:8888",
+        "http://192.0.2.1",
+        "http://[2001:db8::1]",
+        "http://100.63.255.255",
+        "http://100.128.0.0",
+        "http://172.32.0.1",
+    ] {
+        assert!(normalize(base).unwrap_err().contains("HTTPS"));
+        assert!(!api_resource(base, &format!("{base}/api/auth/me")));
+        assert!(!is_allowed_resource(base, &format!("{base}/media")));
+    }
+    assert!(normalize("library.example.org:8888/works").is_err());
+    assert_eq!(
+        normalize("192.168.0.1:8888/works").unwrap(),
+        "http://192.168.0.1:8888"
+    );
 }
 
 #[test]
@@ -88,17 +124,17 @@ fn provider_and_resource_policy() {
     ] {
         assert!(normalize(bad).is_err());
     }
-    let proxy = "http://nas:8888/kikoeru";
+    let proxy = "http://192.168.0.2:8888/kikoeru";
     assert_eq!(
         resolve_resource(proxy, "/api/media/42").unwrap(),
-        "http://nas:8888/kikoeru/api/media/42"
+        "http://192.168.0.2:8888/kikoeru/api/media/42"
     );
     assert_eq!(
         resolve_resource(proxy, "/media/42").unwrap(),
-        "http://nas:8888/media/42"
+        "http://192.168.0.2:8888/media/42"
     );
-    assert!(api_resource(proxy, "http://nas:8888/kikoeru/api/media/42"));
-    assert!(!api_resource(proxy, "http://nas:8888/api/media/42"));
+    assert!(api_resource(proxy, &format!("{proxy}/api/media/42")));
+    assert!(!api_resource(proxy, "http://192.168.0.2:8888/api/media/42"));
     for bad in [
         "file:///a.mp3",
         "https://attacker.invalid",
@@ -453,6 +489,80 @@ async fn nas_site(token: &'static str) -> Site {
         _ => StatusCode::NOT_FOUND.into_response(),
     })
     .await
+}
+
+#[tokio::test]
+async fn legacy_http_profile_stays_editable_and_cannot_replace_a_working_primary() {
+    let dir = tempdir().unwrap();
+    let legacy = "http://nas.local:8888/k";
+    let id = {
+        let core = Core::open(dir.path().into()).unwrap();
+        let db = database(&core).unwrap();
+        // Simulate a profile stored by the old version, before URL validation.
+        db.execute(
+            "INSERT INTO kikoeru_accounts VALUES (?1,'listener',x'00')",
+            [legacy],
+        )
+        .unwrap();
+        db.query_row(
+            "INSERT INTO library_roots(type,path,name,updated_at) VALUES ('kikoeru',?1,'old',1) RETURNING id",
+            [legacy], |r| r.get::<_, u64>(0),
+        ).unwrap()
+    };
+    let core = Core::open(dir.path().into()).unwrap();
+    let accounts = core
+        .dispatch("kikoeru:accounts", Value::Null)
+        .await
+        .unwrap();
+    assert_eq!(
+        accounts,
+        json!([{"serverUrl":legacy,"username":"listener","hasSavedPassword":false}])
+    );
+    let site = nas_site("fresh").await;
+    let connect = |payload| core.dispatch("kikoeru:connect", payload);
+    let mut payload = json!({"rootId":id,"serverUrl":site.base,"switchSource":true});
+    assert!(connect(payload.clone()).await.is_err());
+    assert!(site
+        .calls()
+        .iter()
+        .all(|call| call.token.is_empty() && call.path != "/api/auth/me"));
+    assert_eq!(
+        Root::from_db(&database(&core).unwrap(), id).unwrap().base,
+        legacy
+    );
+    payload["username"] = json!("listener");
+    payload["password"] = json!("new-password");
+    let result = connect(payload).await.unwrap();
+    let root = &result["root"];
+    assert_eq!(root["path"], site.base);
+    assert_ne!(root["id"], id);
+    database(&core)
+        .unwrap()
+        .execute(
+            "INSERT INTO kikoeru_routes VALUES (?1,?2,'listener',?3)",
+            params![
+                root["id"].as_u64().unwrap(),
+                site.base,
+                json!({"mode":"alternate","alternate":legacy}).to_string()
+            ],
+        )
+        .unwrap();
+    let routes = core
+        .dispatch(
+            "routes:get",
+            json!({"service":"kikoeru","primary":site.base}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(routes["alternate"], "");
+    assert_eq!(routes["choices"], json!([]));
+    assert_eq!(routes["mode"], "auto");
+    let saved = core
+        .dispatch("kikoeru:accounts", Value::Null)
+        .await
+        .unwrap();
+    assert_eq!(saved[0], accounts[0]);
+    assert_eq!(saved[1]["hasSavedPassword"], true);
 }
 
 #[tokio::test]
@@ -1549,15 +1659,19 @@ async fn dual_routes_prioritize_lan_use_independent_logins_and_keep_one_canonica
     .await;
     let temp = tempdir().unwrap();
     let mut core = Core::open(temp.path().into()).unwrap();
-    let socket = wan.base.strip_prefix("http://").unwrap().parse().unwrap();
+    // A tailnet IP is permitted over HTTP but ranked behind the LAN. Route
+    // its requests to the loopback fixture without contacting a real VPN.
+    let fixture = wan.base.clone();
     Arc::get_mut(&mut core).unwrap().http = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .resolve("remote.test", socket)
+        .proxy(reqwest::Proxy::custom(move |url| {
+            (url.host_str() == Some("100.64.0.1")).then(|| fixture.clone())
+        }))
         .build()
         .unwrap();
     core.start_media().await.unwrap();
-    let primary = format!("{}/proxy", wan.base.replace("127.0.0.1", "remote.test"));
+    let primary = "http://100.64.0.1/proxy";
     let other = format!("{}/lan", lan.base);
     let root = core
         .dispatch(

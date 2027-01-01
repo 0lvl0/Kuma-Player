@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import hmac
+import ipaddress
 import json
+import math
 import re
 import threading
+from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socketserver import TCPServer
+from time import monotonic
 
-from . import __version__
 from .config import Config, DownloadError
 from .manifest import MAX_REQUEST_BYTES, validate_selection
 from .safety import ManifestLimitError, source_url, work_id
@@ -25,9 +28,31 @@ class Server(ThreadingHTTPServer):
         self.store = store
         self.worker = worker
         self.mutations = threading.Lock()
+        self.auth_lock = threading.Lock()
+        self.failures: OrderedDict[str, tuple[int, float]] = OrderedDict()
+        self.expected_auth = ("Bearer " + config.token).encode("utf-8")
         self.connections = threading.BoundedSemaphore(32)
         self.lookups = threading.BoundedSemaphore(6)
         super().__init__(address, Handler)
+
+    def authorize(self, peer: str, supplied: str) -> int | None:
+        """Return None on success, 0 on failure or the remaining cooldown in seconds."""
+        # Check and update under one lock, without holding it during socket I/O.
+        with self.auth_lock:
+            now = monotonic()
+            count, until = self.failures.get(peer, (0, 0))
+            if count >= 8 and until > now:
+                return math.ceil(until - now)
+            if len(supplied) <= 4096 and hmac.compare_digest(supplied.encode("utf-8"), self.expected_auth):
+                self.failures.pop(peer, None)
+                return None
+            if until <= now:
+                self.failures.pop(peer, None)
+                if len(self.failures) >= 1024:
+                    self.failures.popitem(last=False)
+                count, until = 0, now + 60
+            self.failures[peer] = (count + 1, until)
+            return 0
 
     def process_request(self, request, client_address):
         if not self.connections.acquire(blocking=False):
@@ -64,16 +89,18 @@ class Server(ThreadingHTTPServer):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = f"KumaNAS/{__version__}"
+    server_version = "KumaNAS"
     sys_version = ""
 
     def log_message(self, *args):
         # Request paths, credentials and upstream signed URLs must never enter logs.
         pass
 
-    def reply(self, status: int, value):
+    def reply(self, status: int, value, *, retry_after: int | None = None):
         data = json.dumps(value, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
+        if retry_after is not None:
+            self.send_header("Retry-After", str(retry_after))
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
@@ -83,17 +110,34 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
         self.close_connection = True
 
+    def client_key(self) -> str:
+        peer = self.client_address[0]
+        if peer != self.server.config.trusted_proxy_ip:
+            return peer
+        forwarded = self.headers.get_all("X-Forwarded-For", [])
+        if len(forwarded) != 1 or "%" in forwarded[0]:
+            return peer
+        try:
+            ip = ipaddress.ip_address(forwarded[0].strip())
+        except ValueError:
+            return peer
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        return "proxy:" + str(ip)
+
     def authenticated(self) -> bool:
-        supplied = self.headers.get("Authorization", "")
-        expected = "Bearer " + self.server.config.token
-        if len(supplied) > 4096 or not hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8")):
+        retry = self.server.authorize(self.client_key(), self.headers.get("Authorization", ""))
+        if retry is None:
+            return True
+        if retry:
+            self.reply(429, {"error": "访问令牌验证失败次数过多，请稍后重试。"}, retry_after=retry)
+        else:
             self.reply(401, {"error": "需要有效的下载服务访问令牌。"})
-            return False
-        return True
+        return False
 
     def do_GET(self):
         if self.path == "/health":
-            self.reply(200, {"ok": True, "version": __version__})
+            self.reply(200, {"ok": True})
             return
         if not self.authenticated():
             return

@@ -1,8 +1,26 @@
 import { describe, expect, it } from "vitest";
-import { isAllowedKikoeruResourceUrl, isAsmrServerUrl, normalizeAsmrServerUrl } from "../../../src/shared/kikoeruProvider";
+import { isAllowedKikoeruResourceUrl, isAsmrServerUrl, normalizeAsmrServerUrl, normalizeKikoeruBaseUrl } from "../../../src/shared/kikoeruProvider";
 
 const api = "https://api.asmr-200.com";
 const cdn = "https://raw.kiko-play-niptan.one/track.mp3";
+
+describe("Kikoeru transport", () => {
+  it.each(["http://library.example.test", "library.example.test:8888", "http://nas.local:8888",
+    "http://192.0.2.24", "http://[2001:db8::1]", "http://100.128.1.2", "http://172.32.0.1"])(
+    "requires HTTPS outside the private IP ranges for %s", address => {
+      expect(() => normalizeKikoeruBaseUrl(address)).toThrow("HTTPS");
+    },
+  );
+  it.each([
+    ["192.168.1.5:8888/works", "http://192.168.1.5:8888"],
+    ["[::1]:8888", "http://[::1]:8888"],
+    ["http://100.127.1.2/kikoeru/", "http://100.127.1.2/kikoeru"],
+    ["https://library.example.test/kikoeru", "https://library.example.test/kikoeru"],
+    ["http://www.asmr.one/works", api],
+  ])("preserves supported routes for %s", (address, expected) => {
+    expect(normalizeKikoeruBaseUrl(address)).toBe(expected);
+  });
+});
 
 describe("ASMR Online resource policy", () => {
   it.each(["https://asmr.one", "http://www.asmr.one/works/", "https://asmr-300.com/", "https://www.asmr-200.com"])(
@@ -33,7 +51,8 @@ describe("ASMR Online resource policy", () => {
     expect(isAllowedKikoeruResourceUrl(api, cdn)).toBe(true);
     expect(isAllowedKikoeruResourceUrl(api, "https://api.asmr-300.com/api/cover/42")).toBe(true);
     expect(isAllowedKikoeruResourceUrl("http://library.example.test:8080", cdn)).toBe(false);
-    expect(isAllowedKikoeruResourceUrl("http://library.example.test:8080", "http://library.example.test:8080/api/media/42")).toBe(true);
+    expect(isAllowedKikoeruResourceUrl("http://library.example.test:8080", "http://library.example.test:8080/api/media/42")).toBe(false);
+    expect(isAllowedKikoeruResourceUrl("http://192.168.0.2:8080", "http://192.168.0.2:8080/api/media/42")).toBe(true);
   });
 
   it.each(["http://raw.kiko-play-niptan.one/track.mp3", "https://raw.kiko-play-niptan.one:8443/track.mp3", "https://raw.kiko-play-niptan.one.example.test/track.mp3", "https://other.kiko-play-niptan.one/track.mp3", "https://user@raw.kiko-play-niptan.one/track.mp3", "file:///tmp/track.mp3", "https://api.asmr-200.com@evil.test/track.mp3"])(

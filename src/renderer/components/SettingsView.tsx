@@ -19,7 +19,7 @@ import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } fro
 import { channels } from "../../main/ipc/channels";
 import { asmrServers, type AsmrServerLatency } from "../../shared/asmrServers";
 import type { KikoeruAccountSummary } from "../../shared/kikoeru";
-import { isAsmrServerUrl, normalizeKikoeruBaseUrl } from "../../shared/kikoeruProvider";
+import { allowsKikoeruTransport, isAsmrServerUrl, kikoeruAccountKey, kikoeruTransportHint } from "../../shared/kikoeruProvider";
 import type { VoiceComicConnectionSettings, VoiceComicSetupInput } from "../../shared/voiceComics";
 import { api } from "../api/client";
 import { AppearancePicker } from "../appearance";
@@ -48,7 +48,7 @@ export const closeToTraySettingKey = "app.closeToTray";
 
 function accountServerKey(value: string): string | null {
   try {
-    return normalizeKikoeruBaseUrl(value);
+    return kikoeruAccountKey(value);
   } catch {
     return null;
   }
@@ -164,6 +164,7 @@ function ServerSettings({
   const measuredAsmrOnMount = useRef(false);
   const previousServerUrl = useRef(serverUrl);
   const serverKey = accountServerKey(serverUrl);
+  const blockedAddress = !isAsmrAccount && serverKey !== null && !allowsKikoeruTransport(new URL(serverKey));
   const current = accountServerKey(savedServerUrl) ?? "";
   const servers = useMemo(() => {
     const profiles = new Map<string, KikoeruAccountSummary | undefined>();
@@ -230,6 +231,10 @@ function ServerSettings({
 
   const switchServer = async (url: string) => {
     if (connectionBusy || !servers.has(url) || url === current) return;
+    if (!allowsKikoeruTransport(new URL(url))) {
+      edit(url);
+      return;
+    }
     setFailedUrl("");
     setConnectionError(null);
     setIsSubmittingConnection(true);
@@ -310,6 +315,7 @@ function ServerSettings({
         setConnectionError(isAsmrAccount ? "请输入有效的 ASMR.ONE 网站或节点地址。" : "请输入有效的 Kikoeru 服务器地址。");
         return;
       }
+      if (blockedAddress) return;
       if (!isAsmrAccount && serverKey !== accountServerKey(editing) && servers.has(serverKey)) {
         setConnectionError("该地址已保存，请从下拉菜单选择后编辑。");
         return;
@@ -378,8 +384,9 @@ function ServerSettings({
           options={[...servers].map(([url, account]) => ({ url, username: account?.username }))}
           onEdit={edit} onSelect={url => void switchServer(url)} />}
       </header>
-      {!isAsmrAccount && showKikoeru && editing === null && current &&
-        <ServiceRoutes key={current} primary={current} service="kikoeru" disabled={connectionBusy} />}
+      {!isAsmrAccount && showKikoeru && editing === null && current && (allowsKikoeruTransport(new URL(current))
+        ? <ServiceRoutes key={current} primary={current} service="kikoeru" disabled={connectionBusy} />
+        : <p className="settings-error">请编辑已保存的连接。{kikoeruTransportHint}</p>)}
       {!isAsmrAccount && preferenceError && <p className="settings-error" role="alert">{preferenceError}</p>}
       {switchingNode && <div className="settings-node-switch" role="status">
         <ArrowsClockwise className="fs-spin" aria-hidden="true" size={17} />
@@ -416,7 +423,7 @@ function ServerSettings({
             required
             autoComplete="url"
             spellCheck={false}
-            placeholder={isAsmrAccount ? defaultServerUrl : "http://nas.local:8080"}
+            placeholder={isAsmrAccount ? defaultServerUrl : "192.168.1.20:8888 或 HTTPS 地址"}
             aria-describedby={`${sectionId}-hint`}
             value={serverUrl}
             disabled={connectionBusy}
@@ -442,7 +449,7 @@ function ServerSettings({
       <p className="settings-field-hint" id={`${sectionId}-hint`}>
         {isAsmrAccount ? "ASMR.ONE 可直接填写 https://asmr.one，账号可留空。"
           : editing && serverKey !== accountServerKey(editing) ? "更换地址会另存为新连接，原密码不会发送到新地址。"
-          : "可填写主机和端口或完整 HTTPS 地址。支持访客访问时，账号和密码可留空。"}
+          : "局域网可填 IP 和端口，公网或域名请填完整 HTTPS 地址。支持访客访问时，账号和密码可留空。"}
       </p>
       {!isAsmrAccount && <ServiceHelp service="Kikoeru" />}
       {hasAsmrPicker ? (
@@ -505,19 +512,20 @@ function ServerSettings({
             onChange={(event) => { setPassword(event.target.value); setConnectionError(null); }} />
         </label>
       </div>
-      {savedAccount?.username && !savedAccount.hasSavedPassword ? (
+      {!blockedAddress && savedAccount?.username && !savedAccount.hasSavedPassword ? (
         <p className="settings-field-hint" role="status">
           已保存账号 {savedUsername} 的登录状态。再输入一次密码并连接，即可启用自动登录。
         </p>
       ) : null}
       </>}
-      {connectionError && <p className="settings-error" role="alert">
+      {editing !== null && blockedAddress ? <p className="settings-error" role="alert">{kikoeruTransportHint}</p>
+        : connectionError && <p className="settings-error" role="alert">
         {failedUrl && `无法切换到 ${failedUrl}。`}{remoteConnectionError || connectionError} {savedServerUrl && "原地址未更改。"}
       </p>}
       {failedUrl && <button type="button" className="settings-secondary-button" onClick={() => edit(failedUrl)}>编辑未连上的配置</button>}
       {editing !== null &&
       <div className="settings-card-footer">
-        <button className="settings-save-button" type="submit" disabled={connectionBusy || !serverUrl.trim()}>
+        <button className="settings-save-button" type="submit" disabled={connectionBusy || !serverUrl.trim() || blockedAddress}>
           {connectionBusy ? "正在连接…" : isAsmrAccount
             ? (password || username ? "登录并连接 ASMR.ONE" : "连接 ASMR.ONE")
             : "保存并连接"}

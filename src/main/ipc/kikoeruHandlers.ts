@@ -1,6 +1,6 @@
 import type { LibraryRootSummary } from "../../shared/types.js";
 import type { KikoeruTag } from "../../shared/kikoeru.js";
-import { isAsmrServerUrl, normalizeKikoeruBaseUrl } from "../../shared/kikoeruProvider.js";
+import { isAsmrServerUrl, kikoeruAccountKey, normalizeKikoeruBaseUrl } from "../../shared/kikoeruProvider.js";
 
 export type KikoeruErrorCode = "offline" | "auth_required" | "incompatible";
 
@@ -124,7 +124,7 @@ export function createKikoeruHandlers<TWorksPage, TWork, TTracks>({
   function isCurrentRoute(root: LibraryRootSummary): boolean {
     const current = roots.getById(root.id);
     return Boolean(current && current.type === "kikoeru" && current.status !== "removed"
-      && normalizeKikoeruServerUrl(current.path) === root.path);
+      && kikoeruAccountKey(current.path) === root.path);
   }
 
   async function runForRoot<TResult>(
@@ -146,7 +146,8 @@ export function createKikoeruHandlers<TWorksPage, TWork, TTracks>({
   return {
     connect: async (payload: KikoeruConnectPayload, context?: KikoeruConnectionContext): Promise<{ root: LibraryRootSummary; probe: KikoeruProbeResult }> => {
       const serverUrl = normalizeKikoeruServerUrl(readRequiredString(payload, "serverUrl", "Kikoeru 服务地址"));
-      const existingRoot = payload.rootId === undefined ? null : resolveKikoeruRoot(roots, { rootId: payload.rootId });
+      // A legacy address may be replaced, but only the new address is contacted.
+      const existingRoot = payload.rootId === undefined ? null : resolveKikoeruRoot(roots, { rootId: payload.rootId }, kikoeruAccountKey);
       const displayName = normalizeOptionalName(payload?.name) ?? new URL(serverUrl).host;
       const credentials = normalizeCredentials(payload);
       const startedAt = now();
@@ -236,7 +237,7 @@ export function normalizeKikoeruServerUrl(serverUrl: string): string {
   }
 }
 
-function resolveKikoeruRoot(roots: KikoeruRootRepository, payload: KikoeruRootPayload): LibraryRootSummary {
+function resolveKikoeruRoot(roots: KikoeruRootRepository, payload: KikoeruRootPayload, normalize = normalizeKikoeruServerUrl): LibraryRootSummary {
   const rootId = normalizePositiveInteger(payload?.rootId, "rootId");
   const root = roots.getById(rootId);
   if (!root || root.status === "removed") {
@@ -245,7 +246,7 @@ function resolveKikoeruRoot(roots: KikoeruRootRepository, payload: KikoeruRootPa
   if (root.type !== "kikoeru") {
     throw new KikoeruIpcError("incompatible", "指定的资料来源不是 Kikoeru。");
   }
-  return { ...root, path: normalizeKikoeruServerUrl(root.path) };
+  return { ...root, path: normalize(root.path) };
 }
 
 function normalizeWorksPagePayload(payload: KikoeruWorksPagePayload): Omit<KikoeruWorksPageParams, "sourceKey"> {

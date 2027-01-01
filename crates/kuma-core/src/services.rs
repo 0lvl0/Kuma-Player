@@ -163,18 +163,16 @@ impl Service {
     }
 
     fn private_host(self, url: &Url) -> bool {
-        let comic = self == Self::Comic;
+        if routes::private_http_ip(url) {
+            return true;
+        }
+        if self != Self::Comic {
+            return false;
+        }
         match url.host() {
-            Some(Host::Ipv4(ip)) => {
-                ip.is_private()
-                    || ip.is_loopback()
-                    || matches!(ip.octets(), [100, 64..=127, ..])
-                    || (comic && ip.is_link_local())
-            }
-            Some(Host::Ipv6(ip)) => {
-                ip.is_loopback() || (comic && (ip.is_unique_local() || ip.is_unicast_link_local()))
-            }
-            Some(Host::Domain(host)) if comic => {
+            Some(Host::Ipv4(ip)) => ip.is_link_local(),
+            Some(Host::Ipv6(ip)) => ip.is_unique_local() || ip.is_unicast_link_local(),
+            Some(Host::Domain(host)) => {
                 host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
                     || [".localhost", ".local", ".lan", ".home.arpa"]
                         .iter()

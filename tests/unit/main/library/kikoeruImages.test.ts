@@ -4,7 +4,7 @@ import { createKikoeruImages } from "../../../../src/main/library/kikoeruImages"
 import { kikoeruImageUrl } from "../../../../src/shared/kikoeruProvider";
 import type { LibraryRootSummary } from "../../../../src/shared/types";
 
-const base = "http://library.example.test:8080/kikoeru";
+const base = "http://192.168.0.2:8080/kikoeru";
 const root: LibraryRootSummary = {
   id: 2, type: "kikoeru", path: base, name: "Fixture", workDirectoryDepth: 1, status: "available",
   lastScannedAt: null, lastSeenAt: null, lastError: null, workCount: 1,

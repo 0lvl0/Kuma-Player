@@ -1,6 +1,8 @@
 import fsp from "node:fs/promises";
 import http from "node:http";
+import { isIP, SocketAddress } from "node:net";
 import path from "node:path";
+import { performance } from "node:perf_hooks";
 import { pipeline } from "node:stream/promises";
 import { timingSafeEqual } from "node:crypto";
 import { createRangeResponse } from "./range.js";
@@ -16,6 +18,7 @@ export interface NasServerOptions {
   ffmpegPath?: string;
   scanMediaLibrary?: typeof scanMediaLibrary;
   apiToken?: string;
+  trustedProxyIp?: string;
   libraryKind?: "voice-comic" | "voice-comic-test";
   resourceBaseUrl?: string;
   getVoiceComicCoverPath?: (code: string) => Promise<string | null>;
@@ -32,6 +35,10 @@ export function createNasServer(options: NasServerOptions): http.Server {
   const libraryRoot = path.resolve(options.libraryRoot);
   const dataDir = path.resolve(options.dataDir);
   const cacheDir = path.join(dataDir, "cache");
+  // Older deployments used this exact placeholder to request automatic URLs.
+  const publicBase = options.publicBaseUrl === "http://127.0.0.1" ? undefined : options.publicBaseUrl;
+  const resourceBase = options.resourceBaseUrl ?? publicBase ?? "";
+  const authorize = options.apiToken ? tokenGuard(options.apiToken, options.trustedProxyIp) : undefined;
   const storePromise = createIndexStore(dataDir);
   const scanLibrary = options.scanMediaLibrary ?? scanMediaLibrary;
   const scanStatus: ScanStatus = {
@@ -57,10 +64,7 @@ export function createNasServer(options: NasServerOptions): http.Server {
         return;
       }
 
-      if (options.apiToken && !hasApiToken(request, options.apiToken)) {
-        sendJson(response, 401, { error: "unauthorized" });
-        return;
-      }
+      if (authorize && !authorize(request, response)) return;
       const store = await storePromise;
 
       if (read && requestUrl.pathname === "/api/library/summary") {
@@ -76,9 +80,8 @@ export function createNasServer(options: NasServerOptions): http.Server {
           q: requestUrl.searchParams.get("q") ?? undefined,
           type: requestUrl.searchParams.get("type") ?? undefined,
         });
-        const baseUrl = options.resourceBaseUrl ?? baseUrlForRequest(request, options.publicBaseUrl);
         sendJson(response, 200, {
-          items: result.items.map((work) => workToSummary(work, baseUrl)),
+          items: result.items.map((work) => workToSummary(work, resourceBase)),
           nextCursor: result.nextCursor,
         });
         return;
@@ -91,7 +94,7 @@ export function createNasServer(options: NasServerOptions): http.Server {
           sendJson(response, 404, { error: "work_not_found" });
           return;
         }
-        sendJson(response, 200, workToSummary(work, options.resourceBaseUrl ?? baseUrlForRequest(request, options.publicBaseUrl)));
+        sendJson(response, 200, workToSummary(work, resourceBase));
         return;
       }
 
@@ -128,7 +131,7 @@ export function createNasServer(options: NasServerOptions): http.Server {
         try {
           const manifest = await ensureHlsManifest(file, {
             cacheDir,
-            publicBaseUrl: options.publicBaseUrl,
+            publicBaseUrl: publicBase,
             ffmpegPath: options.ffmpegPath,
           });
           await sendStaticFile(response, manifest.manifestPath, "application/vnd.apple.mpegurl");
@@ -166,7 +169,7 @@ export function createNasServer(options: NasServerOptions): http.Server {
       }
 
       if (request.method === "POST" && requestUrl.pathname === "/api/admin/scan") {
-        const accepted = startScan(libraryRoot, store, scanStatus, scanLibrary, Boolean(options.libraryKind));
+        const accepted = startScan(libraryRoot, store, scanStatus, scanLibrary);
         sendJson(response, 202, { accepted, status: scanStatus });
         return;
       }
@@ -199,7 +202,6 @@ function startScan(
   store: IndexStore,
   scanStatus: ScanStatus,
   scanLibrary: typeof scanMediaLibrary,
-  redactErrors = false,
 ): boolean {
   if (scanStatus.running) {
     return false;
@@ -214,8 +216,8 @@ function startScan(
       scanStatus.lastCompletedAt = new Date().toISOString();
     })
     .catch((error) => {
-      scanStatus.lastError = redactErrors ? "扫描未完成，原索引已保留。请检查来源目录与服务日志。" : error instanceof Error ? error.message : "unknown error";
-      if (redactErrors) console.error("Voice comic scan failed:", error instanceof Error ? error.message : "unknown error");
+      scanStatus.lastError = "扫描未完成，原索引已保留。请检查来源目录与服务日志。";
+      console.error("Media scan failed:", error instanceof Error ? error.message : "unknown error");
     })
     .finally(() => {
       scanStatus.running = false;
@@ -274,7 +276,7 @@ function workToSummary(work: ServerWork, baseUrl: string) {
     coverPath: work.coverAssetId ? `${normalizedBaseUrl}/api/assets/${encodeURIComponent(work.coverAssetId)}` :
       typeof work.metadataJson?.voiceComicCoverCode === "string" && /^(?:RJ|BJ|VJ)\d{6,9}$/.test(work.metadataJson.voiceComicCoverCode)
         ? `${normalizedBaseUrl}/api/voice-comic/covers/${work.metadataJson.voiceComicCoverCode}` : null,
-    rootPaths: work.id.startsWith("voice-comic:") ? [] : [work.rootPath],
+    rootPaths: [],
     audioCount: countFiles(work, "audio"),
     imageCount: countFiles(work, "image"),
     videoCount: countFiles(work, "video"),
@@ -322,10 +324,48 @@ async function isRealPathInsideRoot(root: string, targetPath: string): Promise<b
   } catch { return false; }
 }
 
-function hasApiToken(request: http.IncomingMessage, token: string): boolean {
-  const actual = Buffer.from(request.headers.authorization ?? "");
+function canonicalIp(ip: string): string | undefined {
+  if (ip.includes("%")) return;
+  switch (isIP(ip)) {
+    case 4: return ip;
+    case 6: return new SocketAddress({ family: "ipv6", address: ip }).address.replace(/^::ffff:(?=\d+\.)/, "");
+  }
+}
+
+function tokenGuard(token: string, trustedProxyIp?: string) {
+  const proxy = trustedProxyIp ? canonicalIp(trustedProxyIp) : undefined;
+  if (trustedProxyIp && !proxy) throw new Error("NAS_TRUSTED_PROXY_IP must be a single IP address");
   const expected = Buffer.from(`Bearer ${token}`);
-  return actual.length === expected.length && timingSafeEqual(actual, expected);
+  const failures = new Map<string, { count: number; until: number }>();
+  return (request: http.IncomingMessage, response: http.ServerResponse): boolean => {
+    // Only a pinned proxy may supply one client address. Node joins duplicate
+    // X-Forwarded-For headers with commas, which are not valid IP literals.
+    const socket = request.socket.remoteAddress ?? "";
+    const forwarded = request.headers["x-forwarded-for"];
+    const client = proxy && canonicalIp(socket) === proxy && typeof forwarded === "string"
+      ? canonicalIp(forwarded) : undefined;
+    const peer = client ? "proxy:" + client : socket;
+    const now = performance.now();
+    const bucket = failures.get(peer);
+    if (bucket && bucket.until > now && bucket.count >= 8) {
+      response.setHeader("Retry-After", Math.ceil((bucket.until - now) / 1000));
+      sendJson(response, 429, { error: "too_many_requests" });
+      return false;
+    }
+    const actual = Buffer.from(request.headers.authorization ?? "");
+    if (actual.length === expected.length && timingSafeEqual(actual, expected)) {
+      failures.delete(peer);
+      return true;
+    }
+    if (bucket && bucket.until > now) bucket.count++;
+    else {
+      failures.delete(peer);
+      if (failures.size >= 1024) failures.delete(failures.keys().next().value!);
+      failures.set(peer, { count: 1, until: now + 60_000 });
+    }
+    sendJson(response, 401, { error: "unauthorized" });
+    return false;
+  };
 }
 
 function validHost(host: string): boolean {
@@ -335,12 +375,6 @@ function validHost(host: string): boolean {
   } catch {
     return false;
   }
-}
-
-function baseUrlForRequest(request: http.IncomingMessage, configured?: string): string {
-  if (configured && configured !== "http://127.0.0.1") return configured;
-  const host = request.headers.host ?? "127.0.0.1";
-  return `http://${host}`;
 }
 
 function sendJson(response: http.ServerResponse, status: number, body: unknown): void {

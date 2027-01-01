@@ -16,17 +16,17 @@ describe("Kikoeru tag directory and combined search", () => {
       { id: "7", name: " 旅行 ", count: "8" }, { id: 8, name: "雨", count: 23 }, { id: 9, name: "空", count: 0 },
       { id: 7, name: "旅行" }, { id: 0, name: "无效" }, { id: 10, name: " " },
     ]);
-    await expect(fetchKikoeruTags("http://nas:8888/kikoeru", { fetchJson })).resolves.toEqual([
+    await expect(fetchKikoeruTags("http://192.168.0.2:8888/kikoeru", { fetchJson })).resolves.toEqual([
       { id: 8, name: "雨", count: 23 }, { id: 7, name: "旅行", count: 8 },
     ]);
-    expect(fetchJson).toHaveBeenCalledExactlyOnceWith("http://nas:8888/kikoeru/api/tags");
+    expect(fetchJson).toHaveBeenCalledExactlyOnceWith("http://192.168.0.2:8888/kikoeru/api/tags");
   });
 
   it("intersects exact tags before sorting, filtering subtitles and paginating", async () => {
     const fetchJson = vi.fn().mockResolvedValue({
       works: [{ id: 4 }], pagination: { currentPage: 2, pageSize: 12, totalCount: 13 },
     });
-    const result = await fetchKikoeruWorksPage("http://nas:8888", {
+    const result = await fetchKikoeruWorksPage("http://192.168.0.2:8888", {
       tagIds: [7, 8], query: "雨 & 风", page: 2, sort: "rating", order: "desc", subtitle: "with",
     }, { fetchJson });
     const url = new URL(fetchJson.mock.calls[0][0]);
@@ -69,7 +69,7 @@ describe("ASMR.one compatibility", () => {
     expect(Object.fromEntries(url.searchParams)).toEqual({
       page: "2", pageSize: "50", order: "rate_average_2dp", sort: "desc", subtitle: "1", includeTranslationWorks: "true",
     });
-    await expect(fetchKikoeruWorksPage("http://nas:8888", { asmrTagNames: ["ASMR"] }, { fetchJson })).rejects.toThrow();
+    await expect(fetchKikoeruWorksPage("http://192.168.0.2:8888", { asmrTagNames: ["ASMR"] }, { fetchJson })).rejects.toThrow();
     expect(fetchJson).toHaveBeenCalledOnce();
   });
 
@@ -95,7 +95,7 @@ describe("ASMR.one compatibility", () => {
 
   it.each([
     ["ASMR default", base, undefined, 25_000],
-    ["NAS default", "http://nas:8888", undefined, 10_000],
+    ["NAS default", "http://192.168.0.2:8888", undefined, 10_000],
     ["explicit ASMR timeout", base, 4_000, 4_000],
   ] as const)("enforces the %s directory deadline", async (_label, serverUrl, timeoutMs, deadlineMs) => {
     vi.useFakeTimers();
@@ -204,27 +204,27 @@ describe("probeKikoeru", () => {
       .mockResolvedValueOnce("OK")
       .mockResolvedValueOnce({ current: "0.6.14", ignored: true });
 
-    await expect(probeKikoeru("http://nas:8888/works", { fetchJson })).resolves.toEqual({
+    await expect(probeKikoeru("http://192.168.0.2:8888/works", { fetchJson })).resolves.toEqual({
       version: "0.6.14",
       online: true,
       latencyMs: expect.any(Number),
     });
     expect(fetchJson.mock.calls).toEqual([
-      ["http://nas:8888/api/health"],
-      ["http://nas:8888/api/version"],
+      ["http://192.168.0.2:8888/api/health"],
+      ["http://192.168.0.2:8888/api/version"],
     ]);
   });
 
   it("reports network and timeout failures as offline", async () => {
     const networkFailure = vi.fn().mockRejectedValue(new TypeError("fetch failed"));
-    await expect(probeKikoeru("http://nas:8888", { fetchJson: networkFailure })).resolves.toEqual({
+    await expect(probeKikoeru("http://192.168.0.2:8888", { fetchJson: networkFailure })).resolves.toEqual({
       version: null,
       online: false,
       latencyMs: expect.any(Number),
     });
 
     await expect(
-      probeKikoeru("http://nas:8888", {
+      probeKikoeru("http://192.168.0.2:8888", {
         fetchJson: vi.fn(() => new Promise<never>(() => undefined)),
         timeoutMs: 5,
       }),
@@ -233,7 +233,7 @@ describe("probeKikoeru", () => {
 
   it("preserves HTTP status and incompatible-response errors", async () => {
     const unavailableFetch = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 503 }));
-    await expect(probeKikoeru("http://nas:8888", { fetchImpl: unavailableFetch })).rejects.toMatchObject({
+    await expect(probeKikoeru("http://192.168.0.2:8888", { fetchImpl: unavailableFetch })).rejects.toMatchObject({
       name: "KikoeruClientError",
       code: "http",
       status: 503,
@@ -245,7 +245,7 @@ describe("probeKikoeru", () => {
         headers: { "Content-Type": "application/json" },
       }));
     await expect(
-      probeKikoeru("http://nas:8888", { fetchImpl: incompatibleFetch }),
+      probeKikoeru("http://192.168.0.2:8888", { fetchImpl: incompatibleFetch }),
     ).rejects.toMatchObject({ code: "invalid_response" });
   });
 
@@ -259,14 +259,14 @@ describe("probeKikoeru", () => {
       .mockResolvedValueOnce(new Response("OK"))
       .mockResolvedValueOnce(new Response(null, { status: 401 }));
 
-    await expect(probeKikoeru("http://nas:8888", { fetchImpl })).resolves.toEqual({
+    await expect(probeKikoeru("http://192.168.0.2:8888", { fetchImpl })).resolves.toEqual({
       version: null,
       online: true,
       latencyMs: expect.any(Number),
     });
     expect(fetchImpl.mock.calls.map(([url]) => String(url))).toEqual([
-      "http://nas:8888/api/health",
-      "http://nas:8888/api/version",
+      "http://192.168.0.2:8888/api/health",
+      "http://192.168.0.2:8888/api/version",
     ]);
   });
 
@@ -277,7 +277,7 @@ describe("probeKikoeru", () => {
         headers: { "Content-Type": "application/json" },
       }));
 
-    await expect(probeKikoeru("http://nas:8888", { fetchImpl })).resolves.toEqual({
+    await expect(probeKikoeru("http://192.168.0.2:8888", { fetchImpl })).resolves.toEqual({
       version: "0.5.3",
       online: true,
       latencyMs: expect.any(Number),
@@ -289,7 +289,7 @@ describe("probeKikoeru", () => {
       .mockResolvedValueOnce("OK")
       .mockResolvedValueOnce("0.4.8");
 
-    await expect(probeKikoeru("http://nas:8888", { fetchJson })).resolves.toMatchObject({
+    await expect(probeKikoeru("http://192.168.0.2:8888", { fetchJson })).resolves.toMatchObject({
       version: "0.4.8",
       online: true,
     });
@@ -301,7 +301,7 @@ describe("probeKikoeru", () => {
     controller.abort();
 
     await expect(
-      probeKikoeru("http://nas:8888", { fetchJson, signal: controller.signal }),
+      probeKikoeru("http://192.168.0.2:8888", { fetchJson, signal: controller.signal }),
     ).rejects.toMatchObject({ name: "AbortError" });
     expect(fetchJson).not.toHaveBeenCalled();
   });
@@ -333,13 +333,13 @@ describe("fetchKikoeruWorksPage", () => {
     });
 
     const result = await fetchKikoeruWorksPage(
-      "http://nas:8888/",
+      "http://192.168.0.2:8888/",
       { page: 2, pageSize: 50, sourceKey: "root-21" },
       { fetchJson },
     );
 
     expect(fetchJson).toHaveBeenCalledTimes(1);
-    expect(fetchJson).toHaveBeenCalledWith("http://nas:8888/api/works?page=2&pageSize=50");
+    expect(fetchJson).toHaveBeenCalledWith("http://192.168.0.2:8888/api/works?page=2&pageSize=50");
     expect(result).toEqual({
       items: [
         expect.objectContaining({
@@ -349,8 +349,8 @@ describe("fetchKikoeruWorksPage", () => {
           rjCode: null,
           title: "NAS 音声作品",
           creator: "サークルA",
-          coverPath: "http://nas:8888/api/cover/1653858",
-          rootPaths: ["http://nas:8888"],
+          coverPath: "http://192.168.0.2:8888/api/cover/1653858",
+          rootPaths: ["http://192.168.0.2:8888"],
           audioCount: 1,
           videoCount: 1,
           imageCount: 0,
@@ -381,7 +381,7 @@ describe("fetchKikoeruWorksPage", () => {
     });
 
     await fetchKikoeruWorksPage(
-      "http://nas:8888",
+      "http://192.168.0.2:8888",
       {
         page: 1,
         pageSize: 25,
@@ -395,7 +395,7 @@ describe("fetchKikoeruWorksPage", () => {
     );
 
     expect(fetchJson).toHaveBeenCalledWith(
-      "http://nas:8888/api/search/%E5%A3%B0%E5%84%AA%20A?page=1&pageSize=25&order=rate_average_2dp&sort=desc&lyric=ai_local",
+      "http://192.168.0.2:8888/api/search/%E5%A3%B0%E5%84%AA%20A?page=1&pageSize=25&order=rate_average_2dp&sort=desc&lyric=ai_local",
     );
   });
 
@@ -417,7 +417,7 @@ describe("fetchKikoeruWorksPage", () => {
     });
 
     await fetchKikoeruWorksPage(
-      "http://nas:8888",
+      "http://192.168.0.2:8888",
       {
         page: 3,
         pageSize: 20,
@@ -431,7 +431,7 @@ describe("fetchKikoeruWorksPage", () => {
     );
 
     expect(fetchJson).toHaveBeenCalledWith(
-      "http://nas:8888/api/tags/42/works?page=3&pageSize=20&order=release&sort=asc&lyric=no",
+      "http://192.168.0.2:8888/api/tags/42/works?page=3&pageSize=20&order=release&sort=asc&lyric=no",
     );
   });
 
@@ -439,18 +439,18 @@ describe("fetchKikoeruWorksPage", () => {
     const fetchJson = vi.fn();
 
     await expect(
-      fetchKikoeruWorksPage("http://nas:8888", { tagId: 0, sourceKey: "root-1" }, { fetchJson }),
+      fetchKikoeruWorksPage("http://192.168.0.2:8888", { tagId: 0, sourceKey: "root-1" }, { fetchJson }),
     ).rejects.toThrow("tagId 必须是正安全整数");
     await expect(
       fetchKikoeruWorksPage(
-        "http://nas:8888",
+        "http://192.168.0.2:8888",
         { tagId: "42" as never, sourceKey: "root-1" },
         { fetchJson },
       ),
     ).rejects.toThrow("tagId 必须是正安全整数");
     await expect(
       fetchKikoeruWorksPage(
-        "http://nas:8888",
+        "http://192.168.0.2:8888",
         { query: "ASMR", tagId: 42, sourceKey: "root-1" },
         { fetchJson },
       ),
@@ -469,20 +469,20 @@ describe("fetchKikoeruWorksPage", () => {
     });
 
     await fetchKikoeruWorksPage(
-      "http://nas:8888",
+      "http://192.168.0.2:8888",
       { page: 1, pageSize: 50, sort, order: "desc", sourceKey: "root-1" },
       { fetchJson },
     );
 
     expect(fetchJson).toHaveBeenCalledWith(
-      `http://nas:8888/api/works?page=1&pageSize=50&order=${upstreamField}&sort=desc`,
+      `http://192.168.0.2:8888/api/works?page=1&pageSize=50&order=${upstreamField}&sort=desc`,
     );
   });
 
   it("validates the Kikoeru response with Zod", async () => {
     await expect(
       fetchKikoeruWorksPage(
-        "http://nas:8888",
+        "http://192.168.0.2:8888",
         { sourceKey: "root-1" },
         { fetchJson: vi.fn().mockResolvedValue({ works: [{ title: "missing id" }] }) },
       ),
@@ -495,12 +495,12 @@ describe("fetchKikoeruWorksPage", () => {
       pagination: { currentPage: 1, pageSize: 50, totalCount: 1 },
     };
     const first = await fetchKikoeruWorksPage(
-      "http://nas:8888",
+      "http://192.168.0.2:8888",
       { sourceKey: "root-1" },
       { fetchJson: vi.fn().mockResolvedValue(response) },
     );
     const second = await fetchKikoeruWorksPage(
-      "http://nas:8888",
+      "http://192.168.0.2:8888",
       { sourceKey: "root-2" },
       { fetchJson: vi.fn().mockResolvedValue(response) },
     );
@@ -519,7 +519,7 @@ describe("fetchKikoeruWork", () => {
     });
 
     await expect(
-      fetchKikoeruWork("http://nas:8888", 42, { sourceKey: "root-5", fetchJson }),
+      fetchKikoeruWork("http://192.168.0.2:8888", 42, { sourceKey: "root-5", fetchJson }),
     ).resolves.toEqual(
       expect.objectContaining({
         id: "kikoeru:root-5:42",
@@ -527,7 +527,7 @@ describe("fetchKikoeruWork", () => {
         rjCode: "RJ01000001",
       }),
     );
-    expect(fetchJson).toHaveBeenCalledWith("http://nas:8888/api/work/42");
+    expect(fetchJson).toHaveBeenCalledWith("http://192.168.0.2:8888/api/work/42");
   });
 });
 
@@ -575,12 +575,12 @@ describe("fetchKikoeruTracks", () => {
       },
     ]);
 
-    const result = await fetchKikoeruTracks("http://nas:8888", 42, "root-21", {
+    const result = await fetchKikoeruTracks("http://192.168.0.2:8888", 42, "root-21", {
       fetchJson,
       token: "jwt-token",
     });
 
-    expect(fetchJson).toHaveBeenCalledWith("http://nas:8888/api/tracks/42");
+    expect(fetchJson).toHaveBeenCalledWith("http://192.168.0.2:8888/api/tracks/42");
     expect(result).toMatchObject({
       audioCount: 1,
       imageCount: 1,
@@ -590,9 +590,9 @@ describe("fetchKikoeruTracks", () => {
     expect(result.subtitleFiles).toEqual([
       {
         id: "kikoeru:root-21:subtitle:42%2F1",
-        path: "http://nas:8888/api/media/download/42/1",
+        path: "http://192.168.0.2:8888/api/media/download/42/1",
         relativePath: "本篇/track01.lrc",
-        url: "http://nas:8888/api/media/download/42/1",
+        url: "http://192.168.0.2:8888/api/media/download/42/1",
       },
     ]);
     expect(result.mediaFiles).toEqual([
@@ -600,7 +600,7 @@ describe("fetchKikoeruTracks", () => {
         id: "kikoeru:root-21:media:42%2F0",
         type: "audio",
         relativePath: "本篇/track01.mp3",
-        url: "http://nas:8888/api/media/stream/42/0",
+        url: "http://192.168.0.2:8888/api/media/stream/42/0",
         durationMs: 3255,
         matchedSubtitle: result.subtitleFiles[0],
       }),
@@ -624,7 +624,7 @@ describe("fetchKikoeruTracks", () => {
 
   it("rejects media URLs outside the configured Kikoeru origin", async () => {
     await expect(
-      fetchKikoeruTracks("http://nas:8888", 42, "root-1", {
+      fetchKikoeruTracks("http://192.168.0.2:8888", 42, "root-1", {
         fetchJson: vi.fn().mockResolvedValue([
           {
             type: "audio",
@@ -652,14 +652,14 @@ describe("fetchKikoeruTracks", () => {
       },
     ];
     await expect(
-      fetchKikoeruTracks("http://nas:8888", 42, "root-1", {
+      fetchKikoeruTracks("http://192.168.0.2:8888", 42, "root-1", {
         fetchJson: vi.fn().mockResolvedValue(deepTree),
         maxTrackDepth: 1,
       }),
     ).rejects.toMatchObject({ code: "limit_exceeded" });
 
     await expect(
-      fetchKikoeruTracks("http://nas:8888", 42, "root-1", {
+      fetchKikoeruTracks("http://192.168.0.2:8888", 42, "root-1", {
         fetchJson: vi.fn().mockResolvedValue([
           { type: "text", title: "1", hash: "1", mediaStreamUrl: "/1" },
           { type: "text", title: "2", hash: "2", mediaStreamUrl: "/2" },
@@ -680,7 +680,7 @@ describe("fetchKikoeruWorks compatibility export", () => {
       };
     });
 
-    const works = await fetchKikoeruWorks("http://nas:8888", { fetchJson, sourceKey: "root-9" });
+    const works = await fetchKikoeruWorks("http://192.168.0.2:8888", { fetchJson, sourceKey: "root-9" });
 
     expect(works.map((work) => work.id)).toEqual(["kikoeru:root-9:100001", "kikoeru:root-9:100002"]);
     expect(fetchJson).toHaveBeenCalledTimes(2);

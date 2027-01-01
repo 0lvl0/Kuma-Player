@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, before, test } from "node:test";
 import { createVoiceComicWebServer, readVoiceComicWebConfig } from "../../../server/voiceComicWebServer.mjs";
+import { requestHead } from "./requestHead.ts";
 
 const api = "/__voice-comic-test";
 const username = "fixture-user";
@@ -74,8 +75,6 @@ before(async () => {
     writeFile(path.join(root, "password"), `${password}\n`),
     writeFile(path.join(root, "token"), `${token}\r\n`),
   ]);
-  await symlink(path.join(root, "token"), path.join(distDir, "assets", "leak.js"));
-
   const upstream = await listen(http.createServer((request, response) => {
     calls.push({ url: request.url, method: request.method, headers: request.headers });
     if (request.headers.authorization !== `Bearer ${token}`) {
@@ -166,12 +165,35 @@ test("checks the origin and independent password and rejects a modified session"
   assert.equal(upload.status, 413);
 });
 
-test("rejects scan and unsupported paths and never serves files outside the web build", async () => {
+test("never serves files linked from outside the web build", async () => {
+  const dist = path.join(root, "linked-build");
+  const assets = path.join(dist, "assets");
+  await mkdir(dist);
+  await writeFile(path.join(dist, "index.html"), "fixture");
+  if (process.platform === "win32") {
+    // Directory junctions exercise realpath without the file symlink privilege.
+    const outside = path.join(root, "outside");
+    await mkdir(outside);
+    await writeFile(path.join(outside, "leak.js"), token);
+    await symlink(outside, assets, "junction");
+  } else {
+    await mkdir(assets);
+    await symlink(path.join(root, "token"), path.join(assets, "leak.js"));
+  }
+  const config = readVoiceComicWebConfig({ ...configEnv, VOICE_COMIC_WEB_DIST: dist });
+  const target = await listen(createVoiceComicWebServer(config));
+  const login = await signIn(target, target.replace(/^http:/, "https:"));
+  const headers = { Cookie: login.headers.get("set-cookie").split(";", 1)[0] };
+  const reply = await fetch(target + "/assets/leak.js", { headers });
+  assert.equal(reply.status, 404);
+  assert.doesNotMatch(await reply.text(), new RegExp(token));
+});
+
+test("rejects scan and unsupported paths", async () => {
   const index = await fetch(`${base}/`, { headers: { Cookie: cookie } });
   assert.match(await index.text(), /Kuma web fixture/);
   assert.match(index.headers.get("content-security-policy"), /media-src 'self'/);
   const checks = [
-    { url: "/assets/leak.js", status: 404 },
     { url: `${api}/api/admin/scan/status`, status: 404 },
     { url: `${api}/api/admin/scan`, method: "POST", status: 405 },
     { url: `${api}/api/media/a%2Fb`, status: 404 },
@@ -189,14 +211,13 @@ test("rejects scan and unsupported paths and never serves files outside the web 
 
 test("streams ranges and HEAD, preserving Range status and leaving credentials on the server", async () => {
   const start = calls.length;
-  const request = (suffix, method, range) => fetch(`${base}${api}${suffix}`, {
-    method, redirect: "manual", headers: { Cookie: cookie, Authorization: "Bearer browser_value", Range: range },
-  });
+  const headers = range => ({ Cookie: cookie, Authorization: "Bearer browser_value", Range: range });
+  const request = (suffix, range) => fetch(`${base}${api}${suffix}`, { redirect: "manual", headers: headers(range) });
   const [catalog, partial, head, outside] = await Promise.all([
-    request("/api/works?limit=200&cursor=opaque%2Fcursor", "GET", "bytes=0-1"),
-    request("/api/media/sample?token=wrong", "GET", "bytes=2-7"),
-    request("/api/media/sample", "HEAD", "bytes=0-1"),
-    request("/api/media/sample", "GET", "bytes=999-"),
+    request("/api/works?limit=200&cursor=opaque%2Fcursor", "bytes=0-1"),
+    request("/api/media/sample?token=wrong", "bytes=2-7"),
+    requestHead(base + api + "/api/media/sample", headers("bytes=0-1")),
+    request("/api/media/sample", "bytes=999-"),
   ]);
   assert.deepEqual(await catalog.json(), { items: [], nextCursor: null });
   assert.equal(partial.status, 206);
@@ -207,8 +228,8 @@ test("streams ranges and HEAD, preserving Range status and leaving credentials o
   assert.equal(partial.headers.get("set-cookie"), null);
   assert.deepEqual(Buffer.from(await partial.arrayBuffer()), media.subarray(2, 8));
   assert.equal(head.status, 206);
-  assert.equal(head.headers.get("content-length"), "2");
-  assert.equal(await head.text(), "");
+  assert.equal(head.headers["content-length"], "2");
+  assert.equal(head.bytes, 0);
   assert.equal(outside.status, 416);
   assert.equal(outside.headers.get("content-range"), `bytes */${media.length}`);
   const forwarded = calls.slice(start);
@@ -223,10 +244,10 @@ test("streams ranges and HEAD, preserving Range status and leaving credentials o
 
 test("supports HEAD against GET-only legacy servers without returning the body", async () => {
   const start = calls.length;
-  const reply = await fetch(base + api + "/api/media/legacy", { method: "HEAD", headers: { Cookie: cookie, Range: "bytes=0-1" } });
+  const reply = await requestHead(base + api + "/api/media/legacy", { Cookie: cookie, Range: "bytes=0-1" });
   assert.equal(reply.status, 206);
-  assert.equal(reply.headers.get("content-length"), "2");
-  assert.equal(await reply.text(), "");
+  assert.equal(reply.headers["content-length"], "2");
+  assert.equal(reply.bytes, 0);
   assert.deepEqual(calls.slice(start).map(call => call.method), ["HEAD", "GET"]);
 });
 

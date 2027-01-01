@@ -21,7 +21,7 @@ Kuma Player 是一款跨平台音声播放器，支持 macOS、Windows、iOS、i
 
 ## 连接自己的 Kikoeru
 
-在「设置 → Kikoeru」中点「添加」，填写浏览器能打开的服务首页地址，按需填写账号和密码，再点「保存并连接」。
+在「设置 → Kikoeru」中点「添加」，填写服务首页地址，按需填写账号和密码，再点「保存并连接」。公网或域名地址请用 HTTPS。可信局域网可直接填 IP 和端口，例如 `192.168.1.20:8888`。
 
 已有服务器可参考[连接与线路设置](web/guide/articles/kikoeru.md)。首次搭建可查看 [Kikoeru 服务端](https://number17.online/docs/kikoeru-server/) 或 [Docker 镜像说明](https://hub.docker.com/r/number17/kikoeru)。
 

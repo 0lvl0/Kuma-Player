@@ -115,7 +115,7 @@ class Base(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory()
         self.root = Path(self.temporary.name).resolve()
         self.config = Config(library=self.root / "library", staging=self.root / "staging", data=self.root / "data",
-                             token="t" * 40, proxy_url="http://proxy:7890", kikoeru_url="http://kikoeru:8888",
+                             token="t" * 40, proxy_url="http://proxy:7890", kikoeru_url="http://192.168.0.2:8888",
                              min_free_bytes=0, retry_delay=0, scan_timeout=1)
         self.config.validate()
         self.store = Store(self.config.data / "jobs.sqlite3")
@@ -911,6 +911,7 @@ class StateAndTransportTests(Base):
         self.worker.cancel_check(key)
         self.assertEqual(self.store.get(key)["downloadedBytes"], 3)
 
+    @unittest.skipUnless(os.name == "posix", "Full publication requires POSIX SafeTree and atomic no-replace rename")
     def test_pausing_after_chunk_keeps_progress_in_the_complete_checkpoint(self):
         key = self.job()["id"]
         def pause():
@@ -971,6 +972,11 @@ class StateAndTransportTests(Base):
 
     def test_kikoeru_mapped_base_path_validation(self):
         replace(self.config, kikoeru_url="https://library.example.com/kikoeru").validate()
+        for host in ["192.168.1.20", "100.64.0.1", "127.0.0.1", "[::1]"]:
+            replace(self.config, kikoeru_url=f"http://{host}:8888").validate()
+        for host in ["library.example.com", "192.0.2.24", "100.128.0.1", "[2001:db8::1]"]:
+            with self.assertRaisesRegex(DownloadError, "HTTPS"):
+                replace(self.config, kikoeru_url=f"http://{host}:8888").validate()
         for suffix in ["/../admin", "/%2e%2e", "/prefix%5cother", "/path?key=fixture"]:
             with self.assertRaises(DownloadError):
                 replace(self.config, kikoeru_url="https://library.example.com" + suffix).validate()
@@ -1087,9 +1093,49 @@ class HttpTests(Base):
     def test_health_is_public_but_jobs_require_bearer_token(self):
         health = self.client.get(self.base + "/health")
         self.assertEqual(health.status_code, 200)
-        self.assertEqual(health.json(), {"ok": True, "version": __version__})
+        self.assertEqual(health.json(), {"ok": True})
+        self.assertNotIn(__version__, health.headers["Server"])
         self.assertEqual(self.client.get(self.base + "/api/jobs").status_code, 401)
         self.assertEqual(self.client.get(self.base + "/api/jobs", headers=self.auth).json(), [])
+
+    def test_failures_are_limited_by_peer_across_routes_and_expire(self):
+        with patch("nas_downloader.server.monotonic", return_value=1) as clock:
+            self.assertEqual(self.client.get(self.base + "/api/jobs").status_code, 401)
+            self.assertEqual(self.client.get(self.base + "/api/jobs", headers=self.auth).status_code, 200)
+            for i in range(8):
+                headers = {"X-Forwarded-For": f"192.0.2.{i+1}"}
+                self.assertEqual(self.client.get(self.base + "/api/jobs", headers=headers).status_code, 401)
+            clock.return_value = 11
+            blocked = self.client.post(self.base + "/api/inventory")
+            self.assertEqual(blocked.status_code, 429)
+            self.assertEqual(blocked.headers.get("Retry-After"), "50")
+            self.assertEqual(self.client.get(self.base + "/api/jobs", headers=self.auth).status_code, 429)
+            self.assertIsNone(self.server.authorize("127.0.0.2", self.auth["Authorization"]))
+            self.assertEqual(self.client.get(self.base + "/health").status_code, 200)
+            clock.return_value = 61
+            self.assertEqual(self.client.get(self.base + "/api/jobs", headers=self.auth).status_code, 200)
+
+    def test_trusted_proxy_counts_clients_separately_and_falls_back_for_ambiguous_headers(self):
+        with self.assertRaises(DownloadError):
+            replace(self.config, trusted_proxy_ip="127.0.0.1, 192.0.2.1").validate()
+        self.server.config = replace(self.config, trusted_proxy_ip="127.0.0.1")
+        self.server.config.validate()
+
+        def jobs(ip, valid=False):
+            headers = dict(self.auth) if valid else {}
+            headers["X-Forwarded-For"] = ip
+            return self.client.get(self.base + "/api/jobs", headers=headers).status_code
+
+        for _ in range(8):
+            self.assertEqual(jobs("2001:db8::1"), 401)
+        self.assertEqual(jobs("2001:db8:0:0::1", True), 429)
+        self.assertEqual(jobs("192.0.2.2", True), 200)
+        for i in range(8):
+            self.assertEqual(jobs(f"192.0.2.{i+1}, 192.0.2.3"), 401)
+        self.assertEqual(self.client.get(self.base + "/api/jobs").status_code, 429)
+        self.assertEqual(jobs("192.0.2.2", True), 200)
+        self.server.config = replace(self.config, trusted_proxy_ip="192.0.2.99")
+        self.assertEqual(jobs("192.0.2.2", True), 429)
 
     def test_overload_limits_connections_before_thread_creation_and_recovers(self):
         self.server.connections = threading.BoundedSemaphore(1)

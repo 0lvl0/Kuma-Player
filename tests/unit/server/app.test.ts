@@ -4,9 +4,12 @@ import { PassThrough } from "node:stream";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { performance } from "node:perf_hooks";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createNasServer } from "../../../server/app";
+import { scanMediaLibrary } from "../../../server/scanner";
 import type { LibraryIndex } from "../../../server/types";
+import { requestHead } from "./requestHead";
 
 let tempDir: string;
 let dataDir: string;
@@ -22,13 +25,106 @@ afterEach(async () => {
 });
 
 describe("createNasServer", () => {
-  it("serves health, indexed works, assets, range media, and HLS manifests", async () => {
+  it.each([undefined, "192.0.2.99"])("limits failures by socket for untrusted peers (configured proxy %s)", async trustedProxyIp => {
+    const apiToken = "x".repeat(40);
+    const server = createNasServer({ libraryRoot: tempDir, dataDir, apiToken, trustedProxyIp });
+    await listen(server, 0);
+    const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    const clock = vi.spyOn(performance, "now").mockReturnValue(1000);
+    const valid = () => fetch(base + "/api/works", { headers: { Authorization: `Bearer ${apiToken}` } });
+    try {
+      expect((await fetch(base + "/api/works")).status).toBe(401);
+      expect((await valid()).status).toBe(200);
+      for (let i = 0; i < 8; i++) {
+        const response = await fetch(base + "/api/works", { headers: { "X-Forwarded-For": `192.0.2.${i + 1}` } });
+        expect(response.status).toBe(401);
+      }
+      clock.mockReturnValue(11000);
+      const blocked = await fetch(base + "/api/admin/scan", { method: "POST" });
+      expect(blocked.status).toBe(429);
+      expect(blocked.headers.get("retry-after")).toBe("50");
+      expect((await valid()).status).toBe(429);
+      expect((await fetch(base + "/health")).status).toBe(200);
+      clock.mockReturnValue(61000);
+      expect((await valid()).status).toBe(200);
+    } finally {
+      clock.mockRestore();
+      await close(server);
+    }
+  });
+
+  it("separates clients of a trusted proxy and shares the socket limit for ambiguous headers", async () => {
+    const apiToken = "x".repeat(40);
+    const server = createNasServer({ libraryRoot: tempDir, dataDir, apiToken, trustedProxyIp: "127.0.0.1" });
+    await listen(server, 0);
+    const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/api/works`;
+    const get = (ip: string, valid = false) => fetch(url, { headers: {
+      "X-Forwarded-For": ip, ...(valid && { Authorization: `Bearer ${apiToken}` }),
+    } });
+    try {
+      for (let i = 0; i < 8; i++) expect((await get("2001:db8::1")).status).toBe(401);
+      expect((await get("2001:db8:0:0::1", true)).status).toBe(429);
+      expect((await get("192.0.2.2", true)).status).toBe(200);
+      for (let i = 0; i < 8; i++) expect((await get(`192.0.2.${i + 1}, 192.0.2.3`)).status).toBe(401);
+      expect((await fetch(url)).status).toBe(429);
+      expect((await get("192.0.2.2", true)).status).toBe(200);
+    } finally {
+      await close(server);
+    }
+  });
+
+  it("uses the configured public mount for resources and keeps scan paths on the server", async () => {
+    await fs.writeFile(path.join(tempDir, "track.mp3"), "fixture");
+    const publicBaseUrl = "https://media.example.org:8443/library/";
+    let fail = false;
+    const server = createNasServer({
+      libraryRoot: tempDir, dataDir, publicBaseUrl,
+      scanMediaLibrary: async root => {
+        if (fail) throw new Error("cannot scan " + root);
+        return scanMediaLibrary(root);
+      },
+    });
+    await listen(server, 0);
+    const base = "http://127.0.0.1:" + (server.address() as { port: number }).port;
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const scan = () => fetch(base + "/api/admin/scan", { method: "POST" });
+      await scan();
+      await waitFor(async () => {
+        const summary = await fetchJson<{ workCount: number }>(base + "/api/library/summary");
+        expect(summary.workCount).toBe(1);
+      });
+      const { items } = await fetchJson<{ items: { mediaFiles: { url: string; streamUrl: string }[] }[] }>(base + "/api/works");
+      const track = items[0]!.mediaFiles[0]!;
+      expect(track.url.startsWith(publicBaseUrl + "api/media/")).toBe(true);
+      expect(track.streamUrl.startsWith(publicBaseUrl + "api/stream/")).toBe(true);
+      // A reverse proxy strips /library/ before passing requests to the service.
+      const upstream = (url: string) => url.replace(publicBaseUrl, base + "/");
+      const playlist = await (await fetch(upstream(track.streamUrl))).text();
+      expect(playlist).toContain("\n" + new URL(track.url).pathname + "\n");
+      const range = await fetch(upstream(track.url), { headers: { Range: "bytes=1-3" } });
+      expect(range.status).toBe(206);
+      expect(await range.text()).toBe("ixt");
+      fail = true;
+      await scan();
+      await waitFor(async () => {
+        const status = await fetchJson<{ lastError: string }>(base + "/api/admin/scan/status");
+        expect(status.lastError).toContain("原索引已保留");
+        expect(status.lastError).not.toContain(tempDir);
+      });
+    } finally {
+      log.mockRestore();
+      await close(server);
+    }
+  });
+
+  it.each([undefined, "http://127.0.0.1"])("serves relative assets, range media and HLS for the default or legacy base (%s)", async publicBaseUrl => {
     const workDir = path.join(tempDir, "RJ01000001");
     await fs.mkdir(workDir, { recursive: true });
     await fs.writeFile(path.join(workDir, "track.mp3"), "0123456789");
     await fs.writeFile(path.join(workDir, "cover.jpg"), "image");
 
-    const server = createNasServer({ libraryRoot: tempDir, dataDir, publicBaseUrl: "http://127.0.0.1" });
+    const server = createNasServer({ libraryRoot: tempDir, dataDir, publicBaseUrl });
     await listen(server, 0);
     const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
 
@@ -40,26 +136,30 @@ describe("createNasServer", () => {
         expect(summary.workCount).toBe(1);
       });
 
-      const works = await fetchJson<{ items: Array<{ id: string; coverPath: string | null; mediaFiles: Array<{ id: string; url: string }> }> }>(
+      const works = await fetchJson<{ items: Array<{ id: string; rootPaths: string[]; coverPath: string | null; mediaFiles: Array<{ id: string; url: string }> }> }>(
         `${baseUrl}/api/works`,
       );
       expect(works.items).toHaveLength(1);
       expect(works.items[0]?.id).toBe("dlsite:RJ01000001");
-      expect(works.items[0]?.coverPath).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/api\/assets\//);
+      expect(works.items[0]?.rootPaths).toEqual([]);
+      expect(works.items[0]?.coverPath).toMatch(/^\/api\/assets\//);
+      const detail = await fetchJson(`${baseUrl}/api/works/${encodeURIComponent(works.items[0]!.id)}`);
+      expect(detail).toEqual(works.items[0]);
 
-      const asset = await fetch(works.items[0]!.coverPath!);
+      const asset = await fetch(baseUrl + works.items[0]!.coverPath!);
       expect(asset.status).toBe(200);
       await expect(asset.text()).resolves.toBe("image");
 
-      const media = await fetch(works.items[0]!.mediaFiles[0]!.url, { headers: { Range: "bytes=1-3" } });
+      const mediaUrl = baseUrl + works.items[0]!.mediaFiles[0]!.url;
+      const media = await fetch(mediaUrl, { headers: { Range: "bytes=1-3" } });
       expect(media.status).toBe(206);
       expect(media.headers.get("content-range")).toBe("bytes 1-3/10");
       await expect(media.text()).resolves.toBe("123");
-      const head = await fetch(works.items[0]!.mediaFiles[0]!.url, { method: "HEAD", headers: { Range: "bytes=1-3" } });
+      const head = await requestHead(mediaUrl, { Range: "bytes=1-3" });
       expect(head.status).toBe(206);
-      expect(head.headers.get("content-length")).toBe("3");
-      expect(head.headers.get("content-range")).toBe("bytes 1-3/10");
-      expect(await head.text()).toBe("");
+      expect(head.headers["content-length"]).toBe("3");
+      expect(head.headers["content-range"]).toBe("bytes 1-3/10");
+      expect(head.bytes).toBe(0);
 
       const stream = await fetch(`${baseUrl}/api/stream/${encodeURIComponent(works.items[0]!.mediaFiles[0]!.id)}/master.m3u8`);
       expect(stream.status).toBe(200);
@@ -120,11 +220,11 @@ describe("createNasServer", () => {
       await fetch(base + "/api/admin/scan", { method: "POST" });
       await waitFor(async () => expect((await fetchJson<{workCount: number}>(base + "/api/library/summary")).workCount).toBe(1));
       const works = await fetchJson<{items: {mediaFiles: {url: string}[]}[]}>(base + "/api/works");
-      const media = works.items[0]!.mediaFiles[0]!.url;
+      const media = base + works.items[0]!.mediaFiles[0]!.url;
       const cached = base + "/api/voice-comic/covers/RJ123456";
-      const head = await fetch(media, { method: "HEAD" });
-      expect(head.headers.get("content-type")).toBe("audio/flac");
-      expect((await fetch(cached, { method: "HEAD" })).status).toBe(200);
+      const head = await requestHead(media);
+      expect(head.headers["content-type"]).toBe("audio/flac");
+      expect((await requestHead(cached)).status).toBe(200);
       expect(create).not.toHaveBeenCalled();
 
       for (const url of [media, cached]) {

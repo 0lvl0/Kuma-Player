@@ -10,7 +10,7 @@ function createRoot(overrides: Partial<LibraryRootSummary> = {}): LibraryRootSum
   return {
     id: 7,
     type: "kikoeru",
-    path: "http://library.example.test:8080",
+    path: "https://library.example.test:8080",
     name: "library.example.test:8080",
     workDirectoryDepth: 1,
     status: "available",
@@ -58,13 +58,13 @@ describe("createKikoeruHandlers", () => {
     const { handlers, listTags, listWorks } = createHarness();
     await expect(handlers.listTags({ rootId: 8 })).rejects.toMatchObject({ code: "incompatible" });
     await expect(handlers.listTags({ rootId: 7 })).resolves.toEqual([{ id: 7, name: "旅行" }]);
-    expect(listTags).toHaveBeenCalledExactlyOnceWith("http://library.example.test:8080");
+    expect(listTags).toHaveBeenCalledExactlyOnceWith("https://library.example.test:8080");
     for (const invalid of [{ tagIds: [] }, { tagIds: [1, -1] }, { tagId: 1, tagIds: [2] }, { tagIds: "2" }]) {
       await expect(handlers.listWorks({ rootId: 7, ...invalid } as never)).rejects.toMatchObject({ code: "incompatible" });
     }
     expect(listWorks).not.toHaveBeenCalled();
     await handlers.listWorks({ rootId: 7, tagIds: [7, 8, 7], query: " 雨 " });
-    expect(listWorks).toHaveBeenCalledWith("http://library.example.test:8080",
+    expect(listWorks).toHaveBeenCalledWith("https://library.example.test:8080",
       expect.objectContaining({ tagIds: [7, 8], query: "雨" }));
   });
 
@@ -95,7 +95,7 @@ describe("createKikoeruHandlers", () => {
     harness.probe.mockRejectedValueOnce(new TypeError("fetch failed"));
     await expect(harness.handlers.connect({ rootId: 7, serverUrl: "https://asmr.one" })).rejects.toThrow();
     expect(harness.roots.switchKikoeruSource).not.toHaveBeenCalled();
-    expect(harness.roots.getById(7)?.path).toBe("http://library.example.test:8080");
+    expect(harness.roots.getById(7)?.path).toBe("https://library.example.test:8080");
   });
 
   it("resolves an ASMR.one website URL before probing and saving", async () => {
@@ -105,13 +105,22 @@ describe("createKikoeruHandlers", () => {
     expect(result.root.path).toBe("https://api.asmr-200.com");
   });
 
+  it("can replace a legacy HTTP source without making requests to it", async () => {
+    const harness = createHarness(createRoot({ path: "http://library.example.test:8080" }));
+    await expect(harness.handlers.probe({ rootId: 7 })).rejects.toThrow("HTTPS");
+    const serverUrl = "https://library.example.test:8080";
+    const result = await harness.handlers.connect({ rootId: 7, serverUrl, switchSource: true });
+    expect(result.root.path).toBe(serverUrl);
+    expect(harness.probe).toHaveBeenCalledExactlyOnceWith(serverUrl);
+  });
+
   it("updates an existing source only after a successful probe", async () => {
     const harness = createHarness();
     harness.probe.mockResolvedValueOnce({ current: "0.6.14", online: false });
-    await expect(harness.handlers.connect({ rootId: 7, serverUrl: "http://198.51.100.4:8080" })).rejects.toThrow();
+    await expect(harness.handlers.connect({ rootId: 7, serverUrl: "https://198.51.100.4:8080" })).rejects.toThrow();
     expect(harness.roots.updateKikoeruAddress).not.toHaveBeenCalled();
-    await harness.handlers.connect({ rootId: 7, serverUrl: "http://198.51.100.4:8080" });
-    expect(harness.roots.updateKikoeruAddress).toHaveBeenCalledWith(7, "http://198.51.100.4:8080");
+    await harness.handlers.connect({ rootId: 7, serverUrl: "https://198.51.100.4:8080" });
+    expect(harness.roots.updateKikoeruAddress).toHaveBeenCalledWith(7, "https://198.51.100.4:8080");
     expect(harness.roots.upsertRoot).not.toHaveBeenCalled();
   });
 
@@ -124,9 +133,9 @@ describe("createKikoeruHandlers", () => {
       rejectRequest = reject;
     }));
     const pending = harness.handlers.getWork({ rootId: 7, workId: "42" }).catch((error: unknown) => error);
-    expect(harness.getWork).toHaveBeenCalledWith("http://library.example.test:8080", "42", "root-7");
+    expect(harness.getWork).toHaveBeenCalledWith("https://library.example.test:8080", "42", "root-7");
 
-    await harness.handlers.connect({ rootId: 7, serverUrl: "http://198.51.100.4:8080" });
+    await harness.handlers.connect({ rootId: 7, serverUrl: "https://198.51.100.4:8080" });
     harness.roots.markAvailable.mockClear();
     harness.roots.markUnreachable.mockClear();
     if (outcome === "success") resolveRequest({ workId: "42", sourceKey: "root-7" });
@@ -137,28 +146,28 @@ describe("createKikoeruHandlers", () => {
     else expect(result).toEqual({ workId: "42", sourceKey: "root-7" });
     expect(harness.roots.markAvailable).not.toHaveBeenCalled();
     expect(harness.roots.markUnreachable).not.toHaveBeenCalled();
-    expect(harness.roots.getById(7)?.path).toBe("http://198.51.100.4:8080");
+    expect(harness.roots.getById(7)?.path).toBe("https://198.51.100.4:8080");
   });
 
   it("probes and stores a Kikoeru frontend URL as its service root", async () => {
     const harness = createHarness();
 
     await expect(
-      harness.handlers.connect({ serverUrl: " http://192.0.2.24:8080/works/ " }),
+      harness.handlers.connect({ serverUrl: " http://192.168.2.24:8080/works/ " }),
     ).resolves.toEqual({
       root: expect.objectContaining({
         id: 7,
         type: "kikoeru",
-        path: "http://192.0.2.24:8080",
-        name: "192.0.2.24:8080",
+        path: "http://192.168.2.24:8080",
+        name: "192.168.2.24:8080",
       }),
       probe: expect.objectContaining({ version: "0.6.14", online: true }),
     });
-    expect(harness.probe).toHaveBeenCalledWith("http://192.0.2.24:8080");
+    expect(harness.probe).toHaveBeenCalledWith("http://192.168.2.24:8080");
     expect(harness.roots.upsertRoot).toHaveBeenCalledWith(
-      "http://192.0.2.24:8080",
+      "http://192.168.2.24:8080",
       "kikoeru",
-      "192.0.2.24:8080",
+      "192.168.2.24:8080",
     );
   });
 
@@ -177,7 +186,7 @@ describe("createKikoeruHandlers", () => {
     await harness.handlers.getWork({ rootId: 7, workId: 1653858 });
     await harness.handlers.getTracks({ rootId: 7, workId: "1653858" });
 
-    expect(harness.listWorks).toHaveBeenCalledWith("http://library.example.test:8080", {
+    expect(harness.listWorks).toHaveBeenCalledWith("https://library.example.test:8080", {
       page: 2,
       pageSize: 25,
       query: "ASMR",
@@ -186,18 +195,18 @@ describe("createKikoeruHandlers", () => {
       subtitle: "with",
       sourceKey: "root-7",
     });
-    expect(harness.getWork).toHaveBeenCalledWith("http://library.example.test:8080", "1653858", "root-7");
-    expect(harness.getTracks).toHaveBeenCalledWith("http://library.example.test:8080", "1653858", "root-7");
+    expect(harness.getWork).toHaveBeenCalledWith("https://library.example.test:8080", "1653858", "root-7");
+    expect(harness.getTracks).toHaveBeenCalledWith("https://library.example.test:8080", "1653858", "root-7");
     expect(harness.roots.markAvailable).toHaveBeenCalledTimes(3);
   });
 
   it("normalizes a legacy root that was stored with the Kikoeru frontend path", async () => {
-    const harness = createHarness(createRoot({ path: "http://library.example.test:8080/works" }));
+    const harness = createHarness(createRoot({ path: "https://library.example.test:8080/works" }));
 
     await harness.handlers.listWorks({ rootId: 7 });
 
     expect(harness.listWorks).toHaveBeenCalledWith(
-      "http://library.example.test:8080",
+      "https://library.example.test:8080",
       expect.objectContaining({ sourceKey: "root-7" }),
     );
   });
@@ -215,7 +224,7 @@ describe("createKikoeruHandlers", () => {
       subtitle: "without",
     });
 
-    expect(harness.listWorks).toHaveBeenCalledWith("http://library.example.test:8080", {
+    expect(harness.listWorks).toHaveBeenCalledWith("https://library.example.test:8080", {
       page: 3,
       pageSize: 20,
       tagId: 42,
@@ -261,7 +270,7 @@ describe("createKikoeruHandlers", () => {
     await harness.handlers.listWorks({ rootId: 7, sort });
 
     expect(harness.listWorks).toHaveBeenCalledWith(
-      "http://library.example.test:8080",
+      "https://library.example.test:8080",
       expect.objectContaining({ sort, sourceKey: "root-7" }),
     );
   });

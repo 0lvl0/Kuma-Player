@@ -7,9 +7,9 @@
 ## 配置下载服务
 
 1. 将项目源码放在 NAS 上，进入 `deploy/nas-download`。如果还没有 `.env`，复制 `.env.example` 为 `.env`。
-2. 填入下载服务容器使用的 UID/GID、Kikoeru 管理账号、容器能访问的 Kikoeru 服务根地址。回环地址在下载容器中指向容器自身。Kikoeru 需支持 Number178 的 Socket.IO 2.x 扫描 API，普通浏览使用的账号可能没有扫描权限。
+2. 填入下载服务容器使用的 UID/GID、Kikoeru 管理账号和容器能访问的 `KIKOERU_URL`。公网和域名请用 HTTPS。可信内网可填 `http://192.168.1.20:8888`，使用 Docker 服务名的 HTTP 地址也需要改为具体私网 IP 或 HTTPS。回环地址在下载容器中指向容器自身。Kikoeru 需支持 Number178 的 Socket.IO 2.x 扫描 API，普通浏览使用的账号可能没有扫描权限。
 3. `NAS_STORAGE_PARENT` 填作品目录和暂存目录的共同父目录，`NAS_LIBRARY_SUBDIR` 填作品子目录名。服务需要对这两个目录有写权限，暂存目录须位于扫描范围之外。只挂载必要的父目录。
-4. 局域网直连时将 `NAS_BIND_IP` 改成 NAS 的局域网 IP。仅由宿主机反代访问时保留回环地址。`NAS_DOWNLOAD_PORT` 默认为 `8092`。
+4. 局域网直连时将 `NAS_BIND_IP` 改成 NAS 的局域网 IP。仅由宿主机反代访问时保留回环地址。`NAS_DOWNLOAD_PORT` 默认为 `8092`。代理后的设备默认共享认证失败限额。要分开计数，请先核对[可信代理配置](../nas-downloader/README.md)中的 `NAS_TRUSTED_PROXY_IP` 说明。
 5. 示例配置允许直连 ASMR.ONE。使用代理时，填写下载容器能访问的 `NAS_DOWNLOAD_PROXY_URL`，服务会始终使用该代理。若必须走代理，设 `NAS_DOWNLOAD_ALLOW_DIRECT=0`，漏填代理时服务会停止请求。
 6. 在 Compose 目录运行以下命令生成下载服务的独立令牌。
 

@@ -32,6 +32,8 @@ docker compose exec voice-comic cat /data/api-token
 
 局域网地址格式为 `http://<NAS 的局域网 IP>:<宿主端口>`。公网访问请使用 HTTPS。在反向代理中转发 `Authorization` 和 `Range` 请求头，播放器填写代理的外部地址。
 
+同一反代后的设备默认共享认证失败限额。若使用具有专用 IP 的反代，可按[反向代理说明](../server/README.md#反向代理)配置 `NAS_TRUSTED_PROXY_IP`，按设备来源 IP 分开计数。
+
 作品目录以只读方式挂载。升级时在原项目目录运行 `docker compose up -d --build`，保留存放索引、封面缓存和令牌的 `comic-data` 命名卷。
 
 ## 漫画目录怎么摆放

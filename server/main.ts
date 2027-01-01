@@ -31,7 +31,9 @@ const comicOptions = (() => {
   } as const;
 })();
 
-const server = createNasServer({ libraryRoot, dataDir, publicBaseUrl, ffmpegPath, ...comicOptions });
+const server = createNasServer({
+  libraryRoot, dataDir, publicBaseUrl, ffmpegPath, trustedProxyIp: process.env.NAS_TRUSTED_PROXY_IP, ...comicOptions,
+});
 
 server.listen(port, bindHost, () => {
   console.log(`NAS media server listening on ${bindHost}:${port}`);

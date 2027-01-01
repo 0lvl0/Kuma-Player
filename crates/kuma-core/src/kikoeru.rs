@@ -207,6 +207,15 @@ fn http(url: &Url) -> bool {
         && url.host().is_some()
 }
 
+fn check_transport(url: &Url) -> Result<(), String> {
+    if url.scheme() == "https" || (url.scheme() == "http" && crate::routes::private_http_ip(url)) {
+        return Ok(());
+    }
+    Err(invalid(
+        "公网和域名地址请使用 HTTPS。Kikoeru 的 HTTP 地址只接受局域网、回环或 Tailscale 私网 IP。",
+    ))
+}
+
 pub(crate) fn normalize(raw: &str) -> Result<String, String> {
     let input = raw.trim();
     let authority = input.split('/').next().unwrap_or_default();
@@ -236,6 +245,7 @@ pub(crate) fn normalize(raw: &str) -> Result<String, String> {
         }
         return Ok(if site { MIRRORS[2].to_owned() } else { mirror });
     }
+    check_transport(&url)?;
     let trimmed = url.path().trim_end_matches('/');
     let path = trimmed
         .strip_suffix("/works")
@@ -252,7 +262,7 @@ pub(crate) fn is_allowed_resource(base: &str, url: &str) -> bool {
     let (Ok(root), Ok(resource)) = (Url::parse(base), Url::parse(url)) else {
         return false;
     };
-    if !http(&root) || !http(&resource) {
+    if !http(&root) || !http(&resource) || check_transport(&root).is_err() {
         return false;
     }
     root.origin() == resource.origin()
@@ -268,6 +278,7 @@ fn api_resource(base: &str, url: &str) -> bool {
         return false;
     };
     http(&resource)
+        && check_transport(&resource).is_ok()
         && server.origin() == resource.origin()
         && resource
             .path()

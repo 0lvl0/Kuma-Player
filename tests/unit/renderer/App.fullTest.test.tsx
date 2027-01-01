@@ -25,7 +25,7 @@ function work(id: string, title: string, mediaType: "audio" | "video", serverUrl
 }
 
 function installBridge({ savedRoots = true, loggedIn = true, autoSelect = false } = {}) {
-  const nas = root(31, "http://nas.fixture:8080"), asmr = root(32, "https://api.asmr-200.com");
+  const nas = root(31, "http://192.168.1.20:8080"), asmr = root(32, "https://api.asmr-200.com");
   const nasWork = work("kikoeru:root-31:100001", "NAS 作品", "audio", nas.path);
   const asmrWork = work("kikoeru:root-32:100001", "ASMR 作品", "audio", asmr.path);
   const comic = work("voice-comic:test:work:100001", "漫画作品", "video");

@@ -1,4 +1,5 @@
 import type { LibraryRootSummary } from "../../shared/types.js";
+import { allowsKikoeruTransport } from "../../shared/kikoeruProvider.js";
 import { fetchKikoeruTracks } from "./kikoeruClient.js";
 
 /** Serve LAN raster images to the packaged renderer without relying on mixed HTTP content. */
@@ -44,7 +45,7 @@ export function createKikoeruImages(
 
       try {
         const target = new URL(source);
-        if (target.origin !== new URL(root.path).origin || target.username || target.password) return new Response(null, { status: 403 });
+        if (!allowsKikoeruTransport(target) || target.origin !== new URL(root.path).origin || target.username || target.password) return new Response(null, { status: 403 });
         // Only the canonical cover or an image supplied by this particular work's track tree can be fetched.
         if (source !== `${root.path}/api/cover/${work}` && !(await trackImages(root.path, work)).has(source)) {
           return new Response(null, { status: 403 });

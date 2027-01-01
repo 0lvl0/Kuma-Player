@@ -1,7 +1,7 @@
 import type { KikoeruCredentials, PreparedKikoeruConnection } from "../ipc/kikoeruHandlers.js";
 import { KikoeruIpcError, normalizeKikoeruServerUrl } from "../ipc/kikoeruHandlers.js";
 import { ASMR_API_TIMEOUT_MS, fetchKikoeruWorksPage, KikoeruClientError } from "./kikoeruClient.js";
-import { isAsmrServerUrl } from "../../shared/kikoeruProvider.js";
+import { allowsKikoeruTransport, isAsmrServerUrl } from "../../shared/kikoeruProvider.js";
 
 export interface SavedKikoeruSession {
   serverUrl: string;
@@ -239,7 +239,7 @@ export function isKikoeruApiUrl(serverUrl: string, requestUrl: string): boolean 
     const server = new URL(serverUrl);
     const request = new URL(requestUrl);
     const prefix = `${server.pathname.replace(/\/$/, "")}/api/`;
-    return !request.username && !request.password && request.origin === server.origin
+    return allowsKikoeruTransport(request) && !request.username && !request.password && request.origin === server.origin
       && request.pathname.startsWith(prefix);
   } catch {
     return false;

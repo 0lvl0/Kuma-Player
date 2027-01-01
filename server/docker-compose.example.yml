@@ -10,6 +10,8 @@ services:
       NAS_DATA_DIR: /data
       # All API routes except /health require the persistent /data/api-token.
       NAS_BIND_HOST: 0.0.0.0
+      NAS_TRUSTED_PROXY_IP: "${NAS_TRUSTED_PROXY_IP:-}"
+      PUBLIC_BASE_URL: "${PUBLIC_BASE_URL:-}"
     volumes:
       - /path/to/media:/media:ro
       - nas-media-data:/data

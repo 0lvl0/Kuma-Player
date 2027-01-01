@@ -1,4 +1,4 @@
-import { isIP } from "node:net";
+import { isPrivateHttpHost } from "../../shared/serviceAddress.js";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import type {
@@ -98,14 +98,6 @@ export function normalizeNasDownloadServiceUrl(input: unknown): string {
     throw new NasDownloadError("公网 NAS 服务必须使用 HTTPS；HTTP 请填写局域网、回环或 Tailscale 私网 IP。");
   }
   return url.toString().replace(/\/+$/, "");
-}
-
-function isPrivateHttpHost(hostname: string): boolean {
-  if (hostname === "[::1]") return true;
-  if (isIP(hostname) !== 4) return false;
-  const [first, second] = hostname.split(".").map(Number);
-  return first === 127 || first === 10 || (first === 172 && second >= 16 && second <= 31)
-    || (first === 192 && second === 168) || (first === 100 && second >= 64 && second <= 127);
 }
 
 export class NasDownloadClient {

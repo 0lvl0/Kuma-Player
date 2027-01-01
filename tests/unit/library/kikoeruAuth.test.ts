@@ -47,8 +47,19 @@ function jwt(payload: Record<string, unknown>): string {
 }
 
 describe("Kikoeru authentication", () => {
+  it("refuses cleartext login and saved authorizations for public servers", async () => {
+    const base = "http://library.example.test:8888";
+    const { storage } = memoryStorage();
+    storage.save(savedLogin(base));
+    const server = vi.fn<typeof fetch>().mockResolvedValue(json({ token: "test" }));
+    const auth = new KikoeruAuth(storage, encryption, server);
+    await expect(loginKikoeru(base, credentials, server)).rejects.toThrow("HTTPS");
+    expect(auth.tokenForRequest(`${base}/api/works`)).toBeUndefined();
+    expect(server).not.toHaveBeenCalled();
+  });
+
   it.each([
-    { address: "192.0.2.24:8080", base: "http://192.0.2.24:8080", signIn: false },
+    { address: "192.168.2.24:8080", base: "http://192.168.2.24:8080", signIn: false },
     { address: "https://library.example.test/audio/kikoeru/works/", base: "https://library.example.test/audio/kikoeru", signIn: true },
   ])("loads a stock directory, cover and track tree through $address", async ({ address, base, signIn }) => {
     const { storage } = memoryStorage();
