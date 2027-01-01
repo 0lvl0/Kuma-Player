@@ -31,17 +31,12 @@
     el('.comic-remote-dialog button[aria-label="关闭"]').click();
     await wait('cancel keeps the comic source picker', () => !el('.comic-remote-dialog') && button('本地音声漫画'));
     button('最近播放').click();
-    await wait('back to quick start', () => button('设置自建库下载'));
-    button('设置自建库下载').click();
-    await wait('download setup opens directly', () => el('input[name="serviceUrl"]') && el('input[name="token"]'));
-    const mode = value => el('input[name="nasDownloadMode"][value="' + value + '"]');
-    check(mode('independent')?.checked, 'independent setup remains available without a Kikoeru account');
-    mode('native').click();
-    await wait('native setup asks for Kikoeru', () => mode('native').checked && !el('input[name="token"]')
-      && document.body.innerText.includes('请先在设置中连接 Kikoeru'));
-    mode('independent').click();
-    await wait('return to independent setup', () => el('input[name="serviceUrl"]') && el('input[name="token"]'));
-    check(!el('input[aria-label="启用自建库下载"]').checked, 'opening setup leaves downloads disabled');
+    await wait('back to quick start', () => button('连接 Kikoeru'));
+    check(!button('设置自建库下载'), 'no download setup required at startup');
+    button('偏好设置').click();
+    (await wait('optional independent service', () => button('添加下载服务'))).click();
+    await wait('independent setup opens', () => el('input[name="serviceUrl"]') && el('input[name="token"]'));
+    check(!el('input[name="nasDownloadMode"]') && !el('input[aria-label="启用自建库下载"]'), 'native download is built in');
     button('最近播放').click();
     await wait('quick start restored', () => button('连接 Kikoeru'));
     const {invoke} = window.dlsitePlayer;
@@ -86,7 +81,7 @@
     check(tip.innerText.includes('在本机缓存远程音视频') && tip.offsetHeight>0,'visible cache description');
     help.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
     await wait('dismiss cache help',()=>tip.hidden);
-    await wait('download preference ready',()=>el('input[aria-label="启用自建库下载"]:enabled'));
+    await wait('independent download settings ready',()=>button('添加下载服务')?.matches(':enabled'));
     const showKikoeru = el('input[aria-label="显示 Kikoeru 入口"]');
     showKikoeru.click();
     await wait('hide Kikoeru only',()=>!button('Kikoeru') && !button('添加Kikoeru 服务器') && button('ASMR.ONE'));

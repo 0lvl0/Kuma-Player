@@ -115,7 +115,7 @@ def prepare(project, values, password=None):
 
 def main():
     os.umask(0o077)
-    choice = ask("准备哪项服务？输入 1 选择音声漫画，输入 2 选择自建库下载。")
+    choice = ask("准备哪项服务？输入 1 选择音声漫画，输入 2 选择独立下载服务。")
     if choice not in ("1", "2"):
         raise ValueError("请填写 1 或 2。")
     download = choice == "2"
@@ -141,7 +141,7 @@ def main():
         values = dict(VOICE_COMIC_SOURCE=path, VOICE_COMIC_BIND_IP=ip, VOICE_COMIC_PORT=port,
                       VOICE_COMIC_ONLINE_METADATA=0)
         print(f"漫画目录 {path} 只读挂载。请确认容器用户 UID 1000 可读。")
-    service = "设置 → 自建库下载 → 独立下载服务" if download else "音声漫画 → 远程音声漫画"
+    service = "设置 → 独立下载服务" if download else "音声漫画 → 远程音声漫画"
     print(f"在播放器的「{service}」中填写 http://{ip}:{port}。只生成配置，不启动容器。")
     legacy = "NAS 下载" if download else "音声漫画"
     print(f"使用 0.3.2 时，请在「设置 → {legacy}」中连接服务。")

@@ -235,6 +235,101 @@ describe("ASMR.ONE 详情中的自建版本", () => {
     });
 });
 
+describe("从 ASMR.ONE 作品详情配置自建库下载", () => {
+  async function open({ connected = true, existingTarget = false, indexedAfterSetup = false } = {}) {
+    const { invoke: original, nas, asmr, nasWork, asmrWork } = installBridge();
+    const source = { workId: asmrWork.rjCode, sourceUrl: asmr.path };
+    const target = { mode: "native", kikoeruRootId: nas.id, rootFolderName: "新音声" };
+    const configured = { ...target, serviceUrl: nas.path, hasToken: false, watcherEnabled: false,
+      independentServiceUrl: "", independentHasToken: false };
+    let saved = existingTarget;
+    const invoke = vi.fn(async (channel: string, payload?: unknown) => {
+      if (!connected && channel === channels.libraryListRoots) return [asmr];
+      if (channel === channels.nasDownloadConfig) return saved ? configured : { serviceUrl: "", hasToken: false };
+      if (channel === channels.nasDownloadInventory) return saved && indexedAfterSetup
+        ? { workId: source.workId, state: "exists", indexed: true, kikoeru: { state: "found", work: nasWork } }
+        : { workId: source.workId, state: "missing", indexed: false, kikoeru: { state: "missing" } };
+      if (channel === channels.nasDownloadNativeTargets) return {
+        serverUrl: nas.path, libraries: ["收藏", target.rootFolderName], watcherEnabled: false,
+      };
+      if (channel === channels.nasDownloadConfigure) {
+        saved = true;
+        return configured;
+      }
+      if (channel === channels.nasDownloadJobs) return [];
+      if (channel === channels.nasDownloadPreview) return {
+        ...source, title: asmrWork.title, manifestId: "preview", totalFiles: 2,
+        entries: ["01.mp3", "02.mp3"].map(path => ({ type: "file", path, size: 12 })),
+      };
+      if (channel === channels.nasDownloadEnqueue) return { ...source, id: "job", state: "queued" };
+      return original(channel, payload);
+    });
+    Object.assign(window.dlsitePlayer, { isTauri: true, platform: "win32", supportsNasDownload: true, invoke });
+    render(<App />);
+    fireEvent.click(within(screen.getByLabelText("资料库导航")).getByRole("button", { name: "ASMR.ONE" }));
+    fireEvent.click(await screen.findByRole("button", { name: "选择作品 ASMR 作品" }));
+    await screen.findByRole("heading", { name: "ASMR 作品" });
+    return { invoke, target, source };
+  }
+
+  async function chooseDirectory(name: string) {
+    fireEvent.click(await screen.findByRole("button", { name: "保存到自建库" }));
+    const directory = await screen.findByRole("combobox", { name: "作品根目录" });
+    fireEvent.change(directory, { target: { value: name } });
+  }
+
+  it.each(["关闭", "未连接", "关闭且保留原生下载目录"])("Kikoeru %s时不显示保存入口，也不查库或读取目录", async state => {
+    if (state !== "未连接") localStorage.setItem("sidebar.showKikoeru", "false");
+    const { invoke } = await open({ connected: state !== "未连接", existingTarget: state === "关闭且保留原生下载目录" });
+    expect(screen.queryByRole("button", { name: "保存到自建库" })).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(invoke).not.toHaveBeenCalledWith(channels.nasDownloadJobs);
+    expect(invoke).not.toHaveBeenCalledWith(channels.nasDownloadInventory, expect.anything());
+    expect(invoke).not.toHaveBeenCalledWith(channels.nasDownloadNativeTargets, expect.anything());
+  });
+
+  it("仅点击后读取目录，取消后不写入设置或预览作品", async () => {
+    const { invoke, target } = await open();
+    await screen.findByRole("button", { name: "保存到自建库" });
+    expect(invoke).not.toHaveBeenCalledWith(channels.nasDownloadNativeTargets, expect.anything());
+    await chooseDirectory(target.rootFolderName);
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(invoke).not.toHaveBeenCalledWith(channels.nasDownloadConfigure, expect.anything());
+    expect(invoke).not.toHaveBeenCalledWith(channels.nasDownloadPreview, expect.anything());
+  });
+
+  it("旧下载开关已关闭也可保存原生目录，直接选择当前作品的文件，确认后才入队", async () => {
+    localStorage.setItem("nasDownload.enabled", "false");
+    const { invoke, target, source } = await open();
+    await chooseDirectory(target.rootFolderName);
+    expect(invoke).toHaveBeenCalledWith(channels.nasDownloadNativeTargets, { kikoeruRootId: target.kikoeruRootId });
+    fireEvent.click(screen.getByRole("button", { name: "继续选择文件" }));
+    const dialog = await screen.findByRole("dialog", { name: "选择下载内容" });
+    fireEvent.click(await within(dialog).findByRole("checkbox", { name: "选择 02.mp3" }));
+    expect(dialog).toHaveTextContent(target.rootFolderName);
+    expect(invoke).toHaveBeenCalledWith(channels.nasDownloadConfigure, target);
+    expect(invoke).toHaveBeenCalledWith(channels.nasDownloadPreview, source);
+    expect(invoke).not.toHaveBeenCalledWith(channels.nasDownloadEnqueue, expect.anything());
+    fireEvent.click(within(dialog).getByRole("button", { name: "保存所选内容" }));
+    await screen.findByRole("button", { name: "排队中" });
+    expect(invoke.mock.calls.filter(([channel]) => channel === channels.nasDownloadEnqueue)).toEqual([[channels.nasDownloadEnqueue, {
+      ...source, manifestId: "preview", selectedPaths: ["01.mp3"],
+    }]]);
+    expect(screen.getByRole("heading", { name: "ASMR 作品" })).toBeVisible();
+  });
+
+  it("保存目录后重新核对库存，配置期间已入库时不再预览或提交", async () => {
+    const { invoke, target } = await open({ indexedAfterSetup: true });
+    await chooseDirectory(target.rootFolderName);
+    fireEvent.click(screen.getByRole("button", { name: "继续选择文件" }));
+    expect(await screen.findByRole("button", { name: "已入库" })).toBeDisabled();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(invoke).not.toHaveBeenCalledWith(channels.nasDownloadPreview, expect.anything());
+    expect(invoke).not.toHaveBeenCalledWith(channels.nasDownloadEnqueue, expect.anything());
+  });
+});
+
 describe("删除自建 Kikoeru 作品", () => {
   function setupDelete() {
     const { nas, nasWork, asmrWork, invoke: original } = installBridge();

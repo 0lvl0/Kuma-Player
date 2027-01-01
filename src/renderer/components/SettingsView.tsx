@@ -79,7 +79,7 @@ interface KikoeruVisibility {
   onKikoeruVisibilityChange?: (visible: boolean) => void;
 }
 
-export type MobileSettingsSection = "asmr" | SetupService | "cache" | "diagnostics";
+export type MobileSettingsSection = "asmr" | SetupService | "nas" | "cache" | "diagnostics";
 
 interface SettingsViewProps extends AsmrSettingsOptions, KikoeruVisibility {
   sleepTimer?: ReturnType<typeof useSleepTimer>;
@@ -821,7 +821,7 @@ export function SettingsView({
           </section>
         )}
 
-        {showSection("nas") && window.dlsitePlayer?.supportsNasDownload ? <NasDownloadSettings onSaved={showSaved} quickSetup={focusServer === "nas"}
+        {showSection("nas") && window.dlsitePlayer?.supportsNasDownload ? <NasDownloadSettings
           kikoeru={showKikoeru ? kikoeruServerUrl : undefined} kikoeruRootId={showKikoeru ? kikoeruRootId : undefined} /> : null}
 
         {showSection("cache") && window.dlsitePlayer?.supportsMediaCache ? <MediaCacheSettings onSaveError={reportAfterLeaving} onSaved={showSaved} /> : null}
@@ -863,7 +863,7 @@ export function SettingsView({
             { id: "asmr", label: "ASMR.ONE", icon: Waveform, enabled: onConnectKikoeru },
             { id: "kikoeru", label: "Kikoeru", icon: Headphones, enabled: onConnectKikoeru },
             { id: "voice-comic", label: "音声漫画", icon: FilmStrip, enabled: showComicSettings },
-            { id: "nas", label: "自建库下载", icon: Database, enabled: window.dlsitePlayer?.supportsNasDownload },
+            { id: "nas", label: "独立下载服务", icon: Database, enabled: window.dlsitePlayer?.supportsNasDownload },
             { id: "cache", label: "媒体缓存", icon: HardDrive, enabled: window.dlsitePlayer?.supportsMediaCache },
             { id: "diagnostics", label: "播放诊断", icon: Pulse, enabled: window.dlsitePlayer?.diagnostics },
           ] as const).map(({ id, label, icon: Icon, enabled }) => enabled &&

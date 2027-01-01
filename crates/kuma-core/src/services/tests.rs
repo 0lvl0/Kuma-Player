@@ -317,6 +317,24 @@ async fn native_download_switch_keeps_independent_credentials_and_rejects_stale_
     );
     assert!(site.requests().iter().all(|req| req["auth"].is_null()));
     assert_eq!(legacy.requests().len(), 1);
+
+    // Following a different Kikoeru must not inspect either previous target.
+    let old_hits = site.requests().len();
+    let next = Server::new().await;
+    let root =
+        crate::library::upsert_remote(&core.db.lock().unwrap(), &next.base, "next", false).unwrap();
+    next.json(json!({"works":[]}));
+    let inventory = call(
+        &core,
+        "nasDownload:inventory",
+        json!({"workId":ID,"kikoeruRootId":root["id"],"includeDownloader":true,"followKikoeru":true}),
+    )
+    .await;
+    assert_eq!(inventory["kikoeru"]["state"], "missing");
+    assert_eq!(inventory["state"], "missing");
+    assert_eq!(site.requests().len(), old_hits);
+    assert_eq!(legacy.requests().len(), 1);
+
     legacy.json(status());
     let saved = call(
         &core,
@@ -327,6 +345,49 @@ async fn native_download_switch_keeps_independent_credentials_and_rejects_stale_
     assert!(saved.get("mode").is_none());
     assert_eq!(saved["hasToken"], true);
     assert_eq!(legacy.requests()[1]["auth"], format!("Bearer {NAS}"));
+}
+
+#[tokio::test]
+async fn nas_default_deselects_without_forgetting_services_or_routes() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open(&dir);
+    let (primary, alternate) = (Server::new().await, Server::new().await);
+    alternate.import(&core);
+    primary.import(&core);
+    call(
+        &core,
+        "routes:save",
+        json!({"service":"nas","primary":primary.base,"alternate":alternate.base,"mode":"primary"}),
+    )
+    .await;
+    let original = Service::Nas.read(&core).unwrap();
+    let config = call(&core, "nasDownload:configure", json!({"mode":"default"})).await;
+    let urls = original.entries.keys().collect::<Vec<_>>();
+    assert_eq!(
+        config,
+        json!({"serviceUrl":"","hasToken":false,"otherServiceUrls":urls})
+    );
+    drop(core);
+
+    let core = open(&dir);
+    assert_eq!(
+        call(&core, "nasDownload:config", json!({"resume":true})).await,
+        config
+    );
+    assert!(core
+        .dispatch("nasDownload:jobs", Value::Null)
+        .await
+        .is_err());
+    assert!(primary.requests().is_empty() && alternate.requests().is_empty());
+    primary.json(status());
+    call(
+        &core,
+        "nasDownload:configure",
+        json!({"serviceUrl":primary.base}),
+    )
+    .await;
+    assert_eq!(primary.requests()[0]["auth"], format!("Bearer {NAS}"));
+    assert!(Service::Nas.read(&core).unwrap() == original);
 }
 
 #[tokio::test]

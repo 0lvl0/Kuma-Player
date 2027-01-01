@@ -132,10 +132,11 @@ function Selection({ preview, submitting, native, onConfirm }: {
   </>;
 }
 
-export function NasDownloadSelectionDialog({ config, preview, preparing, submitting, error, onClose, onRetry, onConfirm }: {
+export function NasDownloadSelectionDialog({ config, preview, preparing, submitting, error, onClose, onRetry, onConfirm, onChangeTarget }: {
   config: NasDownloadConfig;
   preview: NasDownloadPreview | null; preparing: boolean; submitting: boolean; error: string | null;
   onClose: () => void; onRetry: () => void; onConfirm: (paths: string[]) => void;
+  onChangeTarget?: () => void;
 }) {
   return <ModalDialog titleId="nas-selection-title" descriptionId="nas-selection-description"
     className="nas-selection-dialog" busy={submitting} onClose={onClose}>
@@ -145,7 +146,9 @@ export function NasDownloadSelectionDialog({ config, preview, preparing, submitt
     </div>
     <p id="nas-selection-description">
       {config.mode === "native" ? <>
-        <NativeDownloadTarget config={config} /><br />
+        <NativeDownloadTarget config={config} />
+        {onChangeTarget && <button type="button" className="nas-change-target" disabled={submitting}
+          onClick={onChangeTarget}>更换目录</button>}<br />
         关闭播放器后，Kikoeru 会继续下载。{config.watcherEnabled
           ? "目录监控已开启，Kikoeru 会自动扫描。重新打开播放器可查看入库状态。"
           : "目录监控未开启，请保持播放器运行或稍后重新打开，以便通知 Kikoeru 扫描入库。"}

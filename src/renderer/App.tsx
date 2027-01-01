@@ -18,7 +18,6 @@ import { useLibrarySearch } from "./hooks/useLibrarySearch";
 import { useRecentPlayback } from "./hooks/useRecentPlayback";
 import { applyWorkEdit, keepsLocalTitle, useWorkEdits, type WorkEdit } from "./hooks/useWorkEdits";
 import { readPreference, rememberPreference } from "./uiPreferences";
-import { readNasDownloadPreference } from "./nasDownloadPreference";
 import { PlaybackScrubContext, type PlaybackScrubScope } from "./hooks/usePlaybackScrub";
 import { useNowPlayingQueue } from "./hooks/useNowPlayingQueue";
 import { usePlayerTransition } from "./hooks/usePlayerTransition";
@@ -260,14 +259,6 @@ function formatScanProgress(progress: ScanProgress, importing: boolean): string 
 
 export default function App() {
   const desktop = window.dlsitePlayer;
-  const checkedDownloads = useRef(false);
-  useEffect(() => {
-    if (checkedDownloads.current || !desktop?.supportsNasDownload || readNasDownloadPreference() !== true) return;
-    checkedDownloads.current = true;
-    // Reading the local config resumes pending native jobs in the host. Let
-    // startup continue even when credentials are unavailable until unlock.
-    void api.invoke(channels.nasDownloadConfig, { resume: true }).catch(() => {});
-  }, [desktop?.supportsNasDownload]);
   const [queryClient] = useState(() => new QueryClient({
     defaultOptions: { queries: { refetchOnWindowFocus: false } },
   }));
@@ -806,6 +797,14 @@ function AppContent() {
   const activeDetailVideo = detailPlaying?.type === "video" ? detailPlaying : null;
   const kikoeruRoot = activeRemoteRoot(libraryRoots, "kikoeru");
   const asmrRoot = activeRemoteRoot(libraryRoots, "asmr");
+  const downloadRoot = showKikoeru && window.dlsitePlayer?.supportsNasDownload ? kikoeruRoot : null;
+  const resumedRoot = useRef<number | undefined>(undefined);
+  useEffect(() => {
+    const id = downloadRoot?.id;
+    if (resumedRoot.current === id) return;
+    resumedRoot.current = id;
+    if (id) void api.invoke(channels.nasDownloadConfig, { resume: true, kikoeruRootId: id }).catch(() => {});
+  }, [downloadRoot?.id]);
   const favoriteWorks = useMemo(() => showingFavorites ? resolveFavorites(favorites.entries, allWorks, asmrRoot) : [],
     [showingFavorites, favorites.entries, allWorks, asmrRoot]);
   const favoriteCount = useMemo(() => favorites.entries.filter(entry =>
@@ -2744,6 +2743,7 @@ function AppContent() {
           onDownload={offline && detailRoot && isKikoeruWork(selectedWork)
             ? () => downloads.setSource(selectedWork) : undefined}
           selfHostedSource={selfHostedSource}
+          nativeDownloadRoot={downloadRoot ?? undefined}
           onOpenSelfHosted={handleOpenKikoeruDetails}
           kikoeruDeleteTarget={kikoeruDeleteTarget}
           onKikoeruDeleted={handleKikoeruDeleted}

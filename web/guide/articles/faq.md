@@ -82,11 +82,11 @@
 
 ### 在哪里找下载服务的 API 令牌？ {#token}
 
-只有独立下载服务需要此令牌。使用 [Docker Compose 模板](deploy.md#launch)时，令牌在 `deploy/nas-download/private/downloader/api-token`。请把它填在「设置 → 自建库下载」（0.3.2 中为「设置 → NAS 下载」），保管好令牌。
+只有独立下载服务需要此令牌。使用 [Docker Compose 模板](deploy.md#launch)时，令牌在 `deploy/nas-download/private/downloader/api-token`。请把它填在「设置 → 独立下载服务」（0.3.2 中为「设置 → NAS 下载」），保管好令牌。
 
 ### ASMR.ONE 详情里没有「保存到自建库」怎么办？ {#missing}
 
-在 0.3.2 中，这个按钮显示为「NAS」。开发版请确认已启用「自建库下载」，已保存原生下载目录或独立服务连接，且当前打开的是带有效 RJ 编号的 ASMR.ONE 作品。若已有文件，按钮会显示当前库存状态。详见[选择下载内容](nas.md#select)。
+开发版请先在「设置 → Kikoeru」启用入口并[连接服务器](kikoeru.md#connect)，再打开带有效 RJ 编号的 ASMR.ONE 作品。首次点「保存到自建库」时才需要选择目录。使用[独立下载服务](nas.md#connect)时，请检查服务连接。若已有文件，按钮会显示当前库存状态。已发布的 0.3.2 中，这个按钮显示为「NAS」。
 
 ### 「独立代理」未配置，下载会失败吗？ {#proxy}
 

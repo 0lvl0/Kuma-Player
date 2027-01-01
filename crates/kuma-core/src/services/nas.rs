@@ -58,6 +58,13 @@ pub(super) async fn dispatch(
         };
         let mut profiles = core.blocking(move |core| service.read(core)).await?;
         let status = match input.get("mode").and_then(Value::as_str) {
+            Some("default") => {
+                // The work page will choose a native folder. Deselect the
+                // independent service without forgetting its token or routes.
+                profiles.active = None;
+                profiles.native = None;
+                None
+            }
             Some("native") => {
                 let target = native::configure(core, &input).await?;
                 let status = native::status(target.watcher);
@@ -106,10 +113,17 @@ pub(super) async fn dispatch(
                 Ok((service.read(core)?, state.committed))
             })
             .await?;
-        let result = if let Some(target) = &profiles.native {
-            native::inventory(core, target, &work, root).await?
-        } else {
-            super::inventory::lookup(core, &work, profiles.current(), root).await?
+        let result = match &profiles.native {
+            // After switching servers, the work page asks about the new
+            // library before a folder has been chosen there.
+            Some(target)
+                if input["followKikoeru"] == true
+                    && root.is_some_and(|id| id != target.root_id) =>
+            {
+                super::inventory::lookup(core, &work, None, root).await?
+            }
+            Some(target) => native::inventory(core, target, &work, root).await?,
+            None => super::inventory::lookup(core, &work, profiles.current(), root).await?,
         };
         if core.services.downloads.lock().map_err(|_| BUSY)?.committed != revision {
             return Err("下载服务配置已变更，请重新检查库存。".into());
@@ -119,7 +133,11 @@ pub(super) async fn dispatch(
     let profiles = core.blocking(move |core| service.read(core)).await?;
     if action == "config" {
         if input["resume"] == true {
-            if let Some(target) = &profiles.native {
+            if let Some(target) = profiles.native.as_ref().filter(|target| {
+                input
+                    .get("kikoeruRootId")
+                    .is_none_or(|id| id == target.root_id)
+            }) {
                 native::resume(core, target);
             }
         }

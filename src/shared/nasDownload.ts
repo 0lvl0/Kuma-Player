@@ -27,7 +27,7 @@ export interface NasDownloadNativeConfig extends NasDownloadNativeInput {
   otherServiceUrls?: string[];
 }
 export type NasDownloadConfig = NasDownloadIndependentConfig | NasDownloadNativeConfig;
-export type NasDownloadConfigureInput = NasDownloadIndependentInput | NasDownloadNativeInput;
+export type NasDownloadConfigureInput = NasDownloadIndependentInput | NasDownloadNativeInput | { mode: "default" };
 
 export function isNasDownloadConfigured(config?: NasDownloadConfig | null): boolean {
   if (!config?.serviceUrl?.trim()) return false;

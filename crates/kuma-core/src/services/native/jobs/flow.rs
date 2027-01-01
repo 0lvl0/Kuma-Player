@@ -296,6 +296,55 @@ async fn watcher_confirms_all_audio_paths_and_keeps_only_our_task() {
 }
 
 #[tokio::test]
+async fn startup_resumes_only_the_selected_kikoeru() {
+    let fixture = Fixture::new().await;
+    let core = &fixture.core;
+    let state = &core.services.native_jobs;
+    // Keep the monitor from retiring immediately when there are no jobs.
+    let _guard = state.change.lock().await;
+    let resume = |id| {
+        core.dispatch(
+            "nasDownload:config",
+            json!({"resume":true,"kikoeruRootId":id}),
+        )
+    };
+    resume(fixture.target.root_id + 1).await.unwrap();
+    assert!(state.running.lock().unwrap().is_empty());
+    resume(fixture.target.root_id).await.unwrap();
+    assert!(state
+        .running
+        .lock()
+        .unwrap()
+        .contains_key(&super::key(&fixture.target)));
+}
+
+#[tokio::test]
+async fn default_mode_forgets_the_target_but_keeps_native_job_receipts() {
+    let fixture = Fixture::new().await;
+    fixture.state.lock().unwrap().complete_tracks = true;
+    let submitted = fixture.submit().await.unwrap();
+    fixture.wait_for("completed").await;
+    let config = fixture
+        .core
+        .dispatch("nasDownload:configure", json!({"mode":"default"}))
+        .await
+        .unwrap();
+    assert_eq!(config, json!({"serviceUrl":"","hasToken":false}));
+    fixture
+        .core
+        .dispatch(
+            "nasDownload:configure",
+            json!({"mode":"native","kikoeruRootId":fixture.target.root_id,"rootFolderName":FOLDER}),
+        )
+        .await
+        .unwrap();
+    let jobs = fixture.jobs().await;
+    assert_eq!(jobs[0]["id"], submitted["id"]);
+    assert_eq!(jobs[0]["state"], "completed");
+    assert_eq!(fixture.state.lock().unwrap().posts.len(), 1);
+}
+
+#[tokio::test]
 async fn existing_work_is_never_submitted_to_syncer() {
     let fixture = Fixture::new().await;
     fixture.state.lock().unwrap().preexisting = true;

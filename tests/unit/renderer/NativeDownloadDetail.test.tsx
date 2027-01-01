@@ -13,6 +13,7 @@ const target: NasDownloadNativeConfig = {
   mode: "native", serviceUrl: "http://127.0.0.1:8888", hasToken: false, kikoeruRootId: 12,
   rootFolderName: "音声", watcherEnabled: true, independentServiceUrl: "https://independent.example.test", independentHasToken: true,
 };
+const activeRoot = { id: target.kikoeruRootId, path: target.serviceUrl };
 const source = { sourceUrl: "https://api.asmr-200.com", workId: "RJ01000001" };
 const work = {
   sourceType: "kikoeru", id: "kikoeru:root-2:1000001", rootPaths: [source.sourceUrl], rjCode: source.workId,
@@ -48,9 +49,53 @@ function install(overrides: Record<string, () => unknown> = {}) {
 
 afterEach(() => { localStorage.clear(); vi.useRealTimers(); });
 
+it("更换目录时可以取消并保留勾选，提交失败时留在选择目录界面", async () => {
+  const invoke = install({
+    [channels.nasDownloadNativeTargets]: () => ({ serverUrl: target.serviceUrl, libraries: [target.rootFolderName, "备用库"] }),
+    [channels.nasDownloadConfigure]: () => { throw new Error("目录已被移除"); },
+  });
+  render(<NasSaveButton work={work} root={activeRoot} />);
+  fireEvent.click(await screen.findByRole("button", { name: "保存到自建库" }));
+  fireEvent.click(await screen.findByRole("checkbox", { name: "选择 02.wav" }));
+  fireEvent.click(screen.getByRole("button", { name: "更换目录" }));
+  const directory = await screen.findByRole("combobox", { name: "作品根目录" });
+  expect(directory).toHaveValue(target.rootFolderName);
+  fireEvent.change(directory, { target: { value: "备用库" } });
+  fireEvent.click(screen.getByRole("button", { name: "继续选择文件" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("目录已被移除");
+  expect(invoke).toHaveBeenCalledWith(channels.nasDownloadConfigure,
+    { mode: "native", kikoeruRootId: activeRoot.id, rootFolderName: "备用库" });
+  fireEvent.click(screen.getByRole("button", { name: "取消" }));
+  expect(screen.getByRole("checkbox", { name: "选择 02.wav" })).not.toBeChecked();
+  expect(screen.getByRole("dialog")).toHaveTextContent(target.rootFolderName);
+  expect(invoke).not.toHaveBeenCalledWith(channels.nasDownloadEnqueue, expect.anything());
+});
+
+it("首次读取目录失败可重试，单目录默认选中，关闭后迟到的库存结果不再弹出选文件", async () => {
+  let resolve!: (result: NasWorkInventory) => void;
+  const read = vi.fn().mockRejectedValueOnce(new Error("请先登录"))
+    .mockResolvedValue({ serverUrl: target.serviceUrl, libraries: [target.rootFolderName] });
+  const invoke = install({
+    [channels.nasDownloadConfig]: () => ({ serviceUrl: "", hasToken: false }),
+    [channels.nasDownloadNativeTargets]: read,
+    [channels.nasDownloadConfigure]: () => target,
+    [channels.nasDownloadInventory]: () => new Promise(done => { resolve = done; }),
+  });
+  render(<NasSaveButton work={work} root={activeRoot} />);
+  fireEvent.click(await screen.findByRole("button", { name: "保存到自建库" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("请先登录");
+  fireEvent.click(screen.getByRole("button", { name: "重新读取目录" }));
+  expect(await screen.findByRole("combobox", { name: "作品根目录" })).toHaveValue(target.rootFolderName);
+  fireEvent.click(screen.getByRole("button", { name: "继续选择文件" }));
+  fireEvent.click(await screen.findByRole("button", { name: "关闭下载内容选择" }));
+  await act(async () => resolve(missing));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(invoke).not.toHaveBeenCalledWith(channels.nasDownloadPreview, expect.anything());
+});
+
 it.each([true, false])("原生模式使用 Kikoeru 目标，不需要独立服务令牌，目录监控=%s", async watcherEnabled => {
   const invoke = install({ [channels.nasDownloadConfig]: () => ({ ...target, watcherEnabled, independentHasToken: false }) });
-  render(<NasSaveButton work={work} />);
+  render(<NasSaveButton work={work} root={activeRoot} />);
   fireEvent.click(await screen.findByRole("button", { name: "保存到自建库" }));
   const dialog = await screen.findByRole("dialog", { name: "选择下载内容" });
   expect(dialog).toHaveTextContent(target.rootFolderName);
@@ -74,7 +119,7 @@ it("外部删除后，旧的已完成任务不阻止手动重新选择和保存�
     [channels.nasDownloadJobs]: () => [completed],
     [channels.nasDownloadInventory]: () => ({ ...missing, state, job: completed }),
   });
-  render(<NasSaveButton work={work} />);
+  render(<NasSaveButton work={work} root={activeRoot} />);
   const check = await screen.findByRole("button", { name: "重新检查库存" });
   expect(screen.queryByRole("button", { name: "保存到自建库" })).toBeNull();
   state = "missing";
@@ -98,7 +143,7 @@ it("同一服务器切换根目录后关闭原预览，忽略前一目标的提�
   let resolve!: (inventory: NasWorkInventory) => void;
   const inventory = vi.fn(async () => missing);
   const invoke = install({ [channels.nasDownloadConfig]: () => config, [channels.nasDownloadInventory]: inventory });
-  render(<NasSaveButton work={work} />);
+  render(<NasSaveButton work={work} root={activeRoot} />);
   fireEvent.click(await screen.findByRole("button", { name: "保存到自建库" }));
   const confirm = await screen.findByRole("button", { name: "保存所选内容" });
   inventory.mockImplementationOnce(() => new Promise(done => { resolve = done; }));
@@ -122,7 +167,7 @@ it("下载目标已入库时不会把另一个正在浏览的库作为播放来�
   }) });
   function Detail() {
     const lookup = useKikoeruSource(work, root);
-    return <><NasSaveButton key={lookup?.key} work={work} lookup={lookup} />
+    return <><NasSaveButton root={activeRoot} work={work} lookup={lookup} />
       {lookup && <KikoeruSourceHint source={lookup} onOpen={vi.fn()} />}</>;
   }
   render(<QueryClientProvider client={new QueryClient()}><Detail /></QueryClientProvider>);
@@ -130,7 +175,7 @@ it("下载目标已入库时不会把另一个正在浏览的库作为播放来�
   expect(screen.getByText("下载目标已收录，当前 Kikoeru 尚未收录。")).toBeVisible();
   expect(screen.queryByRole("button", { name: "打开自建版本" })).toBeNull();
   expect(invoke).toHaveBeenCalledWith(channels.nasDownloadInventory, {
-    workId: source.workId, kikoeruRootId: root.id, includeDownloader: true,
+    workId: source.workId, kikoeruRootId: root.id, includeDownloader: true, followKikoeru: true,
   });
 });
 
@@ -161,7 +206,7 @@ it("即使已有同编号索引，也要等原生任务确认全部所选音视�
     [channels.nasDownloadJobs]: () => [job],
     [channels.nasDownloadRetry]: () => (job = { ...pending, state: "completed" }),
   });
-  render(<NasSaveButton work={work} />);
+  render(<NasSaveButton work={work} root={activeRoot} />);
   expect(await screen.findByRole("button", { name: "等待入库" })).toBeDisabled();
   expect(screen.queryByRole("button", { name: "已入库" })).toBeNull();
   job = { ...pending, retryInSeconds: null, error: "尚未扫描完成" };
@@ -175,7 +220,7 @@ it("即使已有同编号索引，也要等原生任务确认全部所选音视�
 it.each([0, 2])("原生任务与详情都按文件数显示已处理进度 %i / 5，不推测字节数", async completedFiles => {
   install({ [channels.nasDownloadJobs]: () => [{ ...pending, state: "downloading", totalFiles: 5, completedFiles,
     totalBytes: 100000, downloadedBytes: 0 }] });
-  render(<><Jobs config={target} /><NasSaveButton work={work} /></>);
+  render(<><Jobs config={target} /><NasSaveButton work={work} root={activeRoot} /></>);
   const progress = await screen.findByRole("progressbar", { name: `${pending.workId} 文件进度` });
   expect(progress).toHaveAttribute("max", "5");
   expect(progress).toHaveAttribute("value", String(completedFiles));

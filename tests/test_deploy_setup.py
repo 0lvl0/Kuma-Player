@@ -45,9 +45,9 @@ class SetupTest(unittest.TestCase):
             self.assertEqual(run.call_count, 2)
             for call in run.call_args_list:
                 self.assertEqual(call.args[0][-2:], ["config", "--quiet"])
-        self.assertIn("输入 2 选择自建库下载", prompts.call_args_list[0].args[0])
+        self.assertIn("输入 2 选择独立下载服务", prompts.call_args_list[0].args[0])
         self.assertIn("「音声漫画 → 远程音声漫画」中填写 http://192.168.1.4:8080", str(output.call_args_list))
-        self.assertIn("「设置 → 自建库下载 → 独立下载服务」中填写 http://192.168.1.4:41800", str(output.call_args_list))
+        self.assertIn("「设置 → 独立下载服务」中填写 http://192.168.1.4:41800", str(output.call_args_list))
         self.assertIn("VOICE_COMIC_PORT='8080'", (self.deploy / "voice-comic/.env").read_text(encoding="utf-8"))
         project = self.deploy / "nas-download"
         config = (project / ".env").read_text(encoding="utf-8")

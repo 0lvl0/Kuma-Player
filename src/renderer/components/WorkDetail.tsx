@@ -32,7 +32,7 @@ import { DetailSection, DetailToolbar } from "./DetailToolbar";
 import { OpenTrackActions } from "../mobile/MobileTrackActions";
 import { useTrackWindow, type FolderWindow } from "../mobile/useTrackWindow";
 import { audioExtensions } from "../../shared/mediaTypes";
-import type { LibraryMediaItem, LibrarySubtitleItem } from "../../shared/types";
+import type { LibraryMediaItem, LibraryRootSummary, LibrarySubtitleItem } from "../../shared/types";
 import fallbackCover from "../../../build/icon-source.png";
 import type { WorkSummary } from "./types";
 import { formatWorkDuration, getDlsiteProductPage, getWorkDisplayCode, getWorkTiming, normalizeWorkMetadata } from "./workMetadata";
@@ -70,6 +70,7 @@ interface WorkDetailProps {
   locate?: { fromFiles: boolean };
   backToWork?: boolean;
   selfHostedSource?: KikoeruSource;
+  nativeDownloadRoot?: LibraryRootSummary;
   onOpenSelfHosted?: (work: WorkSummary) => void;
   collectionAction?: ReactNode;
   lastPlayedRelativePath?: string;
@@ -534,6 +535,7 @@ function WorkDetailContent({
   locate,
   backToWork,
   selfHostedSource,
+  nativeDownloadRoot,
   onOpenSelfHosted,
   collectionAction,
   onBack,
@@ -806,7 +808,7 @@ function WorkDetailContent({
       {tauri && collectionAction}
       {secondary && playButton(secondary, true)}
       {!tauri && codeActions}
-      <NasSaveButton key={selfHostedSource?.key} work={work} lookup={selfHostedSource} />
+      <NasSaveButton work={work} lookup={selfHostedSource} root={nativeDownloadRoot} />
     </div>
   );
 

@@ -3,7 +3,7 @@ import type { RouteChange, RouteMode, RouteService, RouteStatus } from "../../sh
 import { normalizeKikoeruBaseUrl } from "../../shared/kikoeruProvider";
 import { hasHttpScheme, serviceAddress } from "./ServiceAddress";
 
-const names = { kikoeru: "Kikoeru", nas: "自建库下载", comic: "音声漫画" } as const;
+const names = { kikoeru: "Kikoeru", nas: "独立下载服务", comic: "音声漫画" } as const;
 const add = "new";
 
 function message(error: unknown) {
