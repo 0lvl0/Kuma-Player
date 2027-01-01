@@ -16,6 +16,112 @@ const bundle = await build({
   ` },
 });
 
+async function settle(page) {
+  await page.evaluate(() => Promise.all(document.getAnimations().filter(a =>
+    a.timeline === document.timeline && a.effect.getTiming().iterations !== Infinity)
+    .map(a => a.finished.catch(() => {}))));
+}
+
+async function resume(page) {
+  const session = await page.context().newCDPSession(page);
+  // A CDP freeze alone can leave visibilityState "visible" in headless Chromium.
+  const visibility = hidden => page.evaluate(hidden => {
+    for (const [key, value] of Object.entries({ hidden: true, visibilityState: "hidden" })) {
+      if (hidden) Object.defineProperty(document, key, { configurable: true, value });
+      else delete document[key];
+    }
+    document.dispatchEvent(new Event("visibilitychange"));
+  }, hidden);
+  try {
+    await visibility(true);
+    await session.send("Page.setWebLifecycleState", { state: "frozen" });
+    await session.send("Page.setWebLifecycleState", { state: "active" });
+    await visibility(false);
+  } finally {
+    await session.detach();
+  }
+  await settle(page);
+}
+
+async function checkToolbar(page, detail, buttons) {
+  const toolbar = page.locator(".work-detail-toolbar:visible");
+  await toolbar.waitFor();
+  await settle(page);
+  assert.ok(await toolbar.evaluate(el => !el.closest("[data-detail-viewport]")),
+    "Keep the iOS toolbar outside the reused scroll surface");
+  assert.deepEqual(await toolbar.evaluate(el => [null, "::after"].map(pseudo =>
+    getComputedStyle(el, pseudo).backdropFilter)), ["none", "none"]);
+  const clip = await toolbar.boundingBox();
+  assert.ok(clip.y >= 0 && clip.y < 1 && clip.height >= 44, detail + " toolbar moved off the top");
+  async function snapshot(stage) {
+    assert.deepEqual(await toolbar.boundingBox(), clip);
+    const png = await page.screenshot({ clip, scale: "css" });
+    // A blank compositor layer can still be clickable, with two identical
+    // screenshots. Measure the glyphs inside each button, excluding borders.
+    const readings = await toolbar.evaluate(async (bar, data) => {
+      const image = new Image();
+      image.src = "data:image/png;base64," + data;
+      await image.decode();
+      const canvas = new OffscreenCanvas(image.width, image.height);
+      const context = canvas.getContext("2d", { willReadFrequently: true });
+      context.drawImage(image, 0, 0);
+      const box = bar.getBoundingClientRect();
+      return Array.from(bar.querySelectorAll("button"), button => {
+        const { x, y, width, height } = button.getBoundingClientRect();
+        const hit = button.contains(document.elementFromPoint(x + width / 2, y + height / 2));
+        const pixels = context.getImageData(x - box.x + 7, y - box.y + 7, width - 14, height - 14).data;
+        const brightness = i => (pixels[i] + 2 * pixels[i + 1] + pixels[i + 2]) / 4;
+        const background = brightness(0);
+        let ink = 0;
+        for (let i = 4; i < pixels.length; i += 4) if (Math.abs(brightness(i) - background) > 60) ink++;
+        return { name: button.getAttribute("aria-label") || button.textContent.trim(), hit, ink };
+      });
+    }, png.toString("base64"));
+    for (const name of buttons) {
+      assert.ok(readings.some(button => name.test(button.name)), `${detail} ${stage}: missing ${name}`);
+    }
+    for (const { name, hit, ink } of readings) {
+      assert.ok(hit && ink > 24, `${detail} ${stage} ${name}: hit=${hit}, contrasting pixels=${ink}`);
+    }
+    return png;
+  }
+  const before = await snapshot("before resume");
+  await resume(page);
+  assert.ok(before.equals(await snapshot("after resume")), detail + " toolbar changed after resume");
+  return clip;
+}
+
+async function recentVideoToAudio(page) {
+  await page.locator('[data-recent-source="comic"] .work-card-main').click();
+  await page.waitForFunction(() => document.querySelector(".video-immersive video")?.currentTime > 0);
+  await page.getByRole("button", { name: "暂停", exact: true }).click();
+  assert.ok(await page.locator(".video-immersive video").evaluate(el => el.paused && !el.ended));
+  await resume(page);
+  assert.ok(await page.locator('.mobile-page[data-page="recent"]').evaluate(el =>
+    el.inert && getComputedStyle(el).visibility === "visible" && getComputedStyle(el).pointerEvents === "none"),
+    "Keep the covered iOS page painted but inert through video resume");
+  await page.locator(".now-playing-video-back").click();
+  const dock = page.locator(".player-video-dock video");
+  await dock.waitFor();
+  const audio = page.getByRole("button", { name: "打开作品 潮声" });
+  await audio.click();
+  const buttons = [/^返回/, /^下载到本机$/, /^刷新文件$/];
+  const top = await checkToolbar(page, "Audio after docking paused video", buttons);
+  assert.ok(await dock.evaluate(el => el.paused && el.videoWidth > 0));
+  assert.ok(await page.locator(".detail-stack").evaluate(el => {
+    el.scrollTop = el.scrollHeight;
+    return el.scrollTop > 0;
+  }));
+  assert.deepEqual(await checkToolbar(page, "Scrolled audio", buttons), top);
+  const tabs = await page.locator(".work-detail-tabs").boundingBox();
+  assert.equal(tabs.y, top.y + top.height, "Pinned tabs must meet the toolbar without an empty row");
+  await page.getByRole("button", { name: "下载到本机" }).click();
+  await page.getByRole("group", { name: "离线文件" }).waitFor();
+  await page.getByRole("button", { name: "关闭离线下载" }).click();
+  await page.locator(".work-detail-back").click();
+  await audio.waitFor();
+}
+
 async function exercise(browser, platform, width, height, wheel = false) {
   const mobile = platform === "ios" || platform === "android";
   const mac = platform === "darwin";
@@ -30,15 +136,45 @@ async function exercise(browser, platform, width, height, wheel = false) {
       <body><div id="root"></div></body></html>`,
   }) : route.abort());
   await page.goto("https://player.invalid/");
-  await page.evaluate(({ mobile, platform }) => {
+  await page.evaluate(async ({ mobile, platform }) => {
     const items = Array.from({ length: 32 }, (_, i) => {
       const id = "voice-comic:test:video-" + i;
       return { id: "voice-comic:test:work-" + i, title: "夏日漫画 " + (i + 1), videoCount: 1, subtitleFiles: [],
         mediaFiles: [{ id, type: "video", path: id, relativePath: "原版.mp4", url: "voice-comic://media/test/" + i }] };
     });
+    const ios = platform === "ios";
+    const lastPlayedAt = new Date().toISOString();
+    const root = { id: 1, type: "kikoeru", path: "https://catalog.invalid", status: "available", name: "测试",
+      workDirectoryDepth: 1, workCount: 1 };
+    const audio = { id: "kikoeru:root-1:101", title: "潮声", sourceType: "kikoeru", rootPaths: [root.path],
+      lastPlayedAt, workKind: "folder", language: "zh", audioCount: 30, imageCount: 0, videoCount: 0,
+      subtitleFiles: [], mediaFiles: Array.from({ length: 30 }, (_, i) => ({ type: "audio", id: "a" + i,
+        path: i + ".wav", relativePath: i + ".wav", url: root.path + "/" + i + ".wav" })) };
+    if (ios) {
+      // Exercise the real video element with a silent, in-memory clip.
+      const canvas = document.createElement("canvas");
+      const context = canvas.getContext("2d");
+      const stream = canvas.captureStream(10);
+      const recorder = new MediaRecorder(stream);
+      const clip = new Promise(resolve => recorder.ondataavailable = event => resolve(event.data));
+      recorder.start();
+      for (let i = 0; i < 10; i++) {
+        context.fillRect(10 * i, 10, 10, 10);
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+      recorder.stop();
+      stream.getTracks().forEach(track => track.stop());
+      items[0].mediaFiles[0].url = URL.createObjectURL(await clip);
+    }
     window.dlsitePlayer = { isTauri: true, isMobile: mobile, platform, supportsVoiceComics: true,
+      offline: ios ? { list: async () => ({ albums: [], availableBytes: 1e9 }), progress: async () => null } : undefined,
       nativeGallerySwipes: platform === "darwin", on: () => () => {},
       async invoke(channel, payload) {
+        if (ios && channel === "library:listRoots") return [root];
+        if (ios && channel === "library:listWorks") return [audio];
+        if (ios && (channel === "kikoeru:getTracks" || channel === "kikoeru:getWork")) return audio;
+        if (ios && channel === "voiceComic:recentWorks") return [{ ...items[0], lastPlayedAt }];
+        if (ios && channel === "voiceComic:rememberWork") return { lastPlayedAt };
         if (channel === "settings:get") return payload === "voiceComic.enabled" ? true : null;
         if (channel === "voiceComic:getConfig") return { configured: true, sourceId: "test" };
         if (channel === "voiceComic:getScanStatus") return { running: false };
@@ -53,6 +189,7 @@ async function exercise(browser, platform, width, height, wheel = false) {
   assert.equal(page.url(), "https://player.invalid/");
   assert.match(await page.title(), /Kuma Player/);
   assert.equal(await page.locator("vite-error-overlay").count(), 0);
+  if (platform === "ios") await recentVideoToAudio(page);
   await page.getByRole("button", { name: mobile ? "漫画" : "音声漫画", exact: true }).click();
   const list = page.locator(".voice-comic-library");
   await list.locator(".voice-comic-card").first().waitFor();
@@ -64,24 +201,11 @@ async function exercise(browser, platform, width, height, wheel = false) {
   await card.click();
   const row = page.locator(".comic-work-version");
   await row.waitFor();
-  await page.evaluate(() => Promise.all(document.getAnimations().filter(a =>
-    a.timeline === document.timeline && a.effect.getTiming().iterations !== Infinity)
-    .map(a => a.finished.catch(() => {}))));
   if (platform === "ios") {
-    const toolbar = page.locator(".work-detail-toolbar");
-    const clip = await toolbar.boundingBox();
-    const before = await page.screenshot({ clip });
-    const session = await page.context().newCDPSession(page);
-    await session.send("Page.setWebLifecycleState", { state: "frozen" });
-    await session.send("Page.setWebLifecycleState", { state: "active" });
-    await session.detach();
-    // A lost WebKit layer can still pass a DOM visibility or click check.
-    assert.ok(before.equals(await page.screenshot({ clip })), "Toolbar changed after resume");
-    assert.deepEqual(await toolbar.evaluate(el => [null, "::after"].map(pseudo =>
-      getComputedStyle(el, pseudo).backdropFilter)), ["none", "none"]);
-    await toolbar.locator(".work-detail-collection-button").click();
+    await checkToolbar(page, "Comic", [/^返回音声漫画$/, /^添加到 Kuma 播放列表$/]);
+    await page.locator(".work-detail-toolbar .work-detail-collection-button").click();
     await page.getByRole("button", { name: "关闭列表选择" }).click();
-  }
+  } else await settle(page);
   const { x, y } = await row.evaluate(target => {
     target.addEventListener("click", () => { throw Error("A swipe started playback"); });
     const r = target.getBoundingClientRect();

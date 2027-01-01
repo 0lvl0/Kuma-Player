@@ -5,6 +5,7 @@ import type { NativeAudio, NativeAudioState, NativeRequest } from "../../../src/
 import type { LibraryWorkSummary } from "../../../src/shared/types";
 import { usePlaybackSession, type PlayableMediaItem, type PlaybackSession } from "../../../src/renderer/hooks/usePlaybackSession";
 import { useNativeAudio } from "../../../src/renderer/mobile/useNativeAudio";
+import { PlaybackScrubContext } from "../../../src/renderer/hooks/usePlaybackScrub";
 import { MobileMini } from "../../../src/renderer/mobile/MobileMini";
 import { PlaybackDiagnostics } from "../../../src/renderer/components/PlaybackDiagnostics";
 import { gatewayReady } from "../../../src/renderer/tauri/mediaRecovery";
@@ -822,6 +823,29 @@ it("原生迷你栏不创建网页音频对象，丢弃隐藏期间旧值并在�
   expect(buffer()).toContain("75% 100%");
   act(() => clock.update(30));
   expect(buffer()).toBe("");
+});
+
+it("原生迷你栏复用时钟切到离线副本时清除缓冲，进度继续更新", () => {
+  const clock = audioClock(vi.fn());
+  const mini = (offline: boolean) => (
+    <PlaybackScrubContext.Provider value={{ offline, mediaUrl: "native:test", transport: { current: null } }}>
+      <MobileMini nativeClock={clock} currentMediaType="audio" currentMediaUrl="native:test"
+        workTitle="海边" creator={null} trackName="01.wav" coverPath={null} playing durationSeconds={40}
+        currentTime={0} togglePlay={vi.fn()} />
+    </PlaybackScrubContext.Provider>
+  );
+  const { container, rerender } = render(mini(false));
+  const buffer = () => container.querySelector<HTMLElement>(".mobile-mini-buffer")!.style.getPropertyValue("--buffered-ranges");
+  act(() => clock.update(10, 20));
+  expect(buffer()).toContain("25% 50%");
+  rerender(mini(true));
+  expect(buffer()).toBe("");
+  act(() => clock.update(30, 40));
+  expect(buffer()).toBe("");
+  expect(container.querySelector(".mobile-mini-progress")).toHaveStyle({ transform: "scaleX(0.75)" });
+  rerender(mini(false));
+  act(() => clock.update(20, 30));
+  expect(buffer()).toContain("50% 75%");
 });
 
 it("诊断页显示真实系统音频状态和序号，不显示作品名或链接",async()=>{

@@ -19,8 +19,9 @@ function fill(duration: number, ranges: readonly Span[]) {
 
 export function useBufferedRanges(duration: number, clock?: AudioClock): CSSProperties {
   const scope = useContext(PlaybackScrubContext);
-  const native = useAudioBuffer(clock);
-  const total = Number.isFinite(duration) && duration > 0 ? duration : 0;
+  // A decoder can report read-ahead even when the entire file is on disk.
+  const native = useAudioBuffer(scope?.offline ? undefined : clock);
+  const total = !scope?.offline && Number.isFinite(duration) && duration > 0 ? duration : 0;
   const [web, setWeb] = useState<{ source: typeof scope; total: number; fill?: string }>();
 
   useEffect(() => {

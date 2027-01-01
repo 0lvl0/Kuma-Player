@@ -286,7 +286,7 @@
 .mobile-settings-local .settings-error { padding: 0 14px 10px; }
 .mobile-settings-services button { width: 100%; color: var(--fs-text); padding: 8px 14px; min-height: 54px; }
 .mobile-settings-services button + button { border-top: 1px solid var(--fs-border); }
-.mobile-app .app-shell .detail-stack { --detail-toolbar-height: 57px; }
+.mobile-app .app-shell :is(.detail-stack, .detail-toolbar-slot) { --detail-toolbar-height: 57px; }
 .mobile-app .app-shell .work-detail-toolbar { align-items: center; padding: 6px 12px; gap: 6px; }
 .mobile-app .app-shell .work-detail-toolbar-actions { flex-wrap: nowrap; gap: 6px; }
 .mobile-app .app-shell .work-detail-toolbar button { flex: none; min-height: 44px; }

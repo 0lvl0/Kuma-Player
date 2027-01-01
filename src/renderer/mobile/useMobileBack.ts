@@ -273,7 +273,7 @@ export function useMobileBack(mobile: boolean, onBack: () => boolean, preview?: 
       if (player && (panel.matches("[data-pulling]") || panel.querySelector(".mobile-reading-queue:not([inert])"))) return;
       // The reusable iOS scroll surface is empty when Settings covers a catalog.
       const sibling = panel.previousElementSibling;
-      const under = sibling?.matches("[data-detail-viewport]:empty") ? sibling.previousElementSibling : sibling;
+      const under = sibling?.matches("[data-detail-frame]:not(.mobile-page)") ? sibling.previousElementSibling : sibling;
       const width = dialog ? window.innerWidth : panel.offsetWidth;
       const previous = !player && !dialog && under instanceof HTMLElement &&
         under.matches(".mobile-page, .workspace > .detail-stack") ? under : undefined;

@@ -1,4 +1,5 @@
 import { isAsmrServerUrl } from "../shared/kikoeruProvider";
+import { isOfflineWorkId } from "../shared/offline";
 import type { LibraryMediaItem, LibraryWorkSummary } from "../shared/types";
 import { getWorkDisplayCode } from "./components/workMetadata";
 
@@ -29,7 +30,7 @@ interface QueueWork {
 
 function source(work: LibraryWorkSummary) {
   if (work.sourceType === "kikoeru") return work.rootPaths?.some(isAsmrServerUrl) ? "ASMR.ONE" : "Kikoeru";
-  return work.id.startsWith("local:offline:") ? "离线" : "本地";
+  return isOfflineWorkId(work.id) ? "离线" : "本地";
 }
 
 function title(work: LibraryWorkSummary) {

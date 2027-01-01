@@ -82,5 +82,8 @@
   .comic-work-source a { min-height: 40px; }
 }
 @media (max-width: 359px) {
-  .mobile-app .app-shell .comic-work-detail .work-detail-toolbar button { font-size: 12px; padding-inline: 5px; }
+  .mobile-app .app-shell :is(.comic-work-detail, [data-detail-frame]:has(.comic-work-detail)) .work-detail-toolbar button {
+    font-size: 12px;
+    padding-inline: 5px;
+  }
 }

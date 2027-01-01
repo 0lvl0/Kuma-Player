@@ -1,4 +1,4 @@
 {
   "identifier": "org.kumaplayer.mobile",
-  "bundle": {"iOS": {"minimumSystemVersion": "16.0", "bundleVersion": "1"}}
+  "bundle": {"iOS": {"minimumSystemVersion": "16.0", "bundleVersion": "3"}}
 }

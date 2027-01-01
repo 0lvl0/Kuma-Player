@@ -1,11 +1,10 @@
 import type { QueryClient } from "@tanstack/react-query";
 import { channels } from "../../main/ipc/channels";
-import type { OfflineAlbum, OfflineStore, OfflineSummary } from "../../shared/offline";
+import { isOfflineWorkId, type OfflineAlbum, type OfflineStore, type OfflineSummary } from "../../shared/offline";
 
 export const offlineIndex = ["offline", "summary"] as const;
 export const offlineDetails = ["offline", "files"] as const;
 export const offlineFiles = (id: string) => [...offlineDetails, id] as const;
-const localAlbum = (id: string) => id.startsWith("local:offline:");
 export const localRead = { networkMode: "always", retry: false } as const;
 
 type Detail = { album?: OfflineAlbum; availableBytes: number | null };
@@ -23,13 +22,13 @@ export function fileQuery(store: OfflineStore, id: string) {
     ...localRead, queryKey: offlineFiles(id),
     queryFn: async (): Promise<Detail> => {
       const { albums, availableBytes } = await store.list(id);
-      const album = localAlbum(id) ? albums.find(a => a.work.id === id) : albums[0];
+      const album = isOfflineWorkId(id) ? albums.find(a => a.work.id === id) : albums[0];
       return { album, availableBytes };
     },
     // A remote ID may map to another account on the next visit. Only a local
     // ID identifies a durable album. Always re-check space when opening the picker.
-    staleTime: localAlbum(id) ? 30_000 : 0,
-    gcTime: localAlbum(id) ? Infinity : 0,
+    staleTime: isOfflineWorkId(id) ? 30_000 : 0,
+    gcTime: isOfflineWorkId(id) ? Infinity : 0,
   };
 }
 
@@ -42,7 +41,7 @@ function verifyDirectories(client: QueryClient, cards: OfflineSummary[]) {
     queryKey: [channels.libraryWorkFiles],
     predicate: ({ queryKey, state }) => {
       const id = String(queryKey[1]);
-      if (!localAlbum(id)) return false;
+      if (!isOfflineWorkId(id)) return false;
       const card = verified.get(id);
       // Different files can go missing without changing the counts.
       if (!card || card.missing) return true;
@@ -145,7 +144,7 @@ export type OfflineOperation = {
 // An interrupted download may have committed some of its files. Reconcile just
 // this album even if the picker was closed, without refreshing unrelated works.
 export async function reconcileAlbum(client: QueryClient, store: OfflineStore, op: OfflineOperation, knownId?: string) {
-  if (knownId && !localAlbum(knownId)) knownId = undefined;
+  if (knownId && !isOfflineWorkId(knownId)) knownId = undefined;
   const source = "download" in op ? op.download.workId : op.id;
   const pickerOpen = client.getQueryCache().find({ queryKey: offlineFiles(source) })?.isActive();
   const target = knownId && !pickerOpen ? knownId : source;
@@ -165,7 +164,7 @@ export async function reconcileAlbum(client: QueryClient, store: OfflineStore, o
   }
   const { album } = current;
   const id = knownId ?? ("download" in op ? album?.work.id : op.id);
-  if (!id || !localAlbum(id)) return {};
+  if (!id || !isOfflineWorkId(id)) return {};
   if (!album && "download" in op) {
     // An absent result after a successful save is inconclusive, not a removal.
     void client.invalidateQueries({ queryKey: offlineIndex });

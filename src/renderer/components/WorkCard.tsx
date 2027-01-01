@@ -9,6 +9,7 @@ import type { CollectionSummary } from "./types";
 import { isWorkMetadataPending, normalizeWorkMetadata } from "./workMetadata";
 import { WorkCoverBadges } from "./WorkCoverBadges";
 import { isVoiceComicWork } from "../voiceComicAppCatalog";
+import { isOfflineWorkId } from "../../shared/offline";
 import { CardArtwork, localCardPreview } from "./CardArtwork";
 import { ComicCover } from "./ComicCover";
 
@@ -138,7 +139,7 @@ export const WorkCard = memo(function WorkCard({
   const voiceComic = isVoiceComicWork(work);
   const asmr = work.sourceType === "kikoeru" && work.rootPaths?.some(isAsmrServerUrl);
   const comicEdition = voiceComic ? voiceComicEditionLabel(work) : null;
-  const offline = recent && work.id.startsWith("local:offline:");
+  const offline = recent && isOfflineWorkId(work.id);
   const sourceKey = voiceComic ? "comic" : asmr ? "asmr" : offline ? "offline" : work.sourceType;
   const source = sourceTypeLabel(sourceKey);
   const sourceLabel = recent ? <b className="recent-source">{source}</b> : source;

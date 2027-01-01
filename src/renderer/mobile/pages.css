@@ -19,8 +19,12 @@
 .mobile-page { position: absolute; inset: 0; background: var(--fs-bg); }
 .mobile-page[inert] { visibility: hidden; pointer-events: none; }
 .mobile-page[data-revealed] { visibility: visible; }
+/* Keep the page under an iOS video painted, including across app suspension.
+   The opaque video still owns input, and the page underneath stays inert. */
+.player-immersive .mobile-pages-stack:has(> [data-detail-frame]) > .mobile-page:last-child,
+.player-immersive .mobile-pages-stack > .mobile-page:has(+ [data-detail-frame]:not(.mobile-page)),
 .mobile-pages-stack[data-preview] > .mobile-page:last-child,
-.mobile-pages-stack[data-preview] > .mobile-page:has(+ [data-detail-viewport]:empty) { visibility: visible; }
+.mobile-pages-stack[data-preview] > .mobile-page:has(+ [data-detail-frame]:not(.mobile-page)) { visibility: visible; }
 .mobile-page[data-departing] { box-shadow: -8px 0 26px #15112422; }
 .mobile-page[data-departing]:not([data-departing="returning"]) { pointer-events: none; }
 .mobile-app .app-shell .workspace > :is(.mobile-player, .mobile-video.video-immersive) {
@@ -44,7 +48,7 @@
   border-radius: 18px;
 }
 @media (prefers-reduced-motion: no-preference) {
-  .mobile-app .mobile-page:is([data-page="detail"], [data-page="preference"], [data-page="playlist"]):not([data-detail-viewport]),
+  .mobile-app .mobile-page:is([data-page="detail"], [data-page="preference"], [data-page="playlist"]):not([data-detail-frame]),
   .mobile-app [data-detail-viewport] > .work-detail {
     animation: mobile-page-in 265ms cubic-bezier(.18,.78,.18,1);
   }
@@ -52,16 +56,30 @@
   @keyframes mobile-page-in { from { transform: translateX(40%); opacity: .45; } }
 }
 
-/* Keep the iOS pan target in place. Only its contents enter and leave.
-   The surrounding stack clips the animation without adding a scroll port. */
-.mobile-pages-stack:has(> [data-detail-viewport]) { overflow: clip; }
-.mobile-app .app-shell [data-detail-viewport] {
+/* iOS keeps the toolbar in normal flow above the scroll port. Only the body
+   enters with a transform. Interactive Back still moves the complete page. */
+.mobile-pages-stack:has(> [data-detail-frame]) { overflow: clip; }
+.mobile-app .app-shell [data-detail-frame] {
   position: absolute;
   inset: 0;
+  display: grid;
+  grid-template: auto minmax(0, 1fr) / minmax(0, 1fr);
+}
+.mobile-app [data-detail-frame]:not(.mobile-page) { pointer-events: none; }
+.mobile-app .app-shell .detail-toolbar-slot > .work-detail-toolbar {
+  position: static;
+  z-index: auto;
+  margin-inline: 0;
+  box-shadow: none;
+}
+.mobile-app .app-shell [data-detail-viewport] {
+  min-height: 0;
   overflow: hidden scroll;
 }
-.mobile-app [data-detail-viewport]:empty { pointer-events: none; }
-.mobile-app .app-shell [data-detail-viewport].detail-stack { animation: none; }
+.mobile-app .app-shell [data-detail-viewport].detail-stack {
+  --detail-toolbar-height: 0px;
+  animation: none;
+}
 
 /* Let the audio tint and the rounded corners travel through the safe areas
    with the sheet. Keep every control within the usable viewport. */

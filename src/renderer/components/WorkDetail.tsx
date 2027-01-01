@@ -27,6 +27,7 @@ import {
 } from "@phosphor-icons/react";
 import { createContext, memo, type ReactNode, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { queueMenuKeys } from "../queueWork";
+import { DetailSection, DetailToolbar } from "./DetailToolbar";
 import { OpenTrackActions } from "../mobile/MobileTrackActions";
 import { useTrackWindow, type FolderWindow } from "../mobile/useTrackWindow";
 import { audioExtensions } from "../../shared/mediaTypes";
@@ -865,8 +866,8 @@ function WorkDetailContent({
   };
 
   return (
-    <section className="detail-panel work-detail" aria-label="作品详情">
-      <div className="work-detail-toolbar">
+    <DetailSection className="detail-panel work-detail" aria-label="作品详情">
+      <DetailToolbar>
         <button className="work-detail-back" data-page-back onClick={onBack} type="button">
           <ArrowLeft aria-hidden="true" size={18} weight="bold" />
           {compact ? "返回" : backToWork ? "返回上一部作品" : "返回作品库"}
@@ -907,7 +908,7 @@ function WorkDetailContent({
             </button>
           ) : null}
         </div>
-      </div>
+      </DetailToolbar>
 
       {fileRefreshError ? <p className="work-detail-refresh-error" role="alert">{fileRefreshError}</p> : null}
       {subtitleFeedback ? <p className="work-detail-subtitle-feedback" role="status">{subtitleFeedback}</p> : null}
@@ -1070,7 +1071,7 @@ function WorkDetailContent({
           </div>
         </section>
       </div>
-    </section>
+    </DetailSection>
   );
 }
 

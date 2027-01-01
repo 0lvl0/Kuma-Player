@@ -1,4 +1,5 @@
 import { ArrowLeft, CaretRight, DownloadSimple, X } from "@phosphor-icons/react";
+import { DetailSection, DetailToolbar } from "./DetailToolbar";
 import { isCancelledError, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { OfflineAlbum, OfflineStore, OfflineSummary } from "../../shared/offline";
@@ -250,12 +251,12 @@ export function OfflineFileManager({ downloads, album, playing, onBack }: {
   downloads: Downloads; album: OfflineAlbum; playing: boolean; onBack: () => void;
 }) {
   const { detail } = downloads;
-  return <section className="work-detail offline-manager" aria-label="管理离线文件">
-    <div className="work-detail-toolbar">
+  return <DetailSection className="work-detail offline-manager" aria-label="管理离线文件">
+    <DetailToolbar>
       <button type="button" className="work-detail-back" data-page-back onClick={onBack}>
         <ArrowLeft size={18} aria-hidden="true" />返回离线下载
       </button>
-    </div>
+    </DetailToolbar>
     <div className="offline-manager-content">
       {downloads.status}
       {(detail.isError || (detail.isSuccess && !detail.data.album && !downloads.busy))
@@ -266,7 +267,7 @@ export function OfflineFileManager({ downloads, album, playing, onBack }: {
         busy={downloads.busy || detail.isError || detail.isFetching} playing={playing}
         remove={paths => downloads.remove(album.work.id, paths)} />}
     </div>
-  </section>;
+  </DetailSection>;
 }
 
 // Only the explicit file picker is modal. The offline collection and file

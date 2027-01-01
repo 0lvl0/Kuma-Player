@@ -115,8 +115,10 @@ it.each([false, true])("从别的作品定位当前音轨，逐层返回原文�
   click("展开文件夹 YES");
   click("展开文件夹 分支");
   const detail = () => screen.getByRole("region", { name: "作品详情" });
+  const scroller = () => within(detail()).getByRole("heading", { level: 1 }).closest(".detail-stack")!;
   const original = detail();
-  original.closest(".detail-stack")!.scrollTop = 463;
+  const originalScroll = scroller();
+  originalScroll.scrollTop = 463;
   vi.mocked(HTMLMediaElement.prototype.play).mockClear();
   vi.mocked(HTMLMediaElement.prototype.load).mockClear();
 
@@ -128,14 +130,16 @@ it.each([false, true])("从别的作品定位当前音轨，逐层返回原文�
   click("打开正在播放详情");
   fireEvent.click(await screen.findByRole("button", { name: "定位当前音轨" }));
   expect(container.querySelectorAll(".detail-stack")).toHaveLength(2);
-  detail().closest(".detail-stack")!.scrollTop = 56;
+  expect(scroller()).not.toBe(originalScroll);
+  scroller().scrollTop = 56;
   click("返回上一部作品");
 
   expect(detail()).toBe(original);
   expect(within(detail()).getByRole("heading", { name: "星夜" })).toBeVisible();
   const files = within(detail()).getByRole("tabpanel", { name: /文件/ });
   expect(within(files).getByRole("button", { name: "收起文件夹 分支" })).toBeVisible();
-  expect(detail().closest(".detail-stack")!.scrollTop).toBe(463);
+  expect(scroller()).toBe(originalScroll);
+  expect(scroller().scrollTop).toBe(463);
   click("返回作品库");
   await screen.findByRole("button", { name: "打开作品 星夜" });
   expect(container.querySelector(".local-library-body")!.scrollTop).toBe(177);

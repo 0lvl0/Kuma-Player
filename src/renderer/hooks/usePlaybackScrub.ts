@@ -11,6 +11,7 @@ export interface ScrubTransport {
 // The footer owns the media clock, even when the visible slider is in the video view.
 export interface PlaybackScrubScope {
   mediaUrl: string | null;
+  offline?: boolean;
   mediaRef?: RefObject<HTMLMediaElement | null>;
   transport: RefObject<ScrubTransport | null>;
 }

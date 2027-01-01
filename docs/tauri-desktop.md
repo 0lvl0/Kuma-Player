@@ -2,7 +2,7 @@
 
 Kuma Player 桌面版使用 Tauri 2 和 React。应用标识为 `org.kumaplayer.next`。Mac 使用本地临时签名，安装前请核对来源和校验值，具体步骤见[安装指南](../web/guide/articles/install.md)。
 
-本文对应 0.3.2 Build 1。macOS 和 Windows 共用桌面构建号，详见[更新日志](../CHANGELOG.md)。
+本文对应 0.3.2 Build 3。macOS 和 Windows 共用桌面构建号，详见[更新日志](../CHANGELOG.md)。
 
 ## 资料库与连接
 

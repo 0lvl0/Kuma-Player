@@ -4,7 +4,7 @@ Kuma Player 是一款跨平台音声播放器，支持 macOS、Windows、iOS、i
 
 [安装与个人签名](web/guide/articles/install.md) · [快速开始](docs/getting-started.md) · [播放与字幕](web/guide/articles/playback.md) · [更新日志](CHANGELOG.md) · [常见问题](web/guide/articles/faq.md) · [反馈与建议](https://github.com/0lvl0/Kuma-Player/issues/new/choose)
 
-**0.3.2 · Build 1**　[GitHub Releases](https://github.com/0lvl0/Kuma-Player/releases) 提供各平台的发布记录。安装前请按[安装指南](web/guide/articles/install.md)选择对应文件并核对 SHA-256。安装后可在「设置 → 软件更新」查看版本和构建号。
+**0.3.2 · Build 3**　[GitHub Releases](https://github.com/0lvl0/Kuma-Player/releases) 提供各平台的发布记录。安装前请按[安装指南](web/guide/articles/install.md)选择对应文件并核对 SHA-256。安装后可在「设置 → 软件更新」查看版本和构建号。
 
 ## 开始听
 

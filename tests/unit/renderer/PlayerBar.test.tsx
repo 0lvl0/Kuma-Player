@@ -371,8 +371,8 @@ describe("进度条跳转", () => {
       length: ranges.length, start: (n: number) => ranges[n][0], end: (n: number) => ranges[n][1],
     }) });
     const seek = vi.fn();
-    const timeline = (mediaUrl: string, duration = 120) => (
-      <PlaybackScrubContext.Provider value={{ mediaRef, mediaUrl, transport: { current: null } }}>
+    const timeline = (mediaUrl: string, duration = 120, offline = false) => (
+      <PlaybackScrubContext.Provider value={{ mediaRef, mediaUrl, offline, transport: { current: null } }}>
         <PlaybackTimeline video={video} position={30} duration={duration} onSeek={seek} />
       </PlaybackScrubContext.Provider>
     );
@@ -386,6 +386,15 @@ describe("进度条跳转", () => {
     fireEvent.progress(element);
     expect(rangesShown()).toContain("25% 62.5%");
     expect(slider.style.getPropertyValue("--range-fill")).toBe("25%");
+    rerender(timeline(queue[0].url, 120, true));
+    expect(rangesShown()).toBe("");
+    fireEvent.progress(element);
+    fireEvent.seeked(element);
+    fireEvent(document, new Event("visibilitychange"));
+    expect(rangesShown()).toBe("");
+    expect(slider.style.getPropertyValue("--range-fill")).toBe("25%");
+    rerender(timeline(queue[0].url));
+    expect(rangesShown()).toContain("25% 62.5%");
     rerender(timeline(queue[1].url));
     fireEvent.progress(element);
     expect(rangesShown()).toBe("");

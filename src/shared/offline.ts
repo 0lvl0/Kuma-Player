@@ -1,5 +1,10 @@
 import type { LibraryWorkSummary } from "./types";
 
+// The downloaded copy has its own library identity, independent of network state.
+export function isOfflineWorkId(id: string) {
+  return id.startsWith("local:offline:");
+}
+
 export type OfflineFile = { relativePath: string; sizeBytes: number; type: string; missing?: boolean };
 export type OfflineAlbum = { work: LibraryWorkSummary; files: OfflineFile[]; coverBytes?: number };
 export type OfflineSummary = {

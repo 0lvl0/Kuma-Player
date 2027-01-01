@@ -2,6 +2,7 @@ import { flushSync } from "react-dom";
 import { onlineManager, QueryClient, QueryClientProvider, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { channels } from "../main/ipc/channels";
+import { isOfflineWorkId } from "../shared/offline";
 import { api } from "./api/client";
 import connectionArt from "./assets/kuma-cloud-library.webp";
 import { useImageLightbox } from "./hooks/useImageLightbox";
@@ -281,7 +282,7 @@ function indexedFiles(id: string) {
     queryFn: () => api.invoke<WorkFiles>(channels.libraryWorkFiles, id),
     networkMode: "always" as const,
     retry: false,
-    staleTime: id.startsWith("local:offline:") ? 30_000 : Infinity,
+    staleTime: isOfflineWorkId(id) ? 30_000 : Infinity,
     ...manifestRetention,
   };
 }
@@ -697,10 +698,12 @@ function AppContent() {
   }, [cancelPendingPlayback, getActivePlaybackElement, playback.stop]);
   const sleepTimer = useSleepTimer(handleStopPlayback, decoderEntry, native.active);
   const playbackPlan = usePlaybackPlan(webSession, audioRef, pendingPlayId ? null : webUrl, sleepTimer.timer?.track);
+  const playingOffline = !!playbackWork && isOfflineWorkId(playbackWork.id);
   const scrub = useMemo<PlaybackScrubScope>(() => ({
+    offline: playingOffline,
     mediaUrl: currentMediaUrl, transport: { current: native.active ? native.clock.transport : null },
     mediaRef: native.active ? undefined : currentMediaType === "video" ? videoRef : audioRef,
-  }), [currentMediaUrl, currentMediaType, native.active, native.clock]);
+  }), [currentMediaUrl, currentMediaType, playingOffline, native.active, native.clock]);
   const previousTrack = useCallback(() => {
     cancelPendingPlayback();
     if (native.active) return native.issue({ op: "previous" });

@@ -4,6 +4,7 @@ import { AppShell } from "../../../src/renderer/components/AppShell";
 import { LibraryGrid } from "../../../src/renderer/components/LibraryGrid";
 import { VoiceComicLibraryView } from "../../../src/renderer/components/VoiceComicLibraryView";
 import { WorkDetail } from "../../../src/renderer/components/WorkDetail";
+import { DetailToolbar } from "../../../src/renderer/components/DetailToolbar";
 import { MobilePages } from "../../../src/renderer/mobile/MobilePages";
 import { useCompactMobileLayout } from "../../../src/renderer/hooks/useCompactMobileLayout";
 import type { WorkSummary } from "../../../src/renderer/components/types";
@@ -40,7 +41,7 @@ it("iOS 详情复用滚动区域，播放器覆盖时保留位置，关闭详情
   expect(viewport).not.toHaveClass("mobile-page");
   view.rerender(pages("第一部"));
   expect(view.container.querySelector(".detail-stack")).toBe(viewport);
-  expect(viewport).toHaveAttribute("data-page", "detail");
+  expect(viewport.closest(".mobile-page")).toHaveAttribute("data-page", "detail");
   expect(viewport).not.toHaveAttribute("inert");
   viewport.scrollTop = 216;
   view.rerender(pages("更新", true));
@@ -51,10 +52,37 @@ it("iOS 详情复用滚动区域，播放器覆盖时保留位置，关闭详情
   expect(viewport).toHaveTextContent("更新");
   view.rerender(pages(null, true));
   expect(viewport).toBeEmptyDOMElement();
-  expect(viewport).not.toHaveAttribute("data-page");
+  expect(viewport.closest("[data-page]")).toBeNull();
   view.rerender(pages("第二部"));
   expect(view.container.querySelector(".detail-stack")).toBe(viewport);
   expect(viewport).toHaveTextContent("第二部");
+});
+
+it("iOS 顶栏独立于滚动内容，每层详情只展示自己的按钮并保留原滚动位置", () => {
+  const back = vi.fn();
+  const layer = (name: string, stacked = false, playerOpen = false) => <MobilePages
+    view="recent" asmr={null} catalog={null} stacked={stacked} playerOpen={playerOpen} preview={false}
+    detail={<section className="work-detail">
+      <DetailToolbar><button data-page-back onClick={() => back(name)}>{name}</button></DetailToolbar>
+      <p>{name}的正文</p>
+    </section>} />;
+  const view = render(layer("甲"));
+  const viewport = view.container.querySelector<HTMLElement>("[data-detail-viewport]")!;
+  const button = screen.getByRole("button", { name: "甲" });
+  expect(button.closest(".detail-stack, .work-detail")).toBeNull();
+  expect(button.closest(".mobile-page")).toBe(viewport.closest(".mobile-page"));
+  viewport.scrollTop = 320;
+  view.rerender(layer("甲", false, true));
+  expect(button.closest("[inert]")).not.toBeNull();
+  view.rerender(layer("乙", true));
+  expect(button.closest("[inert]")).not.toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "乙" }));
+  expect(back).toHaveBeenCalledWith("乙");
+  view.rerender(layer("甲"));
+  expect(view.container.querySelectorAll(".work-detail-toolbar")).toHaveLength(1);
+  expect(viewport.scrollTop).toBe(320);
+  fireEvent.click(screen.getByRole("button", { name: "甲" }));
+  expect(back).toHaveBeenLastCalledWith("甲");
 });
 
 it("Android 仍在现有详情页内部滚动，返回目录时移除详情", () => {

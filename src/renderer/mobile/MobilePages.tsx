@@ -1,4 +1,5 @@
-import { createContext, memo, useLayoutEffect, useRef, type ReactNode } from "react";
+import { createContext, memo, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { DetailToolbarHost } from "../components/DetailToolbar";
 import { macTrackpad } from "../hooks/reelGesture";
 import "./pages.css";
 
@@ -14,6 +15,23 @@ function usePageContent(children: ReactNode, covered: boolean) {
   return covered ? last.current : children;
 }
 
+// Keep WebKit's pan target mounted between works. A separate row keeps the
+// controls out of the scrolling and animated layer when a video is dismissed.
+function IOSDetailFrame({ children, covered }: { children: ReactNode; covered: boolean }) {
+  const [slot, setSlot] = useState<HTMLDivElement | null>(null);
+  const [label, setLabel] = useState<string>();
+  const host = useMemo(() => slot && { slot, setLabel }, [slot]);
+  const dormant = !children;
+  const inactive = covered || dormant;
+  return <section className={dormant ? undefined : "mobile-page"} data-detail-frame="" aria-label={label}
+    data-page={dormant ? undefined : "detail"} inert={inactive} aria-hidden={inactive || undefined}>
+    <div className="detail-toolbar-slot" ref={setSlot} />
+    <div data-detail-viewport="" className={dormant ? undefined : "detail-stack"} inert={inactive}>
+      <DetailToolbarHost.Provider value={host}>{host && children}</DetailToolbarHost.Provider>
+    </div>
+  </section>;
+}
+
 export const MobilePage = memo(function MobilePage({ name, covered, children, viewport }: {
   name: string; covered: boolean; children: ReactNode; viewport?: boolean;
 }) {
@@ -25,16 +43,13 @@ export const MobilePage = memo(function MobilePage({ name, covered, children, vi
     openedFrom.current = null;
     if (card?.isConnected && !card.closest("[inert]")) card.focus({ preventScroll: true });
   }, [covered]);
-  // Preserve only the empty iOS scroll surface between visits. A dormant
-  // surface is not part of the back stack and retains no detail component.
-  const dormant = viewport && !content;
-  return <div className={dormant ? undefined : viewport ? "mobile-page detail-stack" : "mobile-page"}
+  if (viewport) return <IOSDetailFrame covered={covered}>{content}</IOSDetailFrame>;
+  return <div className="mobile-page"
     onClickCapture={!window.dlsitePlayer?.isMobile && keepDesktopCatalog() ? event => {
       openedFrom.current = event.target instanceof Element
         ? event.target.closest<HTMLElement>('[data-context-action="details"], .asmr-playlist-card') : null;
     } : undefined}
-    data-detail-viewport={viewport || undefined} data-page={dormant ? undefined : name}
-    aria-hidden={covered || dormant || undefined} inert={covered || dormant}>
+    data-page={name} aria-hidden={covered || undefined} inert={covered}>
     {content}
   </div>;
 }, (previous, next) => previous.covered && next.covered && previous.name === next.name);

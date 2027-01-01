@@ -750,6 +750,51 @@ it.each([false, true])("离线下载从详情、文件管理返回保留搜索�
   expect(await returned.findByRole("button", { name: "打开作品 雨夜" })).toBeVisible();
 });
 
+it("同名音轨从 NAS 切到离线副本时只去掉缓冲区间，切回在线后恢复", async () => {
+  const { sourceFile } = renderOfflineApp(false, true);
+  // 在线流和离线文件都可能经本机网关播放。
+  const stream = "http://127.0.0.1:4554/kuma/stream.mp3";
+  sourceFile.streamUrl = stream;
+  const audio = document.querySelector("audio")!;
+  const slider = () => screen.getByRole("slider", { name: "播放进度" });
+  const buffer = () => slider().style.getPropertyValue("--buffered-ranges");
+  Object.defineProperty(audio, "duration", { configurable: true, value: 120 });
+  Object.defineProperty(audio, "buffered", { configurable: true, value: {
+    length: 1, start: () => 30, end: () => 90,
+  } });
+  async function reportBuffer(url: string) {
+    await waitFor(() => expect(audio.src).toBe(url));
+    await act(async () => {
+      fireEvent.durationChange(audio);
+      audio.currentTime = 30;
+      fireEvent.timeUpdate(audio);
+      fireEvent.progress(audio);
+    });
+  }
+  async function playOnline() {
+    fireEvent.click(screen.getByRole("button", { name: "Kikoeru" }));
+    fireEvent.click(await screen.findByRole("button", { name: "播放作品 NAS 作品" }));
+    await reportBuffer(stream);
+    expect(buffer()).toContain("25% 75%");
+  }
+
+  await playOnline();
+  const page = await openOfflinePage(false);
+  fireEvent.click(await page.findByRole("button", { name: "打开作品 离线副本" }));
+  const track = await screen.findByRole("button", { name: /播放音轨 NAS 作品/ });
+  expect(buffer()).toContain("25% 75%");
+  fireEvent.click(track);
+  await reportBuffer("http://127.0.0.1:4554/offline.mp3");
+  expect(buffer()).toBe("");
+  expect(slider().style.getPropertyValue("--range-fill")).toBe("25%");
+  fireEvent.change(slider(), { target: { value: "60" } });
+  expect(audio.currentTime).toBe(60);
+  fireEvent.seeked(audio);
+  expect(buffer()).toBe("");
+  expect(slider().style.getPropertyValue("--range-fill")).toBe("50%");
+  await playOnline();
+});
+
 it("启动索引晚到不会在本地文件夹中恢复刚删除的离线副本", async () => {
   let release!: () => void;
   const pending = new Promise<void>(resolve => { release = resolve; });

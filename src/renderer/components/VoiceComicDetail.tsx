@@ -2,6 +2,7 @@ import { ArrowLeft, ArrowSquareOut, Play } from "@phosphor-icons/react";
 import { type ReactNode, useLayoutEffect, useRef } from "react";
 import type { ComicPaging } from "../hooks/usePagedVoiceComics";
 import { ComicCover } from "./ComicCover";
+import { DetailSection, DetailToolbar } from "./DetailToolbar";
 import { FavoriteButton } from "./WorkFavorites";
 import type { VoiceComicLibraryViewProps, VoiceComicVersion, VoiceComicWork } from "./VoiceComicLibraryView";
 import { editionLabels, formatDuration, pageLayout, productCode, tagKey, useOfficialComicTags, versionFileLabels, withComicTags } from "./comicPresentation";
@@ -21,6 +22,7 @@ interface Props {
 
 export function VoiceComicDetail({ work, paging, collectionAction, onBack, onTag, onPlay, onLoadDlsiteTags, lastVersionId }: Props) {
   const back = useRef<HTMLButtonElement>(null);
+  const detail = useRef<HTMLElement>(null);
   const code = productCode(work);
   const product = getDlsiteProductPage(code, "maniax");
   useOfficialComicTags(product ? code : null, onLoadDlsiteTags, paging.setOfficial);
@@ -30,24 +32,24 @@ export function VoiceComicDetail({ work, paging, collectionAction, onBack, onTag
   const duration = formatDuration(work.durationMs);
   useLayoutEffect(() => {
     // iOS keeps one detail scroll view alive between successive works.
-    const list = back.current?.closest<HTMLElement>(".detail-stack");
+    const list = detail.current?.closest<HTMLElement>(".detail-stack");
     if (list) list.scrollTop = 0;
     if (!window.dlsitePlayer?.isMobile) back.current?.focus({ preventScroll: true });
   }, [work.id]);
 
-  return <section aria-label="音声漫画详情" className="work-detail comic-work-detail"
+  return <DetailSection ref={detail} aria-label="音声漫画详情" className="work-detail comic-work-detail"
     onKeyDown={event => {
       if (event.key === "Escape" && !event.defaultPrevented) {
         event.stopPropagation();
         onBack();
       }
     }}>
-    <div className="work-detail-toolbar">
+    <DetailToolbar>
       <button ref={back} className="work-detail-back" data-page-back type="button" onClick={onBack}>
         <ArrowLeft size={18} weight="bold" aria-hidden="true" />返回音声漫画
       </button>
       {collectionAction}
-    </div>
+    </DetailToolbar>
     <div className="comic-work-content">
       <div className="comic-work-hero">
         <div className="comic-work-art">
@@ -97,5 +99,5 @@ export function VoiceComicDetail({ work, paging, collectionAction, onBack, onTag
         }) : <p role="status">这部作品尚无可播放版本。</p>}
       </section>
     </div>
-  </section>;
+  </DetailSection>;
 }
