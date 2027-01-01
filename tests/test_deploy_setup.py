@@ -5,7 +5,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import ANY, call, patch
 
 from deploy import setup
 
@@ -29,33 +29,44 @@ class SetupTest(unittest.TestCase):
         self.addCleanup(os.umask, os.umask(0o077))
 
     def test_fresh_projects_and_no_overwrite(self):
-        inputs = ["1", "192.168.1.4", "", str(self.media), "y",
-                  "2", "192.168.1.4", "41800", str(self.media), "192.168.1.4:12345", "", "y"]
+        media = self.media.as_posix()
+        inputs = ["1", "192.168.1.4", "", media, "y",
+                  "2", "192.168.1.4", "41800", media, "192.168.1.4:12345", "", "y"]
+        if os.name == "nt":
+            # Emulate only the NAS user and mode calls. Still write and reopen real files.
+            self.enterContext(patch("os.getuid", create=True, return_value=501))
+            self.enterContext(patch("os.getgid", create=True, return_value=20))
+            fchmod = self.enterContext(patch("os.fchmod", create=True))
         with patch("builtins.input", side_effect=inputs), patch("builtins.print") as output, \
-             patch("sys.stdin.isatty", return_value=True), patch("os.geteuid", return_value=501), \
+             patch("sys.stdin.isatty", return_value=True), patch("os.geteuid", create=True, return_value=501), \
              patch("getpass.getpass", return_value="sample-only"), patch("subprocess.run") as run:
             setup.main()
             setup.main()
             self.assertEqual(run.call_count, 2)
             for call in run.call_args_list:
                 self.assertEqual(call.args[0][-2:], ["config", "--quiet"])
-        self.assertIn("VOICE_COMIC_PORT='8080'", (self.deploy / "voice-comic/.env").read_text())
+        self.assertIn("VOICE_COMIC_PORT='8080'", (self.deploy / "voice-comic/.env").read_text(encoding="utf-8"))
         project = self.deploy / "nas-download"
-        config = (project / ".env").read_text()
+        config = (project / ".env").read_text(encoding="utf-8")
+        self.assertIn(f"NAS_UID='{os.getuid()}'", config)
+        self.assertIn(f"NAS_GID='{os.getgid()}'", config)
         self.assertIn("NAS_DOWNLOAD_PORT='41800'", config)
         self.assertIn("NAS_LIBRARY_SUBDIR='作品 文件夹'", config)
         self.assertIn("KIKOERU_URL='http://192.168.1.4:12345'", config)
         files = project / "private/downloader"
-        token = (files / "api-token").read_text().strip()
+        token = (files / "api-token").read_text(encoding="utf-8").strip()
         self.assertRegex(token, "^[a-f0-9]{64}$")
-        self.assertEqual((files / "kikoeru-password").read_text().strip(), "sample-only")
+        self.assertEqual((files / "kikoeru-password").read_text(encoding="utf-8").strip(), "sample-only")
         for secret in (token, "sample-only"):
             self.assertNotIn(secret, str(output.call_args_list) + config)
-        for f in (project / ".env", files / "api-token", files / "kikoeru-password"):
-            self.assertEqual(f.stat().st_mode & 0o777, 0o600)
+        if os.name == "nt":
+            self.assertEqual(fchmod.call_args_list, [call(ANY, 0o600)] * 2)
+        else:
+            for f in (project / ".env", files / "api-token", files / "kikoeru-password"):
+                self.assertEqual(f.stat().st_mode & 0o777, 0o600)
         with self.assertRaises(ValueError):
             setup.prepare(project, {}, "new")
-        self.assertEqual((files / "api-token").read_text().strip(), token)
+        self.assertEqual((files / "api-token").read_text(encoding="utf-8").strip(), token)
 
     def test_ula_bind_address_for_compose_and_player(self):
         self.assertEqual(setup.address("192.168.1.4"), "192.168.1.4")
@@ -94,13 +105,25 @@ class SetupTest(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 setup.server_url(value)
 
+    def test_linked_media_directory_is_rejected(self):
+        link = self.base / "alias"
+        try:
+            link.symlink_to(self.media, target_is_directory=True)
+        except OSError as error:
+            if os.name != "nt" or error.winerror != 1314:
+                raise
+            # A directory junction exercises real path resolution without symlink privileges.
+            import _winapi
+            _winapi.CreateJunction(str(self.media), str(link))
+        self.assertTrue(link.samefile(self.media))
+        with self.assertRaises(ValueError):
+            setup.directory(str(link), True)
+
     def test_bad_settings_leave_no_profile(self):
         for url in ["http://127.0.0.1", "https://user:pass@nas", "https://nas/?token=bad", "http://example.org"]:
             with self.assertRaises(ValueError):
                 setup.server_url(url)
-        link = self.base / "alias"
-        link.symlink_to(self.media)
-        for folder in (link, self.deploy, Path("/"), self.base / "missing"):
+        for folder in (self.deploy, Path("/"), self.base / "missing"):
             with self.assertRaises(ValueError):
                 setup.directory(str(folder), True)
         project = self.deploy / "nas-download"
