@@ -16,7 +16,13 @@
 }
 .mobile-app .app-shell .workspace { grid-area: 1 / 1; }
 .mobile-app :is(button, a, label, select) { touch-action: manipulation; }
-.mobile-app .app-shell :is(input:not([type=range]), select) { min-width: 0; font-size: 16px; }
+/* Dialogs can be siblings of the shell or portals under body. iOS may
+   keep the page zoomed after a smaller field loses keyboard focus. */
+.mobile-app .app-shell :is(input:not([type=range]), select),
+.mobile-app .dialog-box :is(input:not([type=range], [type=checkbox], [type=radio]), textarea, select) {
+  min-width: 0;
+  font-size: 16px;
+}
 .mobile-tabs {
   display: grid;
   grid-auto-flow: column;
@@ -75,8 +81,8 @@
 }
 :where(html[data-mouse-hover]) .mobile-lists-button:active { color: var(--fs-accent-hover); }
 .mobile-app .dialog-overlay {
-  padding: max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right))
-    max(12px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+  padding: max(calc(12px + var(--dialog-covered-top, 0px)), env(safe-area-inset-top)) max(12px, env(safe-area-inset-right))
+    max(calc(12px + var(--dialog-covered-bottom, 0px)), env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
 }
 .mobile-app .dialog-box { min-width: 0; max-width: 100%; max-height: 100%; overflow: auto; overscroll-behavior: contain; }
 .mobile-app .dialog-actions { flex-wrap: wrap; }
@@ -312,7 +318,7 @@
 @media (max-width: 740px) {
   .mobile-app .dialog-overlay:has(> :is(.mobile-menu, .voice-comic-dialog)) {
     align-items: end;
-    padding: max(12px, env(safe-area-inset-top)) 0 0;
+    padding: max(calc(12px + var(--dialog-covered-top, 0px)), env(safe-area-inset-top)) 0 var(--dialog-covered-bottom, 0px);
   }
   .mobile-app .dialog-overlay :is(.mobile-menu, .voice-comic-dialog) {
     width: 100%;

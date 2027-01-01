@@ -204,7 +204,14 @@ async function exercise(browser, platform, width, height, wheel = false) {
   if (platform === "ios") {
     await checkToolbar(page, "Comic", [/^返回音声漫画$/, /^添加到 Kuma 播放列表$/]);
     await page.locator(".work-detail-toolbar .work-detail-collection-button").click();
+    const name = page.getByRole("textbox", { name: "新列表名称" });
+    await name.waitFor();
+    // Chromium does not zoom on focus like iOS. Check the actual focused
+    // field's computed size, including the portal outside the app shell.
+    assert.ok(await name.evaluate(input => document.activeElement === input
+      && parseFloat(getComputedStyle(input).fontSize) >= 16), "iOS playlist field can trigger focus zoom");
     await page.getByRole("button", { name: "关闭列表选择" }).click();
+    await checkToolbar(page, "Comic after closing the list picker", [/^返回音声漫画$/, /^添加到 Kuma 播放列表$/]);
   } else await settle(page);
   const { x, y } = await row.evaluate(target => {
     target.addEventListener("click", () => { throw Error("A swipe started playback"); });
@@ -262,6 +269,7 @@ try {
   await exercise(browser, "android", 412, 915);
   await exercise(browser, "win32", 1280, 860);
   await exercise(browser, "darwin", 1280, 860);
+  await exercise(browser, "ios", 393, 852);
   await exercise(browser, "ios", 820, 1180);
   await exercise(browser, "ios", 1366, 1024);
   await exercise(browser, "win32", 1280, 860, true);

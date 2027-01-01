@@ -376,11 +376,34 @@ async function resizeWithDraft(page, settle) {
   await trigger.press("Enter");
   const input = page.getByRole("textbox", { name: "新列表名称" });
   await input.fill("夜间散步");
+  // With the iPad keyboard up, rotating back to landscape can leave the
+  // layout viewport full height even though the usable area has shrunk.
+  for (const [width, height, usable, pan] of [[1366, 1024, 527, 300], [1024, 1366, 963, 0], [1366, 1024, 527, 0]]) {
+    await page.setViewportSize({ width, height });
+    await page.evaluate(([h, offset]) => {
+      // WebKit can already have panned the fixed layer when the keyboard opens.
+      document.querySelector(".dialog-overlay").style.translate = "0 " + -offset + "px";
+      Object.defineProperty(visualViewport, "offsetTop", { configurable: true, value: offset });
+      Object.defineProperty(visualViewport, "height", { configurable: true, value: h });
+      visualViewport.dispatchEvent(new Event("resize"));
+    }, [usable, pan]);
+    await settle();
+    const field = await input.boundingBox();
+    assert.ok(field.y >= 0 && field.y + field.height <= usable, "Keyboard covers playlist name");
+    assert.equal(await input.inputValue(), "夜间散步");
+  }
+  await page.evaluate(() => {
+    document.querySelector(".dialog-overlay").style.removeProperty("translate");
+    delete visualViewport.offsetTop;
+    delete visualViewport.height;
+    visualViewport.dispatchEvent(new Event("resize"));
+  });
   for (const viewport of [{ width: 700, height: 768 }, { width: 844, height: 420 }, original]) {
     await page.setViewportSize(viewport);
     await settle();
     assert.equal(await input.inputValue(), "夜间散步");
     assert.ok(await input.evaluate(el => el === document.activeElement));
+    assert.ok(await input.evaluate(el => parseFloat(getComputedStyle(el).fontSize) >= 16));
     const [byline, actions, tags] = await Promise.all([".work-detail-byline", ".work-detail-actions", ".work-detail-metadata"]
       .map(selector => page.locator(selector).boundingBox()));
     assert.ok(actions.y >= byline.y + byline.height - 1);
