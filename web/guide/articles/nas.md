@@ -2,7 +2,7 @@
 
 开发版启用并连接 Kikoeru 后，在 ASMR.ONE 作品详情点「保存到自建库」，就能选目录和文件。已发布的 0.3.2 使用独立下载服务。
 
-> 想在当前设备上断网收听，请用[下载到本机](cache.md#offline)。只听库里已有的作品，直接[连接 Kikoeru](kikoeru.md#connect) 即可。
+> 想在当前设备上断网收听，请用[缓存到本地](cache.md#offline)。只听库里已有的作品，直接[连接 Kikoeru](kikoeru.md#connect) 即可。
 
 ## 选择下载方式 {#mode}
 
@@ -19,7 +19,7 @@
 
 先[连接想要保存作品的 Kikoeru](kikoeru.md#connect)。开启用户验证时，原生下载需以 `admin` 登录。普通听众可以使用管理员提供的[独立下载服务](#connect)。
 
-在 **ASMR.ONE** 打开一部带有效 RJ 编号的作品，在「播放」同一排点**保存到自建库**。如果 Kikoeru 已收录这部作品，按钮会显示「已入库」。
+在 **ASMR.ONE** 打开一部带有效 RJ 编号的作品，在播放键附近点**保存到自建库**。如果 Kikoeru 已收录这部作品，按钮会显示「已入库」。
 
 ![开发版的 ASMR.ONE 作品详情，点「保存到自建库」](../assets/save.webp)
 

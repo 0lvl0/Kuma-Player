@@ -255,10 +255,9 @@ export const MobileLyrics = memo(function MobileLyrics({
           else if (following.current) checkMovement(event.currentTarget);
           else scheduleResume();
         }}>
-        {!count && cues.length > 0 && <span className="mobile-lyric-body">等待第一句…</span>}
         {rows.map((i, top) => <LyricLine key={i} ref={rows.measure} index={i} count={count} top={top}
           delayMs={delayMs} cue={cues[i]} current={index === i} seek={seek} />)}
-        {preview && <SubtitlePreview cue={preview} />}
+        {preview && <SubtitlePreview cue={preview} opening={count ? undefined : cues} />}
       </div>
       {browsing && anchor >= 0 && <button type="button" className="mobile-resume-lyrics"
         onClick={resume}><Crosshair size={17} />回到当前句</button>}

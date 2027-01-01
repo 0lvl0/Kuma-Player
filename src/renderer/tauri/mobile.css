@@ -344,7 +344,7 @@
   .mobile-app .voice-comic-version-file { grid-area: 2 / 2; }
   .mobile-app .voice-comic-version small { grid-area: 2 / 3; }
   .mobile-app .app-shell .work-detail-toolbar button { gap: 5px; padding-inline: 7px; }
-  .mobile-app .app-shell .work-detail-toolbar-actions [aria-haspopup="dialog"] { font-size: 0; width: 44px; gap: 0; }
+  .mobile-app .app-shell .work-detail-toolbar-actions [aria-haspopup="dialog"]:not(.kikoeru-delete-button) { font-size: 0; width: 44px; gap: 0; }
   .mobile-app .voice-comic-detail img[data-ready=true] { width: 100%; height: 100%; object-fit: contain; }
   .mobile-app .app-shell .work-detail .work-detail-hero[data-tauri-stage] {
     display: flex; flex-direction: column; align-items: stretch; gap: 12px; padding: 12px 0 18px;

@@ -47,10 +47,12 @@ pub(crate) async fn size(core: &Arc<Core>, scope: &str, track: &Value) -> Option
         return Some(size);
     }
     let source = Remote::from_track(track["path"].as_str()?, scope, false, track);
-    let probe = async {
-        let head = stream::fetch(core, &source, None, Method::HEAD)
-            .await
-            .ok()?;
+    // Some object stores sign GET only. Give the range request its own
+    // deadline even if a proxy stalls on HEAD.
+    let timeout = std::time::Duration::from_secs(4);
+    let head = stream::fetch(core, &source, None, Method::HEAD);
+    if let Ok(head) = tokio::time::timeout(timeout, head).await {
+        let head = head.ok()?;
         match head.status() {
             StatusCode::OK => {
                 if !valid_size_headers(&head) {
@@ -60,30 +62,31 @@ pub(crate) async fn size(core: &Arc<Core>, scope: &str, track: &Value) -> Option
                     return Some(n);
                 }
             }
-            StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED => {}
+            StatusCode::FORBIDDEN
+            | StatusCode::NOT_FOUND
+            | StatusCode::METHOD_NOT_ALLOWED
+            | StatusCode::NOT_IMPLEMENTED => {}
             _ => return None,
         }
-        drop(head);
-        // Read headers only, even if the server ignores Range and sends 200.
-        let response = stream::fetch(core, &source, Some("bytes=0-0"), Method::GET)
-            .await
-            .ok()?;
-        if !valid_size_headers(&response) {
-            return None;
-        }
-        match response.status() {
-            StatusCode::OK => declared_length(&response),
-            StatusCode::PARTIAL_CONTENT => match stream::partial_bounds(&response)? {
-                (0, 0, total) => total,
-                _ => None,
-            },
+    }
+    // Read headers only, even if the server ignores Range and sends 200.
+    let range = stream::fetch(core, &source, Some("bytes=0-0"), Method::GET);
+    let response = tokio::time::timeout(timeout, range).await.ok()?.ok()?;
+    if !valid_size_headers(&response) {
+        return None;
+    }
+    match response.status() {
+        StatusCode::OK => declared_length(&response),
+        StatusCode::PARTIAL_CONTENT => match stream::partial_bounds(&response)? {
+            (0, 0, total) => total.filter(valid_length),
             _ => None,
-        }
-    };
-    tokio::time::timeout(std::time::Duration::from_secs(2), probe)
-        .await
-        .ok()?
-        .filter(|n| (1..=9_007_199_254_740_991).contains(n))
+        },
+        _ => None,
+    }
+}
+
+fn valid_length(bytes: &u64) -> bool {
+    (1..=9_007_199_254_740_991).contains(bytes)
 }
 
 fn valid_size_headers(response: &reqwest::Response) -> bool {
@@ -109,7 +112,7 @@ fn declared_length(response: &reqwest::Response) -> Option<u64> {
         .ok()?
         .parse::<u64>()
         .ok()
-        .filter(|n| *n > 0)
+        .filter(valid_length)
 }
 
 pub(crate) async fn save(
@@ -139,7 +142,7 @@ pub(crate) async fn save(
     }
     let declared = track["sizeBytes"].as_u64().filter(|n| *n > 0);
     let expected = response.content_length().or(declared);
-    let mismatch = "文件大小与目录不符，请刷新文件后重试。";
+    let mismatch = "文件大小与目录不符，请回到作品详情点「刷新数据」后重试。";
     if declared.is_some() && expected != declared {
         return Err(mismatch.into());
     }

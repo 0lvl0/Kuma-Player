@@ -1,4 +1,4 @@
-import { ArrowsClockwise, CaretLeft, Check, FunnelSimple, MagnifyingGlass, X } from "@phosphor-icons/react";
+import { ArrowLineUp, ArrowsClockwise, CaretLeft, Check, FunnelSimple, MagnifyingGlass, X } from "@phosphor-icons/react";
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode, type Ref, type RefObject } from "react";
 import { useCompactMobileLayout } from "../hooks/useCompactMobileLayout";
 import { attachSearchPull } from "../hooks/searchPull";
@@ -41,6 +41,39 @@ export function useLibraryRefresh(verb: "同步" | "刷新", scope?: string) {
   return { run, pending, feedback, icon };
 }
 
+function scrollToTop(list: HTMLElement | null) {
+  if (!list || list.scrollTop <= 0 || document.hidden || list.closest("[inert], [hidden], [data-departing]")
+    || document.querySelector('[aria-modal="true"], [role="menu"], [data-back-popover]')) return;
+  // Avoid mounting and fetching covers for dozens of intermediate screens.
+  const instant = list.scrollTop > 8 * list.clientHeight || window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+  list.scrollTo({ top: 0, behavior: instant ? "instant" : "smooth" });
+}
+
+function BackToTop({ listRef }: { listRef: RefObject<HTMLElement | null> }) {
+  const [visible, setVisible] = useState(false);
+  useEffect(() => {
+    const list = listRef.current;
+    if (!list) return;
+    const measure = () => setVisible(list.clientHeight > 0 && list.scrollTop >= list.clientHeight);
+    const resize = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
+    resize?.observe(list);
+    list.addEventListener("scroll", measure, { passive: true });
+    measure();
+    // A status bar tap also works before the floating button is visible.
+    const statusBar = () => scrollToTop(list);
+    if (window.dlsitePlayer?.platform === "ios") window.addEventListener("kuma:scroll-to-top", statusBar);
+    return () => {
+      resize?.disconnect();
+      list.removeEventListener("scroll", measure);
+      window.removeEventListener("kuma:scroll-to-top", statusBar);
+    };
+  }, [listRef]);
+  return visible ? <button className="library-back-top" type="button" title="回到顶部" aria-label="回到顶部"
+    onClick={() => scrollToTop(listRef.current)}>
+    <ArrowLineUp size={22} weight="bold" aria-hidden="true" />
+  </button> : null;
+}
+
 interface LibraryPageHeaderProps {
   title: string;
   onBack?: () => void;
@@ -66,6 +99,7 @@ export function LibraryPageHeader({ title, onBack, meta, actions, search, search
   }, [canPull, title, searchList]);
 
   return <>
+    {searchList && <BackToTop listRef={searchList} />}
     <header ref={header} className="library-page-header">
       <div className="library-header-heading">
         {onBack && <button type="button" className="library-header-back" data-page-back onClick={onBack} aria-label="返回最近播放">

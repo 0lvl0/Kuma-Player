@@ -1,38 +1,30 @@
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useState } from "react";
 
 interface QueueOptions {
   enabled: boolean;
   hasLyrics: boolean;
   queueLength: number;
-  canRestore: boolean;
 }
 
 /** Both buttons on the audio detail page control the same subtitle slot. */
-export function useNowPlayingQueue({ enabled, hasLyrics, queueLength, canRestore }: QueueOptions) {
-  const [opener, setOpener] = useState<HTMLButtonElement | null>(null);
-  const panelRef = useRef<HTMLDivElement>(null);
-  const automatic = enabled && !hasLyrics && (queueLength > 1 || canRestore);
-  if ((!enabled || automatic) && opener) setOpener(null);
+export function useNowPlayingQueue({ enabled, hasLyrics, queueLength }: QueueOptions) {
+  // Follow subtitle availability until the listener chooses a pane on this visit.
+  const [choice, setChoice] = useState<"auto" | "closed" | HTMLButtonElement>("auto");
+  if (!enabled && choice !== "auto") setChoice("auto");
+  const opener = choice === "auto" || choice === "closed" ? null : choice;
+  const visible = enabled && (choice === "auto" ? !hasLyrics && queueLength > 0 : !!opener);
+  const collapsed = hasLyrics ? "auto" : "closed";
 
   const close = useCallback(() => {
-    setOpener(null);
+    setChoice(collapsed);
     opener?.focus({ preventScroll: true });
-  }, [opener]);
+  }, [collapsed, opener]);
 
   function toggle(button: HTMLButtonElement) {
-    if (opener) {
-      setOpener(null);
-    } else if (automatic) {
-      // With no lyrics the queue is already visible. Jump back to the current track.
-      const active = panelRef.current?.querySelector<HTMLButtonElement>("button.active");
-      active?.focus({ preventScroll: true });
-      active?.scrollIntoView?.({ block: "center" });
-    } else {
-      setOpener(button);
-    }
+    setChoice(visible ? collapsed : button);
   }
 
-  return { panelRef, toggle, close, expanded: !!opener, visible: !!opener || automatic };
+  return { toggle, close, manual: !!opener, visible };
 }
 
 export type NowPlayingQueue = ReturnType<typeof useNowPlayingQueue>;

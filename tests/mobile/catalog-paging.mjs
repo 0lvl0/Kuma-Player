@@ -72,7 +72,7 @@ const bundle = await build({
 const browser = await chromium.launch({executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH});
 try {
   for (const [width, height, mobile] of [[1024, 1366, true], [1560, 940, false], [393, 852, true]]) {
-    const page = await browser.newPage({viewport: {width, height}, isMobile: mobile});
+    const page = await browser.newPage({viewport: {width, height}, isMobile: mobile, hasTouch: mobile});
     page.setDefaultTimeout(5000);
     const errors = [];
     page.on("pageerror", e => errors.push(e.message));
@@ -80,6 +80,7 @@ try {
     await page.addStyleTag({content: bundle.outputFiles.find(f => f.path.endsWith(".css")).text});
     await page.addScriptTag({content: bundle.outputFiles.find(f => f.path.endsWith(".js")).text});
     const list = page.locator(".fs-library-results");
+    const backToTop = page.getByRole("button", { name: "回到顶部" });
     const waitForPage = n => page.waitForFunction(n => window.pending.has(n), n);
     const release = n => page.evaluate(n => window.pending.get(n)(), n);
     const settle = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
@@ -110,6 +111,12 @@ try {
     await revisit();
     assert.deepEqual(await page.evaluate(() => window.calls), [1, 2, 3]);
     assert.equal(await list.evaluate(el => el.scrollTop), 30);
+    assert.equal(await backToTop.count(), 0);
+    if (mobile) {
+      await page.evaluate(() => window.dispatchEvent(new Event("kuma:scroll-to-top")));
+      await page.waitForFunction(() => document.querySelector(".fs-library-results").scrollTop === 0);
+      await list.evaluate(el => { el.scrollTop = 30; });
+    }
     await release(3);
     assert.equal(await page.evaluate(() => window.visible.length), 40);
     assert.equal(await list.evaluate(el => el.scrollHeight), initial);
@@ -129,12 +136,23 @@ try {
       await waitForPage(n + 1);
     }
     await page.waitForFunction(() => window.visible.length >= 400);
-    await list.evaluate(el => { el.scrollTop = 3900; });
+    await list.evaluate(el => { el.scrollTop = 10 * el.clientHeight; });
     await settle();
     const {calls, visible} = await page.evaluate(() => ({calls:window.calls, visible:window.visible}));
     assert.deepEqual(calls, Array.from({length:calls.length}, (_, i) => i + 1));
     assert.deepEqual(visible, Array.from({length:visible.length}, (_, i) => String(i + 1)));
     assert.ok(calls.length * 40 - visible.length <= 80);
+    // The first row has been recycled. Return without restarting the feed,
+    // even while the next page is still pending.
+    assert.equal(await list.locator('[data-work-id="1"]').count(), 0);
+    if (mobile) await backToTop.tap();
+    else await backToTop.click();
+    await backToTop.waitFor({ state: "hidden" });
+    await settle();
+    assert.deepEqual(await position(), { top: 0, id: "1", count: visible.length });
+    assert.deepEqual(await page.evaluate(() => window.calls), calls);
+    await list.evaluate(el => { el.scrollTop = 3900; });
+    await settle();
     const saved = await position();
     assert.equal(saved.top, 3900);
     assert.ok(saved.id);
@@ -152,6 +170,11 @@ try {
     await page.waitForFunction(() => !!window.searchReady);
     await page.getByText("正在搜索…").waitFor();
     assert.equal(await list.evaluate(el => el.inert), true);
+    assert.equal(await backToTop.isVisible(), false);
+    if (mobile) {
+      await page.evaluate(() => window.dispatchEvent(new Event("kuma:scroll-to-top")));
+      await settle();
+    }
     assert.deepEqual(await position(), saved);
     await page.evaluate(() => window.searchReady());
     await page.waitForFunction(() => window.visible.length === 2);
@@ -164,6 +187,7 @@ try {
 
     await revisit(true);
     await waitForPage(1);
+    await backToTop.waitFor();
     assert.deepEqual(await position(), saved);
     await list.evaluate(el => { el.scrollTop += 310; });
     await settle();

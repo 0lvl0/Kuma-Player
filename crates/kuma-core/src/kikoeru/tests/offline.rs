@@ -7,18 +7,25 @@ async fn offline_size_uses_a_single_byte_range_when_head_is_unavailable() {
         "/api/tracks/8" => Json(json!([
             {"type":"audio","title":"01.wav","hash":"a","mediaDownloadUrl":"/api/media/audio"},
             {"type":"text","title":"01.lrc","hash":"b","mediaDownloadUrl":"/api/media/subtitle"},
-            {"type":"audio","title":"02.wav","hash":"c","mediaDownloadUrl":"/api/media/invalid"}
+            {"type":"audio","title":"02.wav","hash":"c","mediaDownloadUrl":"/api/media/invalid"},
+            {"type":"audio","title":"03.wav","hash":"d","mediaDownloadUrl":"/api/media/get-only"},
+            {"type":"image","title":"04.jpg","hash":"e","mediaDownloadUrl":"/api/media/image"}
         ]))
         .into_response(),
         "/api/media/subtitle" if req.method == Method::HEAD => StatusCode::OK.into_response(),
+        "/api/media/get-only" if req.method == Method::HEAD => {
+            StatusCode::FORBIDDEN.into_response()
+        }
+        "/api/media/image" if req.method == Method::HEAD => StatusCode::NOT_FOUND.into_response(),
         _ if req.method == Method::HEAD => StatusCode::METHOD_NOT_ALLOWED.into_response(),
-        "/api/media/audio" => (
+        "/api/media/audio" | "/api/media/get-only" => (
             StatusCode::PARTIAL_CONTENT,
             [(header::CONTENT_RANGE, "bytes 0-0/25783060")],
             "a",
         )
             .into_response(),
         "/api/media/subtitle" => "b".repeat(1555).into_response(),
+        "/api/media/image" => axum::response::Html("not an image").into_response(),
         "/api/media/invalid" => (
             StatusCode::PARTIAL_CONTENT,
             [(header::CONTENT_RANGE, "bytes 2-2/9999")],
@@ -36,10 +43,14 @@ async fn offline_size_uses_a_single_byte_range_when_head_is_unavailable() {
         .unwrap();
     let file = |name: &str, id: &str| json!({"relativePath":name,"id":format!("kikoeru:root-{root}:{id}")});
     let input = json!({"op":"sizes","requestId":1,"workId":format!("kikoeru:root-{root}:8"),"upstreamId":"8",
-        "selected":[file("01.wav","media:a"),file("01.lrc","subtitle:b"),file("02.wav","media:c")]});
+        "selected":[file("01.wav","media:a"),file("01.lrc","subtitle:b"),file("02.wav","media:c"),
+                    file("03.wav","media:d"), file("04.jpg","media:e")]});
     let sizes = core.dispatch("library:offline", input).await.unwrap();
     let rows = sizes.as_array().unwrap();
-    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert!(rows
+        .iter()
+        .any(|r| r["relativePath"] == "03.wav" && r["sizeBytes"] == 25783060));
     assert!(rows
         .iter()
         .any(|r| r["relativePath"] == "01.wav" && r["sizeBytes"] == 25783060));
@@ -51,9 +62,46 @@ async fn offline_size_uses_a_single_byte_range_when_head_is_unavailable() {
         .iter()
         .filter(|c| c.method == Method::GET && c.path.starts_with("/api/media/"))
         .collect();
-    assert_eq!(reads.len(), 3);
+    assert_eq!(reads.len(), 5);
     assert!(reads.iter().all(|c| c.range == "bytes=0-0"));
     assert!(!temp.path().join("imports/KumaOffline").exists());
+}
+
+#[tokio::test]
+async fn offline_size_allows_slow_queued_files_and_a_stalled_head() {
+    // Nine files at four concurrent reads exceed the former six-second batch limit.
+    let site = Site::new_async(|req| async move {
+        let track = |i: usize| {
+            json!({"type":"audio","title":format!("{i}.wav"),
+            "hash":i.to_string(),"mediaDownloadUrl":format!("/api/media/{i}")})
+        };
+        match req.path.as_str() {
+            "/api/health" => "OK".into_response(),
+            "/api/tracks/8" => Json((0..9).map(track).collect::<Vec<_>>()).into_response(),
+            "/api/media/0" if req.method == Method::HEAD => std::future::pending().await,
+            "/api/media/0" if req.range == "bytes=0-0" => "x".repeat(2048).into_response(),
+            _ if req.method == Method::HEAD => {
+                tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+                ([(header::CONTENT_LENGTH, "2048")], "").into_response()
+            }
+            _ => StatusCode::NOT_FOUND.into_response(),
+        }
+    })
+    .await;
+    let temp = tempdir().unwrap();
+    let core = Core::open(temp.path().into()).unwrap();
+    let root = library::upsert_remote(&database(&core).unwrap(), &site.base, "test", false)
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    let file = |i| json!({"relativePath":format!("{i}.wav"),"id":format!("kikoeru:root-{root}:media:{i}")});
+    let selected = (0..9).map(file).collect::<Vec<_>>();
+    let input = json!({"op":"sizes","requestId":1,"workId":format!("kikoeru:root-{root}:8"),
+        "upstreamId":"8", "selected":selected});
+    let result = core.dispatch("library:offline", input).await.unwrap();
+    let rows = result.as_array().unwrap();
+    assert_eq!(rows.len(), 9);
+    assert!(rows.iter().all(|row| row["sizeBytes"] == 2048));
 }
 
 #[tokio::test]

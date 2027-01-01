@@ -22,7 +22,7 @@ const browser = await chromium.launch({
   executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH, args: ["--mute-audio"],
 });
 try {
-  const page = await browser.newPage({ viewport: { width: 1280, height: 830 } });
+  const page = await browser.newPage({ viewport: { width: 1280, height: 830 }, reducedMotion: "no-preference" });
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
   await page.route(/^https?:/, route => {
@@ -77,10 +77,14 @@ try {
     await page.getByRole("button", { name, exact: true }).click();
   }
   const rounds = 24;
+  const refresh = page.locator(".work-detail-actions").getByRole("button", { name: "刷新数据", exact: true });
   await page.locator('button[data-repeat="off"]:visible').first().click();
   await page.waitForFunction(() => window.started.length === 1);
   for (let i = 1; i <= rounds; i++) {
-    await page.getByRole("button", { name: "刷新文件", exact: true }).click();
+    await refresh.click();
+    if (i === 1) assert.ok(await refresh.evaluate(button => button.getAnimations({ subtree: true }).some(animation =>
+      animation.playState === "running" && animation.effect.getKeyframes().some(frame => frame.transform?.includes("rotate"))
+    )), "The refresh icon should rotate even for an immediate response");
     await page.waitForFunction(n => window.versions.length === n, i);
     await page.locator('.player-bar [data-context-action="next"]:visible').first().click();
     await page.waitForFunction(n => window.started.length === n + 1, i);

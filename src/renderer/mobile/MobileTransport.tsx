@@ -116,13 +116,15 @@ function queueStatus(player: QueuePlayer) {
   return player.playing ? "正在播放" : "已暂停";
 }
 
-export function MobileQueueSheet({ player, close, inline }: {
+export function MobileQueueSheet({ player, close, inline, keepOpenOnPlay }: {
   player: QueuePlayer;
   close: () => void;
   inline?: boolean;
+  keepOpenOnPlay?: boolean;
 }) {
   const { queue, queueIndex, queueActions, durationSeconds, onPlayQueueItem } = player;
-  return <QueueContents status={queueStatus(player)} {...{ queue, queueIndex, queueActions, durationSeconds, onPlayQueueItem, close, inline }} />;
+  return <QueueContents status={queueStatus(player)}
+    {...{ queue, queueIndex, queueActions, durationSeconds, onPlayQueueItem, close, inline, keepOpenOnPlay }} />;
 }
 
 // Measuring newly visible rows moves the absolute <li> wrappers frequently.
@@ -182,7 +184,7 @@ function queueAnchor(box: HTMLElement, locating?: HTMLElement | null) {
 
 // Do not rebuild the queue when the media clock advances.
 const QueueContents = memo(function QueueContents({ queue, queueIndex, queueActions: actions, durationSeconds, status,
-  onPlayQueueItem, close, inline }: QueueRows & { status: string; close: () => void; inline?: boolean }) {
+  onPlayQueueItem, close, inline, keepOpenOnPlay }: QueueRows & { status: string; close: () => void; inline?: boolean; keepOpenOnPlay?: boolean }) {
   const { shuffle, restore, workFor } = actions ?? {};
   const list = useRef<HTMLOListElement>(null);
   const [editing, setEditing] = useState<string | null>(null);
@@ -296,8 +298,8 @@ const QueueContents = memo(function QueueContents({ queue, queueIndex, queueActi
 
   const select = useCallback((index: number) => {
     onPlayQueueItem?.(index);
-    close();
-  }, [onPlayQueueItem, close]);
+    if (!keepOpenOnPlay) close();
+  }, [onPlayQueueItem, close, keepOpenOnPlay]);
 
   const navigate = useCallback((event: KeyboardEvent<HTMLButtonElement>, index: number) => {
     if (event.metaKey || event.ctrlKey || event.shiftKey || event.nativeEvent.isComposing) return;

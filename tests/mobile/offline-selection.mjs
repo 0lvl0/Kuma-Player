@@ -22,10 +22,12 @@ const bundle = await build({
       mediaFiles: [...tracks, { id: "cover", type: "image", relativePath: "封面.png" }] };
     const downloads = {
       detail: { data: { availableBytes: 150 * 1024 ** 2 } },
-      sizes: ({ selected }) => new Promise(resolve => {
-        window.reply = sizeBytes => {
+      sizes: ({ selected }, signal) => new Promise(resolve => {
+        window.requested = selected.map(file => file.relativePath);
+        signal.addEventListener("abort", () => { delete window.reply; resolve([]); }, { once: true });
+        window.reply = (sizeBytes, path) => {
           delete window.reply;
-          resolve(selected.map(file => ({ ...file, sizeBytes })));
+          resolve(selected.filter(file => !path || path === file.relativePath).map(file => ({ ...file, sizeBytes })));
         };
       }),
     };
@@ -61,12 +63,29 @@ async function exercise(browser, width, height, mobile = true) {
     await pending.waitFor({ state: "detached" });
     assert.deepEqual(await layout(), before, `Size lookup moved the file picker at ${width}×${height}`);
   }
+  // On open only visible rows are probed. A partial answer is reusable,
+  // and explicitly choosing a missing row gives it another chance.
+  await page.waitForFunction(() => !!window.reply);
+  const preview = await page.evaluate(() => window.requested);
+  assert.ok(preview.includes("01.wav") && preview.includes("02.wav") && !preview.includes("32.wav"));
+  assert.equal(await page.getByText("大小未知").count(), 0);
+  const before = await layout();
+  await page.evaluate(() => window.reply(1024, "02.wav"));
+  await page.getByText("1.0 KB").waitFor();
+  assert.deepEqual(await layout(), before);
   await page.getByRole("checkbox", { name: "选择 01.wav" }).check();
   await resolveSize(32 * 1024 ** 2);
+  assert.deepEqual(await page.evaluate(() => window.requested), ["01.wav"]);
   assert.ok(await submit.isEnabled());
   await tree.evaluate(list => list.scrollTop = 230);
   await page.getByRole("button", { name: /勾选匹配字幕/ }).click();
+  await resolveSize(0);
+  const retry = page.getByRole("button", { name: "重新查询文件大小" });
+  const target = await retry.boundingBox();
+  assert.ok(target.width >= 44 && target.height >= 44);
+  await retry.click();
   await resolveSize(2048);
+  assert.deepEqual(await page.evaluate(() => window.requested), ["01.lrc"]);
   assert.equal(await tree.evaluate(list => list.scrollTop), 230);
   await page.getByRole("checkbox", { name: "选择 07.wav" }).check();
   await resolveSize(24 * 1024 ** 2);

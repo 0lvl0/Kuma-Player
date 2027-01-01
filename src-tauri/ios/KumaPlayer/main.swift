@@ -2,6 +2,7 @@ import AVFAudio
 import Network
 import UIKit
 import UniformTypeIdentifiers
+import WebKit
 
 // Tauri owns the application delegate, web view and Rust runtime.
 @_silgen_name("start_app")
@@ -82,6 +83,35 @@ private final class ComicFolderPicker: NSObject, UIDocumentPickerDelegate, UIAda
     }
 }
 
+// The document stays at y=0 while the active catalog scrolls inside it.
+// Give UIKit one eligible scroll view without replacing WebKit's delegate.
+@MainActor
+private final class StatusBarScrollTarget: UIScrollView, UIScrollViewDelegate {
+    static func install(in webView: WKWebView) {
+        guard !webView.subviews.contains(where: { $0 is StatusBarScrollTarget }) else { return }
+        webView.scrollView.scrollsToTop = false
+        let target = StatusBarScrollTarget(frame: CGRect(x: 0, y: 0, width: webView.bounds.width, height: 1))
+        target.autoresizingMask = .flexibleWidth
+        target.contentInsetAdjustmentBehavior = .never
+        target.showsVerticalScrollIndicator = false
+        target.accessibilityElementsHidden = true
+        target.contentSize = CGSize(width: 0, height: 2)
+        target.contentOffset.y = 1
+        target.delegate = target
+        webView.addSubview(target)
+    }
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? { nil }
+
+    func scrollViewShouldScrollToTop(_ scrollView: UIScrollView) -> Bool {
+        guard let webView = superview as? WKWebView,
+              webView.window?.rootViewController?.presentedViewController == nil else { return false }
+        webView.evaluateJavaScript("window.dispatchEvent(new Event('kuma:scroll-to-top'))", completionHandler: nil)
+        // Stay one point off the top so the next status bar tap works too.
+        return false
+    }
+}
+
 private enum AppEvent: Int32 {
     case interrupted = 1, resumeAllowed, resumeDenied, headphonesRemoved, audioReset, memoryWarning
     case offline = 10, unmetered, metered
@@ -147,7 +177,8 @@ registerAppearance { pointer, style in
     // Tauri lends us the WKWebView for this main-thread callback only.
     guard let pointer, Thread.isMainThread else { return }
     MainActor.assumeIsolated {
-        let view = Unmanaged<UIView>.fromOpaque(pointer).takeUnretainedValue()
+        let view = Unmanaged<WKWebView>.fromOpaque(pointer).takeUnretainedValue()
+        StatusBarScrollTarget.install(in: view)
         guard let window = view.window else { return }
         let appearance: UIUserInterfaceStyle = style == 2 ? .dark : style == 1 ? .light : .unspecified
         guard window.overrideUserInterfaceStyle != appearance else { return }

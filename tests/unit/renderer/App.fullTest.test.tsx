@@ -404,6 +404,46 @@ describe("删除自建 Kikoeru 作品", () => {
   });
 });
 
+describe("在线作品库排序", () => {
+  it.each(["darwin", "ios", "android"])("%s 重启后首屏沿用各作品库最后选择的排序", async platform => {
+    const { invoke, nas, asmr } = installBridge();
+    Object.assign(window.dlsitePlayer, { isTauri: true, isMobile: platform !== "darwin", platform });
+    const app = render(<App />);
+    const open = async (name: "Kikoeru" | "ASMR.ONE") => {
+      const nav = within(screen.getByLabelText("资料库导航"));
+      fireEvent.click(nav.getByRole("button", { name }));
+      const catalog = within(await screen.findByRole("region", { name: `${name} 作品库` }));
+      return catalog.findByRole("combobox", { name: "排序" });
+    };
+    const firstPage = (rootId: number) => invoke.mock.calls.find(([channel, request]) =>
+      channel === channels.kikoeruListWorks && (request as { rootId: number }).rootId === rootId)?.[1];
+
+    await screen.findByText("NAS 作品");
+    const kikoeru = await open("Kikoeru");
+    expect(kikoeru).toHaveValue("release");
+    fireEvent.change(kikoeru, { target: { value: "rating" } });
+    const online = await open("ASMR.ONE");
+    expect(online).toHaveValue("updated");
+    fireEvent.change(online, { target: { value: "release" } });
+    expect(await open("Kikoeru")).toHaveValue("rating");
+
+    invoke.mockClear();
+    app.rerender(<App key="restart" />);
+    await screen.findByText("NAS 作品");
+    expect(await open("ASMR.ONE")).toHaveValue("release");
+    const restored = await open("Kikoeru");
+    expect(restored).toHaveValue("rating");
+    await waitFor(() => {
+      expect(firstPage(nas.id)).toMatchObject({ page: 1, sort: "rating" });
+      expect(firstPage(asmr.id)).toMatchObject({ page: 1, sort: "release" });
+    });
+    fireEvent.change(restored, { target: { value: "release" } });
+    app.rerender(<App key="back-to-default" />);
+    await screen.findByText("NAS 作品");
+    expect(await open("Kikoeru")).toHaveValue("release");
+  });
+});
+
 describe("移动端资料库导航", () => {
   function installMobileBridge() {
     const { invoke } = installBridge();
@@ -531,7 +571,7 @@ describe("移动端资料库导航", () => {
     fireEvent.click(tabs().getByRole("button", { name: "Kikoeru" }));
     fireEvent.click(await screen.findByRole("button", { name: "播放作品 NAS 作品" }));
     fireEvent.click(await screen.findByRole("button", { name: "打开正在播放详情" }));
-    fireEvent.click(await screen.findByRole("button", { name: "播放队列" }));
+    expect(await screen.findByRole("button", { name: "播放队列" })).toHaveAttribute("aria-expanded", "true");
     const current = await screen.findByRole("button", { name: /^播放队列第 1 项/ });
     const load = command.mock.calls.find(([action]) => action.op === "set")![0];
     if (load.op !== "set") throw new Error("未启动系统播放器");
@@ -725,6 +765,7 @@ describe("desktop multi-library integration", () => {
 
   it("does not auto connect an empty profile and allows deliberate server setup", async () => {
     const { invoke, nas } = installBridge({ savedRoots: false });
+    localStorage.setItem("library.remoteSort.kikoeru", "updated");
     render(<App />);
     fireEvent.click(await screen.findByRole("button", { name: "音声漫画" }));
     await screen.findByRole("button", { name: "查看作品 漫画作品" });
@@ -735,6 +776,8 @@ describe("desktop multi-library integration", () => {
     fireEvent.change(await screen.findByLabelText("服务器地址"), { target: { value: nas.path } });
     fireEvent.click(screen.getByRole("button", { name: "保存并连接" }));
     await screen.findByRole("button", { name: "选择作品 NAS 作品" });
+    expect(screen.getByRole("combobox", { name: "排序" })).toHaveValue("updated");
+    expect(invoke).toHaveBeenCalledWith(channels.kikoeruListWorks, expect.objectContaining({ rootId: nas.id, sort: "updated" }));
     expect(invoke).toHaveBeenCalledWith(channels.kikoeruConnect, { serverUrl: nas.path });
     expect(invoke.mock.calls.filter(([channel]) => channel === channels.kikoeruConnect)).toHaveLength(1);
   });
@@ -1019,7 +1062,7 @@ it.each([
   }));
   const click = async (name: string | RegExp) => fireEvent.click(await screen.findByRole("button", { name }));
   await click("打开作品 NAS 作品");
-  await click("下载到本机");
+  await click("缓存到本地");
   fireEvent.click(await screen.findByRole("checkbox", { name: "选择 " + sourceFile.relativePath }));
   await click("下载所选文件");
   await waitFor(() => expect(store.download).toHaveBeenCalled());
@@ -1029,8 +1072,8 @@ it.each([
   const message = failed ? "下载中断" : "已离线保存 1 个文件";
   await screen.findByText("「NAS 作品」" + message);
   await click("打开作品 ASMR 作品");
-  await click("下载到本机");
-  const other = within(await screen.findByRole("dialog", { name: "下载到本机" }));
+  await click("缓存到本地");
+  const other = within(await screen.findByRole("dialog", { name: "缓存到本地" }));
   await other.findByRole("checkbox", { name: "选择 ASMR 作品.mp3" });
   expect(other.queryByText(message)).toBeNull();
   expect(other.queryByRole("button", { name: /打开已下载/ })).toBeNull();
@@ -1040,8 +1083,8 @@ it.each([false, true])("按需离线只提交所选，从离线作品详情返�
   const { bridge, store: { download, remove }, id, file, nasWork, sourceFile } = renderOfflineApp(mobile);
   const click = async (name: string | RegExp) => fireEvent.click(await screen.findByRole("button", { name }));
   await click("打开作品 NAS 作品");
-  await click("下载到本机");
-  const chooser = within(await screen.findByRole("dialog", { name: "下载到本机" }));
+  await click("缓存到本地");
+  const chooser = within(await screen.findByRole("dialog", { name: "缓存到本地" }));
   const checkbox = await chooser.findByRole("checkbox", { name: "选择 " + sourceFile.relativePath });
   expect(checkbox).not.toBeChecked();
   fireEvent.click(checkbox);
@@ -1061,7 +1104,7 @@ it.each([false, true])("按需离线只提交所选，从离线作品详情返�
   await screen.findByRole("button", { name: /播放音轨 NAS 作品/ });
   expect(bridge).toHaveBeenCalledWith(channels.libraryWorkFiles, id);
   expect(bridge.mock.calls.some(([channel]) => channel === channels.kikoeruGetTracks)).toBe(false);
-  expect(screen.queryByRole("button", { name: "下载到本机" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "缓存到本地" })).toBeNull();
   await click("返回作品库");
   const returned = within(await screen.findByRole("region", { name: "离线下载" }));
   expect(await returned.findByRole("button", { name: "打开作品 离线副本" })).toBeVisible();

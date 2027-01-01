@@ -60,8 +60,12 @@ pub(super) async fn dispatch(core: &Arc<Core>, p: &Value) -> Fallible<Value> {
             core,
             "kikoeru:getTracks",
             json!({"rootId":root,"workId":upstream,"download":true}),
-        )
-        .await?;
+        );
+        // Waiting for the manifest or a free slot must not spend the next
+        // file's timeout. Each transfer::size bounds its own requests.
+        let manifest = tokio::time::timeout(Duration::from_secs(10), manifest)
+            .await
+            .map_err(|_| "查询文件目录超时。")??;
         let plan = plan(manifest, &wanted, &[], &HashSet::new())?;
         let mut checks = FuturesUnordered::new();
         for file in &plan.files {
@@ -78,7 +82,6 @@ pub(super) async fn dispatch(core: &Arc<Core>, p: &Value) -> Fallible<Value> {
     tokio::select! {
         biased;
         _ = stop.cancelled() => return Ok(json!([])),
-        _ = tokio::time::sleep(Duration::from_secs(6)) => (),
         result = read => result?,
     }
     if kikoeru::queue_scope(core, work)? != scope {

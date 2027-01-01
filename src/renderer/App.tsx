@@ -94,13 +94,21 @@ const defaultAsmrServerUrl = "https://asmr.one";
 type RemoteLibraryView = "kikoeru" | "asmr";
 type StartMediaOptions = MediaSelection & { saved?: SavedQueue | null };
 
-const initialRemoteBrowse = {
+const initialRemoteFilters = {
   page: 1,
   searchQuery: "",
-  sortMode: "updated" as KikoeruSortMode,
   subtitleFilter: "all" as KikoeruSubtitleFilter,
   activeTags: [] as KikoeruTag[],
 };
+
+const remoteSortKey = (view: RemoteLibraryView) => `library.remoteSort.${view}`;
+
+function initialRemoteBrowse(view: RemoteLibraryView) {
+  const saved = readPreference(remoteSortKey(view));
+  const sortMode: KikoeruSortMode = saved === "updated" || saved === "release" || saved === "rating"
+    ? saved : view === "asmr" ? "updated" : "release";
+  return { ...initialRemoteFilters, sortMode };
+}
 
 function readShowKikoeru() {
   return readPreference(showKikoeruStorageKey) !== "false";
@@ -463,8 +471,11 @@ function AppContent() {
       setSelectedWork(current => current?.id === comicId ? null : current);
     }
   }, [comicId, comicDetail, voiceComicEnabled, voiceComic.isPending]);
-  const [remoteBrowse, setRemoteBrowse] = useState({ kikoeru: { ...initialRemoteBrowse, sortMode: "release" as KikoeruSortMode }, asmr: initialRemoteBrowse });
-  const updateRemoteBrowse = useCallback((view: RemoteLibraryView, update: Partial<typeof initialRemoteBrowse>) => {
+  const [remoteBrowse, setRemoteBrowse] = useState(() => ({
+    kikoeru: initialRemoteBrowse("kikoeru"),
+    asmr: initialRemoteBrowse("asmr"),
+  }));
+  const updateRemoteBrowse = useCallback((view: RemoteLibraryView, update: Partial<ReturnType<typeof initialRemoteBrowse>>) => {
     setRemoteBrowse((current) => ({ ...current, [view]: { ...current[view], ...update } }));
   }, []);
   const [libraryPositions] = useState(createLibraryPositions);
@@ -788,7 +799,6 @@ function AppContent() {
     enabled: audioDetail,
     hasLyrics: subtitleCues.length > 0 || waitingForLyrics,
     queueLength: playback.session?.queue.length ?? 0,
-    canRestore: Boolean(playback.queueActions?.restore),
   });
   const detailHasPlayer = playbackWork?.id === selectedWork?.id && (playbackStarted || native.pausedAfterStart || Boolean(location && !native.failed && !webFailed && !retryLookup));
   const currentEntry = useMemo(() => playbackWork && playingMedia && selectedWork &&
@@ -1515,7 +1525,7 @@ function AppContent() {
       if (changedAccount || result.root.path !== previousRoot?.path || result.root.id !== previousRoot?.id) {
         if (previousRoot) releaseSource(previousRoot);
         // ASMR.ONE mirrors share one catalog. Kikoeru tag IDs belong to a particular server.
-        if (view === "kikoeru") updateRemoteBrowse(view, { ...initialRemoteBrowse, sortMode: "release" });
+        if (view === "kikoeru") updateRemoteBrowse(view, initialRemoteFilters);
         if (navigation.current === destination) catalogReturn.current = null;
       }
       const stayInSettings = activeView === "settings" && settingsServer !== "kikoeru" && view === "kikoeru";
@@ -1559,7 +1569,7 @@ function AppContent() {
       setLibraryRoots(current => current.filter(root => root.type !== "kikoeru" || root.path !== serverUrl));
       if (kikoeruRoot?.path === serverUrl) {
         releaseSource(kikoeruRoot);
-        updateRemoteBrowse("kikoeru", { ...initialRemoteBrowse, sortMode: "release" });
+        updateRemoteBrowse("kikoeru", initialRemoteFilters);
         setQuickPlayError(null);
       }
     } finally {
@@ -2432,8 +2442,8 @@ function AppContent() {
       setFileRefresh({ workId: work.id, loading: false, error: null });
     } catch (error) {
       if (requestId !== fileRefreshRequestRef.current) return;
-      const hint = work.mediaFiles.length || work.subtitleFiles.length ? "已保留现有目录，请重试。" : "请点击刷新文件重试。";
-      setFileRefresh({ workId: work.id, loading: false, error: `刷新文件失败：${formatKikoeruError(error)} ${hint}` });
+      const hint = work.mediaFiles.length || work.subtitleFiles.length ? "已保留现有目录，请重试。" : "请点击「刷新数据」重试。";
+      setFileRefresh({ workId: work.id, loading: false, error: `刷新数据失败：${formatKikoeruError(error)} ${hint}` });
     }
   }, [ensureWorkTracks, playback.reconcileWorks]);
 
@@ -2533,7 +2543,10 @@ function AppContent() {
         else void syncKikoeruLibrary();
       }}
       onSearchQueryChange={(searchQuery) => updateRemoteBrowse(remoteView, { searchQuery, page: 1 })}
-      onSortModeChange={(sortMode) => updateRemoteBrowse(remoteView, { sortMode, page: 1 })}
+      onSortModeChange={(sortMode) => {
+        updateRemoteBrowse(remoteView, { sortMode, page: 1 });
+        if (!rememberPreference(remoteSortKey(remoteView), sortMode)) setScanMessage("排序仅在本次打开期间生效。");
+      }}
       onSubtitleFilterChange={(subtitleFilter) => updateRemoteBrowse(remoteView, { subtitleFilter, page: 1 })}
       onTagFilterChange={(activeTags) => updateRemoteBrowse(remoteView, { activeTags, page: 1 })}
       root={remoteRoot}

@@ -32,10 +32,10 @@
   max-height: calc(100cqh - 82px);
 }
 .app-shell .video-immersive:not(.mobile-video) .now-playing-video-subtitle[data-size="small"] {
-  font-size: clamp(15px, 1.7vw, 24px);
+  font-size: clamp(18px, 2vw, 28px);
 }
 .app-shell .video-immersive:not(.mobile-video) .now-playing-video-subtitle[data-size="large"] {
-  font-size: clamp(22px, 2.4vw, 34px);
+  font-size: clamp(26px, 2.8vw, 40px);
 }
 .subtitle-timing {
   --timing-accent: var(--fs-accent);

@@ -101,7 +101,7 @@ describe("WorkDetail", () => {
     const { container } = render(
       <AsmrPlaylistEditor root={root} username={null} onLogin={vi.fn()}>
         <WorkDetail onBack={vi.fn()} onSelectMedia={onSelectMedia} onSelectSubtitle={vi.fn()}
-          activeAudio={work.mediaFiles[0]} onRefreshFiles={vi.fn()}
+          activeAudio={work.mediaFiles[0]} onDownload={vi.fn()} onRefreshFiles={vi.fn()}
           collectionAction={<button type="button" onClick={collect}>添加到 Kuma 播放列表</button>}
           work={{ ...work, id: "kikoeru:root-7:1000001", sourceType: "kikoeru", rootPaths: [root.path],
             coverPath: "file:///first.jpg" }} />
@@ -118,10 +118,11 @@ describe("WorkDetail", () => {
     const online = screen.getByRole("button", { name: "加入 ASMR.ONE 播放列表" });
     expect(toolbar).toContainElement(online);
     expect(online).toHaveTextContent("ASMR.ONE 列表");
-    expect(toolbar).toContainElement(screen.getByRole("button", { name: "刷新文件" }));
     const play = screen.getByRole("button", { name: "从第 1 轨继续 track.wav" });
     const add = screen.getByRole("button", { name: "添加到 Kuma 播放列表" });
     expect(play.nextElementSibling).toBe(add);
+    expect(play.parentElement).toContainElement(screen.getByRole("button", { name: "缓存到本地" }));
+    expect(play.parentElement).toContainElement(screen.getByRole("button", { name: "刷新数据" }));
     expect(play.parentElement?.parentElement).toBe(stage);
     fireEvent.click(add);
     expect(collect).toHaveBeenCalledOnce();

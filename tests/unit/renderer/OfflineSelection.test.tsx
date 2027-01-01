@@ -59,25 +59,31 @@ it("合并快速勾选的未知项，补齐音轨、匹配字幕大小和空间�
   expect(props.onDownload).toHaveBeenCalledExactlyOnceWith([song, { id: "known", relativePath: "02.wav" }, caption]);
 });
 
-it("服务器无法提供原文件长度时，结束查询并保留已选项", async () => {
-  const sizes = vi.fn().mockRejectedValue(new Error("服务未提供文件大小"));
+it("查询失败时保留已选项，可单独重查缺失大小并重新判断空间", async () => {
+  const sizes = vi.fn().mockRejectedValueOnce(new Error("网络中断"))
+    .mockResolvedValueOnce([{ relativePath: "插画.png", id: "i1", sizeBytes: 400 * mib }]);
   const props = options();
   render(<OfflineSelection {...props} sizes={sizes} />);
   fireEvent.click(select("视频.mp4"));
   fireEvent.click(select("插画.png"));
   expect(screen.getByText("正在查询文件大小…")).toBeVisible();
-  expect(await screen.findByText("有 1 个文件大小未知")).toBeVisible();
+  expect(await screen.findByText("1 项大小未知")).toBeVisible();
   expect(screen.getByText("大小未知")).toBeVisible();
   expect(screen.queryByText("正在查询文件大小…")).toBeNull();
   expect(submit()).toBeEnabled();
   expect(select("插画.png")).toBeChecked();
+  fireEvent.click(screen.getByRole("button", { name: "重新查询文件大小" }));
+  expect(await screen.findByText("已选 2 项 · 406.0 MB")).toBeVisible();
+  expect(sizes.mock.calls[1][0].selected).toEqual([{ relativePath: "插画.png", id: "i1" }]);
+  expect(submit()).toBeDisabled();
 });
 
 it("取消勾选、提交或关闭时中止大小查询，迟到结果不更新界面", async () => {
   const sizes = vi.fn().mockImplementation(() => new Promise(() => {}));
   let resolve!: (values: unknown[]) => void;
   sizes.mockReturnValueOnce(new Promise(done => { resolve = done; }));
-  const { unmount } = render(<OfflineSelection {...options()} sizes={sizes} />);
+  const props = { ...options(), sizes };
+  const { unmount, rerender } = render(<OfflineSelection {...props} />);
   fireEvent.click(select("视频.mp4"));
   fireEvent.click(select("插画.png"));
   await waitFor(() => expect(sizes).toHaveBeenCalledTimes(1));
@@ -90,26 +96,31 @@ it("取消勾选、提交或关闭时中止大小查询，迟到结果不更新�
   await waitFor(() => expect(sizes).toHaveBeenCalledTimes(2));
   fireEvent.click(submit());
   expect(sizes.mock.calls[1][1].aborted).toBe(true);
+  rerender(<OfflineSelection {...props} busy />);
+  expect(screen.getByText("以实际接收量为准")).toBeVisible();
+  expect(screen.queryByText(/大小未知/)).toBeNull();
+  rerender(<OfflineSelection {...props} blockSubmit />);
+  expect(screen.getByText("等待查询文件大小…")).toBeVisible();
+  rerender(<OfflineSelection {...props} />);
   fireEvent.click(select("含 SE"));
   await waitFor(() => expect(sizes).toHaveBeenCalledTimes(3));
   unmount();
   expect(sizes.mock.calls[2][1].aborted).toBe(true);
 });
 
-it("选中大目录只补查一批，部分缺失仍能下载，不会自行循环重查", async () => {
+it("大目录分批查完所有选中项，过滤错误标识和无效大小，失败项不循环重查", async () => {
   const album = { ...work, mediaFiles: Array.from({ length: 65 }, (_, n) => track("目录/" + n + ".wav", String(n))) };
-  const sizes = vi.fn().mockResolvedValue([
-    { relativePath: "目录/0.wav", id: "0", sizeBytes: mib },
-    { relativePath: "目录/1.wav", id: "other", sizeBytes: mib },
-    { relativePath: "目录/2.wav", id: "2", sizeBytes: -1 },
-  ]);
+  const sizes = vi.fn(async ({ selected }: { selected: { relativePath: string; id: string }[] }) =>
+    selected.map(file => ({ ...file, id: file.id === "1" ? "other" : file.id, sizeBytes: file.id === "2" ? -1 : mib })));
   render(<OfflineSelection {...options()} work={album} sizes={sizes} />);
   fireEvent.click(select("目录"));
-  expect(await screen.findByText("有 64 个文件大小未知")).toBeVisible();
-  expect(sizes.mock.calls[0][0].selected).toHaveLength(64);
+  expect(await screen.findByText("2 项大小未知", {}, { timeout: 3500 })).toBeVisible();
+  expect(screen.getByText("已选 65 项 · 至少 63.0 MB")).toBeVisible();
   expect(submit()).toBeEnabled();
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 320)); });
-  expect(sizes).toHaveBeenCalledTimes(1);
+  expect(sizes.mock.calls.every(([input]) => input.selected.length <= 64)).toBe(true);
+  expect(sizes.mock.calls.flatMap(([input]) => input.selected.map(file => file.id)))
+    .toEqual(album.mediaFiles.map(file => file.id));
 });
 
 it("默认全不选，按含 SE / 无 SE 版本和单轨勾选，字幕可独立添加和取消", () => {
@@ -148,7 +159,7 @@ it("首次下载不能只选图片和字幕，空间不明时提示，已知空�
   expect(screen.getByText(/首次下载/)).toBeInTheDocument();
   expect(submit()).toBeDisabled();
   expect(screen.getByText(/暂时无法读取可用空间/)).toBeInTheDocument();
-  expect(screen.getByText(/有 1 个文件大小未知/)).toBeInTheDocument();
+  expect(screen.getByText("1 项大小未知")).toBeInTheDocument();
   fireEvent.click(select("视频.mp4"));
   fireEvent.click(select(sub.relativePath));
   expect(submit()).toBeEnabled();

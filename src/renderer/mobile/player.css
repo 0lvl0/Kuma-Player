@@ -135,7 +135,7 @@
   transition: opacity 540ms ease;
   background: linear-gradient(180deg, #14101d18, #17111f80 32%, #16101f70 62%, transparent 92%);
 }
-.mobile-player[data-reading="true"] .mobile-halo::after {
+.mobile-player:is([data-reading="true"], :has(.mobile-preview)) .mobile-halo::after {
   opacity: 1;
 }
 .mobile-player-head, .mobile-transport-main, .mobile-transport-options {
@@ -354,6 +354,20 @@
   overflow-wrap: anywhere;
   color: #fff5f8;
 }
+.mobile-preview [role="status"] {
+  flex: 1;
+  display: grid;
+  place-items: center;
+  color: #fff5f8e6;
+  text-shadow: 0 1px 6px #160d2270;
+  font-weight: 500;
+}
+.mobile-queue-preview {
+  min-height: 3.1em;
+  text-align: left;
+  font: inherit;
+  overflow: hidden;
+}
 .mobile-preview span {
   max-width: 100%;
   -webkit-line-clamp: 1;
@@ -417,10 +431,10 @@
   position: relative;
   height: 100%;
   min-height: 0;
-  font-size: 18px;
+  font-size: 21px;
 }
-.mobile-lyrics[data-size="small"] { font-size: 16px; }
-.mobile-lyrics[data-size="large"] { font-size: 21px; }
+.mobile-lyrics[data-size="small"] { font-size: 18px; }
+.mobile-lyrics[data-size="large"] { font-size: 24px; }
 .mobile-lyrics-scroll {
   position: relative;
   overflow-x: hidden;
@@ -446,8 +460,14 @@
 }
 .mobile-lyrics-scroll[data-hide-future]:not([data-windowed])::before,
 .mobile-lyrics-scroll[data-hide-future]::after { display: none; }
-.mobile-lyrics-scroll .subtitle-preview { padding-block: .35em .6em; }
-.mobile-lyrics-scroll .subtitle-preview canvas:first-child:not(:only-child) { font-size: .85em; }
+.mobile-lyrics-scroll :is(.subtitle-preview, .subtitle-preview-space) { padding-block: .35em .6em; }
+.mobile-lyrics-scroll :is(.subtitle-preview, .subtitle-preview-space) > :first-child:not(:only-child) { font-size: .85em; }
+.mobile-lyrics-scroll .subtitle-preview:first-child {
+  max-height: none;
+  font-size: 1.19em;
+  padding-block: .43em;
+  gap: .11em;
+}
 /* Preserve the scroll extent while rows mount and unmount. The lyrics'
    half-viewport end insets are included in the measured height. */
 .mobile-lyrics-scroll[data-windowed]::after { display: none; }
@@ -459,7 +479,7 @@
 .mobile-app .mobile-player-sheet .mobile-queue[data-windowed] { padding: 0; }
 .mobile-queue[data-windowed] > li { position: absolute; inset-inline: 2px; }
 .mobile-lyrics-scroll[data-windowed] > button { position: absolute; inset-inline: 0; }
-.mobile-app .mobile-player :is(.mobile-small-cover, .mobile-preview, .mobile-lyrics-scroll button):active {
+.mobile-app .mobile-player :is(.mobile-small-cover, .mobile-queue-preview, .mobile-lyrics-scroll button):active {
   scale: 1;
 }
 .mobile-lyrics-scroll button {
@@ -827,11 +847,13 @@
 
 /* On tablets the cover stays interactive alongside the full transcript. */
 .mobile-player[data-tablet] .mobile-lyrics {
-  font-size: clamp(19px, 2.15vmin, 23px);
+  font-size: clamp(22px, 2.6vmin, 27px);
   text-shadow: 0 1px 7px #160d224d;
 }
-.mobile-player[data-tablet] .mobile-lyrics[data-size="small"] { font-size: clamp(16px, 1.9vmin, 19px); }
-.mobile-player[data-tablet] .mobile-lyrics[data-size="large"] { font-size: clamp(22px, 2.6vmin, 27px); }
+.mobile-player[data-tablet] .mobile-lyrics[data-size="small"] { font-size: clamp(19px, 2.15vmin, 23px); }
+.mobile-player[data-tablet] .mobile-lyrics[data-size="large"] { font-size: clamp(25px, 3.05vmin, 31px); }
+.mobile-player[data-tablet] .mobile-preview { align-self: stretch; }
+.mobile-player[data-tablet] .mobile-preview [role="status"] { font-size: 18px; }
 @media (orientation: landscape), (min-width: 741px) {
   .mobile-reading {
     position: relative;
@@ -843,7 +865,7 @@
   .mobile-reading .mobile-track { display: none; }
 }
 @media (orientation: portrait) {
-  .mobile-player[data-tablet][data-reading="true"]:not([data-cover-only]) .mobile-player-stage {
+  .mobile-player[data-tablet]:not([data-cover-only]):is([data-reading="true"], :has(.mobile-preview)) .mobile-player-stage {
     /* On tall tablets give the transcript and queue the spare height around
        a 4:3 cover. Keep the original minimum in short split-screen windows. */
     grid-template-rows: minmax(0, 1fr) auto clamp(22dvh, 59dvh - 356px, 34dvh);
@@ -926,7 +948,8 @@
   .mobile-scrub input[type="range"] { height: 32px; }
 }
 @media (orientation: landscape) and (max-height: 350px) {
-  .mobile-player .mobile-preview { display: none; }
+  .mobile-player .mobile-queue-preview { display: none; }
+  .mobile-player .mobile-preview { min-height: 0; }
 }
 
 .mobile-video-tap-hint {
@@ -980,13 +1003,13 @@
 .mobile-app .app-shell .now-playing-video-stage .now-playing-video-subtitle {
   --subtitle-controls: calc(198px + var(--safe-bottom));
   --subtitle-rest: max(24px, var(--safe-bottom));
-  font-size: clamp(16px, 3vw, 24px);
+  font-size: clamp(20px, 3.5vw, 29px);
   text-align: center;
   text-shadow: 0 2px 8px #000;
   line-height: 1.55;
 }
-.mobile-app .app-shell .now-playing-video-subtitle[data-size="small"] { font-size: clamp(14px, 2vw, 19px); }
-.mobile-app .app-shell .now-playing-video-subtitle[data-size="large"] { font-size: clamp(20px, 3.5vw, 29px); }
+.mobile-app .app-shell .now-playing-video-subtitle[data-size="small"] { font-size: clamp(16px, 3vw, 24px); }
+.mobile-app .app-shell .now-playing-video-subtitle[data-size="large"] { font-size: clamp(24px, 4vw, 34px); }
 @container video (orientation: landscape) and (min-width: 560px) {
   .mobile-app .app-shell .now-playing-video-controls.mobile-transport {
     /* Equal side columns keep play centered even when the two sides have different button counts. */

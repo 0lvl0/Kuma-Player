@@ -41,7 +41,7 @@ function ManageFiles({ album, busy, remove, playing }: {
     <h1>{album.work.title}</h1>
     <p className="offline-caption">{album.files.length} 个文件 · {bytesLabel(totalBytes)}</p>
     {album.files.some(file => file.missing) && <p className="offline-caption">
-      要补齐缺失文件，请回到在线作品详情，点「下载到本机」重新勾选。
+      要补齐缺失文件，请回到在线作品详情，点「缓存到本地」重新勾选。
     </p>}
     <div className="offline-files">
       {album.files.map(file => <label key={file.relativePath}>
@@ -238,7 +238,7 @@ export function OfflineEmpty({ failed, haveKikoeru, navigate, retry }: {
     <DownloadSimple aria-hidden="true" size={48} weight="duotone" />
     <h2>{failed ? "离线下载读取失败" : "暂无离线作品"}</h2>
     {failed ? <button type="button" onClick={retry}>重新加载</button> : <>
-      <p>在作品详情中点「下载到本机」，选择想离线收听的音轨或视频。</p>
+      <p>在作品详情中点「缓存到本地」，选择想离线收听的音轨或视频。</p>
       <div>
         {haveKikoeru && <button type="button" onClick={() => navigate("kikoeru")}>浏览 Kikoeru</button>}
         <button type="button" onClick={() => navigate("asmr")}>浏览 ASMR.ONE</button>
@@ -281,7 +281,7 @@ export function OfflineDownloadPicker({ source, downloads, onOpen }: {
   const files = useMemo(() => saved?.files.filter(f => !f.missing) ?? [], [saved]);
   return <ModalDialog className="nas-selection-dialog offline-dialog" titleId={title} onClose={closePicker}>
     <div className="nas-selection-heading">
-      <h3 id={title}>下载到本机</h3>
+      <h3 id={title}>缓存到本地</h3>
       <button type="button" aria-label="关闭离线下载" className="nas-selection-close" onClick={closePicker}><X size={20} /></button>
     </div>
     {status}

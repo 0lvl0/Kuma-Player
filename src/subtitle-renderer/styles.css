@@ -46,27 +46,27 @@ body,
 }
 
 .subtitle-line.primary {
-  font-size: 28px;
+  font-size: 34px;
   font-weight: 700;
 }
 
 .subtitle-line.secondary {
   color: rgba(255, 255, 255, 0.82);
-  font-size: 18px;
+  font-size: 22px;
 }
 
 .subtitle-overlay[data-font-scale="small"] .subtitle-line.primary {
-  font-size: 24px;
+  font-size: 28px;
 }
 
 .subtitle-overlay[data-font-scale="small"] .subtitle-line.secondary {
-  font-size: 16px;
+  font-size: 18px;
 }
 
 .subtitle-overlay[data-font-scale="large"] .subtitle-line.primary {
-  font-size: 34px;
+  font-size: 40px;
 }
 
 .subtitle-overlay[data-font-scale="large"] .subtitle-line.secondary {
-  font-size: 22px;
+  font-size: 26px;
 }

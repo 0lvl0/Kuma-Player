@@ -106,7 +106,7 @@ it("只有缺失文件时才提示从在线作品详情补齐，管理页仍可�
   await screen.findByText("雨夜");
   store.list.mockResolvedValueOnce(detail([{ ...first, files: [{ ...first.files[0], missing: true }] }]));
   click("管理离线文件 雨夜");
-  expect(await screen.findByText(/在线作品详情.*下载到本机/)).toBeVisible();
+  expect(await screen.findByText(/在线作品详情.*缓存到本地/)).toBeVisible();
   fireEvent.click(screen.getByRole("checkbox"));
   expect(screen.getByRole("button", { name: /移除所选/ })).toBeEnabled();
   click("返回离线下载");

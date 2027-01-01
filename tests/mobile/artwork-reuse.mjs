@@ -104,6 +104,8 @@ try {
     }
     if (mobile) {
       await page.evaluate(() => window.album());
+      await page.getByRole("button", {name:"收起播放队列"}).tap();
+      await page.locator(".mobile-reading-queue").waitFor({state:"detached"});
       const shown = async n => page.waitForFunction(n => {
         const reel = document.querySelector(".mobile-reel");
         const node = reel?.querySelector(".mobile-slide[data-current=true] img[data-ready]");

@@ -105,7 +105,7 @@
 
 .app-shell [data-tauri-stage] > .work-detail-code-actions {
   grid-area: 2 / 1;
-  place-self: end center;
+  place-self: start center;
   max-width: 100%;
   min-height: var(--detail-button-height);
   gap: clamp(8px, 1.4vw, 18px);
@@ -113,12 +113,12 @@
 
 .app-shell [data-tauri-stage] .work-detail-actions {
   grid-area: 2 / 2;
-  align-self: end;
+  align-self: start;
   min-width: 0;
   margin-top: 0;
   gap: 10px;
-  /* Keep playback aligned with the code if video or NAS needs another row. */
-  flex-wrap: wrap-reverse;
+  /* Keep playback aligned with the code and wrap extra actions below it. */
+  flex-wrap: wrap;
 }
 
 .app-shell [data-tauri-stage] .work-detail-actions:empty {
@@ -126,7 +126,7 @@
 }
 
 .app-shell [data-tauri-stage] .work-detail-primary-action,
-.app-shell [data-tauri-stage] .work-detail-collection-button {
+.app-shell [data-tauri-stage] .work-detail-actions .work-detail-tool-action {
   min-height: var(--detail-button-height);
   max-width: 100%;
   border-radius: var(--fs-radius-md);
@@ -144,10 +144,51 @@
   font-size: 14px;
 }
 
-.app-shell [data-tauri-stage] .work-detail-collection-button {
+.app-shell [data-tauri-stage] .work-detail-actions .work-detail-tool-action {
   padding-inline: 14px;
   color: var(--fs-text);
   line-height: 1.3;
+}
+
+.work-detail-data-actions {
+  display: flex;
+  gap: inherit;
+  max-width: 100%;
+}
+
+/* Size against the space beside the cover, including in split view. */
+.app-shell [data-tauri-stage] .work-detail-actions:has(.work-detail-data-actions > button + button) {
+  container: detail-actions / inline-size;
+  align-items: stretch;
+}
+
+@container detail-actions (max-width: 560px) {
+  .work-detail-data-actions { flex-basis: 100%; }
+  .app-shell [data-tauri-stage] .work-detail-actions :is(.work-detail-primary-action:not(.secondary), .work-detail-tool-action) {
+    flex: 1 1 0;
+    padding-inline: 5px;
+    gap: 4px;
+  }
+  .app-shell [data-tauri-stage] .work-detail-actions :is(.work-detail-collection-button, .work-detail-data-actions button + button) {
+    min-width: min(13.25em, 60%);
+  }
+}
+
+@container detail-actions (max-width: 320px) {
+  .app-shell [data-tauri-stage] .work-detail-actions .work-detail-tool-action { font-size: 12px; }
+  .app-shell [data-tauri-stage] .work-detail-actions button.work-detail-primary-action:not(.secondary) {
+    font-size: 13px;
+    padding-inline: 4px;
+  }
+}
+
+.work-detail-data-actions button > span {
+  display: flex;
+}
+
+.app-shell .work-detail-data-actions .work-detail-spin {
+  animation-duration: 680ms;
+  animation-timing-function: cubic-bezier(.32, 0, .22, 1);
 }
 
 .app-shell [data-tauri-stage] button:focus-visible {
@@ -168,7 +209,6 @@
   }
   .app-shell [data-tauri-stage] .work-detail-actions {
     grid-area: 4 / 1;
-    flex-wrap: wrap;
   }
 }
 

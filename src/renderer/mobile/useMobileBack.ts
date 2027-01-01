@@ -90,8 +90,7 @@ function pageBackButton(panel?: HTMLElement) {
     .find(el => !el.closest("[inert], [hidden]"));
 }
 
-// Both panes already have live scroll positions. Use the same control as the
-// toolbar, including its automatic queue-only mode when there are no lyrics.
+// Both panes already have live scroll positions. Use the same control as the toolbar.
 function readingTurn(panel: HTMLElement, direction: Direction): Turn | undefined {
   const toggle = panel.querySelector<HTMLButtonElement>('button[aria-controls="now-playing-queue"]');
   const strip = panel.querySelector<HTMLElement>(".now-playing-content");
@@ -207,8 +206,8 @@ function horizontalAction({ origin, panel, direction, y, scrollLeft, scrollRight
     if (turn) return turn;
   }
   // The mobile queue and compact lyrics use their own button animations.
-  if (origin.closest(".mobile-reading")) {
-    const queue = panel.querySelector<HTMLButtonElement>('button[aria-controls="mobile-player-queue"]');
+  if (origin.closest(".mobile-reading, .mobile-preview")) {
+    const queue = panel.querySelector<HTMLButtonElement>('button[aria-controls="mobile-player-queue"][aria-expanded]');
     const expanded = queue?.getAttribute("aria-expanded");
     const button = expanded === String(direction === 1) ? queue
       : direction === 1 && panel.querySelector<HTMLButtonElement>(".mobile-small-cover");

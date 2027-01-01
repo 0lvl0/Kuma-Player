@@ -1208,7 +1208,7 @@ export function PlayerBar({
             }
           }}
           ref={queueTriggerRef}
-          title={detailQueue?.expanded ? "收起播放队列" : detailQueue?.visible ? "定位当前音轨" : "播放队列"}
+          title={detailQueue?.visible ? "收起播放队列" : "播放队列"}
           type="button"
         >
           <Playlist aria-hidden="true" size={21} />

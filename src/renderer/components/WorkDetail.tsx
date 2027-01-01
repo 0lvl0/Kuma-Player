@@ -458,6 +458,26 @@ const TreeView = memo(function TreeView({
   );
 });
 
+function RefreshFilesButton({ busy, onRefresh, title }: {
+  busy: boolean; onRefresh: () => void; title: string;
+}) {
+  // Finish the current turn even if the request resolves before the next paint.
+  const [turning, setTurning] = useState(false);
+  return (
+    <button type="button" className="work-detail-tool-action" title={title}
+      aria-busy={busy} disabled={busy} onClick={() => {
+        setTurning(!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
+        onRefresh();
+      }}>
+      <span aria-hidden="true" className={turning || busy ? "work-detail-spin" : undefined}
+        onAnimationIteration={() => { if (!busy) setTurning(false); }}>
+        <ArrowsClockwise size={18} />
+      </span>
+      刷新数据
+    </button>
+  );
+}
+
 function DetailHeaderContent({ children, actions, code, compact }: {
   children: ReactNode; actions: ReactNode; code: ReactNode; compact: boolean;
 }) {
@@ -806,6 +826,17 @@ function WorkDetailContent({
         </button>
       )}
       {tauri && collectionAction}
+      {(onDownload || onRefreshFiles) && (
+        <div className="work-detail-data-actions">
+          {onDownload && <button type="button" className="work-detail-tool-action"
+            aria-haspopup="dialog" title="选择要离线保存的文件" onClick={onDownload}
+            disabled={!work.mediaFiles.some(file => file.type === "audio" || file.type === "video")}>
+            <DownloadSimple size={18} aria-hidden="true" />缓存到本地
+          </button>}
+          {onRefreshFiles && <RefreshFilesButton key={work.id} busy={isRefreshingFiles} onRefresh={onRefreshFiles}
+            title={work.sourceType === "kikoeru" ? "重新读取服务器上的文件目录" : "重新读取作品文件"} />}
+        </div>
+      )}
       {secondary && playButton(secondary, true)}
       {!tauri && codeActions}
       <NasSaveButton work={work} lookup={selfHostedSource} root={nativeDownloadRoot} />
@@ -882,26 +913,6 @@ function WorkDetailContent({
         </button>
         <div className="work-detail-toolbar-actions">
           <AsmrPlaylistButton placement="detail" work={work} />
-          {onDownload && <button type="button" className="work-detail-tool-action"
-            aria-haspopup="dialog" aria-label="下载到本机" title="选择要离线保存的文件" onClick={onDownload}
-            disabled={!work.mediaFiles.some(file => file.type === "audio" || file.type === "video")}>
-            <DownloadSimple size={18} aria-hidden="true" />下载到本机
-          </button>}
-          {onRefreshFiles ? (
-            <button
-              aria-busy={isRefreshingFiles}
-              className="metadata-refresh-btn work-detail-tool-action"
-              disabled={isRefreshingFiles}
-              onClick={onRefreshFiles}
-              title={work.sourceType === "kikoeru" ? "重新读取服务器上的文件目录" : "重新读取作品文件"}
-              type="button"
-            >
-              {isRefreshingFiles
-                ? <SpinnerGap aria-hidden="true" className="work-detail-spin" size={17} />
-                : <ArrowsClockwise aria-hidden="true" size={17} />}
-              刷新文件
-            </button>
-          ) : null}
           {window.dlsitePlayer?.supportsKikoeruDelete === true && kikoeruDeleteTarget && onKikoeruDeleted
             && work.sourceType === "kikoeru" && !isOfflineWorkId(work.id) && !work.rootPaths?.some(isAsmrServerUrl)
             && <KikoeruDeleteButton key={`${kikoeruDeleteTarget.rootId}:${kikoeruDeleteTarget.workId}`}

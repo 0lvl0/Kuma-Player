@@ -365,7 +365,7 @@ export function useKikoeruLibrary({
     if (!onlineManager.isOnline()) {
       const cached = queryClient.getQueryData<KikoeruTrackResult>(queryKey);
       if (cached && !options.force) return cached;
-      throw new Error("网络已断开，恢复后请刷新文件。");
+      throw new Error("网络已断开，恢复后请刷新数据。");
     }
     if (options.force) {
       await queryClient.cancelQueries({ queryKey, exact: true });

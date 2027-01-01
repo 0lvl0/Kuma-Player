@@ -494,6 +494,7 @@
 .app-shell .now-playing-inline-queue .player-queue-list button { min-height: 44px; padding-inline: 14px; }
 .app-shell .now-playing-inline-queue .player-queue-list button > strong { font-size: 14px; }
 .app-shell .audio-now-playing .now-playing-lyrics { padding-inline: 4px; }
+.audio-now-playing .now-playing-lyrics:has(> .empty-lyrics) { place-content: center; }
 .app-shell .audio-now-playing .now-playing-lyrics > p:not(.active) { color: var(--fs-text-muted); }
 .app-shell .audio-now-playing .now-playing-lyrics > p.active { color: var(--fs-accent-hover); }
 .app-shell .audio-now-playing .now-playing-lyrics .empty-lyrics { font-size: 15px; color: var(--fs-text-muted); }

@@ -29,7 +29,7 @@ const bundle = await build({
     window.largeAlbum = () => { work = album(10000); window.draw(); };
     const queue = ["起点", "林间", "海边"].map(relativePath => ({relativePath, path: relativePath}));
     const lines = ["第一句", "第二句", "第三句"].map((sourceText, i) => ({
-      sourceText, startMs: i * 40000, endMs: (i + 1) * 40000,
+      sourceText, startMs: i * 40000 + 1000, endMs: (i + 1) * 40000,
     }));
     const fail = () => { throw Error("Unexpected fallback close or tap"); };
     window.events = [];
@@ -79,6 +79,12 @@ try {
   const player = page.locator(".mobile-player");
   await player.waitFor();
   await player.evaluate(el => Promise.all(el.getAnimations().map(a => a.finished)));
+  const showCover = async () => {
+    await page.getByRole("button", { name: "收起播放队列" }).tap();
+    await page.locator(".mobile-reading-queue").waitFor({ state: "detached" });
+    await page.getByText("暂未识别到字幕").waitFor();
+  };
+  await showCover();
   const hint = page.locator(".mobile-queue-preview span:last-child");
   const original = await hint.elementHandle();
   await page.evaluate(() => window.draw("audio", 1));
@@ -278,6 +284,7 @@ try {
   // The physical track stays the same size while distant slide nodes are
   // discarded. Exercise wrap, interrupted flicks, rotation and fullscreen.
   await page.evaluate(() => window.largeAlbum());
+  await showCover();
   const checkSlide = async n => {
     await page.waitForFunction(pageNumber => {
       const reel = document.querySelector(".mobile-reel");
@@ -353,13 +360,22 @@ try {
   await checkSlide(13);
   assert.ok((await page.locator(".mobile-slide[data-current=true] img").boundingBox()).width <= 390);
 
-  // Releasing a scrub within the current cue must not blur it a second time.
-  await page.evaluate(() => window.draw("audio", 0, 10));
+  // The blurred first line occupies its reading position before playback reaches it.
+  await page.evaluate(() => window.draw("audio", 0, 0));
   await page.getByLabel("展开同步字幕").tap();
+  await page.waitForSelector(".mobile-player[data-cc-motion]", { state: "detached" });
+  const intro = page.locator(".mobile-lyrics .subtitle-preview");
+  const first = await intro.boundingBox();
+  assert.ok(await intro.evaluate(el => !el.parentElement.textContent && getComputedStyle(el.firstChild).filter.includes("blur")));
+  await page.evaluate(() => window.draw("audio", 0, 10));
+  const revealed = await page.locator(".mobile-lyrics button[aria-current]").boundingBox();
+  assert.ok(Math.abs(first.y - revealed.y) < 1);
+
+  // Releasing a scrub within the current cue must not blur it a second time.
   const line = page.locator(".mobile-lyrics button[aria-current] .mobile-lyric-body");
   const revealing = () => line.evaluate(el => el.getAnimations().some(a => a.animationName === "subtitle-reveal"));
   await line.waitFor();
-  await page.waitForSelector(".mobile-player[data-cc-motion]", { state: "detached" });
+  await line.evaluate(el => Promise.all(el.getAnimations().map(a => a.finished)));
   await down(x(.4), y);
   await move(x(.6), y);
   await preview(34);

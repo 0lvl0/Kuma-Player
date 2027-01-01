@@ -1,4 +1,5 @@
 import { memo, useLayoutEffect, useRef } from "react";
+import { findCuePosition } from "../../main/subtitles/subtitleEngine";
 import type { SubtitleCue } from "../../shared/types";
 import { subtitleParagraphs } from "../subtitleTimeline";
 import "./subtitle-preview.css";
@@ -24,8 +25,16 @@ function PreviewLine({ text }: { text: string }) {
   return <canvas ref={ref} height={6} />;
 }
 
-export const SubtitlePreview = memo(function SubtitlePreview({ cue }: { cue: SubtitleCue }) {
-  return <div className="subtitle-preview" aria-hidden="true">
-    {subtitleParagraphs(cue).map((text, i) => <PreviewLine key={i} text={text} />)}
-  </div>;
+export const SubtitlePreview = memo(function SubtitlePreview({ cue, opening }: { cue: SubtitleCue; opening?: SubtitleCue[] }) {
+  // Reserve the next preview's space so the first line clears in place.
+  const next = opening && findCuePosition(opening, cue.startMs).next;
+  const following = next !== undefined && opening?.[next];
+  return <>
+    <div className="subtitle-preview" aria-hidden="true">
+      {subtitleParagraphs(cue).map((text, i) => <PreviewLine key={i} text={text} />)}
+    </div>
+    {following && <div className="subtitle-preview-space" aria-hidden="true">
+      {subtitleParagraphs(following).map((_, i) => <span key={i} />)}
+    </div>}
+  </>;
 });

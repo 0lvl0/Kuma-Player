@@ -171,7 +171,7 @@ function DesktopNowPlayingView({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [videoChromeVisible, setVideoChromeVisible] = useState(true);
   const [subtitleOptionsOpen, setSubtitleOptionsOpen] = useState(false);
-  const { expanded: queueOpen, visible: showQueue, close: closeQueue } = detailQueue;
+  const { manual: manualQueue, visible: showQueue, close: closeQueue } = detailQueue;
   const subtitleAnchorRef = useRef<HTMLDivElement>(null);
   const subtitleTriggerRef = useRef<HTMLButtonElement>(null);
   const subtitleDialogRef = useRef<HTMLDivElement>(null);
@@ -185,9 +185,9 @@ function DesktopNowPlayingView({
   const safeDuration = Number.isFinite(durationSeconds) && durationSeconds > 0 ? durationSeconds : 0;
   const safeCurrentTime = Number.isFinite(currentTimeSeconds) ? Math.max(0, currentTimeSeconds) : 0;
   const playFromQueue = useCallback((index: number) => {
-    if (queueOpen) closeQueue();
+    if (manualQueue) closeQueue();
     onPlayQueueItem(index);
-  }, [closeQueue, onPlayQueueItem, queueOpen]);
+  }, [closeQueue, onPlayQueueItem, manualQueue]);
 
   useEffect(() => {
     if (!subtitleOptionsOpen) return;
@@ -514,7 +514,7 @@ function DesktopNowPlayingView({
           subtitleTriggerRef.current?.focus({ preventScroll: true });
           return;
         }
-        if (!videoSource && queueOpen) {
+        if (!videoSource && showQueue) {
           closeQueue();
           return;
         }
@@ -559,7 +559,7 @@ function DesktopNowPlayingView({
     videoDocked,
     videoSource,
     subtitleOptionsOpen,
-    queueOpen,
+    showQueue,
     closeQueue,
   ]);
 
@@ -623,7 +623,7 @@ function DesktopNowPlayingView({
         aria-label="字幕设置"
         className={showVideo ? "video-subtitle-trigger" : subtitleOptionsOpen ? "text-button active" : "text-button"}
         onClick={(event) => {
-          if (!showVideo && queueOpen) detailQueue.toggle(event.currentTarget);
+          if (!showVideo && showQueue) detailQueue.toggle(event.currentTarget);
           setSubtitleOptionsOpen((current) => !current);
         }}
         ref={subtitleTriggerRef}
@@ -802,20 +802,20 @@ function DesktopNowPlayingView({
           ) : null}
           <SleepTimerButton />
           {subtitleControl}
-          {queue.length > 0 && (!showQueue || queueOpen) ? (
+          {queue.length > 0 ? (
             <button
-              aria-expanded={queueOpen}
+              aria-expanded={showQueue}
               aria-controls="now-playing-queue"
               aria-label="播放队列"
-              className={queueOpen ? "text-button active" : "text-button"}
+              className={showQueue ? "text-button active" : "text-button"}
               onClick={(event) => {
                 setSubtitleOptionsOpen(false);
                 detailQueue.toggle(event.currentTarget);
               }}
-              title={queueOpen ? "收起播放队列（Esc）" : "在字幕区显示播放队列"}
+              title={showQueue ? "收起播放队列（Esc）" : "在字幕区显示播放队列"}
               type="button"
             >
-              <ListBullets aria-hidden="true" size={18} weight={queueOpen ? "bold" : "regular"} />
+              <ListBullets aria-hidden="true" size={18} weight={showQueue ? "bold" : "regular"} />
               队列
             </button>
           ) : null}
@@ -846,10 +846,9 @@ function DesktopNowPlayingView({
               aria-hidden={!showQueue}
               inert={!showQueue}
               id="now-playing-queue"
-              ref={detailQueue.panelRef}
             >
               <PlaybackQueue
-                presentation={!showQueue ? "hidden" : queueOpen ? "focus" : "inline"}
+                presentation={!showQueue ? "hidden" : manualQueue ? "focus" : "inline"}
                 queue={queue}
                 queueIndex={queueIndex}
                 actions={queueActions}
@@ -896,10 +895,10 @@ function DesktopNowPlayingView({
                     </p>
                   );
                 })
-              ) : (
-                <p className="empty-lyrics">{cues.length ? "等待第一句…" : subtitlePending ? "正在读取字幕…" : "当前曲目还没有加载字幕。"}</p>
+              ) : !cues.length && (
+                <p className="empty-lyrics">{subtitlePending ? "正在读取字幕…" : "暂未识别到字幕"}</p>
               )}
-              {preview && <SubtitlePreview cue={preview} />}
+              {preview && <SubtitlePreview cue={preview} opening={visibleCount ? undefined : cues} />}
             </div>
           </div>
         </div>

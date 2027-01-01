@@ -1,5 +1,5 @@
 import { CaretDown, CaretRight, Folder, File, X } from "@phosphor-icons/react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { NasDownloadConfig, NasDownloadEntry, NasDownloadPreview } from "../../shared/nasDownload";
 import { ModalDialog } from "./ModalDialog";
 import { NativeDownloadTarget } from "./NasDownloadJobs";
@@ -38,12 +38,12 @@ export function bytesLabel(bytes: number) {
 interface TreeProps {
   node: EntryNode; selected: Set<string>; toggle: (paths: string[], checked: boolean) => void; depth: number;
   unavailable?: ReadonlyMap<string, string>;
-  checking?: ReadonlySet<string>;
+  missingSize?: (path: string) => ReactNode;
 }
 
 const pageSize = 100;
 
-export function EntryList({ node, selected, toggle, depth, unavailable, checking }: TreeProps) {
+export function EntryList({ node, selected, toggle, depth, unavailable, missingSize }: TreeProps) {
   const [page, setPage] = useState(0);
   const children = useMemo(() => [...node.children.values()], [node]);
   const pageCount = Math.ceil(children.length / pageSize);
@@ -58,11 +58,11 @@ export function EntryList({ node, selected, toggle, depth, unavailable, checking
       </label>
     </li> : null}
     {children.slice(page * pageSize, (page + 1) * pageSize).map((child) =>
-      <EntryRow key={child.path} node={child} selected={selected} toggle={toggle} depth={depth} unavailable={unavailable} checking={checking} />)}
+      <EntryRow key={child.path} node={child} selected={selected} toggle={toggle} depth={depth} unavailable={unavailable} missingSize={missingSize} />)}
   </ul>;
 }
 
-function EntryRow({ node, selected, toggle, depth, unavailable, checking }: TreeProps) {
+function EntryRow({ node, selected, toggle, depth, unavailable, missingSize }: TreeProps) {
   const [expanded, setExpanded] = useState(depth === 0 && node.leaves.length <= pageSize);
   const checkbox = useRef<HTMLInputElement>(null);
   const leaves = unavailable ? node.leaves.filter(path => !unavailable.has(path)) : node.leaves;
@@ -84,10 +84,10 @@ function EntryRow({ node, selected, toggle, depth, unavailable, checking }: Tree
         <span className="nas-selection-name">{node.name}</span>
       </label>
       <span className="nas-selection-size">{directory ? (leaves.length ? `${count}/${leaves.length} 项` : "无可选项")
-        : unavailable?.get(node.path) ?? (checking?.has(node.path) ? "查询中…"
-          : node.entry?.size == null ? "大小未知" : bytesLabel(node.entry.size))}</span>
+        : unavailable?.get(node.path) ?? (node.entry?.size == null
+          ? missingSize?.(node.path) ?? "大小未知" : bytesLabel(node.entry.size))}</span>
     </div>
-    {expanded && node.children.size ? <EntryList node={node} selected={selected} toggle={toggle} depth={depth + 1} unavailable={unavailable} checking={checking} /> : null}
+    {expanded && node.children.size ? <EntryList node={node} selected={selected} toggle={toggle} depth={depth + 1} unavailable={unavailable} missingSize={missingSize} /> : null}
   </li>;
 }
 

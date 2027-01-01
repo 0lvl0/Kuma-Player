@@ -151,9 +151,10 @@ function exchangeQueue(stage: HTMLElement, duration: number) {
 
 type Transition = "cc" | "queue-swap" | "queue-reader" | "queue-cover";
 
-export function usePlayerTransition(hasLyrics: boolean, tablet = false, coverOnly = false) {
+export function usePlayerTransition(hasLyrics: boolean, tablet = false, coverOnly = false, autoQueue = false) {
   const stage = useRef<HTMLDivElement>(null);
-  const [queueOpen, setQueueOpen] = useState(false);
+  const [queueChoice, setQueueChoice] = useState<boolean>();
+  const queueOpen = queueChoice ?? autoQueue;
   const [transition, setTransition] = useState<Transition | null>(null);
   const swapping = transition === "queue-swap";
   const moving = transition === "queue-reader";
@@ -179,11 +180,12 @@ export function usePlayerTransition(hasLyrics: boolean, tablet = false, coverOnl
   const beginToggle = useCallback(() => begin("cc"), [begin]);
   const changeQueue = useCallback((open: boolean, toLyrics = false) => {
     if (queueOpen === open) return;
-    setQueueOpen(open);
+    // Only a dismissal of the default queue needs to override automatic display.
+    setQueueChoice(!open && !autoQueue ? undefined : open);
     if (toLyrics || hasLyrics) begin("queue-swap");
     else if (tablet && coverOnly) begin("queue-cover");
     else begin("queue-reader");
-  }, [queueOpen, hasLyrics, tablet, coverOnly, begin]);
+  }, [queueOpen, autoQueue, hasLyrics, tablet, coverOnly, begin]);
 
   // A track change may clear and reload cues while the queue is moving. Only
   // reverse for a change of destination, not for a subtitle load.
@@ -229,5 +231,5 @@ export function usePlayerTransition(hasLyrics: boolean, tablet = false, coverOnl
   }, [transition, toggling, swapping, opening, finish, tablet, cancel]);
   useLayoutEffect(() => cancel, [cancel]);
   return { stage, moving, toggling, expanded, beginToggle,
-    queueOpen, queueMounted, swapping, changeQueue };
+    queueOpen, queueMounted, manualQueue: queueChoice === true, swapping, changeQueue };
 }

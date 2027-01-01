@@ -13,9 +13,8 @@ import type { SubtitleCue } from "../../../src/shared/types";
 function NowPlayingView(props: Omit<ComponentProps<typeof PlaybackDetail>, "detailQueue">) {
   const detailQueue = useNowPlayingQueue({
     enabled: props.mediaType === "audio",
-    hasLyrics: props.cues.length > 0,
+    hasLyrics: props.cues.length > 0 || !!props.subtitlePending,
     queueLength: props.queue.length,
-    canRestore: !!props.queueActions?.restore,
   });
   return <PlaybackDetail {...props} detailQueue={detailQueue} />;
 }
@@ -596,7 +595,7 @@ describe("NowPlayingView", () => {
     expect(screen.getByText("第二句")).toBeTruthy();
     expect(screen.getByText("Second line")).toBeTruthy();
     expect(screen.queryByText("第一句")).toBeNull();
-    expect(screen.queryByText("当前曲目还没有加载字幕。")).toBeNull();
+    expect(screen.queryByText("暂未识别到字幕")).toBeNull();
     expect(container.querySelector(".now-playing-layout")).toBeNull();
 
     const requestFullscreen = vi.fn().mockResolvedValue(undefined);
@@ -923,6 +922,52 @@ describe("Tauri 移动播放页", () => {
     };
   }
 
+  it.each(["桌面", "平板", "手机"])("%s 无字幕自动展开队列，手动收起后保持提示，再次进入恢复默认", device => {
+    const props = mobile(device === "手机");
+    if (device === "桌面") vi.stubGlobal("dlsitePlayer", { isTauri: true });
+    const view = (seconds: number, subtitlePending = false) => (
+      <NowPlayingView {...props} cues={[]} currentTimeSeconds={seconds} subtitlePending={subtitlePending} />
+    );
+    const toggle = () => screen.getByRole("button", { name: "播放队列" });
+    const { rerender, unmount } = render(view(1, true));
+    expect(toggle()).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByText("正在读取字幕…")).toBeVisible();
+    expect(screen.queryByText("暂未识别到字幕")).toBeNull();
+    rerender(view(2));
+    expect(toggle()).toHaveAttribute("aria-expanded", "true");
+    fireEvent.click(toggle());
+    rerender(view(3));
+    expect(toggle()).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByText("暂未识别到字幕")).toBeVisible();
+    fireEvent.click(toggle());
+    expect(toggle()).toHaveAttribute("aria-expanded", "true");
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(toggle()).toHaveAttribute("aria-expanded", "false");
+    expect(props.onBack).not.toHaveBeenCalled();
+    unmount();
+    render(view(4));
+    expect(toggle()).toHaveAttribute("aria-expanded", "true");
+    expect(props.onPlayQueueItem).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: /^播放队列第 2 项/ }));
+    expect(props.onPlayQueueItem).toHaveBeenCalledWith(1);
+    expect(toggle()).toHaveAttribute("aria-expanded", "true");
+  });
+
+  it.each([true, false])("首句开始前防剧透只保留模糊预览，关闭防剧透直接看到首句，移动端 %s", isMobile => {
+    const props = mobile(false);
+    vi.stubGlobal("dlsitePlayer", { isTauri: true, isMobile });
+    const view = (hideFuture: boolean) => <NowPlayingView {...props} currentTimeSeconds={0}
+      subtitleTiming={{ delayMs: 500, hideFuture, saved: true, setDelayMs: vi.fn(), setHideFuture: vi.fn() }} />;
+    const { rerender } = render(view(true));
+    const pane = screen.getByRole("region", { name: "同步字幕" });
+    expect(pane).toHaveTextContent(/^$/);
+    expect(pane.querySelectorAll('.subtitle-preview[aria-hidden="true"] canvas')).toHaveLength(2);
+    expect(pane.querySelector("button")).toBeNull();
+    rerender(view(false));
+    expect(screen.getByText("第一句").closest("button")).not.toHaveAttribute("aria-current");
+    expect(pane.querySelector(".subtitle-preview")).toBeNull();
+  });
+
   it.each([
     ["audio", false], ["audio", true], ["video", false], ["video", true],
   ] as const)("%s 播放页慢切换持续显示旧字幕，失败后原地重试，移动端 %s", async (mediaType, isMobile) => {
@@ -980,6 +1025,7 @@ describe("Tauri 移动播放页", () => {
       </SleepTimerContext.Provider>;
     }
     render(<Host />);
+    fireEvent.click(screen.getByRole("button", { name: "收起播放队列" }));
     const change = async (name: string) => {
       fireEvent.click(screen.getByRole("button", { name: "定时关闭" }));
       await act(async () => { fireEvent.click(screen.getByRole("button", { name })); });

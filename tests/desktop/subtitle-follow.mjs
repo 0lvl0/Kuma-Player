@@ -73,6 +73,7 @@ try {
         const offset = center(pane.querySelector("p.active").getBoundingClientRect()) - center(pane.getBoundingClientRect());
         return { base, active, translated, offset };
       }, { cream, size });
+      assert.equal(result.base[0][2], { small: "18px", medium: "21.6px", large: "25.2px" }[size]);
       assert.deepEqual(result.active, result.base, "a highlighted line moved the next subtitle");
       assert.deepEqual(result.translated, result.base, "bilingual text reflowed during playback");
       assert.ok(Math.abs(result.offset) < 1, "a long seek left the active subtitle outside the reading position");
@@ -104,6 +105,16 @@ try {
     assert.ok(offsets.every(delta => Math.abs(delta) < 1), "Scrub left subtitles trailing: " + offsets);
   }
   await page.emulateMedia({ reducedMotion: "reduce" });
+  const intro = await page.evaluate(() => {
+    window.seek(0, "medium", true);
+    const pane = document.querySelector(".now-playing-lyrics");
+    const preview = pane.querySelector(".subtitle-preview");
+    const blurred = !pane.textContent && getComputedStyle(preview.firstChild).filter.includes("blur");
+    const bottom = preview.getBoundingClientRect().bottom;
+    window.seek(1, "medium", true);
+    return { blurred, shift: pane.querySelector("p.active").getBoundingClientRect().bottom - bottom };
+  });
+  assert.ok(intro.blurred && Math.abs(intro.shift) < 1, JSON.stringify(intro));
   for (const [seconds, hideFuture] of [[1, true], [89, true], [89, false], [120, true]]) {
     const result = await page.evaluate(async ([seconds, hideFuture]) => {
       window.seek(seconds, "medium", hideFuture);

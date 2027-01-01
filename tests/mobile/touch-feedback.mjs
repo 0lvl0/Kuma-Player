@@ -23,6 +23,7 @@ const bundle = await build({
     import { channels } from "./src/main/ipc/channels";
     import { AppShell } from "./src/renderer/components/AppShell";
     import { DetailCollectionButton } from "./src/renderer/components/DetailCollectionButton";
+    import { nasConnectionChanged } from "./src/renderer/components/NasSaveButton";
     import { WorkDetail } from "./src/renderer/components/WorkDetail";
     import "./src/renderer/styles.css";
     import "./src/renderer/focused-shell.css";
@@ -49,7 +50,8 @@ const bundle = await build({
             job: mode === "files" ? null : { state: mode, workId: work.rjCode, id: "job-1" } };
       return <AppShell activeView="asmr" player={null} onNavigate={() => {}}>
         <div className="detail-stack">
-          <WorkDetail work={work} onDownload={() => {}} onBack={() => {}} onSelectMedia={() => {}}
+          <WorkDetail work={work} onDownload={() => {}} onRefreshFiles={() => {}} onBack={() => {}} onSelectMedia={() => {}}
+            nativeDownloadRoot={{ id: 42, path: "http://127.0.0.1:8888" }}
             selfHostedSource={{ key: mode, inventory, check: async () => inventory }}
             collectionAction={<DetailCollectionButton work={work} collections={[]} onAdd={() => {}} />} />
         </div>
@@ -64,6 +66,7 @@ const bundle = await build({
     }
     const app = createRoot(document.getElementById("root"));
     const client = new QueryClient();
+    window.setDownloadConfig = config => { window.downloadConfig = config; nasConnectionChanged(config); };
     window.show = mode => app.render(<QueryClientProvider client={client}><Fixture mode={mode} /></QueryClientProvider>);
   ` },
 });
@@ -75,7 +78,7 @@ const paint = row => row.evaluate(el => {
 });
 
 async function checkSaveActions(page, mobile, config) {
-  await page.evaluate(config => { window.downloadConfig = config; }, config);
+  await page.evaluate(config => window.setDownloadConfig(config), config);
   const widths = mobile ? [320, 375, 393] : [1280];
   for (const width of widths) {
     await page.setViewportSize({ width, height: width === 320 ? 568 : 852 });
@@ -96,7 +99,25 @@ async function checkSaveActions(page, mobile, config) {
       });
       assert.ok(fits, label + " and recheck must fit at " + width + "px");
     }
-    await page.getByRole("button", { name: "下载到本机" }).waitFor();
+    const playback = page.locator(".work-detail-actions");
+    const [cache, refresh] = await Promise.all(["缓存到本地", "刷新数据"].map(async name => {
+      const button = playback.getByRole("button", { name, exact: true });
+      await button.waitFor();
+      assert.ok(await button.evaluate(el => {
+        const box = el.getBoundingClientRect();
+        return box.left >= 0 && box.right <= innerWidth && el.scrollWidth <= el.clientWidth;
+      }), name + " must fit at " + width + "px");
+      return button.boundingBox();
+    }));
+    const play = await playback.locator('[data-context-action="play"]').boundingBox();
+    assert.equal(cache.y, refresh.y);
+    assert.equal(cache.height, play.height);
+    assert.equal(refresh.height, play.height);
+    if (mobile) {
+      assert.equal(cache.x, play.x);
+      assert.equal(cache.width, play.width);
+      assert.ok(cache.y >= play.y + play.height);
+    } else assert.equal(cache.y, play.y);
     await page.getByRole("button", { name: "保存到自建库" }).tap();
     const dialog = page.getByRole("dialog", { name: "选择下载内容" });
     const description = dialog.locator("#nas-selection-description");

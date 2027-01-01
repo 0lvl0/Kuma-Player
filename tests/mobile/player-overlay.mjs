@@ -69,7 +69,7 @@ try {
       (_, side) => side === "top" ? "32px" : "25px") });
     await page.addScriptTag({ content: bundle.outputFiles.find(f => f.path.endsWith(".js")).text });
     const open = mobile ? ".mobile-mini-track" : ".player-info";
-    const close = mobile ? ".mobile-thumb-collapse" : ".now-playing-toolbar > button";
+    const close = mobile ? ".mobile-player-head > button" : ".now-playing-toolbar > button";
     const player = page.locator(mobile ? ".mobile-player" : ".audio-now-playing");
     const audio = await page.waitForSelector("audio", { state: "attached" });
     const idle = () => page.waitForFunction(() => !document.querySelector("[data-player-motion], [data-preview], [data-pulling]"));
@@ -147,7 +147,7 @@ try {
       }
       assert.equal(await player.evaluate(el => el.getBoundingClientRect().top), 0);
       await page.evaluate(() => {
-        document.querySelector(".mobile-thumb-collapse").click();
+        document.querySelector(".mobile-player-head > button").click();
         window.changeAlbum("next");
       });
       await idle();
@@ -158,6 +158,9 @@ try {
     await page.locator(open).click();
     await player.waitFor();
     assert.equal(await player.evaluate(el => el.getAnimations().length), 0);
+    await player.getByRole("button", {name:"播放队列", exact:true, expanded:true}).waitFor();
+    await page.keyboard.press("Escape");
+    await player.getByText("暂未识别到字幕").waitFor();
     await page.keyboard.press("Escape");
     await player.waitFor({ state: "detached" });
     if (mobile) {
@@ -182,6 +185,8 @@ try {
         await settings.tap();
         assert.equal(await list.evaluate(el => el.scrollTop), 740);
         await page.keyboard.press("Escape");
+        await page.locator(".mobile-thumb-collapse").tap();
+        await player.getByText("暂未识别到字幕").waitFor();
         await page.keyboard.press("Escape");
         await player.waitFor({state:"detached"});
       }
@@ -189,7 +194,6 @@ try {
     // A swipe on the reading pane first turns to the neighbouring pane.
     // A second right swipe from the lyrics (or a single cover) goes back.
     await page.setViewportSize(viewport);
-    await page.evaluate(() => window.showLyrics());
     const cdp = await page.context().newCDPSession(page);
     const swipe = async (selector, dx) => {
       const area = player.locator(selector);
@@ -207,6 +211,11 @@ try {
     const lyrics = mobile ? ".mobile-reading-lyrics" : ".now-playing-lyrics:not([inert])";
     const queue = mobile ? ".mobile-reading-queue" : ".now-playing-inline-queue:not([inert])";
     await page.locator(open).tap();
+    await swipe(queue, 170);
+    await player.getByText("暂未识别到字幕").waitFor();
+    await swipe(mobile ? ".mobile-preview" : lyrics, -170);
+    await swipe(queue, 170);
+    await page.evaluate(() => window.showLyrics());
     await swipe(lyrics, -170);
     await swipe(queue, 170);
     await swipe(lyrics, 170);

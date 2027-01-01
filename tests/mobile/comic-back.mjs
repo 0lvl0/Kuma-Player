@@ -72,16 +72,18 @@ async function checkToolbar(page, detail, buttons) {
         const pixels = context.getImageData(x - box.x + 7, y - box.y + 7, width - 14, height - 14).data;
         const brightness = i => (pixels[i] + 2 * pixels[i + 1] + pixels[i + 2]) / 4;
         const background = brightness(0);
+        const red = pixels[0] > 1.5 * Math.max(pixels[1], pixels[2]);
         let ink = 0;
         for (let i = 4; i < pixels.length; i += 4) if (Math.abs(brightness(i) - background) > 60) ink++;
-        return { name: button.getAttribute("aria-label") || button.textContent.trim(), hit, ink };
+        return { name: button.getAttribute("aria-label") || button.textContent.trim(), hit, ink, red };
       });
     }, png.toString("base64"));
     for (const name of buttons) {
       assert.ok(readings.some(button => name.test(button.name)), `${detail} ${stage}: missing ${name}`);
     }
-    for (const { name, hit, ink } of readings) {
+    for (const { name, hit, ink, red } of readings) {
       assert.ok(hit && ink > 24, `${detail} ${stage} ${name}: hit=${hit}, contrasting pixels=${ink}`);
+      if (name === "从 Kikoeru 删除作品") assert.ok(red, `${detail} ${stage}: expected red delete button`);
     }
     return png;
   }
@@ -105,8 +107,12 @@ async function recentVideoToAudio(page) {
   await dock.waitFor();
   const audio = page.getByRole("button", { name: "打开作品 潮声" });
   await audio.click();
-  const buttons = [/^返回/, /^下载到本机$/, /^刷新文件$/];
+  const buttons = [/^返回/, /^从 Kikoeru 删除作品$/];
   const top = await checkToolbar(page, "Audio after docking paused video", buttons);
+  const actions = page.locator(".work-detail-actions");
+  const cache = actions.getByRole("button", { name: "缓存到本地", exact: true });
+  await cache.waitFor();
+  await actions.getByRole("button", { name: "刷新数据", exact: true }).waitFor();
   assert.ok(await dock.evaluate(el => el.paused && el.videoWidth > 0));
   assert.ok(await page.locator(".detail-stack").evaluate(el => {
     el.scrollTop = el.scrollHeight;
@@ -115,8 +121,9 @@ async function recentVideoToAudio(page) {
   assert.deepEqual(await checkToolbar(page, "Scrolled audio", buttons), top);
   const tabs = await page.locator(".work-detail-tabs").boundingBox();
   assert.equal(tabs.y, top.y + top.height, "Pinned tabs must meet the toolbar without an empty row");
-  await page.getByRole("button", { name: "下载到本机" }).click();
-  await page.getByRole("group", { name: "离线文件" }).waitFor();
+  await page.locator(".detail-stack").evaluate(el => el.scrollTop = 0);
+  await cache.click();
+  await page.getByRole("dialog", { name: "缓存到本地" }).getByRole("group", { name: "离线文件" }).waitFor();
   await page.getByRole("button", { name: "关闭离线下载" }).click();
   await page.locator(".work-detail-back").click();
   await audio.waitFor();
@@ -166,7 +173,7 @@ async function exercise(browser, platform, width, height, wheel = false) {
       stream.getTracks().forEach(track => track.stop());
       items[0].mediaFiles[0].url = URL.createObjectURL(await clip);
     }
-    window.dlsitePlayer = { isTauri: true, isMobile: mobile, platform, supportsVoiceComics: true,
+    window.dlsitePlayer = { isTauri: true, isMobile: mobile, platform, supportsVoiceComics: true, supportsKikoeruDelete: true,
       offline: ios ? { list: async () => ({ albums: [], availableBytes: 1e9 }), progress: async () => null } : undefined,
       nativeGallerySwipes: platform === "darwin", on: () => () => {},
       async invoke(channel, payload) {

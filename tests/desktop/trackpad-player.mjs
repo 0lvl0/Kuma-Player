@@ -29,7 +29,7 @@ const bundle = await build({
       const [open, show] = useState(true);
       const [lyrics, setLyrics] = useState(true);
       window.noLyrics = () => setLyrics(false);
-      const detailQueue = useNowPlayingQueue({enabled:open, hasLyrics:lyrics, queueLength:queue.length, canRestore:false});
+      const detailQueue = useNowPlayingQueue({enabled:open, hasLyrics:lyrics, queueLength:queue.length});
       useMobileBack(false, () => {show(false);return true});
       return <>
         <DesktopPages catalog={<div id="catalog">最近播放</div>} playerOpen={open}/>
@@ -113,7 +113,10 @@ try {
     await page.waitForSelector(".now-playing-inline-queue:not([inert])");
     assert.equal((await gesture(".now-playing-work-title",-200,"cancel")).departing,!reduced);
     await idle();
-    assert.deepEqual(await gesture(".now-playing-inline-queue",-220),{offset:0,departing:!reduced});
+    assert.equal((await gesture(".now-playing-inline-queue",-220)).departing,false);
+    await idle();
+    await lyrics.getByText("暂未识别到字幕").waitFor();
+    assert.equal((await gesture(".now-playing-lyrics",-220)).departing,!reduced);
     await page.locator("#catalog").waitFor();
     assert.equal(await page.evaluate(()=>window.action),undefined);
     assert.deepEqual(errors,[]);

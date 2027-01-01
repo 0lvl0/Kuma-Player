@@ -1,6 +1,13 @@
-:where(html[data-mouse-hover]) .app-shell .work-detail-tool-action.kikoeru-delete-button:hover {
-  color: var(--fs-danger);
-  border-color: currentColor;
+.app-shell .work-detail-tool-action.kikoeru-delete-button {
+  color: #fff;
+  background: #c43142;
+  border-color: transparent;
+}
+:where(html[data-mouse-hover]) .app-shell .work-detail-tool-action.kikoeru-delete-button:hover:enabled,
+.app-shell .work-detail-tool-action.kikoeru-delete-button:active {
+  color: #fff;
+  background: #a93144;
+  border-color: transparent;
 }
 .dialog-box.kikoeru-delete-dialog {
   width: min(470px, calc(100vw - 32px));

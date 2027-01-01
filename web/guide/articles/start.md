@@ -25,7 +25,7 @@
 
 点作品封面进入详情，选择一条音轨。点底部播放条可以[查看字幕或调整队列](playback.md)。下次在同一台设备上打开「最近播放」，选中作品，点「继续」就能接着听。
 
-点封面上的爱心可以把作品加入[我喜欢的](lists.md#likes)。想在没网时收听，可从 Kikoeru 或 ASMR.ONE 的作品详情[下载到本机](cache.md#offline)。
+点封面上的爱心可以把作品加入[我喜欢的](lists.md#likes)。想在没网时收听，可在 Kikoeru 或 ASMR.ONE 作品详情点[缓存到本地](cache.md#offline)。
 
 ## 搜索和区分同名作品 {#search}
 

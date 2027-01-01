@@ -299,7 +299,7 @@ const CoverReel = memo(function CoverReel({ images, index, select, activate, lab
   );
 });
 
-function QueuePreview({ player, open, expanded }: { player: MobilePlayerProps; open: () => void; expanded: boolean }) {
+function QueuePreview({ player, open }: { player: MobilePlayerProps; open: () => void }) {
   const { queue, queueIndex, queueActions } = player;
   const pauseAtTrackEnd = useContext(SleepTimerContext)?.timer?.track;
   const mode = queueActions?.repeatMode;
@@ -311,7 +311,7 @@ function QueuePreview({ player, open, expanded }: { player: MobilePlayerProps; o
     // Restart the CSS entrance without replacing the node or forcing layout.
     line.current?.toggleAttribute("data-replay");
   }, [hint]);
-  return <button className="mobile-preview mobile-queue-preview" type="button" inert={expanded} aria-controls="mobile-player-queue" onClick={open}>
+  return <button className="mobile-queue-preview" type="button" aria-controls="mobile-player-queue" onClick={open}>
     <span>当前队列 {queueIndex + 1} / {queue.length} <CaretRight size={13} aria-hidden="true" /></span>
     <span ref={line}>{hint}</span>
   </button>;
@@ -326,8 +326,10 @@ function MobilePlayer(player: MobilePlayerProps & { compact: boolean }) {
   const closeArt = useCallback(() => setFullscreen(false), []);
   const queueButton = useRef<HTMLButtonElement>(null);
   const showCaptions = player.subtitleVisible && cues.length > 0;
-  const { stage, moving, toggling, expanded, beginToggle, queueOpen, queueMounted, swapping, changeQueue } =
-    usePlayerTransition(showCaptions, !compact, !player.subtitleVisible);
+  const missing = player.mediaType === "audio" && !cues.length && !player.subtitlePending;
+  const coverOnly = !player.subtitleVisible && !missing;
+  const { stage, moving, toggling, expanded, beginToggle, queueOpen, queueMounted, manualQueue, swapping, changeQueue } =
+    usePlayerTransition(showCaptions, !compact, coverOnly, missing && player.queue.length > 0);
   const mounted = showCaptions || (toggling && !queueMounted);
   const closeQueue = useCallback(() => {
     changeQueue(false);
@@ -377,7 +379,7 @@ function MobilePlayer(player: MobilePlayerProps & { compact: boolean }) {
   </button>;
 
   return <section ref={section} className="mobile-player" data-tablet={!compact || undefined} data-reading={expanded}
-      data-cover-only={!compact && !player.subtitleVisible && !toggling && !queueMounted || undefined}
+      data-cover-only={!compact && coverOnly && !toggling && !queueMounted || undefined}
       data-cc-motion={toggling || undefined} aria-label="正在播放详情">
     <MobileHalo src={art} />
     <header className="mobile-player-head">
@@ -397,9 +399,13 @@ function MobilePlayer(player: MobilePlayerProps & { compact: boolean }) {
       </ModalDialog> : <CoverReel pan={pan} images={images} index={currentIndex} select={setIndex} activate={coverAction}
         label={coverAction ? coverAction === toggleReader ? "展开同步字幕" : "全屏查看图片" : undefined} />}
       <div className="mobile-track">{heading}</div>
-      {(compact || player.subtitleVisible) && !cues.length && player.mediaType === "audio" && (player.subtitlePending
-        ? <div className="mobile-preview mobile-pending" role="status">正在读取字幕…</div>
-        : (player.queue.length > 1 || player.queueActions?.restore) && <QueuePreview player={player} expanded={expanded} open={() => changeQueue(true)} />)}
+      {(compact || !coverOnly) && !cues.length && player.mediaType === "audio" && (
+        <div className="mobile-preview" inert={expanded} aria-hidden={expanded}>
+          <div role="status">{player.subtitlePending ? "正在读取字幕…" : "暂未识别到字幕"}</div>
+          {missing && (player.queue.length > 1 || player.queueActions?.restore) &&
+            <QueuePreview player={player} open={() => changeQueue(true)} />}
+        </div>
+      )}
       {expanded && <div className="mobile-reading" inert={!queueOpen && !showCaptions}
         onClick={event => {
           if (compact && !queueOpen && showCaptions && !(event.target as Element).closest("button, .subtitle-preview")) toggleCaptions();
@@ -416,7 +422,7 @@ function MobilePlayer(player: MobilePlayerProps & { compact: boolean }) {
             <TimedLyrics player={player} scrubbing={scrubbing} />
           </div>}
           {queueMounted && <div className="mobile-reading-queue" inert={!queueOpen} aria-hidden={!queueOpen}>
-            <MobileQueueSheet inline player={player} close={closeQueue} />
+            <MobileQueueSheet inline player={player} close={closeQueue} keepOpenOnPlay={!manualQueue} />
           </div>}
         </div>
       </div>}

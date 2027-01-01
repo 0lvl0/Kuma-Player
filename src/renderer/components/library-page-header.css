@@ -1,3 +1,27 @@
+.catalog-page { position: relative; }
+.library-back-top {
+  position: absolute;
+  z-index: 3;
+  right: var(--library-page-inset);
+  bottom: 16px;
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 1px solid var(--fs-border-strong);
+  border-radius: 50%;
+  background: var(--fs-surface-raised);
+  color: var(--fs-accent);
+  box-shadow: var(--fs-panel-shadow);
+  cursor: pointer;
+}
+:where(html[data-mouse-hover]) .library-back-top:hover,
+.library-back-top:active { background: var(--fs-accent); color: var(--fs-on-accent); }
+.library-back-top:has(~ [inert].fs-library-results) { display: none; }
+.workspace:has(> :is(.app-notice, .notice-reminder)) .library-back-top,
+.library-back-top:has(~ :is(.app-notice, .notice-reminder)) { bottom: 76px; }
+
 .library-page-header {
   --library-control-height: 38px;
   position: relative;

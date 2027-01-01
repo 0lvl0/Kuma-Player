@@ -408,7 +408,7 @@ describe("App library scanning", () => {
     fireEvent.click(screen.getByRole("button", { name: "返回作品库" }));
     fireEvent.click(await open("乙"));
     expect(await screen.findByText(/暂时无法读取/)).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "刷新文件" }));
+    fireEvent.click(screen.getByRole("button", { name: "刷新数据" }));
     expect(await screen.findByRole("button", { name: "播放音轨 乙.wav" })).toBeVisible();
     await act(async () => finishFirst(files("甲.wav")));
     expect(screen.queryByRole("button", { name: "播放音轨 甲.wav" })).toBeNull();
@@ -1418,7 +1418,7 @@ describe("App library scanning", () => {
     await openKikoeruWorkDetails("星夜");
     await tap("打开正在播放详情");
     await tap("定位当前音轨");
-    await tap("刷新文件");
+    await tap("刷新数据");
     await act(async () => {
       finish(createKikoeruTracks({ mediaFiles: [{ ...tracks.mediaFiles[0], relativePath: "夜雨.mp3" }] }));
       await pending;
@@ -1448,15 +1448,15 @@ describe("App library scanning", () => {
       path: "/library/RJ01000001/replacement.mp3", url: "http://kikoeru.local:8888/api/tracks/replacement-track",
     };
     serverTracks = createKikoeruTracks({ mediaFiles: [replacement], subtitleFiles: [], hasSubtitles: false });
-    fireEvent.click(detail.getByRole("button", { name: "刷新文件" }));
+    fireEvent.click(detail.getByRole("button", { name: "刷新数据" }));
     await detail.findByRole("button", { name: "播放音轨 replacement.mp3" });
     expect(detail.queryByRole("button", { name: "播放音轨 track.mp3" })).toBeNull();
-    await waitFor(() => expect(detail.getByRole("button", { name: "刷新文件" })).toBeEnabled());
+    await waitFor(() => expect(detail.getByRole("button", { name: "刷新数据" })).toBeEnabled());
 
     serverTracks = createKikoeruTracks({
       mediaFiles: [], subtitleFiles: [], audioCount: 0, imageCount: 0, videoCount: 0, hasSubtitles: false,
     });
-    fireEvent.click(detail.getByRole("button", { name: "刷新文件" }));
+    fireEvent.click(detail.getByRole("button", { name: "刷新数据" }));
     await detail.findByText("未发现媒体文件。");
     expect(detail.queryByRole("button", { name: /^播放音轨 / })).toBeNull();
     expect(detail.queryByRole("tablist")).toBeNull();
@@ -1491,16 +1491,25 @@ describe("App library scanning", () => {
     const detail = within(screen.getByRole("region", { name: "作品详情" }));
     await detail.findByRole("button", { name: "播放音轨 track.mp3" });
     shouldFail = true;
-    const refreshButton = detail.getByRole("button", { name: "刷新文件" });
+    const refreshButton = detail.getByRole("button", { name: "刷新数据" });
+    const icon = refreshButton.querySelector("svg")!;
     fireEvent.click(refreshButton);
     await waitFor(() => expect(failPending).not.toBeNull());
     expect(refreshButton).toBeDisabled();
-    expect(refreshButton).toHaveAccessibleName("刷新文件");
+    expect(refreshButton).toHaveAccessibleName("刷新数据");
+    expect(refreshButton).toHaveAttribute("aria-busy", "true");
+    expect(refreshButton).toContainElement(icon);
+    fireEvent.animationIteration(icon);
+    expect(icon.parentElement).toHaveClass("work-detail-spin");
     expect(detail.getByRole("button", { name: "播放音轨 track.mp3" })).toBeVisible();
     await act(async () => { failPending!(new Error("目录刷新测试：连接暂时断开")); });
     await waitFor(() => expect(detail.getByRole("alert")).toHaveTextContent("连接暂时断开"), { timeout: 5000 });
     expect(detail.getByRole("button", { name: "播放音轨 track.mp3" })).toBeVisible();
     expect(refreshButton).toBeEnabled();
+    expect(refreshButton).toHaveAttribute("aria-busy", "false");
+    expect(icon.parentElement).toHaveClass("work-detail-spin");
+    fireEvent.animationIteration(icon);
+    expect(icon.parentElement).not.toHaveClass("work-detail-spin");
 
     shouldFail = false;
     recovered = true;
@@ -1533,7 +1542,7 @@ describe("App library scanning", () => {
     fireEvent.click(await detail.findByRole("button",{name:"播放音轨 track.mp3"}));
     await screen.findByText(/无法获取播放地址/);
     version++;
-    fireEvent.click(detail.getByRole("button",{name:"刷新文件"}));
+    fireEvent.click(detail.getByRole("button",{name:"刷新数据"}));
     await waitFor(() => expect(container.querySelector("audio")?.src).toContain("renewed.mp3"));
     expect(invoke).toHaveBeenCalledWith(channels.mediaCacheResolve,expect.objectContaining({url:getUrl()}));
     expect(nativeAudio.command).not.toHaveBeenCalled();
@@ -1575,8 +1584,8 @@ describe("App library scanning", () => {
     audio.currentTime = 60;
     fireEvent.timeUpdate(audio);
     version++;
-    fireEvent.click(detail.getByRole("button", { name: "刷新文件" }));
-    await waitFor(() => expect(detail.getByRole("button", { name: "刷新文件" })).toBeEnabled());
+    fireEvent.click(detail.getByRole("button", { name: "刷新数据" }));
+    await waitFor(() => expect(detail.getByRole("button", { name: "刷新数据" })).toBeEnabled());
     expect(audio.src).toContain("old.mp3");
     Object.defineProperty(audio, "error", { configurable: true, value: { code: 2 } });
     Object.defineProperty(audio, "paused", { configurable: true, value: true });
@@ -1628,7 +1637,7 @@ describe("App library scanning", () => {
     fireEvent.click(screen.getByRole("button",{name:"保存并连接"}));
     await openKikoeruWorkDetails(work.title!);
     await screen.findByRole("button",{name:"播放音轨 track.mp3"});
-    await waitFor(() => expect(screen.getByRole("button",{name:"刷新文件"})).toBeEnabled());
+    await waitFor(() => expect(screen.getByRole("button",{name:"刷新数据"})).toBeEnabled());
     expect(user).toBe(next);
     if (next === "second") {
       expect(save).not.toHaveBeenCalled();
@@ -1664,8 +1673,8 @@ describe("App library scanning", () => {
     const initial = server.mediaFiles[0].url;
     server = tracks(2);
     pause.mockClear();
-    fireEvent.click(detail.getByRole("button",{name:"刷新文件"}));
-    await waitFor(() => expect(detail.getByRole("button",{name:"刷新文件"})).toBeEnabled());
+    fireEvent.click(detail.getByRole("button",{name:"刷新数据"}));
+    await waitFor(() => expect(detail.getByRole("button",{name:"刷新数据"})).toBeEnabled());
     expect(audio.src).toBe(initial);
     expect(pause).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button",{name:"下一项"}));
@@ -1699,7 +1708,7 @@ describe("App library scanning", () => {
     const remembered = () => invoke.mock.calls.filter(([c]) => c === channels.playbackRememberWork);
     await waitFor(() => expect(remembered()).toHaveLength(1));
     fireEvent.click(pause);
-    fireEvent.click(screen.getByRole("button", { name: "刷新文件" }));
+    fireEvent.click(screen.getByRole("button", { name: "刷新数据" }));
     await waitFor(() => expect(remembered()).toHaveLength(2));
     expect(remembered()[0][1]).not.toHaveProperty("queueOnly");
     expect(remembered()[1][1]).toMatchObject({ queueOnly: true });
@@ -1741,9 +1750,9 @@ describe("App library scanning", () => {
       }],
       subtitleFiles: [], audioCount: 2, hasSubtitles: false,
     });
-    fireEvent.click(detail.getByRole("button", { name: "刷新文件" }));
+    fireEvent.click(detail.getByRole("button", { name: "刷新数据" }));
     await detail.findByRole("button", { name: "播放音轨 new-bonus.mp3" });
-    await waitFor(() => expect(detail.getByRole("button", { name: "刷新文件" })).toBeEnabled());
+    await waitFor(() => expect(detail.getByRole("button", { name: "刷新数据" })).toBeEnabled());
     expect(container.querySelector("audio")).toBe(audio);
     expect(audio.getAttribute("src")).toBe(originalSource);
     expect(audio.currentTime).toBe(37.5);
@@ -1766,9 +1775,9 @@ describe("App library scanning", () => {
     await openKikoeruWorkDetails(work.title!);
     await screen.findByRole("button", { name: "播放音轨 track.mp3" });
     expect(requests()).toBe(1);
-    fireEvent.click(screen.getByRole("button", { name: "刷新文件" }));
+    fireEvent.click(screen.getByRole("button", { name: "刷新数据" }));
     await waitFor(() => expect(requests()).toBe(2));
-    await waitFor(() => expect(screen.getByRole("button", { name: "刷新文件" })).toBeEnabled());
+    await waitFor(() => expect(screen.getByRole("button", { name: "刷新数据" })).toBeEnabled());
   });
 
   it("bypasses cached Kikoeru tracks when reopening details and when opening a recent work", async () => {
@@ -2190,7 +2199,11 @@ describe("App library scanning", () => {
     expect(container.querySelector("audio")).toBe(audio);
     expect(audio.paused).toBe(false);
 
-    fireEvent.click(controls.getByRole("button", { name: "播放队列" }));
+    const queueToggle = controls.getByRole("button", { name: "播放队列" });
+    expect(queueToggle).toHaveAttribute("aria-expanded", "true");
+    fireEvent.click(queueToggle);
+    expect(within(nowPlaying).getByRole("region", { name: "同步字幕" })).toHaveTextContent("暂未识别到字幕");
+    fireEvent.click(queueToggle);
     fireEvent.keyDown(document, { key: "Escape" });
     expect(controls.queryByRole("dialog")).toBeNull();
     expect(screen.getByRole("region", { name: "正在播放详情" })).toBe(nowPlaying);
@@ -2208,6 +2221,7 @@ describe("App library scanning", () => {
     fireEvent.click(screen.getByRole("button", { name: "设置" }));
     fireEvent.click(footer.querySelector(".player-time")!);
     expect(screen.getByRole("region", { name: "正在播放详情" })).toBeTruthy();
+    expect(queueToggle).toHaveAttribute("aria-expanded", "true");
     expect(container.querySelector("audio")).toBe(audio);
     fireEvent.click(footer);
     expect(screen.queryByRole("region", { name: "正在播放详情" })).toBeNull();

@@ -550,19 +550,20 @@ describe("KikoeruLibraryView", () => {
   });
 
   it.each(["kikoeru", "asmr"] as const)("%s 按可见高度和实际列数补齐整行占位，加载结束后停止监听", sourceScope => {
-    let resize: () => void;
-    const observe = vi.fn();
-    const disconnect = vi.fn();
+    // The shared catalog header can register an independent ResizeObserver.
+    // Trigger and verify the observer attached to the loading grid itself.
+    const observers = new Map<Element, { resize: () => void; disconnect: () => void }>();
     vi.stubGlobal("ResizeObserver", class {
-      constructor(callback: () => void) { resize = callback; }
-      observe = observe;
-      disconnect = disconnect;
+      constructor(readonly resize: () => void) {}
+      observe(element: Element) { observers.set(element, this); }
+      disconnect = vi.fn();
     });
     try {
       const { props, rerender } = renderView({ sourceScope, status: "loading" });
       const grid = screen.getByLabelText("正在加载作品");
       const card = grid.firstElementChild!;
-      expect(observe).toHaveBeenCalledWith(grid);
+      expect(observers.has(grid)).toBe(true);
+      const { resize, disconnect } = observers.get(grid)!;
       card.getBoundingClientRect = () => new DOMRect(0, 0, 220, 220);
       grid.style.rowGap = "20px";
       for (const [columns, height, count] of [[6, 770, 24], [6, 720, 18], [4, 470, 8]]) {

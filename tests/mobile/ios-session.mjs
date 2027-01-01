@@ -110,7 +110,6 @@ async function exercise(server, report, playerRounds) {
     ensure(resumed.queueLength === 4, 'Lost queued work on reload')
     ensure(resumed.temporary, 'A mixed queue became persistent on reload')
     await tap('打开正在播放详情')
-    await tap('播放队列')
     await press('.mobile-queue li[data-index="3"] .mobile-queue-handle')
     await press('.mobile-queue-remove')
     await until('remove', async () => (await snapshot()).queueLength === 3)

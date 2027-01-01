@@ -146,7 +146,7 @@ fn selection(p: &Value, cover_only: bool, limit: usize) -> Fallible<Selection<'_
             .insert(relative, required(&item["id"], 8192)?)
             .is_some()
         {
-            return Err("所选文件路径重复，请刷新文件后重试。".into());
+            return Err("所选文件路径重复，请回到作品详情点「刷新数据」后重试。".into());
         }
     }
     Ok(Selection {
@@ -210,7 +210,7 @@ fn plan(
         }
     }
     if seen.len() != wanted.len() {
-        return Err("文件目录已变化，请刷新文件后重试。".into());
+        return Err("文件目录已变化，请回到作品详情点「刷新数据」后重试。".into());
     }
     Ok(Plan {
         files: plan,
