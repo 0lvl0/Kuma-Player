@@ -7,6 +7,7 @@ import { isAsmrServerUrl } from "../../shared/kikoeruProvider";
 import { api } from "../api/client";
 import { readNasDownloadPreference } from "../nasDownloadPreference";
 import { getNasDownloadSource, useNasConnectionRevision } from "./NasSaveButton";
+import { isFinishedNasJob } from "./NasDownloadJobs";
 import { getWorkDisplayCode } from "./workMetadata";
 import { isWorkFromKikoeruRoot } from "../hooks/useKikoeruLibrary";
 
@@ -44,8 +45,11 @@ export function useKikoeruSource(work: LibraryWorkSummary | null, root: LibraryR
   } else if (match?.state === "conflict" || match?.state === "found") {
     message = "Kikoeru 的编号匹配不唯一，请在自建库核对。";
   } else if (match?.state === "missing") {
+    // The configured download target can differ from the library being browsed.
+    // Only the selected library's exact match may open a playable work.
     message = nasInventoryNotice(result)
-      ?? (result?.mediaStatus === "present" ? "NAS 已有文件，当前 Kikoeru 尚未收录。" : undefined);
+      ?? (result?.indexed && (!result.job || isFinishedNasJob(result.job)) ? "下载目标已收录，当前 Kikoeru 尚未收录。"
+        : result?.mediaStatus === "present" ? "下载目录中已有文件，当前 Kikoeru 尚未收录。" : undefined);
   }
   return {
     key: JSON.stringify(options.queryKey), found, message, checking: query.isFetching,

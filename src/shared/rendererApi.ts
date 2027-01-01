@@ -67,6 +67,7 @@ export interface RendererApi {
   supportsMediaCache?: boolean;
   offline?: import("./offline.js").OfflineStore;
   supportsNasDownload?: boolean;
+  supportsKikoeruDelete?: boolean;
   supportsVoiceComics?: boolean;
   supportsLocalComics?: boolean;
 }

@@ -260,16 +260,23 @@ pub async fn check_local_network(
             Some((&payload["alternate"], payload["service"] == "kikoeru"))
         }
         "kikoeru:connect" => Some((&payload["serverUrl"], true)),
+        "nasDownload:configure" if payload["mode"] == "native" => None,
         "voiceComic:setup" | "nasDownload:configure" => Some((&payload["serviceUrl"], false)),
         _ => None,
     };
     let saved = match action {
+        "nasDownload:configure" if payload["mode"] == "native" => Some("library:listRoots"),
+        "nasDownload:nativeTargets" => Some("library:listRoots"),
+        "nasDownload:config" if payload["resume"] == true => Some("nasDownload:config"),
         "library:offline" if matches!(payload["op"].as_str(), Some("download" | "sizes")) => {
             Some("library:listRoots")
         }
-        "kikoeru:listWorks" | "kikoeru:getWork" | "kikoeru:getTracks" | "kikoeru:listTags" => {
-            Some("library:listRoots")
-        }
+        "kikoeru:listWorks"
+        | "kikoeru:getWork"
+        | "kikoeru:getTracks"
+        | "kikoeru:listTags"
+        | "kikoeru:prepareDelete"
+        | "kikoeru:deleteWork" => Some("library:listRoots"),
         "voiceComic:listWorks" if payload["mode"] != "selection" => Some("voiceComic:getConfig"),
         "voiceComic:startScan" | "voiceComic:getScanStatus" => Some("voiceComic:getConfig"),
         "nasDownload:status"
@@ -318,6 +325,8 @@ pub async fn check_local_network(
                 .and_then(|id| id.strip_prefix("kikoeru:root-"))
                 .and_then(|tail| tail.split_once(':'))
                 .and_then(|(id, _)| id.parse::<u64>().ok())
+        } else if action.starts_with("nasDownload:") {
+            payload["kikoeruRootId"].as_u64()
         } else {
             payload["rootId"].as_u64()
         };
@@ -335,6 +344,8 @@ pub async fn check_local_network(
         (
             if query == "voiceComic:getConfig" {
                 "comic"
+            } else if config["mode"] == "native" {
+                "kikoeru"
             } else {
                 "nas"
             },

@@ -88,6 +88,7 @@ interface SettingsViewProps extends AsmrSettingsOptions, KikoeruVisibility {
   showLocalLibrary?: boolean;
   onLocalLibraryVisibilityChange?: (visible: boolean) => void;
   kikoeruServerUrl?: string;
+  kikoeruRootId?: number;
   kikoeruAccounts?: KikoeruAccountSummary[];
   isConnectingKikoeru?: boolean;
   kikoeruConnectionError?: string | null;
@@ -499,7 +500,7 @@ function ServerSettings({
             autoComplete="url"
             autoCapitalize="none"
             spellCheck={false}
-            placeholder={isAsmrAccount ? defaultServerUrl : "192.168.1.20:8888 或 nas.example.com"}
+            placeholder={isAsmrAccount ? defaultServerUrl : "192.168.1.20:8888 或 media.example.com"}
             aria-describedby={`${sectionId}-hint`}
             value={serverUrl}
             disabled={connectionBusy}
@@ -623,6 +624,7 @@ export function SettingsView({
   showKikoeru = true,
   onKikoeruVisibilityChange,
   kikoeruServerUrl = "",
+  kikoeruRootId,
   kikoeruAccounts = [],
   isConnectingKikoeru = false,
   kikoeruConnectionError = null,
@@ -820,7 +822,7 @@ export function SettingsView({
         )}
 
         {showSection("nas") && window.dlsitePlayer?.supportsNasDownload ? <NasDownloadSettings onSaved={showSaved} quickSetup={focusServer === "nas"}
-          kikoeru={showKikoeru ? kikoeruServerUrl : undefined} /> : null}
+          kikoeru={showKikoeru ? kikoeruServerUrl : undefined} kikoeruRootId={showKikoeru ? kikoeruRootId : undefined} /> : null}
 
         {showSection("cache") && window.dlsitePlayer?.supportsMediaCache ? <MediaCacheSettings onSaveError={reportAfterLeaving} onSaved={showSaved} /> : null}
         {showSection("diagnostics") && window.dlsitePlayer?.diagnostics && <PlaybackDiagnostics />}
@@ -861,7 +863,7 @@ export function SettingsView({
             { id: "asmr", label: "ASMR.ONE", icon: Waveform, enabled: onConnectKikoeru },
             { id: "kikoeru", label: "Kikoeru", icon: Headphones, enabled: onConnectKikoeru },
             { id: "voice-comic", label: "音声漫画", icon: FilmStrip, enabled: showComicSettings },
-            { id: "nas", label: "NAS 下载", icon: Database, enabled: window.dlsitePlayer?.supportsNasDownload },
+            { id: "nas", label: "自建库下载", icon: Database, enabled: window.dlsitePlayer?.supportsNasDownload },
             { id: "cache", label: "媒体缓存", icon: HardDrive, enabled: window.dlsitePlayer?.supportsMediaCache },
             { id: "diagnostics", label: "播放诊断", icon: Pulse, enabled: window.dlsitePlayer?.diagnostics },
           ] as const).map(({ id, label, icon: Icon, enabled }) => enabled &&

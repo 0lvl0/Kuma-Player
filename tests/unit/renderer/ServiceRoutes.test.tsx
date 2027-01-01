@@ -61,27 +61,27 @@ it("备用线路不接受不完整的 IP 和端口组合", async () => {
 it.each([
   ["backup.example.net:8443/remote", "https://backup.example.net:8443/remote", "new.example.net/download", "https://new.example.net/download"],
   ["[fd00::8]:41810/remote", "http://[fd00::8]:41810/remote", "[fc00::9]", "http://[fc00::9]:8092"],
-])("补全 NAS 主地址和备用线路 %s 时保留同一地址的令牌", async (backup, resolvedBackup, input, resolved) => {
+])("补全下载服务主地址和备用线路 %s 时保留同一地址的令牌", async (backup, resolvedBackup, input, resolved) => {
   const { routes } = bridge(initial);
   const onSetup = vi.fn();
-  render(<ServiceConnectionForm service="NAS" settings={{serviceUrl:primary}} heading="NAS" onSetup={onSetup} />);
+  render(<ServiceConnectionForm service="NAS" settings={{serviceUrl:primary}} heading="自建库下载" onSetup={onSetup} />);
   fireEvent.click(await screen.findByText("添加备用线路"));
   const alternate = screen.getByLabelText("备用地址");
   fireEvent.change(alternate, { target: { value: backup } });
   fireEvent.blur(alternate);
   expect(alternate).toHaveValue(resolvedBackup);
-  fireEvent.change(screen.getByLabelText("备用地址访问密钥"), { target: { value: "other" } });
+  fireEvent.change(screen.getByLabelText("备用地址 API 令牌"), { target: { value: "other" } });
   fireEvent.click(screen.getByText("保存线路"));
   await waitFor(() => expect(routes.save).toHaveBeenCalledWith(expect.objectContaining({
     service: "nas", alternate: resolvedBackup, token: "other",
   })));
-  fireEvent.click(await screen.findByRole("button", {name:"编辑NAS 下载服务"}));
-  const field = screen.getByLabelText("NAS 下载服务地址");
+  fireEvent.click(await screen.findByRole("button", {name:"编辑下载服务"}));
+  const field = screen.getByLabelText("下载服务地址");
   fireEvent.change(field, {target:{value:input}});
   fireEvent.change(screen.getByLabelText("下载服务 API 令牌"), {target:{value:"entered"}});
   fireEvent.blur(field);
   expect(field).toHaveValue(resolved);
-  fireEvent.click(screen.getByText("保存 NAS 设置"));
+  fireEvent.click(screen.getByText("保存下载设置"));
   await waitFor(() => expect(onSetup).toHaveBeenCalledWith({ serviceUrl:resolved, token:"entered" }));
 });
 
@@ -134,7 +134,7 @@ it("保存失败保留旧线路，选择已验证的地址无需再次提交令�
   const { routes } = bridge({ ...initial, choices:[lan] });
   vi.mocked(routes.save).mockRejectedValueOnce(new Error("服务不匹配"));
   render(<ServiceConnectionForm service="NAS" settings={{serviceUrl:primary}}
-    heading="NAS 下载" onSetup={vi.fn()} />);
+    heading="自建库下载" onSetup={vi.fn()} />);
   fireEvent.click(await screen.findByText("添加备用线路"));
   fireEvent.change(screen.getByLabelText("备用线路"), {target:{value:lan}});
   fireEvent.click(screen.getByText("保存线路"));

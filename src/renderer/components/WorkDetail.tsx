@@ -1,5 +1,6 @@
 import { isMobileApp, useCompactMobileLayout } from "../hooks/useCompactMobileLayout";
-import { kikoeruImageUrl } from "../../shared/kikoeruProvider";
+import { isAsmrServerUrl, kikoeruImageUrl } from "../../shared/kikoeruProvider";
+import { isOfflineWorkId } from "../../shared/offline";
 import {
   ArrowLeft,
   ArrowSquareOut,
@@ -38,6 +39,7 @@ import { formatWorkDuration, getDlsiteProductPage, getWorkDisplayCode, getWorkTi
 import { AsmrPlaylistButton } from "./AsmrPlaylistEditor";
 import { NasSaveButton } from "./NasSaveButton";
 import { KikoeruSourceHint, type KikoeruSource } from "./KikoeruSourceHint";
+import { KikoeruDeleteButton, type KikoeruDeleteResult, type KikoeruDeleteTarget } from "./KikoeruDeleteButton";
 import { formatTrackDuration, formatTrackTitle } from "./PlaybackControls";
 import { CachedAudioBadge, cachedAudioDescription } from "./CachedAudioBadge";
 import { loadPlayback, resumeTarget } from "../playbackHistory";
@@ -61,6 +63,8 @@ export interface MediaSelection {
 }
 
 interface WorkDetailProps {
+  kikoeruDeleteTarget?: KikoeruDeleteTarget;
+  onKikoeruDeleted?: (result: KikoeruDeleteResult) => void;
   onDownload?: () => void;
   work: WorkSummary;
   locate?: { fromFiles: boolean };
@@ -523,6 +527,8 @@ export function WorkDetail(props: WorkDetailProps) {
 }
 
 function WorkDetailContent({
+  kikoeruDeleteTarget,
+  onKikoeruDeleted,
   onDownload,
   work,
   locate,
@@ -894,6 +900,10 @@ function WorkDetailContent({
               刷新文件
             </button>
           ) : null}
+          {window.dlsitePlayer?.supportsKikoeruDelete === true && kikoeruDeleteTarget && onKikoeruDeleted
+            && work.sourceType === "kikoeru" && !isOfflineWorkId(work.id) && !work.rootPaths?.some(isAsmrServerUrl)
+            && <KikoeruDeleteButton key={`${kikoeruDeleteTarget.rootId}:${kikoeruDeleteTarget.workId}`}
+              target={kikoeruDeleteTarget} onDeleted={onKikoeruDeleted} />}
           {work.sourceType !== "kikoeru" && work.rjCode && onRefreshMetadata ? (
             <button
               className="metadata-refresh-btn work-detail-tool-action"

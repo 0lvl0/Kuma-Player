@@ -13,7 +13,7 @@
 
 请使用 [main 分支完整源码](https://github.com/0lvl0/Kuma-Player/archive/refs/heads/main.zip)和 Docker Compose v2 或更新版本。0.3.2 标签附带的 Source code 缺少一个 Docker 构建输入，使用上方独立服务包或最新 main 可避开这个问题。
 
-有 Python 3 时可在项目根目录运行 `python3 deploy/setup.py`，按[初始化工具说明](getting-started.md#音声漫画和-nas-下载)准备配置。也可进入源码目录手动配置。已有部署请保留配置、项目名和数据卷。
+有 Python 3 时可在项目根目录运行 `python3 deploy/setup.py`，按[初始化工具说明](getting-started.md#音声漫画和自建库下载)准备配置。也可进入源码目录手动配置。已有部署请保留配置、项目名和数据卷。
 
 ```sh
 cd deploy/voice-comic

@@ -58,7 +58,8 @@ async function start() {
   });
   await import("./server.mjs");
   console.log(`本机连接地址：http://${host}:${port}\n密钥文件：${path.join(data, "api-token")}`);
-  console.log("在 Kuma Player 的「设置 → 音声漫画」中填写地址和密钥，保存后点「扫描 NAS 目录」。保持此终端运行，按 Ctrl+C 停止。");
+  console.log("打开 Kuma Player 的「音声漫画 → 远程音声漫画」，填写地址和密钥，连接后点「扫描远程目录」。");
+  console.log("在 0.3.2 中，请到「设置 → 音声漫画」连接服务，再到「音声漫画」点「扫描 NAS 目录」。保持此终端运行，按 Ctrl+C 停止。");
 }
 
 start().catch(error => {

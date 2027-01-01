@@ -1,6 +1,6 @@
-# NAS 作品下载服务
+# 自建库下载服务
 
-NAS 下载服务使用 Python 3.12。播放器提交 ASMR.ONE 作品编号和所选文件后，NAS 会独立完成下载，再通知 Kikoeru 扫描入库。退出播放器不会停止任务。
+自建库下载服务使用 Python 3.12。播放器提交 ASMR.ONE 作品编号和所选文件后，服务会独立完成下载，再通知 Kikoeru 扫描入库。退出播放器不会停止任务。
 
 服务按来源站点提供的文件树保存所选原档，保留文件名、目录层级和选中目录内的空目录。下载优先使用 `mediaDownloadUrl`，不会转码、解压、按格式去重或额外下载封面。来源信息、校验清单、选择范围和恢复状态保存在私有 SQLite 队列中。
 
@@ -55,7 +55,7 @@ python3.12 -m venv .venv
 | `GET /health` | 仅返回 `{"ok":true}`。版本号请通过已认证的 `/api/status` 获取 |
 | `GET /api/status` | 缓存的代理、ASMR API、Kikoeru、目录和剩余空间状态，立即返回 |
 | `GET /api/jobs` | 直接返回任务数组 |
-| `POST /api/inventory` | `{ "workId": "RJ123456" }`，返回 NAS 目录、Kikoeru 收录情况和已有任务 |
+| `POST /api/inventory` | `{ "workId": "RJ123456" }`，返回作品目录、Kikoeru 收录情况和已有任务 |
 | `POST /api/preview` | `{ "workId": "RJ123456", "sourceUrl": "https://api.asmr-200.com" }`；返回文件/目录路径、大小和 `manifestId`，不返回媒体 URL |
 | `POST /api/jobs` | 提交 `workId`、`sourceUrl`、`manifestId` 和 `selectedPaths: ["目录/文件.wav", "目录/子目录"]`，返回任务。**同时省略后两个字段会下载整部作品。** |
 | `POST /api/jobs/:id/pause` | `{}`；返回暂停任务 |
@@ -67,7 +67,7 @@ python3.12 -m venv .venv
 
 ### 库存查重与兼容性
 
-**请同步更新播放器和 NAS 下载服务。** 使用 Compose 时，更新源码后在原 `deploy/nas-download` 目录运行 `docker compose up -d --build downloader`，保留 `.env`、`private`、`state`、作品和暂存目录。旧服务仅按名称判断本地目录是否存在。若目录命中而 Kikoeru 未确认收录，新播放器会提示「旧版下载服务未核实媒体文件」。
+**请同步更新播放器和自建库下载服务。** 使用 Compose 时，更新源码后在原 `deploy/nas-download` 目录运行 `docker compose up -d --build downloader`，保留 `.env`、`private`、`state`、作品和暂存目录。旧服务仅按名称判断本地目录是否存在。若目录命中而 Kikoeru 未确认收录，新播放器会提示「旧版下载服务未核实媒体文件」。
 
 查重接口 `POST /api/inventory` 在本地找到可识别的媒体文件（`inLibrary: true`）或 Kikoeru 已收录（`indexed: true`）时返回 `state: "exists"`。两项都为 `false` 时返回 `missing`，其余情况返回 `unknown`。`destination` 是作品根下的相对路径。查重和预览不会创建任务或请求远端媒体内容。
 
@@ -93,7 +93,7 @@ python3.12 -m venv .venv
 
 ## 任务行为
 
-- 先通过 Kikoeru 作品接口查重，再按 RJ 编号查找 NAS 已有目录；失败时停止，不把查重失败当作“没有”。部分版本在作品不存在时返回 HTTP 500，此时通过精确 RJ 搜索和总数再次确认；只有有效的空结果才继续。已有作品返回 `exists`，不补写、不覆盖。
+- 先通过 Kikoeru 作品接口查重，再按 RJ 编号查找已有目录。查重失败时停止下载。部分版本在作品不存在时返回 HTTP 500，此时通过精确 RJ 搜索和总数再次确认。只有有效的空结果才继续。已有作品返回 `exists`，不补写、不覆盖。
 - 元数据 `id` 必须与任务编号一致；元数据 `source_id` 和文件叶节点显式提供的 `work.id`、`work_id`、`work.source_id` 也会核对，格式无效或归属不符时整单停止。缺少可选身份字段仍兼容；`original_workno` 是关联原作，不替换目标版本。
 - 队列按 RJ 编号去重，忽略大小写和前导零。服务一次下载一个作品中的一个文件。暂停会保留进度，重启后仍暂停。其他未完成的任务按原选择范围恢复。
 - 文件下载失败时先自动重试三次。连接中断、超时及 HTTP 429/5xx 会保留断点，每 5 分钟自动重试。路径、权限、完整性、配置及 HTTP 401/403 等错误需手动处理。

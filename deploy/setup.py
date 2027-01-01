@@ -1,4 +1,4 @@
-"""Prepare a fresh Kuma Compose project locally on the NAS. Never start containers."""
+"""Prepare a fresh Kuma Compose project on the Docker host. Never start containers."""
 import getpass
 import ipaddress
 import os
@@ -64,7 +64,7 @@ def server_url(value):
 def directory(raw, download):
     path = Path(raw)
     if not path.is_absolute() or not path.is_dir() or path.resolve() != path or path == Path("/"):
-        raise ValueError("请选择 NAS 上已有的真实目录，使用绝对路径并避开符号链接。")
+        raise ValueError("请选择部署主机上已有的真实目录，使用绝对路径并避开符号链接。")
     if path == ROOT or path in ROOT.parents or ROOT in path.parents:
         raise ValueError("媒体目录和部署目录需要分开。")
     if download:
@@ -115,13 +115,13 @@ def prepare(project, values, password=None):
 
 def main():
     os.umask(0o077)
-    choice = ask("准备哪项服务？输入 1 选择音声漫画，输入 2 选择 NAS 下载。")
+    choice = ask("准备哪项服务？输入 1 选择音声漫画，输入 2 选择自建库下载。")
     if choice not in ("1", "2"):
         raise ValueError("请填写 1 或 2。")
     download = choice == "2"
     project = ROOT / ("nas-download" if download else "voice-comic")
     check_fresh(project, download)
-    ip = address(ask("NAS 的局域网 IPv4 或 IPv6 ULA 地址"))
+    ip = address(ask("部署主机的局域网 IPv4 或 IPv6 ULA 地址"))
     port = int(ask("服务对外端口", "8092" if download else "8080"))
     if not 1 <= port <= 65535:
         raise ValueError("端口范围为 1 至 65535。")
@@ -136,12 +136,15 @@ def main():
                       NAS_STORAGE_PARENT=path.parent, NAS_LIBRARY_SUBDIR=path.name, NAS_DOWNLOAD_ALLOW_DIRECT=1,
                       KIKOERU_URL=url, KIKOERU_USERNAME=account)
         print(f"下载容器可写入 {path.parent}。请确认只包含媒体数据，且 Kikoeru 不扫描同级暂存区。")
-        print(f"下载服务将直连 ASMR.ONE，入库使用 {url}。")
+        print(f"下载服务将从 ASMR.ONE 直接下载作品，再通知 Kikoeru（{url}）扫描入库。")
     else:
         values = dict(VOICE_COMIC_SOURCE=path, VOICE_COMIC_BIND_IP=ip, VOICE_COMIC_PORT=port,
                       VOICE_COMIC_ONLINE_METADATA=0)
         print(f"漫画目录 {path} 只读挂载。请确认容器用户 UID 1000 可读。")
-    print(f"播放器填写 http://{ip}:{port}。只生成配置，不启动容器。")
+    service = "设置 → 自建库下载 → 独立下载服务" if download else "音声漫画 → 远程音声漫画"
+    print(f"在播放器的「{service}」中填写 http://{ip}:{port}。只生成配置，不启动容器。")
+    legacy = "NAS 下载" if download else "音声漫画"
+    print(f"使用 0.3.2 时，请在「设置 → {legacy}」中连接服务。")
     if input("确认生成？[y/N] ").strip().lower() != "y":
         return
     if download:

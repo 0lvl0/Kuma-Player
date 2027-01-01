@@ -157,7 +157,7 @@ export function App() {
       {playIssue ? <p className="voice-comic-web-notice" role="alert">此视频暂不可播放，请刷新资料库后重试。</p> : null}
       {works ? <div hidden={view !== "catalog"}>
         <VoiceComicLibraryView layout="web" works={works} onPlay={play} closeOnPlay
-          emptyTitle="资料库暂无作品" emptyDescription="NAS 收录作品后，刷新资料库即可查看。" />
+          emptyTitle="资料库暂无作品" emptyDescription="漫画服务收录作品后，刷新资料库即可查看。" />
       </div> : null}
       {works && view === "recent" ? <RecentPlayback works={works} history={history} onPlay={play} onBrowse={() => browse("catalog")} /> : null}
       {!works && pending ? <p className="voice-comic-web-message" role="status">正在读取音声漫画资料库…</p> : null}

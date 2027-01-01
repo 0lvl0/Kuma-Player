@@ -2,8 +2,8 @@ import { isPrivateHttpHost } from "../../shared/serviceAddress.js";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import type {
-  NasDownloadConfig, NasDownloadConfigureInput, NasDownloadEnqueueInput,
-  NasDownloadJob, NasDownloadJobInput, NasDownloadStatus, NasDownloadSource,
+  NasDownloadIndependentConfig, NasDownloadIndependentInput, NasDownloadEnqueueInput,
+  NasDownloadJob, NasDownloadJobInput, NasDownloadIndependentStatus, NasDownloadSource,
   NasDownloadPreview, NasInventoryInput, NasWorkInventory,
 } from "../../shared/nasDownload.js";
 import { normalizeNasWorkId } from "../../shared/nasDownload.js";
@@ -88,15 +88,15 @@ const transientNetworkCodes = new Set([
 /** HTTP is restricted to literal local/private IPs, avoiding hostname rebinding. */
 export function normalizeNasDownloadServiceUrl(input: unknown): string {
   if (typeof input !== "string" || !input.trim() || input.length > 2048) {
-    throw new NasDownloadError("请填写 NAS 下载服务地址。");
+    throw new NasDownloadError("请填写下载服务地址。");
   }
   let url: URL;
-  try { url = new URL(input.trim()); } catch { throw new NasDownloadError("NAS 下载服务地址无效。"); }
+  try { url = new URL(input.trim()); } catch { throw new NasDownloadError("下载服务地址无效。"); }
   if (url.username || url.password || url.search || url.hash || !["http:", "https:"].includes(url.protocol)) {
-    throw new NasDownloadError("NAS 服务地址只能使用 HTTP 或 HTTPS，不能包含账号、密码、查询参数或片段。");
+    throw new NasDownloadError("下载服务地址只能使用 HTTP 或 HTTPS，不能包含账号、密码、查询参数或片段。");
   }
   if (url.protocol === "http:" && !isPrivateHttpHost(url.hostname)) {
-    throw new NasDownloadError("公网 NAS 服务必须使用 HTTPS；HTTP 请填写局域网、回环或 Tailscale 私网 IP。");
+    throw new NasDownloadError("公网下载服务必须使用 HTTPS；HTTP 请填写局域网、回环或 Tailscale 私网 IP。");
   }
   return url.toString().replace(/\/+$/, "");
 }
@@ -113,25 +113,25 @@ export class NasDownloadClient {
     private readonly previewTimeoutMs = 60_000,
   ) {}
 
-  config(): NasDownloadConfig {
+  config(): NasDownloadIndependentConfig {
     const saved = this.storage.get();
     const otherServiceUrls = this.storage.otherServiceUrls?.();
     return { serviceUrl: saved?.serviceUrl ?? "", hasToken: Boolean(saved?.encryptedToken),
       ...(otherServiceUrls?.length ? { otherServiceUrls } : {}) };
   }
 
-  configure(input: NasDownloadConfigureInput): NasDownloadConfig {
+  configure(input: NasDownloadIndependentInput): NasDownloadIndependentConfig {
     const next = this.prepareConfiguration(input);
     this.configRevision++;
     return this.persistConfiguration(next);
   }
 
   /** Changing an active installation or credential through the UI verifies the new service first. */
-  async configureVerified(input: NasDownloadConfigureInput): Promise<NasDownloadConfig & { status?: NasDownloadStatus }> {
+  async configureVerified(input: NasDownloadIndependentInput): Promise<NasDownloadIndependentConfig & { status?: NasDownloadIndependentStatus }> {
     const previous = this.storage.get();
     const next = this.prepareConfiguration(input);
     if (next && !next.encryptedToken) {
-      throw new NasDownloadError("请填写该下载服务的 API 密钥。");
+      throw new NasDownloadError("请填写该下载服务的 API 令牌。");
     }
     const revision = ++this.configRevision;
     const status = next?.encryptedToken
@@ -139,14 +139,14 @@ export class NasDownloadClient {
       : undefined;
     const current = this.storage.get();
     if (this.configRevision !== revision || previous?.serviceUrl !== current?.serviceUrl || previous?.encryptedToken !== current?.encryptedToken) {
-      throw new NasDownloadError("NAS 配置已在其他操作中变更，请重新检查设置。");
+      throw new NasDownloadError("下载服务配置已在其他操作中变更，请重新检查设置。");
     }
     return { ...this.persistConfiguration(next), ...(status ? { status } : {}) };
   }
 
-  private prepareConfiguration(input: NasDownloadConfigureInput): SavedNasDownloadConfig | null {
+  private prepareConfiguration(input: NasDownloadIndependentInput): SavedNasDownloadConfig | null {
     if (!input || typeof input.serviceUrl !== "string" || (input.token !== undefined && typeof input.token !== "string")) {
-      throw new NasDownloadError("NAS 下载服务配置无效。");
+      throw new NasDownloadError("下载服务配置无效。");
     }
     if (!input.serviceUrl.trim()) return null;
     const serviceUrl = normalizeNasDownloadServiceUrl(input.serviceUrl);
@@ -156,22 +156,22 @@ export class NasDownloadClient {
       : this.storage.getSaved?.(serviceUrl)?.encryptedToken ?? null;
     const token = input.token?.trim();
     if (token) {
-      if (token.length > 4096 || !/^[\x21-\x7e]+$/.test(token)) throw new NasDownloadError("NAS API 密钥格式无效。");
+      if (token.length > 4096 || !/^[\x21-\x7e]+$/.test(token)) throw new NasDownloadError("下载服务 API 令牌格式无效。");
       this.assertSecureStorage();
       try { encryptedToken = this.encryption.encryptString(token).toString("base64"); }
-      catch { throw new NasDownloadError("无法加密 NAS API 密钥，请解锁系统安全存储后重试。"); }
+      catch { throw new NasDownloadError("无法加密下载服务 API 令牌，请解锁系统安全存储后重试。"); }
     }
     return { serviceUrl, encryptedToken };
   }
 
-  private persistConfiguration(config: SavedNasDownloadConfig | null): NasDownloadConfig {
+  private persistConfiguration(config: SavedNasDownloadConfig | null): NasDownloadIndependentConfig {
     if (config) this.storage.save(config);
     else this.storage.clear();
     this.previews.clear();
     return this.config();
   }
 
-  status(): Promise<NasDownloadStatus> {
+  status(): Promise<NasDownloadIndependentStatus> {
     return this.request("/api/status", statusSchema);
   }
 
@@ -185,7 +185,7 @@ export class NasDownloadClient {
     const assertCurrent = () => {
       const current = this.storage.get();
       if (current?.serviceUrl !== config?.serviceUrl || current?.encryptedToken !== config?.encryptedToken) {
-        throw new NasDownloadError("NAS 配置已变更，请重新检查库存。");
+        throw new NasDownloadError("下载服务配置已变更，请重新检查库存。");
       }
     };
     const read = () => this.request("/api/inventory", inventorySchema, { workId }, { config, modernEndpoint: true });
@@ -202,7 +202,7 @@ export class NasDownloadClient {
       || (result.mediaStatus === "present" && (result.inLibrary !== true || result.state !== "exists"))
       || (result.mediaStatus && result.mediaStatus !== "present" && (result.inLibrary !== null || result.state === "missing"))
       || (result.state === "exists" && result.inLibrary !== true && result.indexed !== true)) {
-      throw new NasDownloadError("NAS 仓检响应不一致，请升级下载服务后重试。");
+      throw new NasDownloadError("自建库仓检响应不一致，请升级下载服务后重试。");
     }
     return { ...result, workId };
   }
@@ -214,9 +214,9 @@ export class NasDownloadClient {
     const paths = new Set(result.entries.map((entry) => entry.path));
     if (normalizeNasWorkId(result.workId) !== source.workId || result.sourceUrl !== source.sourceUrl
       || paths.size !== result.entries.length || result.totalFiles !== result.entries.filter((entry) => entry.type === "file").length) {
-      throw new NasDownloadError("NAS 文件预览响应不一致，请刷新预览。");
+      throw new NasDownloadError("文件预览响应不一致，请刷新预览。");
     }
-    if (this.config().serviceUrl !== serviceUrl) throw new NasDownloadError("NAS 服务已改变，请重新预览。");
+    if (this.config().serviceUrl !== serviceUrl) throw new NasDownloadError("下载服务已变更，请重新预览。");
     const preview = { ...result, workId: source.workId };
     if (this.previews.size >= 32) this.previews.delete(this.previews.keys().next().value!);
     this.previews.set(preview.manifestId, { preview, serviceUrl });
@@ -255,7 +255,7 @@ export class NasDownloadClient {
 
   private jobAction(input: NasDownloadJobInput, action: "retry" | "pause"): Promise<NasDownloadJob> {
     if (!input || typeof input.jobId !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(input.jobId)) {
-      throw new NasDownloadError("NAS 下载任务编号无效。");
+      throw new NasDownloadError("自建库下载任务编号无效。");
     }
     return this.request(`/api/jobs/${encodeURIComponent(input.jobId)}/${action}`, jobSchema, {});
   }
@@ -271,15 +271,15 @@ export class NasDownloadClient {
     { config, timeoutMs = this.timeoutMs, modernEndpoint = false }: { config?: SavedNasDownloadConfig; timeoutMs?: number; modernEndpoint?: boolean } = {},
   ): Promise<T> {
     const saved = config ?? this.storage.get();
-    if (!saved?.serviceUrl) throw new NasDownloadError("请先配置 NAS 下载服务。");
+    if (!saved?.serviceUrl) throw new NasDownloadError("请先配置下载服务。");
     const serviceUrl = normalizeNasDownloadServiceUrl(saved.serviceUrl);
-    if (!saved.encryptedToken) throw new NasDownloadError("请先填写 NAS 下载服务的 API 密钥。");
+    if (!saved.encryptedToken) throw new NasDownloadError("请先填写下载服务的 API 令牌。");
     this.assertSecureStorage();
     let token: string;
     try { token = this.encryption.decryptString(Buffer.from(saved.encryptedToken, "base64")); }
-    catch { throw new NasDownloadError("无法读取保存的 NAS API 密钥，请重新填写。"); }
+    catch { throw new NasDownloadError("无法读取保存的下载服务 API 令牌，请重新填写。"); }
     if (!token || token.length > 4096 || !/^[\x21-\x7e]+$/.test(token)) {
-      throw new NasDownloadError("保存的 NAS API 密钥无效，请重新填写。");
+      throw new NasDownloadError("保存的下载服务 API 令牌无效，请重新填写。");
     }
     const signal = AbortSignal.timeout(timeoutMs);
     try {
@@ -296,7 +296,7 @@ export class NasDownloadClient {
       });
       if (response.status >= 300 && response.status < 400) {
         await response.body?.cancel();
-        throw new NasDownloadError("NAS 下载服务返回了重定向，请填写最终服务地址。");
+        throw new NasDownloadError("下载服务返回了重定向，请填写最终服务地址。");
       }
       if (!response.ok) {
         if (response.status === 400 && (path === "/api/preview" || path === "/api/jobs")) {
@@ -307,13 +307,13 @@ export class NasDownloadClient {
         } else {
           await response.body?.cancel();
         }
-        if ([401, 403].includes(response.status)) throw new NasDownloadError("NAS API 密钥无效或权限不足，请检查配置。");
-        if (modernEndpoint && [404, 405, 501].includes(response.status)) throw new NasDownloadError("NAS 下载服务版本不支持仓检或文件预览，请升级下载服务；不会退回整部下载。");
+        if ([401, 403].includes(response.status)) throw new NasDownloadError("下载服务 API 令牌无效或权限不足，请检查配置。");
+        if (modernEndpoint && [404, 405, 501].includes(response.status)) throw new NasDownloadError("当前下载服务不支持仓检或文件预览，请升级后重试。不会自动下载整部作品。");
         if (response.status === 409) throw new NasDownloadError("已有任务或下载范围发生冲突，请刷新任务并确认已有范围后重试。");
         if (path === "/api/inventory" && [408, 502, 503, 504].includes(response.status) && !response.headers.has("Retry-After")) {
-          throw new TransientInventoryError(`NAS 库存检查暂时不可用（HTTP ${response.status}），请稍后重试。`);
+          throw new TransientInventoryError(`自建库检查暂时不可用（HTTP ${response.status}），请稍后重试。`);
         }
-        throw new NasDownloadError(`NAS 下载服务请求失败（HTTP ${response.status}）。`);
+        throw new NasDownloadError(`下载服务请求失败（HTTP ${response.status}）。`);
       }
       const payload = await readBoundedJson(response);
       if (path === "/api/preview" && payload && typeof payload === "object" && "entries" in payload
@@ -321,7 +321,7 @@ export class NasDownloadClient {
         throw new NasDownloadError(manifestLimitMessage);
       }
       const result = schema.safeParse(payload);
-      if (!result.success) throw new NasDownloadError("NAS 下载服务响应格式不兼容，请检查服务版本。");
+      if (!result.success) throw new NasDownloadError("下载服务响应格式不兼容，请检查服务版本。");
       // Only schema-defined fields cross IPC; redact sensitive diagnostics defensively.
       return sanitizeDiagnostics(result.data, token);
     } catch (error) {
@@ -329,30 +329,30 @@ export class NasDownloadClient {
       if (path === "/api/jobs" && body === undefined) {
         const cause = error instanceof Error ? error.cause ?? error : error;
         const code = cause && typeof cause === "object" && "code" in cause ? cause.code : null;
-        if (code === "ECONNREFUSED") throw new NasDownloadError("NAS 拒绝连接，请检查下载服务和端口。");
+        if (code === "ECONNREFUSED") throw new NasDownloadError("下载服务拒绝连接，请检查服务状态和端口。");
         if (isPrivateHttpHost(new URL(serviceUrl).hostname)) {
-          throw new NasDownloadError("无法访问 NAS 私网地址，请连接对应的局域网或 VPN，或切换下载服务。");
+          throw new NasDownloadError("无法访问下载服务的私网地址，请连接对应的局域网或 VPN，或切换下载服务。");
         }
         if (signal.aborted) throw new NasDownloadError("读取任务超时，请检查下载服务和网络。");
       }
       if (path === "/api/inventory") {
-        if (signal.aborted) throw new TransientInventoryError("NAS 库存检查超时，请稍后重试。");
+        if (signal.aborted) throw new TransientInventoryError("自建库检查超时，请稍后重试。");
         const cause = error instanceof Error ? error.cause ?? error : error;
         const code = cause && typeof cause === "object" && "code" in cause ? cause.code : null;
         if (code === "ECONNREFUSED") {
-          throw new TransientInventoryError("NAS 拒绝连接，请确认下载服务正在运行并检查端口。");
+          throw new TransientInventoryError("下载服务拒绝连接，请确认服务正在运行并检查端口。");
         }
         if (process.platform === "darwin" && isPrivateHttpHost(new URL(serviceUrl).hostname)
           && (code === "EHOSTUNREACH" || code === "EACCES" || code === "EPERM")) {
-          const message = "无法访问 NAS，请检查局域网连接和系统设置中 Kuma Player 的“本地网络”权限。";
+          const message = "无法访问下载服务，请检查局域网连接和系统设置中 Kuma Player 的“本地网络”权限。";
           throw code === "EHOSTUNREACH" ? new TransientInventoryError(message) : new NasDownloadError(message);
         }
         if (typeof code === "string" && transientNetworkCodes.has(code)) {
-          throw new TransientInventoryError("连接 NAS 下载服务失败，请检查网络和服务状态后重试。");
+          throw new TransientInventoryError("连接下载服务失败，请检查网络和服务状态后重试。");
         }
       }
-      if (signal.aborted) throw new NasDownloadError("NAS 下载服务请求超时，请检查连接；提交任务后可刷新列表确认结果。");
-      throw new NasDownloadError("无法连接 NAS 下载服务，请检查地址、证书和网络。");
+      if (signal.aborted) throw new NasDownloadError("下载服务请求超时，请检查连接。提交任务后可刷新列表确认结果。");
+      throw new NasDownloadError("无法连接下载服务，请检查地址、证书和网络。");
     }
   }
 }
@@ -375,7 +375,7 @@ function normalizeSource(input: NasDownloadSource): NasDownloadSource {
 
 async function readBoundedJson(response: Response): Promise<unknown> {
   const reader = response.body?.getReader();
-  if (!reader) throw new NasDownloadError("NAS 下载服务返回了空响应。");
+  if (!reader) throw new NasDownloadError("下载服务返回了空响应。");
   const chunks: Uint8Array[] = [];
   let length = 0;
   try {
@@ -383,11 +383,11 @@ async function readBoundedJson(response: Response): Promise<unknown> {
       const { done, value } = await reader.read();
       if (done) break;
       length += value.byteLength;
-      if (length > maxResponseBytes) throw new NasDownloadError("NAS 下载服务响应过大，超过 8 MiB 限制。");
+      if (length > maxResponseBytes) throw new NasDownloadError("下载服务响应过大，超过 8 MiB 限制。");
       chunks.push(value);
     }
     try { return JSON.parse(Buffer.concat(chunks).toString("utf8")); }
-    catch { throw new NasDownloadError("NAS 下载服务未返回有效 JSON，请检查服务地址。"); }
+    catch { throw new NasDownloadError("下载服务未返回有效 JSON，请检查服务地址。"); }
   } finally {
     await reader.cancel().catch(() => {});
     reader.releaseLock();

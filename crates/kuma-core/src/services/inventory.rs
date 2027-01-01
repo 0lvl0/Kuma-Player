@@ -1,4 +1,4 @@
-//! Compare the downloader with the user's own NAS sources without switching
+//! Compare the downloader with the user's self-hosted libraries without switching
 //! the playback library. Missing data is not evidence of a missing work.
 use super::{nas, read_bytes, Profile, MAX_JSON};
 use crate::{kikoeru, library, Core};
@@ -16,7 +16,7 @@ pub(super) async fn lookup(
 ) -> Result<Value, String> {
     let (roots, scopes) = core
         .blocking(|core| {
-            let db = core.db.lock().map_err(|_| "无法读取 NAS 资料来源。")?;
+            let db = core.db.lock().map_err(|_| "无法读取自建库来源。")?;
             Ok((library::remote_roots(&db)?, kikoeru::inventory_scopes(&db)?))
         })
         .await?;
@@ -53,7 +53,7 @@ pub(super) async fn lookup(
         sources.retain(|(_, path, _)| profile.is_some() && path != base);
     }
     if sources.is_empty() && profile.is_none() && target.is_none() {
-        result["message"] = json!("尚未连接可仓检的 NAS 资料库，也未配置可用的 NAS 下载服务。");
+        result["message"] = json!("尚未连接自建库，也未配置可用的下载服务。");
         return Ok(result);
     }
     let origin = &scopes;
@@ -104,13 +104,14 @@ pub(super) async fn lookup(
         result["inLibrary"] = service["inLibrary"].clone();
         if matches.contains(&Some(true)) {
             result["indexed"] = json!(true);
-            result["message"] = json!("已连接的 NAS 资料库中已有这部作品，无需重复下载。");
+            result["message"] = json!("已连接的自建库中已有这部作品，无需重复下载。");
         } else {
             result["indexed"] = service["indexed"].clone();
             result["message"] = service["message"].clone();
         }
     } else if matches.contains(&None) {
-        result["message"] = json!("暂时无法确认已连接 NAS 的库存，请检查连接或登录状态后重试。");
+        result["message"] =
+            json!("暂时无法确认已连接的自建库中是否有这部作品，请检查连接或登录状态后重试。");
     } else if service["state"] == "unknown" {
         result["message"] = service["message"].clone();
     } else {
@@ -119,9 +120,9 @@ pub(super) async fn lookup(
         result["indexed"] = json!(false);
     }
     core.blocking(move |core| {
-        let db = core.db.lock().map_err(|_| "无法读取 NAS 资料来源。")?;
+        let db = core.db.lock().map_err(|_| "无法读取自建库来源。")?;
         if kikoeru::inventory_scopes(&db)? != scopes {
-            return Err("Kikoeru 来源或账号已切换，请重新检查 NAS 库存。".into());
+            return Err("Kikoeru 来源或账号已切换，请重新检查自建库的库存。".into());
         }
         Ok(result)
     })
@@ -189,7 +190,7 @@ fn matches_work(work: &Value, id: &str) -> bool {
     nas::work_id(&json!(format!("RJ{number}"))).is_ok_and(|s| s == id)
 }
 
-async fn contains_kikoeru(
+pub(crate) async fn contains_kikoeru(
     core: &Arc<Core>,
     origin: &kikoeru::InventorySources,
     base: &str,

@@ -1,6 +1,42 @@
-/** Public NAS download protocol. Credentials never appear in these responses. */
-export interface NasDownloadConfig { serviceUrl: string; hasToken: boolean; otherServiceUrls?: string[] }
-export interface NasDownloadConfigureInput { serviceUrl: string; token?: string }
+/** The independent downloader predates mode selection. Its payload remains valid without a mode. */
+export interface NasDownloadIndependentInput { mode?: "independent"; serviceUrl: string; token?: string }
+export interface NasDownloadIndependentConfig {
+  mode?: "independent";
+  serviceUrl: string;
+  hasToken: boolean;
+  otherServiceUrls?: string[];
+}
+
+export interface NasDownloadNativeTargetsInput { kikoeruRootId: number }
+export interface NasDownloadNativeTargets {
+  libraries: string[];
+  watcherEnabled: boolean;
+  serverUrl: string;
+}
+export interface NasDownloadNativeInput extends NasDownloadNativeTargetsInput {
+  mode: "native";
+  rootFolderName: string;
+}
+export interface NasDownloadNativeConfig extends NasDownloadNativeInput {
+  /** In native mode this identifies Kikoeru. Its credentials stay in the host. */
+  serviceUrl: string;
+  hasToken: false;
+  watcherEnabled: boolean;
+  independentServiceUrl: string;
+  independentHasToken: boolean;
+  otherServiceUrls?: string[];
+}
+export type NasDownloadConfig = NasDownloadIndependentConfig | NasDownloadNativeConfig;
+export type NasDownloadConfigureInput = NasDownloadIndependentInput | NasDownloadNativeInput;
+
+export function isNasDownloadConfigured(config?: NasDownloadConfig | null): boolean {
+  if (!config?.serviceUrl?.trim()) return false;
+  if (config.mode === "native") {
+    return Number.isSafeInteger(config.kikoeruRootId) && config.kikoeruRootId > 0 && Boolean(config.rootFolderName?.trim());
+  }
+  return config.hasToken === true;
+}
+
 export type NasDownloadState = "queued" | "preparing" | "downloading" | "verifying" | "paused" | "failed" | "scan_pending" | "completed" | "exists";
 export interface NasDownloadJob {
   id: string;
@@ -20,7 +56,15 @@ export interface NasDownloadJob {
   createdAt: string;
   updatedAt: string;
 }
-export interface NasDownloadStatus {
+export interface NasDownloadNativeStatus {
+  native: true;
+  watcherEnabled: boolean;
+  version: "Kikoeru";
+  kikoeruOnline: true;
+  message: null;
+}
+export interface NasDownloadIndependentStatus {
+  native?: false;
   version: string;
   proxyConfigured: boolean;
   proxyOnline: boolean;
@@ -30,6 +74,7 @@ export interface NasDownloadStatus {
   freeBytes: number;
   message: string | null;
 }
+export type NasDownloadStatus = NasDownloadNativeStatus | NasDownloadIndependentStatus;
 export interface NasDownloadSource { workId: string; sourceUrl: string }
 export interface NasDownloadEnqueueInput extends NasDownloadSource {
   manifestId?: string;
@@ -51,12 +96,12 @@ export interface NasWorkInventory {
 export function nasInventoryNotice(inventory?: NasWorkInventory | null): string | undefined {
   switch (inventory?.mediaStatus) {
     case "present": return;
-    case "placeholder": return "NAS 有同名路径，但未找到有效音视频文件。请核对目录后重新检查。";
-    case "link": return "NAS 同名路径包含链接，未确认媒体文件。请核对链接或目录后重新检查。";
-    case "unreadable": return "无法完整检查 NAS 作品目录。请检查挂载和读取权限后重新检查。";
+    case "placeholder": return "作品目录中有同名路径，但未找到有效音视频文件。请核对目录后重新检查。";
+    case "link": return "作品目录中的同名路径包含链接，未确认媒体文件。请核对链接或目录后重新检查。";
+    case "unreadable": return "无法完整检查作品目录。请确认目录可访问且有读取权限后重试。";
   }
   if (inventory?.inLibrary && inventory.indexed !== true) {
-    return "NAS 检测到同名目录，旧版下载服务未核实媒体文件。请核对目录或升级服务后重新检查。";
+    return "检测到同名目录，旧版下载服务未核实媒体文件。请核对目录或升级服务后重新检查。";
   }
 }
 export interface NasDownloadEntry {

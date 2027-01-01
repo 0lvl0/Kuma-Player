@@ -12,6 +12,7 @@ interface ServiceConnectionProps {
   kikoeru?: string;
   startAdding?: boolean;
   enableOnSave?: boolean;
+  inactive?: boolean;
   onEdit?: () => void;
   onCancel?: () => void;
   children?: ReactNode;
@@ -22,7 +23,7 @@ function addressKey(value: string) {
 }
 
 export function ServiceConnectionForm({ service, heading, settings, onSetup, disabled, onEdit, children, kikoeru,
-  startAdding, enableOnSave, onCancel }: ServiceConnectionProps) {
+  startAdding, enableOnSave, inactive, onCancel }: ServiceConnectionProps) {
   const [draft, setDraft] = useState<string | null>(startAdding && !settings.serviceUrl ? "" : null);
   const [address, setAddress] = useState("");
   const [saving, setSaving] = useState(false);
@@ -31,16 +32,17 @@ export function ServiceConnectionForm({ service, heading, settings, onSetup, dis
   const [failedUrl, setFailedUrl] = useState("");
   const [confirmRemoval, setConfirmRemoval] = useState(false);
   const nas = service === "NAS";
+  const credential = nas ? "令牌" : "密钥";
   const comicDialog = !nas && !!onCancel;
-  const name = nas ? "NAS 下载服务" : "远程音声漫画连接";
+  const name = nas ? "下载服务" : "远程音声漫画连接";
   const saveLabel = comicDialog ? (draft ? "保存并连接" : "连接服务")
-    : enableOnSave ? "验证并启用" : nas ? "保存 NAS 设置" : "保存并连接远程音声漫画";
+    : enableOnSave ? "验证并启用" : nas ? "保存下载设置" : "保存并连接远程音声漫画";
   const busy = saving || disabled;
   const urls = [settings.serviceUrl, ...(settings.otherServiceUrls ?? [])].filter(Boolean);
   const resolved = serviceAddress(address, service);
   const sameAddress = Boolean(draft && addressKey(resolved) === draft);
   const reuseToken = sameAddress && (draft !== settings.serviceUrl || settings.hasToken !== false);
-  const canRemove = nas && draft && draft === settings.serviceUrl;
+  const canRemove = nas && !inactive && draft && draft === settings.serviceUrl;
 
   function edit(url: string | null) {
     setDraft(url);
@@ -65,7 +67,7 @@ export function ServiceConnectionForm({ service, heading, settings, onSetup, dis
       setConfirmRemoval(false);
       setSaved(true);
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : "连接失败，请检查地址和密钥后重试。");
+      setError(failure instanceof Error ? failure.message : `连接失败，请检查地址和${credential}后重试。`);
       if (draft === null) setFailedUrl(serviceUrl);
     } finally {
       setSaving(false);
@@ -93,8 +95,8 @@ export function ServiceConnectionForm({ service, heading, settings, onSetup, dis
   }
 
   return (
-    <form className="settings-section" aria-label={nas ? "NAS 下载连接设置" : name}
-      aria-busy={saving} onSubmit={handleSubmit}>
+    <form className="settings-section" aria-label={nas ? "下载服务连接设置" : name}
+      aria-busy={saving} data-inactive={inactive || undefined} onSubmit={handleSubmit}>
       {(!comicDialog || heading != null || draft === null) && <div className="settings-connection-row">
         {heading}
         {draft === null ? <ConnectionPicker name={name} current={settings.serviceUrl} disabled={Boolean(busy)}
@@ -102,7 +104,7 @@ export function ServiceConnectionForm({ service, heading, settings, onSetup, dis
           {children}
         </ConnectionPicker> : !comicDialog && <span className="settings-field-hint">{draft ? "编辑连接" : "添加连接"}</span>}
       </div>}
-      {draft === null && settings.serviceUrl && <ServiceRoutes key={settings.serviceUrl} primary={settings.serviceUrl}
+      {draft === null && !inactive && settings.serviceUrl && <ServiceRoutes key={settings.serviceUrl} primary={settings.serviceUrl}
         service={nas ? "nas" : "comic"} disabled={busy} />}
       {draft !== null && <>
         <div className="settings-field-grid">
@@ -117,10 +119,10 @@ export function ServiceConnectionForm({ service, heading, settings, onSetup, dis
           </label>
         </div>
         {!comicDialog && <ServiceHelp service={service} />}
-        {draft && !sameAddress && <p className="settings-field-hint">更换地址会另存为新连接，原密钥不会发送到新地址。</p>}
+        {draft && !sameAddress && <p className="settings-field-hint">更换地址会另存为新连接，原{credential}不会发送到新地址。</p>}
         <div className="settings-card-footer">
           {confirmRemoval ? <>
-            <span className="settings-field-hint">移除本机保存的地址和令牌？NAS 上的任务不受影响。</span>
+            <span className="settings-field-hint">移除本机保存的地址和令牌？下载服务上的任务不受影响。</span>
             <button type="button" className="settings-secondary-button" disabled={busy}
               onClick={() => void connect("")}>确认移除</button>
           </> : <button type="submit" className="settings-save-button" disabled={busy || !address.trim()}>
@@ -136,7 +138,7 @@ export function ServiceConnectionForm({ service, heading, settings, onSetup, dis
       {error && <p className="settings-error" role="alert">{failedUrl && `无法切换到 ${failedUrl}。`}{error}</p>}
       {failedUrl && <button type="button" className="settings-secondary-button" onClick={() => edit(failedUrl)}>编辑未连上的配置</button>}
       {saved && <p className="settings-connection-feedback" role="status">{!nas ? "连接设置已保存。"
-        : settings.serviceUrl ? "NAS 下载设置已保存。" : "已移除 NAS 下载连接。"}</p>}
+        : settings.serviceUrl ? "下载设置已保存。" : "已移除下载服务连接。"}</p>}
     </form>
   );
 }

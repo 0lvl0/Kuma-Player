@@ -161,7 +161,7 @@ describe("ASMR.ONE 详情中的自建版本", () => {
   it("手机与下载按钮共用一次库存检查，继续在线只收起提示", async () => {
     const { inventory } = mount({ mobile: true, downloader: true });
     fireEvent.click(await screen.findByRole("button", { name: "打开作品 ASMR 作品" }));
-    expect(await screen.findByRole("button", { name: "已在 NAS 库中" })).toBeDisabled();
+    expect(await screen.findByRole("button", { name: "已入库" })).toBeDisabled();
     expect(await screen.findByText("Kikoeru 已收录")).toBeVisible();
     expect(inventory).toHaveBeenCalledOnce();
     fireEvent.click(screen.getByRole("button", { name: "继续在线" }));
@@ -176,10 +176,10 @@ describe("ASMR.ONE 详情中的自建版本", () => {
       workId: "RJ01000001", state: "exists", inLibrary: true, mediaStatus: "present", indexed: false, kikoeru: { state: "missing" },
     });
     fireEvent.click(await screen.findByRole("button", { name: "打开作品 ASMR 作品" }));
-    expect(await screen.findByRole("button", { name: "NAS 已有文件" })).toBeDisabled();
+    expect(await screen.findByRole("button", { name: "已有文件" })).toBeDisabled();
     fireEvent.click(screen.getByRole("button", { name: "重新检查" }));
     expect(await screen.findByRole("button", { name: "打开自建版本" })).toBeVisible();
-    expect(await screen.findByRole("button", { name: "已在 NAS 库中" })).toBeDisabled();
+    expect(await screen.findByRole("button", { name: "已入库" })).toBeDisabled();
     expect(inventory).toHaveBeenCalledTimes(2);
   });
 
@@ -190,7 +190,7 @@ describe("ASMR.ONE 详情中的自建版本", () => {
     });
     fireEvent.click(await screen.findByRole("button", { name: "打开作品 ASMR 作品" }));
     expect(await screen.findByText(/同名路径/)).toBeVisible();
-    expect(screen.queryByText(/NAS 已有文件/)).toBeNull();
+    expect(screen.queryByText(/已有文件/)).toBeNull();
     fireEvent.click(await screen.findByRole("button", { name: "重新检查库存" }));
     expect(await screen.findByRole("button", { name: "打开自建版本" })).toBeVisible();
     expect(screen.queryByText(/同名路径/)).toBeNull();
@@ -224,7 +224,7 @@ describe("ASMR.ONE 详情中的自建版本", () => {
     expect(bridge).not.toHaveBeenCalledWith(channels.playbackRememberWork, expect.objectContaining({ rootId: nas.id }));
   });
 
-  it.each([["missing", /NAS 已有文件/], ["conflict", /编号匹配不唯一/], ["unavailable", /暂时无法连接 Kikoeru/]] as const)(
+  it.each([["missing", /已有文件/], ["conflict", /编号匹配不唯一/], ["unavailable", /暂时无法连接 Kikoeru/]] as const)(
     "%s 不据此跳转，允许重试", async (state, message) => {
       const { inventory } = mount({ state });
       fireEvent.click(await screen.findByRole("button", { name: "打开作品 ASMR 作品" }));
@@ -233,6 +233,80 @@ describe("ASMR.ONE 详情中的自建版本", () => {
       fireEvent.click(screen.getByRole("button", { name: "重新检查" }));
       await waitFor(() => expect(inventory).toHaveBeenCalledTimes(2));
     });
+});
+
+describe("删除自建 Kikoeru 作品", () => {
+  function setupDelete() {
+    const { nas, nasWork, asmrWork, invoke: original } = installBridge();
+    const workId = "RJ100001";
+    nasWork.rjCode = asmrWork.rjCode = workId;
+    let deleted = false;
+    const invoke = vi.fn(async (channel: string, payload?: unknown) => {
+      if (channel === channels.kikoeruPrepareDelete) return {
+        workId, title: nasWork.title, serverUrl: nas.path, rootFolderName: "作品", folder: workId,
+        confirmationId: "challenge", canDeleteFiles: true,
+      };
+      if (channel === channels.kikoeruDeleteWork) {
+        deleted = true;
+        return { workId, filesDeleted: false, warning: null };
+      }
+      if (channel === channels.kikoeruListWorks && deleted && (payload as { rootId: number }).rootId === nas.id) {
+        return { items: [], currentPage: 1, pageSize: 50, totalCount: 0, totalPages: 0 };
+      }
+      if (channel === channels.nasDownloadInventory) return deleted
+        ? { workId, indexed: false, state: "missing", kikoeru: { state: "missing" } }
+        : { workId, indexed: true, state: "exists", kikoeru: { state: "found", work: nasWork } };
+      return original(channel, payload);
+    });
+    Object.assign(window.dlsitePlayer, { isTauri: true, supportsKikoeruDelete: true, invoke });
+    render(<App />);
+    return invoke;
+  }
+
+  async function remove() {
+    fireEvent.click(await screen.findByRole("button", { name: "从 Kikoeru 删除作品" }));
+    fireEvent.click(await screen.findByRole("button", { name: "确认移除" }));
+    expect(await screen.findByText(/已从 Kikoeru 移除 RJ100001/)).toBeVisible();
+  }
+
+  it("删除后关闭详情并刷新当前库，不再显示已删除作品，停止其播放", async () => {
+    const invoke = setupDelete();
+    fireEvent.click(within(screen.getByLabelText("资料库导航")).getByRole("button", { name: "Kikoeru" }));
+    fireEvent.click(await screen.findByRole("button", { name: "播放作品 NAS 作品" }));
+    await waitFor(() => expect(HTMLMediaElement.prototype.play).toHaveBeenCalledOnce());
+    const audio = document.querySelector("audio")!;
+    expect(audio.paused).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "选择作品 NAS 作品" }));
+    await remove();
+    expect(invoke).toHaveBeenCalledWith(channels.kikoeruDeleteWork, {
+      rootId: 31, workId: "100001", confirmationId: "challenge", deleteFiles: false,
+    });
+    await waitFor(() => expect(invoke.mock.calls.filter(([op, p]) =>
+      op === channels.kikoeruListWorks && (p as { rootId: number }).rootId === 31)).toHaveLength(2));
+    expect(screen.queryByRole("heading", { name: "NAS 作品" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "选择作品 NAS 作品" })).toBeNull();
+    expect(audio.paused).toBe(true);
+    expect(audio).not.toHaveAttribute("src");
+  });
+
+  it("删除后重新查库存，不打断同一编号的 ASMR.ONE 音轨", async () => {
+    const invoke = setupDelete();
+    fireEvent.click(within(screen.getByLabelText("资料库导航")).getByRole("button", { name: "ASMR.ONE" }));
+    fireEvent.click(await screen.findByRole("button", { name: "播放作品 ASMR 作品" }));
+    await waitFor(() => expect(HTMLMediaElement.prototype.play).toHaveBeenCalledOnce());
+    const audio = document.querySelector("audio")!;
+    fireEvent.click(screen.getByRole("button", { name: "选择作品 ASMR 作品" }));
+    const open = await screen.findByRole("button", { name: "打开自建版本" });
+    expect(screen.queryByRole("button", { name: "从 Kikoeru 删除作品" })).toBeNull();
+    fireEvent.click(open);
+    await remove();
+    fireEvent.click(await screen.findByRole("button", { name: "选择作品 ASMR 作品" }));
+    await waitFor(() => expect(invoke.mock.calls.filter(([op]) => op === channels.nasDownloadInventory)).toHaveLength(2));
+    expect(screen.queryByRole("button", { name: "打开自建版本" })).toBeNull();
+    expect(document.querySelector("audio")).toBe(audio);
+    expect(audio.paused).toBe(false);
+    expect(invoke).not.toHaveBeenCalledWith(channels.favoriteSet, expect.anything());
+  });
 });
 
 describe("移动端资料库导航", () => {

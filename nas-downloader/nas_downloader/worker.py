@@ -22,9 +22,9 @@ from .store import Store, public_job
 
 MAX_SCAN_TIMEOUTS = 3
 INVENTORY_WARNINGS = {
-    "placeholder": "NAS 有同名路径，但未找到有效音视频文件。请核对目录后重新检查。",
-    "link": "NAS 同名路径包含链接，未确认媒体文件。请核对链接或目录后重新检查。",
-    "unreadable": "无法完整检查 NAS 作品目录。请检查挂载和读取权限后重新检查。",
+    "placeholder": "作品目录里有同名路径，但未找到有效音视频文件。请核对目录后重新检查。",
+    "link": "作品目录里的同名路径包含链接，未确认媒体文件。请核对链接或目录后重新检查。",
+    "unreadable": "无法完整检查作品目录。请检查目录路径和读取权限后重试。",
 }
 LEGACY_COVER_FIELDS = ("mainCoverUrl", "samCoverUrl", "thumbnailCoverUrl")
 LEGACY_AUXILIARY_FILES = frozenset((".kuma-source/work.json", ".kuma-source/manifest.json", ".kuma-import.json"))
@@ -60,12 +60,12 @@ def public_error(error: Exception) -> str:
         return "下载连接中断，可重试继续下载。"
     if isinstance(error, OSError):
         if error.errno == 28:
-            return "NAS 可用空间不足；文件仍保留在暂存目录。"
+            return "可用空间不足，文件仍保留在暂存目录。"
         if error.errno in (13, 1):
-            return "NAS 目录没有所需读写权限。"
+            return "下载服务没有目录读写权限。"
         if error.errno in (40, 20):
             return "目录包含符号链接或异常路径，已停止写入。"
-        return "NAS 文件操作失败；暂存文件和已有作品均未覆盖。"
+        return "文件操作失败，暂存文件和已有作品均未覆盖。"
     return "任务处理失败；详细内部数据未向客户端暴露。"
 
 
@@ -91,7 +91,7 @@ class Worker:
         self.status_lock = threading.Lock()
         self.status = {"version": __version__, "proxyConfigured": bool(config.proxy_url), "proxyOnline": False,
                        "sourceOnline": False, "kikoeruOnline": False, "libraryWritable": False,
-                       "freeBytes": 0, "message": "正在后台检测代理、来源与 NAS 服务。"}
+                       "freeBytes": 0, "message": "正在后台检测代理、来源与 Kikoeru 连接。"}
 
     def start(self):
         self.thread = threading.Thread(target=self.run, name="nas-download-worker", daemon=True)
@@ -385,7 +385,7 @@ class Worker:
             job = self.migrate_legacy_staging(job)
         remaining = self.remaining_bytes(job)
         if remaining + self.config.min_free_bytes > shutil.disk_usage(self.config.staging).free:
-            raise DownloadError("NAS 剩余空间不足以完整保存此作品。")
+            raise DownloadError("剩余空间不足以完整保存此作品。")
         job_root = secure_directory(self.config.staging / job_id)
         payload = secure_directory(job_root / "payload")
         self.update(job_id, state="downloading")
@@ -448,7 +448,7 @@ class Worker:
         with self.store.lock:
             self.cancel_check(job_id)
             if existing:
-                raise DownloadError("下载期间 NAS 已出现同编号目录，未覆盖；暂存文件已保留。")
+                raise DownloadError("下载期间作品库已出现同编号目录，未覆盖，暂存文件已保留。")
             with SafeTree(payload) as tree:
                 identity = self.directory_identity(tree)
                 os.fsync(tree.fd)
@@ -793,7 +793,7 @@ class Worker:
                     if current + len(chunk) > budget:
                         raise DownloadError("作品实际大小超过下载服务容量保护上限。")
                     if shutil.disk_usage(self.config.staging).free < len(chunk) + self.config.min_free_bytes:
-                        raise DownloadError("NAS 可用空间不足，已暂停写入。")
+                        raise DownloadError("可用空间不足，已暂停写入。")
                     output.write(chunk)
                     if received is not None:
                         received.update(chunk)

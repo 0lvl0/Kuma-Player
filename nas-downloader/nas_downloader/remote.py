@@ -98,7 +98,7 @@ class Kikoeru:
 
     def login(self):
         if not self.config.kikoeru_url:
-            raise DownloadError("尚未配置 NAS 的 Kikoeru 地址。")
+            raise DownloadError("下载服务尚未配置 Kikoeru 地址。")
         if not self.config.kikoeru_username:
             self.token = ""
             return
@@ -115,14 +115,14 @@ class Kikoeru:
             finally:
                 response.close()
         except requests.RequestException:
-            raise RetryableDownloadError("无法连接 NAS 的 Kikoeru。") from None
+            raise RetryableDownloadError("下载服务无法连接 Kikoeru。") from None
         except (ValueError, UnicodeError):
             raise DownloadError("Kikoeru 登录响应无效。") from None
 
     def request(self, path: str):
         with self.lock:
             if not self.config.kikoeru_url:
-                raise DownloadError("尚未配置 NAS 的 Kikoeru 地址。")
+                raise DownloadError("下载服务尚未配置 Kikoeru 地址。")
             if self.config.kikoeru_username and not self.token:
                 self.login()
             for attempt in range(2):
@@ -130,7 +130,7 @@ class Kikoeru:
                     response = self.session.get(self.config.kikoeru_url + path,
                         headers={"Authorization": "Bearer " + self.token} if self.token else {}, timeout=(10, 20))
                 except requests.RequestException:
-                    raise RetryableDownloadError("无法连接 NAS 的 Kikoeru。") from None
+                    raise RetryableDownloadError("下载服务无法连接 Kikoeru。") from None
                 if response.status_code == 401 and attempt == 0 and self.config.kikoeru_username:
                     response.close()
                     self.login()

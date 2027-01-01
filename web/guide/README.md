@@ -16,15 +16,17 @@ npm --prefix web/guide run build
 | 文件 | 负责的内容 |
 | --- | --- |
 | [articles/start.md](articles/start.md)、[articles/install.md](articles/install.md) | 首次使用、平台条件与包的实际可用状态 |
-| [articles/local.md](articles/local.md)、[articles/kikoeru.md](articles/kikoeru.md)、[articles/asmr.md](articles/asmr.md)、[articles/comics.md](articles/comics.md) | 导入本地文件、连接音声库与漫画服务 |
+| [articles/local.md](articles/local.md)、[articles/kikoeru.md](articles/kikoeru.md)、[articles/asmr.md](articles/asmr.md)、[articles/comics.md](articles/comics.md) | 导入本地文件、连接音声库、管理本地和远程音声漫画 |
 | [articles/playback.md](articles/playback.md)、[articles/lists.md](articles/lists.md)、[articles/cache.md](articles/cache.md) | 播放手势、字幕、列表与离线文件 |
-| [articles/nas.md](articles/nas.md)、[articles/deploy.md](articles/deploy.md) | 听众连接下载器、管理员部署服务 |
+| [articles/nas.md](articles/nas.md)、[articles/deploy.md](articles/deploy.md) | Kikoeru 原生下载、独立下载服务的配置与部署 |
 | [articles/faq.md](articles/faq.md)、[articles/diagnostics.md](articles/diagnostics.md) | 常见问题和诊断 |
 | [layout.mjs](layout.mjs) | 文档导航、文章顺序和页面模板 |
 | [build.mjs](build.mjs) | Markdown、搜索索引、图片清单、站内链接和锚点检查 |
 | [site.js](site.js)、[site.css](site.css) | 搜索、主题、图片预览、移动端和阅读样式 |
 
 每篇文章的第一行是标题，第二段写一行摘要。每个二级或三级标题末尾写一个稳定的英文锚点，例如 `## 确认入库 {#import}`。FAQ 中三级标题自动变为折叠问答。正文中的站内链接使用 `[确认入库](nas.md#import)`。网页文件、目录、搜索和前后篇链接均在构建时生成。
+
+开发版设置入口用「自建库下载」，作品详情按钮用「保存到自建库」，分别说明「Kikoeru 原生下载」所选的音声库和「独立下载服务」配置的目标目录。「下载到本机」只用于当前设备的离线副本。已发布版本中的旧名称只出现在注明版本的操作说明中。保留 `nas.md` 文件名和已有英文锚点，确保旧版播放器的帮助链接及用户书签仍然有效。
 
 新增文章时在 `layout.mjs` 的 `groups` 中登记。将经过检查的界面截图存入 `assets` 并在 `build.mjs` 中明确加入清单。截图使用播放器的界面组件和虚构数据，保留操作名称，不展示真实地址、账号、私有文件路径或令牌。仅使用可信维护者编写的 Markdown 进行构建。
 

@@ -33,11 +33,11 @@ class SetupTest(unittest.TestCase):
         inputs = ["1", "192.168.1.4", "", media, "y",
                   "2", "192.168.1.4", "41800", media, "192.168.1.4:12345", "", "y"]
         if os.name == "nt":
-            # Emulate only the NAS user and mode calls. Still write and reopen real files.
+            # Emulate only the POSIX user and mode calls. Still write and reopen real files.
             self.enterContext(patch("os.getuid", create=True, return_value=501))
             self.enterContext(patch("os.getgid", create=True, return_value=20))
             fchmod = self.enterContext(patch("os.fchmod", create=True))
-        with patch("builtins.input", side_effect=inputs), patch("builtins.print") as output, \
+        with patch("builtins.input", side_effect=inputs) as prompts, patch("builtins.print") as output, \
              patch("sys.stdin.isatty", return_value=True), patch("os.geteuid", create=True, return_value=501), \
              patch("getpass.getpass", return_value="sample-only"), patch("subprocess.run") as run:
             setup.main()
@@ -45,6 +45,9 @@ class SetupTest(unittest.TestCase):
             self.assertEqual(run.call_count, 2)
             for call in run.call_args_list:
                 self.assertEqual(call.args[0][-2:], ["config", "--quiet"])
+        self.assertIn("输入 2 选择自建库下载", prompts.call_args_list[0].args[0])
+        self.assertIn("「音声漫画 → 远程音声漫画」中填写 http://192.168.1.4:8080", str(output.call_args_list))
+        self.assertIn("「设置 → 自建库下载 → 独立下载服务」中填写 http://192.168.1.4:41800", str(output.call_args_list))
         self.assertIn("VOICE_COMIC_PORT='8080'", (self.deploy / "voice-comic/.env").read_text(encoding="utf-8"))
         project = self.deploy / "nas-download"
         config = (project / ".env").read_text(encoding="utf-8")

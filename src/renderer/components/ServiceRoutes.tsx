@@ -3,7 +3,7 @@ import type { RouteChange, RouteMode, RouteService, RouteStatus } from "../../sh
 import { normalizeKikoeruBaseUrl } from "../../shared/kikoeruProvider";
 import { hasHttpScheme, serviceAddress } from "./ServiceAddress";
 
-const names = { kikoeru: "Kikoeru", nas: "NAS 下载", comic: "音声漫画" } as const;
+const names = { kikoeru: "Kikoeru", nas: "自建库下载", comic: "音声漫画" } as const;
 const add = "new";
 
 function message(error: unknown) {
@@ -92,7 +92,7 @@ export function ServiceRoutes({ service, primary, disabled }: {
       const change: RouteChange = { service, primary, alternate, mode: alternate ? mode : "auto" };
       if (choice === add && password.current) {
         const secret = password.current.value;
-        if (!secret) throw new Error(kikoeru ? "请填写备用地址的密码。" : "请填写备用地址的密钥。");
+        if (!secret) throw new Error(kikoeru ? "请填写备用地址的密码。" : service === "nas" ? "请填写备用地址的 API 令牌。" : "请填写备用地址的密钥。");
         if (kikoeru) {
           change.username = info.username!;
           change.password = secret;
@@ -155,7 +155,7 @@ export function ServiceRoutes({ service, primary, disabled }: {
             onBlur={() => setAddress(resolved)} />
         </label>
         {(service !== "kikoeru" || info.username) && <label>
-          {service === "kikoeru" ? "备用地址密码 · " + info.username : "备用地址访问密钥"}
+          {service === "kikoeru" ? "备用地址密码 · " + info.username : service === "nas" ? "备用地址 API 令牌" : "备用地址访问密钥"}
           <input type="password" ref={password} key={resolved} autoComplete="off" disabled={busy}
             maxLength={service === "comic" ? 256 : 4096} onChange={() => setError("")} />
         </label>}

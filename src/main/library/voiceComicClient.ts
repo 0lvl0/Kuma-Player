@@ -59,7 +59,7 @@ function parseScanStatus(value: unknown): VoiceComicScanStatus {
     running: status.running,
     lastStartedAt: scanTimestamp(status.lastStartedAt),
     lastCompletedAt: scanTimestamp(status.lastCompletedAt),
-    lastError: status.lastError ? "扫描未完成，现有目录已保留。请检查 NAS 来源目录和服务日志。" : null,
+    lastError: status.lastError ? "扫描未完成，现有目录已保留。请检查漫画目录和服务日志。" : null,
     ...(!status.running && status.lastError ? voiceComicEmptyScan(status.emptyScan) : {}),
   };
 }

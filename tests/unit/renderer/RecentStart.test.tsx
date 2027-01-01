@@ -11,7 +11,7 @@ const card = { id: "local:1", sourceType: "local", workKind: "folder", title: "�
   audioCount: 1, imageCount: 0, videoCount: 0, mediaFiles: [], subtitleFiles: [],
   lastPlayedAt: "2026-12-15T00:00:00Z", progress: 0.45 };
 
-function start(overrides: Record<string, (args?: unknown) => unknown> = {}, mobile = false) {
+function start(overrides: Record<string, (args?: unknown) => unknown> = {}, mobile = false, supportsNasDownload = true) {
   const invoke = vi.fn(async (channel: string, input?: unknown) => {
     if (overrides[channel]) return overrides[channel](input);
     switch (channel) {
@@ -27,7 +27,7 @@ function start(overrides: Record<string, (args?: unknown) => unknown> = {}, mobi
       default: return null;
     }
   });
-  window.dlsitePlayer = { isTauri: true, isMobile: mobile, supportsVoiceComics: true, supportsNasDownload: true,
+  window.dlsitePlayer = { isTauri: true, isMobile: mobile, supportsVoiceComics: true, supportsNasDownload,
     invoke: invoke as Window["dlsitePlayer"]["invoke"], on: () => () => {} };
   render(<App />);
   return invoke;
@@ -217,6 +217,20 @@ it("读取历史时不闪现引导，迟到的启动结果不会覆盖手动刷�
   expect(await button("打开作品 夜雨")).toBeVisible();
 });
 
+it.each([
+  { mobile: false, supported: true, enabled: true },
+  { mobile: true, supported: true, enabled: true },
+  { mobile: false, supported: true, enabled: false },
+  { mobile: false, supported: false, enabled: true },
+])("启动时只为已启用的下载恢复一次本地配置，读取失败不影响首页 %o", async ({ mobile, supported, enabled }) => {
+  localStorage.setItem("nasDownload.enabled", String(enabled));
+  const invoke = start({ [channels.nasDownloadConfig]: () => { throw new Error("凭据暂不可用"); } }, mobile, supported);
+  await button("浏览 ASMR.ONE");
+  expect(invoke.mock.calls.filter(([channel]) => channel.startsWith("nasDownload:")))
+    .toEqual(enabled && supported ? [[channels.nasDownloadConfig, { resume: true }]] : []);
+  expect(screen.queryByText(/凭据暂不可用/)).toBeNull();
+});
+
 it("初次启动不连接服务，点击在线浏览后仅连接一次", async () => {
   const invoke = start();
   const online = await button("浏览 ASMR.ONE");
@@ -253,9 +267,11 @@ it.each(["192.168.10.8", "[fd00::8]"])("只复用已选 Kikoeru 的局域网 IP 
     [channels.nasDownloadConfigure]: () => ({ serviceUrl: url, hasToken: true,
       status: { libraryWritable: false, freeBytes: 1024, sourceOnline: true, kikoeruOnline: true } }),
   });
-  fireEvent.click(await button("设置 NAS 下载"));
-  fireEvent.click(await button(`使用同一台 NAS · ${host}:8092`));
-  expect(screen.getByLabelText("NAS 下载服务地址")).toHaveValue(url);
+  fireEvent.click(await button("设置自建库下载"));
+  expect(await screen.findByRole("radio", { name: "Kikoeru 原生下载" })).toBeChecked();
+  fireEvent.click(screen.getByRole("radio", { name: "独立下载服务" }));
+  fireEvent.click(await button(`使用同一台主机 · ${host}:8092`));
+  expect(screen.getByLabelText("下载服务地址")).toHaveValue(url);
   expect(screen.getByLabelText("下载服务 API 令牌")).toHaveValue("");
   expect(localStorage.getItem("nasDownload.enabled")).toBe("false");
   fireEvent.change(screen.getByLabelText("下载服务 API 令牌"), { target: { value: "test-only" } });
@@ -264,6 +280,32 @@ it.each(["192.168.10.8", "[fd00::8]"])("只复用已选 Kikoeru 的局域网 IP 
   expect(localStorage.getItem("nasDownload.enabled")).toBe("true");
   expect(invoke).toHaveBeenCalledWith(channels.nasDownloadConfigure, { serviceUrl: url, token: "test-only" });
   expect(invoke).not.toHaveBeenCalledWith(channels.nasDownloadStatus);
+});
+
+it.each([false, true])("快速设置沿用当前 Kikoeru 连接，验证所选根目录后再启用原生下载，移动端 %s", async mobile => {
+  localStorage.setItem("nasDownload.enabled", "false");
+  const target = { mode: "native", kikoeruRootId: root.id, rootFolderName: "新音声" };
+  const invoke = start({
+    [channels.libraryListRoots]: () => [root],
+    [channels.nasDownloadNativeTargets]: () => ({ serverUrl: root.path, libraries: ["收藏", target.rootFolderName], watcherEnabled: false }),
+    [channels.nasDownloadConfigure]: () => ({ ...target, serviceUrl: root.path, hasToken: false, watcherEnabled: false,
+      independentServiceUrl: "", independentHasToken: false,
+      status: { native: true, version: "Kikoeru", watcherEnabled: false, kikoeruOnline: true, message: null } }),
+  }, mobile);
+  fireEvent.click(await button("设置自建库下载"));
+  fireEvent.click(await button("读取可用目录"));
+  expect(invoke).toHaveBeenCalledWith(channels.nasDownloadNativeTargets, { kikoeruRootId: root.id });
+  const directory = await screen.findByRole("combobox", { name: "作品根目录" });
+  expect(await button("验证并启用")).toBeDisabled();
+  fireEvent.change(directory, { target: { value: target.rootFolderName } });
+  expect(localStorage.getItem("nasDownload.enabled")).toBe("false");
+  fireEvent.click(await button("验证并启用"));
+  expect(await screen.findByRole("heading", { name: "自建库下载任务" })).toBeVisible();
+  expect(localStorage.getItem("nasDownload.enabled")).toBe("true");
+  expect(invoke).toHaveBeenCalledWith(channels.nasDownloadConfigure, target);
+  expect(invoke).not.toHaveBeenCalledWith(channels.nasDownloadStatus);
+  expect(screen.getByLabelText("下载服务状态")).toHaveTextContent("目录监控未开启");
+  expect(screen.getByLabelText("下载服务状态")).not.toHaveTextContent(/独立代理|剩余空间|不可访问|不可写入/);
 });
 
 it("IPv6 ULA 使用与局域网 IPv4 相同的补全规则，只给漫画和下载服务补默认端口", () => {

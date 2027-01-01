@@ -20,7 +20,7 @@ function nextPollMs(job: NasDownloadJob): number {
 }
 
 /** A failed read keeps the last snapshot until the user retries. */
-export function useNasDownloadJobs(enabled: boolean, serviceUrl: string) {
+export function useNasDownloadJobs(enabled: boolean, targetKey: string) {
   const [jobs, setJobs] = useState<NasDownloadJob[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
@@ -39,7 +39,7 @@ export function useNasDownloadJobs(enabled: boolean, serviceUrl: string) {
     pending.current.clear();
     setBusyIds([]);
     return () => { generation.current++; listing.current = null; deferred.current = false; };
-  }, [enabled, serviceUrl]);
+  }, [enabled, targetKey]);
 
   useEffect(() => {
     if (!enabled) return;
@@ -56,7 +56,7 @@ export function useNasDownloadJobs(enabled: boolean, serviceUrl: string) {
       if (!request.changed) setError(null);
     }).catch(cause => {
       if (listing.current === request) setError(previous => request.changed && previous
-        ? previous : nasDownloadError("读取 NAS 下载任务失败", cause));
+        ? previous : nasDownloadError("读取自建库下载任务失败", cause));
     }).finally(() => {
       if (listing.current === request) {
         listing.current = null;
@@ -64,7 +64,7 @@ export function useNasDownloadJobs(enabled: boolean, serviceUrl: string) {
       }
     });
     return () => { listing.current = null; };
-  }, [enabled, serviceUrl, attempt]);
+  }, [enabled, targetKey, attempt]);
 
   useEffect(() => {
     if (!enabled || refreshing || busyIds.length || error || !jobs?.length) return;
@@ -90,7 +90,7 @@ export function useNasDownloadJobs(enabled: boolean, serviceUrl: string) {
       setJobs((previous) => [result, ...(previous ?? []).filter((job) => job.id !== result.id)]);
       return result;
     } catch (cause) {
-      if (generation.current === version) setError(nasDownloadError(kind === "enqueue" ? "提交 NAS 下载失败" : "更新 NAS 下载任务失败", cause));
+      if (generation.current === version) setError(nasDownloadError(kind === "enqueue" ? "提交自建库下载失败" : "更新自建库下载任务失败", cause));
       return null;
     } finally {
       if (generation.current === version) {

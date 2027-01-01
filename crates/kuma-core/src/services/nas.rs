@@ -1,4 +1,6 @@
-use super::{identifier, read_bytes, Profile, ReadError, Service, MAX_JSON, MAX_SAFE_INTEGER};
+use super::{
+    identifier, native, read_bytes, Profile, ReadError, Service, MAX_JSON, MAX_SAFE_INTEGER,
+};
 use crate::{kikoeru, Core};
 use chrono::DateTime;
 use regex::{Captures, Regex};
@@ -11,11 +13,11 @@ use std::{
 };
 use url::Url;
 
-const INVALID: &str = "NAS 下载服务响应格式不兼容，请检查服务版本。";
+const INVALID: &str = "下载服务响应格式不兼容，请检查服务版本。";
 const MANIFEST_LIMIT: &str = "文件清单最多支持 50000 个文件和目录。";
 const MAX_ENTRIES: usize = 50_000;
 const MAX_REQUEST: usize = 1024 * 1024;
-const BUSY: &str = "无法读取 NAS 下载状态，请重新打开应用。";
+const BUSY: &str = "无法读取自建库下载状态，请重新打开应用。";
 
 #[derive(Default)]
 pub(super) struct Downloads {
@@ -44,6 +46,9 @@ pub(super) async fn dispatch(
     input: Value,
 ) -> Result<Value, String> {
     let service = Service::Nas;
+    if action == "nativeTargets" {
+        return native::targets(core, &input).await;
+    }
     if action == "configure" {
         // Verify outside the lock. A later change or disconnect wins over slow probes.
         let revision = {
@@ -52,16 +57,31 @@ pub(super) async fn dispatch(
             state.revision
         };
         let mut profiles = core.blocking(move |core| service.read(core)).await?;
-        profiles.select(service, &input)?;
+        let status = match input.get("mode").and_then(Value::as_str) {
+            Some("native") => {
+                let target = native::configure(core, &input).await?;
+                let status = native::status(target.watcher);
+                profiles.native = Some(target);
+                Some(status)
+            }
+            None | Some("independent") => {
+                profiles.select(service, &input)?;
+                match profiles.current() {
+                    Some(next) => Some(verify(core, next).await?),
+                    None => None,
+                }
+            }
+            _ => return Err("未知的自建库下载方式。".into()),
+        };
         let mut result = profiles.public(service);
-        if let Some(next) = profiles.current() {
-            result["status"] = verify(core, next).await?;
+        if let Some(status) = status {
+            result["status"] = status;
         }
         return core
             .blocking(move |core| {
                 let mut state = core.services.downloads.lock().map_err(|_| BUSY)?;
                 if state.revision != revision {
-                    return Err("NAS 配置已在其他操作中变更，请重新检查设置。".into());
+                    return Err("下载服务配置已在其他操作中变更，请重新检查设置。".into());
                 }
                 profiles.save(service, core)?;
                 state.did_save();
@@ -86,17 +106,72 @@ pub(super) async fn dispatch(
                 Ok((service.read(core)?, state.committed))
             })
             .await?;
-        let result = super::inventory::lookup(core, &work, profiles.current(), root).await?;
+        let result = if let Some(target) = &profiles.native {
+            native::inventory(core, target, &work, root).await?
+        } else {
+            super::inventory::lookup(core, &work, profiles.current(), root).await?
+        };
         if core.services.downloads.lock().map_err(|_| BUSY)?.committed != revision {
-            return Err("NAS 配置已变更，请重新检查库存。".into());
+            return Err("下载服务配置已变更，请重新检查库存。".into());
         }
         return Ok(result);
     }
     let profiles = core.blocking(move |core| service.read(core)).await?;
     if action == "config" {
+        if input["resume"] == true {
+            if let Some(target) = &profiles.native {
+                native::resume(core, target);
+            }
+        }
         return Ok(profiles.public(service));
     }
-    let p = profiles.current().ok_or("请先配置 NAS 下载服务。")?;
+    if matches!(action, "preview" | "enqueue") {
+        let source = normalize_source(&input)?;
+        if action == "preview" {
+            let mut preview = match &profiles.native {
+                Some(target) => native::preview(core, target, &source).await?,
+                None => {
+                    let p = profiles.current().ok_or("请先配置下载服务。")?;
+                    request(core, p, "/api/preview", Some(&source)).await?
+                }
+            };
+            return core
+                .blocking(move |core| {
+                    let manifest = validate_preview(&mut preview, source)?;
+                    let mut state = core.services.downloads.lock().map_err(|_| BUSY)?;
+                    if service.read(core)? != profiles {
+                        return Err("下载服务已变更，请重新预览。".into());
+                    }
+                    state.previews.retain(|m| m.id != manifest.id);
+                    if state.previews.len() >= 32 {
+                        state.previews.pop_front();
+                    }
+                    state.previews.push_back(manifest);
+                    Ok(preview)
+                })
+                .await;
+        }
+        let (body, profiles) = core
+            .blocking(move |core| {
+                let state = core.services.downloads.lock().map_err(|_| BUSY)?;
+                if service.read(core)? != profiles {
+                    return Err("下载服务已变更，请重新预览。".into());
+                }
+                Ok((selection(&state, &input, source)?, profiles))
+            })
+            .await?;
+        if let Some(target) = &profiles.native {
+            return native::submit(core, target, &body).await;
+        }
+        let p = profiles.current().ok_or("请先配置下载服务。")?;
+        let mut job = request(core, p, "/api/jobs", Some(&body)).await?;
+        validate_job(&mut job, &p.token)?;
+        return Ok(job);
+    }
+    if let Some(target) = &profiles.native {
+        return native::dispatch(core, target, action, &input).await;
+    }
+    let p = profiles.current().ok_or("请先配置下载服务。")?;
     match action {
         "status" => status(core, p).await,
         "jobs" => {
@@ -114,52 +189,17 @@ pub(super) async fn dispatch(
             let id = input["jobId"]
                 .as_str()
                 .filter(|s| identifier(s, 1, 128))
-                .ok_or("NAS 下载任务编号无效。")?;
+                .ok_or("自建库下载任务编号无效。")?;
             let path = format!("/api/jobs/{id}/{action}");
             let mut job = request(core, p, &path, Some(&json!({}))).await?;
             validate_job(&mut job, &p.token)?;
             Ok(job)
         }
-        "preview" | "enqueue" => {
-            let source = normalize_source(&input)?;
-            if action == "preview" {
-                let mut preview = request(core, p, "/api/preview", Some(&source)).await?;
-                let selected = p.clone();
-                core.blocking(move |core| {
-                    let manifest = validate_preview(&mut preview, source)?;
-                    let mut state = core.services.downloads.lock().map_err(|_| BUSY)?;
-                    if service.read(core)?.current() != Some(&selected) {
-                        return Err("NAS 服务已改变，请重新预览。".into());
-                    }
-                    state.previews.retain(|m| m.id != manifest.id);
-                    if state.previews.len() >= 32 {
-                        state.previews.pop_front();
-                    }
-                    state.previews.push_back(manifest);
-                    Ok(preview)
-                })
-                .await
-            } else {
-                let selected = p.clone();
-                let body = core
-                    .blocking(move |core| {
-                        let state = core.services.downloads.lock().map_err(|_| BUSY)?;
-                        if service.read(core)?.current() != Some(&selected) {
-                            return Err("NAS 服务已改变，请重新预览。".into());
-                        }
-                        selection(&state, &input, source)
-                    })
-                    .await?;
-                let mut job = request(core, p, "/api/jobs", Some(&body)).await?;
-                validate_job(&mut job, &p.token)?;
-                Ok(job)
-            }
-        }
-        _ => Err("未知的 NAS 下载请求。".into()),
+        _ => Err("未知的自建库下载请求。".into()),
     }
 }
 
-pub(super) fn work_id(v: &Value) -> Result<String, String> {
+pub(crate) fn work_id(v: &Value) -> Result<String, String> {
     let invalid = "请输入有效的 RJ 作品编号。";
     let raw = v.as_str().ok_or(invalid)?.trim();
     let digits = raw
@@ -249,7 +289,7 @@ fn selection(state: &Downloads, input: &Value, mut source: Value) -> Result<Valu
 }
 
 fn validate_preview(value: &mut Value, source: Value) -> Result<Manifest, String> {
-    let inconsistent = "NAS 文件预览响应不一致，请刷新预览。";
+    let inconsistent = "文件预览响应不一致，请刷新预览。";
     fields(
         value,
         &[
@@ -530,7 +570,7 @@ pub(super) async fn inventory(core: &Arc<Core>, p: &Profile, id: &str) -> Result
                 || !result["destination"].is_null()))
         || (result["state"] == "exists" && result["inLibrary"] != true && result["indexed"] != true)
     {
-        return Err("NAS 仓检响应不一致，请升级下载服务后重试。".into());
+        return Err("自建库仓检响应不一致，请升级下载服务后重试。".into());
     }
     diagnostic(&mut result["message"], &p.token)?;
     result["workId"] = json!(id);
@@ -564,16 +604,16 @@ fn network_error(error: reqwest::Error, p: &Profile, path: &str, read: bool) -> 
     let private = Url::parse(&p.url).is_ok_and(|url| Service::Nas.private_host(&url));
     if path == "/api/inventory" {
         let message = match kind {
-            _ if error.is_timeout() => "NAS 库存检查超时，请稍后重试。",
+            _ if error.is_timeout() => "自建库检查超时，请稍后重试。",
             Some(ErrorKind::ConnectionRefused) => {
-                "NAS 拒绝连接，请确认下载服务正在运行并检查端口。"
+                "下载服务拒绝连接，请确认服务正在运行并检查端口。"
             }
             Some(ErrorKind::HostUnreachable | ErrorKind::PermissionDenied)
                 if cfg!(target_os = "macos") && private =>
             {
-                "无法访问 NAS，请检查局域网连接和系统设置中 Kuma Player 的“本地网络”权限。"
+                "无法访问下载服务，请检查局域网连接和系统设置中 Kuma Player 的“本地网络”权限。"
             }
-            _ => "连接 NAS 下载服务失败，请检查网络和服务状态后重试。",
+            _ => "连接下载服务失败，请检查网络和服务状态后重试。",
         };
         return Failure {
             message: message.into(),
@@ -595,19 +635,19 @@ fn network_error(error: reqwest::Error, p: &Profile, path: &str, read: bool) -> 
     }
     if path == "/api/jobs" && read {
         if kind == Some(ErrorKind::ConnectionRefused) {
-            return "NAS 拒绝连接，请检查下载服务和端口。".into();
+            return "下载服务拒绝连接，请检查服务状态和端口。".into();
         }
         if private {
-            return "无法访问 NAS 私网地址，请连接对应的局域网或 VPN，或切换下载服务。".into();
+            return "无法访问下载服务的私网地址，请连接对应的局域网或 VPN，或切换下载服务。".into();
         }
         if error.is_timeout() {
             return "读取任务超时，请检查下载服务和网络。".into();
         }
     }
     if error.is_timeout() {
-        return "NAS 下载服务请求超时，请检查连接，提交任务后可刷新列表确认结果。".into();
+        return "下载服务请求超时，请检查连接。提交任务后可刷新列表确认结果。".into();
     }
-    "无法连接 NAS 下载服务，请检查地址、证书和网络。".into()
+    "无法连接下载服务，请检查地址、证书和网络。".into()
 }
 
 async fn request(
@@ -627,7 +667,7 @@ async fn request(
             tokio::time::sleep(Duration::from_millis(350)).await;
         }
         if inventory && changed().await? {
-            return Err("NAS 配置已变更，请重新检查库存。".into());
+            return Err("下载服务配置已变更，请重新检查库存。".into());
         }
         let result = plan
             .run(
@@ -644,7 +684,7 @@ async fn request(
             )
             .await;
         if inventory && changed().await? {
-            return Err("NAS 配置已变更，请重新检查库存。".into());
+            return Err("下载服务配置已变更，请重新检查库存。".into());
         }
         match result {
             // Only this read-only POST may be replayed. A dropped job write is ambiguous.
@@ -696,7 +736,7 @@ async fn request_once(
         .map_err(fail)?;
     let status = response.status();
     if status.is_redirection() {
-        return Err("NAS 下载服务返回了重定向，请填写最终服务地址。".into());
+        return Err("下载服务返回了重定向，请填写最终服务地址。".into());
     }
     if !status.is_success() {
         let code = status.as_u16();
@@ -713,17 +753,17 @@ async fn request_once(
             && !response.headers().contains_key("Retry-After")
         {
             return Err(Failure {
-                message: format!("NAS 库存检查暂时不可用（HTTP {code}），请稍后重试。"),
+                message: format!("自建库检查暂时不可用（HTTP {code}），请稍后重试。"),
                 transient: true,
             });
         }
         let message = match code {
-            401 | 403 => "NAS API 密钥无效或权限不足，请检查配置。".into(),
+            401 | 403 => "下载服务 API 令牌无效或权限不足，请检查配置。".into(),
             404 | 405 | 501 if matches!(path, "/api/preview" | "/api/inventory") => {
-                "NAS 下载服务版本不支持仓检或文件预览，请升级下载服务，不会退回整部下载。".into()
+                "当前下载服务不支持仓检或文件预览，请升级后重试。不会自动下载整部作品。".into()
             }
             409 => "已有任务或下载范围发生冲突，请刷新任务并确认已有范围后重试。".into(),
-            _ => format!("NAS 下载服务请求失败（HTTP {code}）。"),
+            _ => format!("下载服务请求失败（HTTP {code}）。"),
         };
         return Err(Failure {
             message,
@@ -731,9 +771,9 @@ async fn request_once(
         });
     }
     let data = read_bytes(response, MAX_JSON).await.map_err(|e| match e {
-        ReadError::Limit => Failure::from("NAS 下载服务响应过大，超过 8 MiB 限制。"),
+        ReadError::Limit => Failure::from("下载服务响应过大，超过 8 MiB 限制。"),
         ReadError::Network(e) => fail(e),
     })?;
     serde_json::from_slice(&data)
-        .map_err(|_| Failure::from("NAS 下载服务未返回有效 JSON，请检查服务地址。"))
+        .map_err(|_| Failure::from("下载服务未返回有效 JSON，请检查服务地址。"))
 }

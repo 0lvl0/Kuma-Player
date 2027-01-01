@@ -24,14 +24,24 @@
     await wait('UI', () => window.dlsitePlayer && el('.local-library-page'));
     await wait('first launch shows recent playback', () => button('最近播放')?.getAttribute('aria-current') === 'page'
       && el('.recent-start img')?.naturalWidth > 0 && button('连接 Kikoeru'));
-    button('连接音声漫画').click();
-    await wait('comic setup opens directly', () => el('input[name="serviceUrl"]') && el('input[name="token"]'));
-    check(!el('input[aria-label="启用音声漫画"]').checked, 'opening setup does not enable an unverified comic service');
+    (await wait('open comic library', () => button('打开音声漫画')?.matches(':enabled') && button('打开音声漫画'))).click();
+    await wait('local and remote comic choices', () => button('本地音声漫画') && button('远程音声漫画'));
+    button('远程音声漫画').click();
+    await wait('remote comic setup opens', () => el('.comic-remote-dialog input[name="serviceUrl"]') && el('.comic-remote-dialog input[name="token"]'));
+    el('.comic-remote-dialog button[aria-label="关闭"]').click();
+    await wait('cancel keeps the comic source picker', () => !el('.comic-remote-dialog') && button('本地音声漫画'));
     button('最近播放').click();
-    await wait('back to quick start', () => button('设置 NAS 下载'));
-    button('设置 NAS 下载').click();
-    await wait('NAS setup opens directly', () => el('input[name="serviceUrl"]') && el('input[name="token"]'));
-    check(!el('input[aria-label="启用 NAS 下载"]').checked, 'opening setup leaves NAS download disabled');
+    await wait('back to quick start', () => button('设置自建库下载'));
+    button('设置自建库下载').click();
+    await wait('download setup opens directly', () => el('input[name="serviceUrl"]') && el('input[name="token"]'));
+    const mode = value => el('input[name="nasDownloadMode"][value="' + value + '"]');
+    check(mode('independent')?.checked, 'independent setup remains available without a Kikoeru account');
+    mode('native').click();
+    await wait('native setup asks for Kikoeru', () => mode('native').checked && !el('input[name="token"]')
+      && document.body.innerText.includes('请先在设置中连接 Kikoeru'));
+    mode('independent').click();
+    await wait('return to independent setup', () => el('input[name="serviceUrl"]') && el('input[name="token"]'));
+    check(!el('input[aria-label="启用自建库下载"]').checked, 'opening setup leaves downloads disabled');
     button('最近播放').click();
     await wait('quick start restored', () => button('连接 Kikoeru'));
     const {invoke} = window.dlsitePlayer;
@@ -76,7 +86,7 @@
     check(tip.innerText.includes('在本机缓存远程音视频') && tip.offsetHeight>0,'visible cache description');
     help.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
     await wait('dismiss cache help',()=>tip.hidden);
-    await wait('NAS preference ready',()=>el('input[aria-label="启用 NAS 下载"]:enabled'));
+    await wait('download preference ready',()=>el('input[aria-label="启用自建库下载"]:enabled'));
     const showKikoeru = el('input[aria-label="显示 Kikoeru 入口"]');
     showKikoeru.click();
     await wait('hide Kikoeru only',()=>!button('Kikoeru') && !button('添加Kikoeru 服务器') && button('ASMR.ONE'));
@@ -241,7 +251,8 @@
     viewer.click();
     await wait('click background to exit',()=>!viewer.hasAttribute('aria-modal'));
     el('#work-detail-images-tab').click();
-    const thumb = await wait('image tab',()=>button('预览图片 frame.png'));
+    // Adjacent panes may already be mounted but inert during a tab switch.
+    const thumb = await wait('image tab',()=>el('#work-detail-images button[aria-label="预览图片 frame.png"]'));
     thumb.focus({preventScroll:true});
     thumb.click();
     const preview = await wait('file preview',()=>el('.lightbox-content'));
@@ -259,7 +270,7 @@
     preview.querySelector('img[alt="frame.png"]').click();
     await wait('preview click restores detail focus',()=>!el('.lightbox-overlay') && document.activeElement===thumb);
     el('#work-detail-tracks-tab').click();
-    await wait('tracks after preview',()=>button('播放音轨 01.wav'));
+    await wait('tracks after preview',()=>el('#work-detail-tracks button[aria-label="播放音轨 01.wav"]'));
     const listAction = el('.work-detail-collection-button');
     check(listAction && bounds('.work-detail-primary-action').right < listAction.getBoundingClientRect().left,'detail action alignment');
     listAction.click();

@@ -70,7 +70,7 @@ describe("NAS download credential boundaries", () => {
     client.configure({ serviceUrl: "http://192.168.1.2:8787/", token: "" });
     expect(storage.get()?.encryptedToken).toBe(encryptedToken);
     expect(client.configure({ serviceUrl: "https://other.example.com" }).hasToken).toBe(false);
-    await expect(client.status()).rejects.toThrow("API 密钥");
+    await expect(client.status()).rejects.toThrow("API 令牌");
     expect(fetchImpl).not.toHaveBeenCalled();
     client.configure({ serviceUrl: "" });
     expect(storage.get()).toBeNull();
@@ -96,9 +96,9 @@ describe("NAS download credential boundaries", () => {
     configure();
     const previous = storage.get();
     const next = { serviceUrl: "https://download.example.org/proxy", token: "replacement-test" };
-    await expect(client.configureVerified({ serviceUrl: next.serviceUrl })).rejects.toThrow(/API 密钥/);
+    await expect(client.configureVerified({ serviceUrl: next.serviceUrl })).rejects.toThrow(/API 令牌/);
     fetchImpl.mockResolvedValueOnce(new Response(null, { status: 401 }));
-    await expect(client.configureVerified(next)).rejects.toThrow(/密钥无效/);
+    await expect(client.configureVerified(next)).rejects.toThrow(/令牌无效/);
     expect(storage.get()).toEqual(previous);
     let finish!: (response: Response) => void;
     fetchImpl.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
@@ -197,9 +197,9 @@ describe("NAS download requests", () => {
     const { client, configure, fetchImpl } = setup();
     configure();
     fetchImpl.mockResolvedValueOnce(new Response("token=secret-token", { status: 401 }));
-    await expect(client.status()).rejects.toThrow("API 密钥无效");
+    await expect(client.status()).rejects.toThrow("API 令牌无效");
     fetchImpl.mockRejectedValueOnce(new Error("secret-token https://user:pass@proxy.test/?token=abc"));
-    await expect(client.status()).rejects.toThrow("无法连接 NAS");
+    await expect(client.status()).rejects.toThrow("无法连接下载服务");
     fetchImpl.mockResolvedValueOnce(Response.json({ ...status, message: "secret-token Bearer upstream-secret https://user:pass@proxy.test/?token=abc" }));
     const result = await client.status();
     expect(result.message).toBe("[已隐藏] Bearer [已隐藏] https://proxy.test/");
@@ -253,7 +253,7 @@ describe("NAS inventory and selected downloads", () => {
   });
 
   it.each([
-    [401, "API 密钥"], [404, "版本不支持"], [200, "格式"], [503, "503"],
+    [401, "API 令牌"], [404, "下载服务不支持"], [200, "格式"], [503, "503"],
   ] as const)("does not retry HTTP %s with a permanent error or Retry-After", async (status, hint) => {
     const { client, configure, fetchImpl } = setup(); configure();
     fetchImpl.mockResolvedValue(Response.json({ error: "secret-token" }, {

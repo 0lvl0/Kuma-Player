@@ -1,4 +1,4 @@
-//! NAS 下载与音声漫画共用的无窗口客户端。密码只出现在加密配置和授权请求中。
+//! 自建库下载与音声漫画共用的无窗口客户端。密码只出现在加密配置和授权请求中。
 use crate::{
     routes::{self, Kind, Plan, Preference},
     Core,
@@ -16,6 +16,10 @@ mod comic;
 pub(crate) mod covers;
 mod inventory;
 mod nas;
+mod native;
+pub(crate) use inventory::contains_kikoeru;
+pub(crate) use nas::work_id as rj_code;
+pub(crate) use native::jobs::{clear_deleted_receipts, ensure_delete_idle};
 mod tags;
 #[cfg(test)]
 mod tests;
@@ -45,6 +49,7 @@ pub async fn add_local_comic_folder(
 #[derive(Default)]
 pub(crate) struct State {
     downloads: Mutex<nas::Downloads>,
+    pub(crate) native_jobs: native::jobs::State,
     setup: tokio::sync::Mutex<()>,
     catalog: Mutex<comic::Catalog>,
     local_scan: tokio::sync::Mutex<()>,
@@ -57,6 +62,7 @@ pub(crate) struct State {
 pub fn init(db: &rusqlite::Connection) -> Result<(), String> {
     comic::local::init(db)?;
     comic::local::enrich::init(db)?;
+    native::jobs::init(db)?;
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS voice_comic_history (
             source_id TEXT NOT NULL, work_id TEXT NOT NULL,
@@ -211,7 +217,7 @@ impl Service {
 
     fn normalize(self, raw: &str) -> Result<String, String> {
         let invalid = match self {
-            Self::Nas => "NAS 服务地址只能使用 HTTP 或 HTTPS，不能包含账号、密码、查询参数或片段。",
+            Self::Nas => "下载服务地址只能使用 HTTP 或 HTTPS，不能包含账号、密码、查询参数或片段。",
             Self::Comic => "请填写 HTTPS 服务地址，或局域网 HTTP 地址。地址不能包含账户、密码、查询参数或片段。",
         };
         let input = raw.trim();
@@ -232,7 +238,7 @@ impl Service {
         }
         if url.scheme() == "http" && !self.private_host(&url) {
             return Err(if self == Self::Nas {
-                "公网 NAS 服务必须使用 HTTPS，HTTP 请填写局域网、回环或 Tailscale 私网 IP。"
+                "公网下载服务必须使用 HTTPS，HTTP 请填写局域网、回环或 Tailscale 私网 IP。"
             } else {
                 invalid
             }
@@ -274,6 +280,9 @@ impl Service {
 struct Profiles {
     active: Option<String>,
     entries: BTreeMap<String, Profile>,
+    // The old downloader and its routing credentials survive switching modes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native: Option<native::Target>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     routes: BTreeMap<String, Preference>,
 }
@@ -302,6 +311,13 @@ impl Profiles {
         let url = self.active.as_deref().unwrap_or_default();
         let other: Vec<_> = self.entries.keys().filter(|key| *key != url).collect();
         let mut result = match service {
+            Service::Nas if self.native.is_some() => {
+                let target = self.native.as_ref().unwrap();
+                json!({"mode":"native","serviceUrl":target.base,"hasToken":false,
+                    "kikoeruRootId":target.root_id,"rootFolderName":target.folder,
+                    "watcherEnabled":target.watcher,
+                    "independentServiceUrl":url, "independentHasToken":self.active.is_some()})
+            }
             Service::Nas => json!({"serviceUrl": url, "hasToken": self.active.is_some()}),
             Service::Comic => {
                 json!({"serviceUrl": url, "configured": self.active.is_some(), "needsSetup": self.active.is_none()})
@@ -317,9 +333,12 @@ impl Profiles {
     // credentials from the previous active profile, including a different URL prefix.
     fn select(&mut self, service: Service, input: &Value) -> Result<(), String> {
         let raw = input["serviceUrl"].as_str().ok_or("服务配置无效。")?;
+        if service == Service::Nas {
+            self.native = None;
+        }
         let token = input
             .get("token")
-            .map(|v| v.as_str().map(str::trim).ok_or("访问密钥格式无效。"))
+            .map(|v| v.as_str().map(str::trim).ok_or("访问凭据格式无效。"))
             .transpose()?;
         if raw.trim().is_empty() && service == Service::Nas {
             if let Some(url) = self.active.take() {
@@ -332,7 +351,7 @@ impl Profiles {
         let url = service.normalize(raw)?;
         if let Some(token) = token.filter(|t| !t.is_empty() || service == Service::Comic) {
             if !service.valid_token(token) {
-                return Err("访问密钥格式无效。".into());
+                return Err("访问凭据格式无效。".into());
             }
             let entry = self.entries.entry(url.clone()).or_insert_with(|| Profile {
                 id: Uuid::new_v4().to_string(),
@@ -346,7 +365,7 @@ impl Profiles {
             entry.token = token.to_owned();
         } else if !self.entries.contains_key(&url) {
             return Err(match service {
-                Service::Nas => "请填写该下载服务的 API 密钥。",
+                Service::Nas => "请填写该下载服务的 API 令牌。",
                 Service::Comic => "请填写该音声漫画服务的访问密钥。",
             }
             .into());
@@ -373,13 +392,13 @@ pub fn import_nas(core: &Core, input: &Value) -> Result<(), String> {
             .iter()
             .all(|k| input[k].as_str().is_some_and(|s| !s.trim().is_empty()))
     {
-        return Err("NAS 下载服务配置无效。".into());
+        return Err("下载服务配置无效。".into());
     }
     let mut state = core
         .services
         .downloads
         .lock()
-        .map_err(|_| "无法读取 NAS 下载状态。")?;
+        .map_err(|_| "无法读取自建库下载状态。")?;
     let mut profiles = Service::Nas.read(core)?;
     profiles.select(Service::Nas, input)?;
     profiles.save(Service::Nas, core)?;

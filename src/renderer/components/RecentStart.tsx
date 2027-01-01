@@ -38,8 +38,8 @@ export function RecentStart({ pending, error, onRetry, hasLocal, mobile, showKik
       action: hasKikoeru ? "打开 Kikoeru" : "连接 Kikoeru", hint: hasKikoeru ? "浏览自建音声库" : "连接自己的音声资料库" },
     { id: "voice-comic", icon: FilmStrip, label: "远程音声漫画", visible: !onOpenComics && window.dlsitePlayer?.supportsVoiceComics,
       action: hasComics ? "打开远程音声漫画" : "连接远程音声漫画", hint: hasComics ? "浏览作品和视频版本" : "填写服务地址和密钥" },
-    { id: "nas", icon: Database, label: "NAS 下载", visible: window.dlsitePlayer?.supportsNasDownload,
-      action: "设置 NAS 下载", hint: "将 ASMR.ONE 作品保存到自建音声库" },
+    { id: "nas", icon: Database, label: "自建库下载", visible: window.dlsitePlayer?.supportsNasDownload,
+      action: "设置自建库下载", hint: "将 ASMR.ONE 作品保存到自建库" },
   ] as const;
 
   return <section className="recent-start" aria-label="快速开始">

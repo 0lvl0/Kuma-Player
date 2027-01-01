@@ -56,7 +56,16 @@
 .nas-download-secondary:disabled, .nas-save-button:disabled { opacity: .6; cursor: default; }
 .nas-download-secondary:focus-visible { outline: 2px solid var(--fs-accent); outline-offset: 2px; }
 .nas-download-error { margin: 0; color: var(--fs-danger); font-size: 12px; line-height: 1.65; overflow-wrap: anywhere; }
-.nas-download-muted { margin: 0; color: var(--fs-text-muted); font-size: 12px; line-height: 1.65; }
+.nas-download-muted { margin: 0; color: var(--fs-text-muted); font-size: 12px; line-height: 1.65; overflow-wrap: anywhere; }
+.nas-native-target { display: grid; gap: 4px; min-width: 0; font-size: 13px; overflow-wrap: anywhere; }
+.nas-download-modes { width: fit-content; max-width: 100%; flex-wrap: wrap; }
+.nas-download-modes span { justify-content: center; padding-inline: 9px; }
+.nas-download-modes label { flex: 1 0 auto; }
+.settings-view form[data-inactive] .settings-connection-actions { flex-wrap: wrap; }
+.nas-download-heading .settings-service-heading { max-width: 180px; }
+@container (min-width: 701px) {
+  .settings-connection-row.nas-download-heading { grid-template-columns: 180px minmax(0, 1fr) auto; }
+}
 .nas-download-feedback { margin: 0; color: var(--fs-online); font-size: 12px; }
 .nas-download-status { padding: 14px; background: var(--fs-bg); border: 1px solid var(--fs-border); border-radius: var(--fs-radius-sm); }
 .nas-download-status dl { display: flex; flex-wrap: wrap; gap: 14px 28px; margin: 0; }
@@ -80,7 +89,7 @@
 .settings-view .nas-download-job .nas-download-secondary { min-height: 30px; padding: 4px 8px; font-size: 12px; }
 .nas-download-path { margin: 0; color: var(--fs-text-muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .nas-save-warning { color: var(--fs-danger); }
-.nas-save-button[data-progress] { position: relative; }
+.app-shell .nas-save-button[data-progress] { position: relative; padding-block: 3px 11px; }
 .nas-save-button[data-progress]::after {
   content: attr(data-progress);
   position: absolute;
@@ -88,9 +97,9 @@
   font: 500 10px/1 system-ui, sans-serif;
   font-variant-numeric: tabular-nums;
 }
-.nas-save-actions { display: inline-flex; width: 108px; gap: 4px; }
+.nas-save-actions { display: inline-flex; min-width: min(128px, 100%); gap: 4px; }
 .nas-inventory-notice { flex-basis: 100%; color: var(--fs-text-muted); font-size: 13px; line-height: 1.5; }
-.app-shell .nas-save-actions .nas-save-button { flex: 1; padding-inline: 6px; }
+.app-shell .nas-save-actions .nas-save-button { flex: 1; gap: 5px; padding-inline: 5px; }
 .app-shell .nas-save-actions .nas-recheck { width: 36px; padding-inline: 0; }
 .dialog-box.nas-selection-dialog { display: flex; flex-direction: column; gap: 16px; width: min(780px, calc(100vw - 48px)); max-width: none; max-height: calc(100dvh - 64px); padding: 24px; text-align: left; overflow: auto; border-radius: var(--fs-radius-lg); }
 .nas-selection-heading { display: flex; align-items: center; justify-content: space-between; gap: 20px; }
@@ -98,7 +107,8 @@
 .nas-selection-close, .nas-selection-expand { display: inline-flex; align-items: center; justify-content: center; border: 0; background: transparent; color: var(--fs-text-muted); cursor: pointer; flex-shrink: 0; }
 .nas-selection-close { width: 32px; height: 32px; border-radius: 6px; }
 :where(html[data-mouse-hover]) :is(.nas-selection-close, .nas-selection-expand):hover { color: var(--fs-text); background: var(--fs-control-hover); }
-.nas-selection-dialog #nas-selection-description { margin: 0; color: var(--fs-text-muted); font-size: 13px; line-height: 1.65; }
+.nas-selection-dialog #nas-selection-description { margin: 0; color: var(--fs-text-muted); font-size: 13px; line-height: 1.65; overflow-wrap: anywhere; }
+.nas-selection-dialog #nas-selection-description bdi { color: var(--fs-text); }
 .nas-selection-work { margin: 0; color: var(--fs-text); font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .nas-selection-fieldset { border: 0; padding: 0; margin: 0; display: flex; flex-direction: column; min-height: 136px; min-width: 0; }
 .nas-download-actions { display: flex; gap: 8px; }

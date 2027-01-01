@@ -338,7 +338,7 @@ fn scan_status(data: &Value) -> Result<Value, String> {
     let running = data["running"].as_bool().ok_or(INVALID)?;
     let error = match data.get("lastError") {
         Some(Value::String(s)) if !s.is_empty() => {
-            json!("扫描未完成，现有目录已保留。请检查 NAS 来源目录和服务日志。")
+            json!("扫描未完成，现有目录已保留。请检查漫画目录和服务日志。")
         }
         Some(Value::String(_) | Value::Null) => Value::Null,
         _ => return Err(INVALID.into()),

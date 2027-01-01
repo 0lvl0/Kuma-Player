@@ -10,7 +10,7 @@ use std::{
     sync::MutexGuard,
 };
 
-// The raw catalog holds only validated, source-scoped works with relative NAS
+// The raw catalog holds only validated, source-scoped works with relative
 // endpoints. A search must not consume or reset the normal browsing cursor.
 #[derive(Default)]
 pub(in crate::services) struct Catalog {

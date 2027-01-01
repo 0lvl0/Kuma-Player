@@ -138,6 +138,34 @@ function setupFeed(load: (params: FeedRequest) => Promise<KikoeruWorksPage>, ini
   return { ...renderHook(useKikoeruLibrary, { wrapper, initialProps }), list, client };
 }
 
+it("删除作品时丢弃旧的滚动分页、目录及库存，但保留同库其他作品和其他库的同编号作品", async () => {
+  let total = 62;
+  const { result, client, list } = setupFeed(async ({ page }) => serverPage(page, 40, total));
+  await waitFor(() => expect(result.current.pageData?.totalCount).toBe(62));
+  const source = ["kikoeru", root.id, root.path];
+  const others = [[...source, "tracks", "99"], ["kikoeru", root.id + 1, asmrRoot.path, "tracks", "100001"],
+    [...source, "inventory", "RJ100002", true, 0]];
+  const retire = [tracksKey, [...source, "work", "100001"], [...source, "inventory", "RJ100001", true, 0],
+    [...source, "works", "scroll", 40, "old-filter"], [...source, "tags"]];
+  for (const key of [...retire, ...others]) client.setQueryData(key, ["kept"]);
+  total = 61;
+  act(() => { expect(result.current.forgetDeletedWork("100001", "RJ100001")).toBe(true); });
+  await waitFor(() => expect(result.current.pageData?.totalCount).toBe(61));
+  expect(list).toHaveBeenCalledTimes(2);
+  for (const key of retire) expect(client.getQueryData(key)).toBeUndefined();
+  for (const key of others) expect(client.getQueryData(key)).toEqual(["kept"]);
+});
+
+it("切换服务器后到达的删除结果不重置新的列表", async () => {
+  const { result, list, rerender } = setupFeed(async () => serverPage(1, 40, 2));
+  await waitFor(() => expect(result.current.pageData?.totalCount).toBe(2));
+  const done = result.current.forgetDeletedWork;
+  rerender({ ...feedOptions, root: { ...root, id: root.id + 1, path: "https://other.invalid" } });
+  await waitFor(() => expect(result.current.pageData?.totalCount).toBe(2));
+  act(() => { expect(done("100001", "RJ100001")).toBe(false); });
+  expect(list).toHaveBeenCalledTimes(2);
+});
+
 it("移除连接后迟到的账号结果不能重新出现，目录缓存只清理对应来源", async () => {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   clients.push(client);

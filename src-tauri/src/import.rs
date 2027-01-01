@@ -24,7 +24,7 @@ pub fn read_args(app: &tauri::AppHandle, core: Arc<Core>) {
     #[cfg(not(unix))]
     let _ = core;
     app.dialog()
-        .message("无法导入 NAS 配置。请检查文件格式、权限和系统安全存储。")
+        .message("无法导入下载服务配置。请检查文件格式、权限和系统安全存储。")
         .title("Kuma Player")
         .show(|_| {});
 }

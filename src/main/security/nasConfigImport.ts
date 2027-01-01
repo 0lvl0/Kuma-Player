@@ -1,6 +1,6 @@
 import { constants, closeSync, fstatSync, lstatSync, openSync, readSync, unlinkSync, type Stats } from "node:fs";
 import { isAbsolute } from "node:path";
-import type { NasDownloadConfigureInput } from "../../shared/nasDownload.js";
+import type { NasDownloadIndependentInput } from "../../shared/nasDownload.js";
 
 const importFlag = "--import-nas-config=";
 const maxImportBytes = 64 * 1024;
@@ -9,7 +9,7 @@ export type NasConfigImportResult = "not-requested" | "imported" | "failed";
 /** The caller wraps configure + consume in one database transaction. No input reaches logs. */
 export function importNasConfigFromArgs(
   args: readonly string[],
-  commit: (input: NasDownloadConfigureInput, consumeSource: () => void) => void,
+  commit: (input: NasDownloadIndependentInput, consumeSource: () => void) => void,
 ): NasConfigImportResult {
   const matches = args.filter((argument) => argument === "--import-nas-config" || argument.startsWith(importFlag));
   if (matches.length === 0) return "not-requested";

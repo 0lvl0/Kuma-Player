@@ -1,6 +1,6 @@
 # 快速开始
 
-从本地文件、ASMR.ONE 或自建资料库开始听。播放本地文件和浏览 ASMR.ONE 都不需要 NAS。
+从本地文件、ASMR.ONE 或自建资料库开始听。播放本地文件和浏览 ASMR.ONE 都无需自建服务。
 
 ## 先选一个入口 {#source}
 
@@ -45,10 +45,10 @@
 
 手机和平板上，先从子页滑回设置，再右滑回到打开设置前的页面。从作品详情进入时，返回后会保留原来的分类和浏览位置。若已关闭对应的资料库入口，会回到「最近播放」。其他页面的操作见[横滑和返回](playback.md#trackpad)。
 
-## 什么时候需要 NAS {#when-nas}
+## 什么时候需要独立下载服务 {#when-nas}
 
-想在手机上听电脑里的音声，可以[在 Windows 上运行 Kikoeru](kikoeru.md#windows)，无需 NAS 或 Docker。想让 NAS 在播放器关闭后继续下载 ASMR.ONE 作品，需要单独配置下载服务。
+想在手机上听电脑里的音声，可以[在 Windows 上运行 Kikoeru](kikoeru.md#windows)。想把 ASMR.ONE 的作品保存到这个音声库，先看[自建库下载](nas.md)。
 
-- 已经拿到下载服务地址和 API 令牌，直接看[保存作品到 NAS](nas.md)。
-- 打算自己搭建，先看[部署下载服务](deploy.md)，确认目录、扫描账号和容器网络。
+- 开发版已连接支持同步的 Kikoeru 时，可直接用 [Kikoeru 原生下载](nas.md#native)，无需另装服务。
+- 使用已发布的 0.3.2，或希望退出播放器后仍能自动重试、请求扫描，可以[部署独立下载服务](deploy.md)。已有地址和 API 令牌时，直接[连接服务](nas.md#connect)。
 - 文件已经在 NAS 共享文件夹里，电脑也可以[挂载后直接读取](local.md#volume)。

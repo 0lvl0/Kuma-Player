@@ -30,7 +30,7 @@ def main():
         signal.signal(signal.SIGTERM, shutdown)
         signal.signal(signal.SIGINT, shutdown)
         worker.start()
-        print("NAS 下载服务已启动。", flush=True)
+        print("自建库下载服务已启动。", flush=True)
         try:
             server.serve_forever(poll_interval=0.3)
         finally:

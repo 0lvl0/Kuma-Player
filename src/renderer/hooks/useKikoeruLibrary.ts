@@ -383,6 +383,23 @@ export function useKikoeruLibrary({
     return result;
   }
 
+  function forgetDeletedWork(workId: string, code: string) {
+    if (!root || isAsmr || sourceScopeRef.current !== sourceScope || currentAccount !== accountGeneration.current) {
+      return false;
+    }
+    const queryKey = ["kikoeru", root.id, root.path];
+    // Do not refetch the just-deleted detail while its observer is unmounting.
+    setTracksTarget(current => current?.workId === workId ? null : current);
+    queryClient.removeQueries({ queryKey, predicate: ({ queryKey: key }) =>
+      (key[3] === "tracks" || key[3] === "work") && key[4] === workId });
+    // Reset every filter, including buffered feed pages. A plain refetch can
+    // keep the old rows until the reader accepts a catalog update.
+    stopAppend();
+    void queryClient.resetQueries({ queryKey, predicate: ({ queryKey: key }) =>
+      key[3] === "works" || key[3] === "tags" || (key[3] === "inventory" && key[4] === code) });
+    return true;
+  }
+
   return {
     accounts: accountsQuery.data ?? [],
     authRequired: Boolean(authFailure),
@@ -409,6 +426,7 @@ export function useKikoeruLibrary({
     tracksMatchSelectedWork,
     selectedTracks,
     ensureTracks,
+    forgetDeletedWork,
   };
 }
 

@@ -29,16 +29,16 @@ export function createNasInventory({ roots, download, fetchImpl, timeoutMs = 10_
           ? await containsKikoeru(root.path, workId, fetchImpl, timeoutMs)
           : await containsRemote(root.path, workId, fetchImpl, timeoutMs);
         return { ...empty(workId), state: exists ? "exists" : "missing", indexed: exists,
-          message: exists ? "已连接的 NAS 资料库中已有这部作品，无需重复下载。" : null };
+          message: exists ? "已连接的自建库中已有这部作品，无需重复下载。" : null };
       } catch {
-        return { ...empty(workId), message: "暂时无法确认已连接 NAS 的库存，请检查连接或登录状态后重试。" };
+        return { ...empty(workId), message: "暂时无法确认已连接的自建库中是否有这部作品，请检查连接或登录状态后重试。" };
       }
     });
     const hasService = Boolean(configured.serviceUrl && configured.hasToken);
     if (hasService) tasks.push(download.inventory({ workId }).catch((error: unknown) => ({
       ...empty(workId), message: inventoryFailureMessage(error),
     })));
-    if (!tasks.length) return { ...empty(workId), message: "尚未连接可仓检的 NAS 资料库，也未配置可用的 NAS 下载服务。" };
+    if (!tasks.length) return { ...empty(workId), message: "尚未连接自建库，也未配置可用的下载服务。" };
     const results = await Promise.all(tasks);
     const service = hasService ? results.at(-1)! : null;
     const exists = results.find((result) => result.state === "exists");

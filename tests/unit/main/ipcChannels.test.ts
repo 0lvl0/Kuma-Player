@@ -11,7 +11,16 @@ describe("IPC channel allowlists", () => {
     expect(isIpcInvokeChannel(channels.kikoeruAccounts)).toBe(true);
     expect(channels.kikoeruRemoveConnection).toBe("kikoeru:removeConnection");
     expect(isIpcInvokeChannel(channels.kikoeruRemoveConnection)).toBe(true);
+    expect(isIpcInvokeChannel("kikoeru:prepareDelete")).toBe(true);
+    expect(isIpcInvokeChannel("kikoeru:deleteWork")).toBe(true);
+    expect(isIpcInvokeChannel("kikoeru:deleteFiles")).toBe(false);
+    for (const channel of [channels.voiceComicLocalRoots, channels.voiceComicLocalList, channels.voiceComicLocalRescan,
+      channels.voiceComicLocalRemove, channels.voiceComicLocalEnrich]) {
+      expect(isIpcInvokeChannel(channel)).toBe(true);
+    }
     expect(isIpcInvokeChannel(channels.nasDownloadConfig)).toBe(true);
+    expect(channels.nasDownloadNativeTargets).toBe("nasDownload:nativeTargets");
+    expect(isIpcInvokeChannel(channels.nasDownloadNativeTargets)).toBe(true);
     expect(isIpcInvokeChannel(channels.nasDownloadConfigure)).toBe(true);
     expect(isIpcInvokeChannel(channels.nasDownloadStatus)).toBe(true);
     expect(isIpcInvokeChannel(channels.nasDownloadJobs)).toBe(true);
@@ -39,6 +48,10 @@ describe("IPC channel allowlists", () => {
     expect(isIpcEventChannel(channels.subtitleOverlayUpdate)).toBe(true);
     expect(isIpcEventChannel(channels.subtitleOverlayLayout)).toBe(false);
     expect(isIpcEventChannel(channels.kikoeruConnect)).toBe(false);
+    expect(isIpcEventChannel(channels.kikoeruPrepareDelete)).toBe(false);
+    expect(isIpcEventChannel(channels.kikoeruDeleteWork)).toBe(false);
+    expect(isIpcEventChannel(channels.voiceComicLocalRemove)).toBe(false);
+    expect(isIpcEventChannel(channels.nasDownloadNativeTargets)).toBe(false);
     expect(isIpcEventChannel(channels.libraryReconnectRoot)).toBe(false);
     expect(isIpcEventChannel("arbitrary:event")).toBe(false);
   });

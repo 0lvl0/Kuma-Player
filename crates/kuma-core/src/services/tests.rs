@@ -245,6 +245,91 @@ fn service_policy_and_encrypted_import() {
 }
 
 #[tokio::test]
+async fn native_download_switch_keeps_independent_credentials_and_rejects_stale_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open(&dir);
+    let legacy = Server::new().await;
+    legacy.import(&core);
+    legacy.json(preview());
+    let source = json!({"workId":ID,"sourceUrl":SERVER});
+    call(&core, "nasDownload:preview", source).await;
+
+    let site = Server::new().await;
+    let root =
+        crate::library::upsert_remote(&core.db.lock().unwrap(), &site.base, "test", false).unwrap();
+    let id = &root["id"];
+    let reply = || {
+        site.json(
+            json!({"config":{"enableFileWatcher":false,"private":"not public",
+            "rootFolders":[{"name":"Voice","type":"local","path":"/internal/media"},
+                           {"name":"External","type":"openlist"}]}}),
+        );
+        site.json(json!({"success":true,"info":[{"private":"not public"}]}));
+    };
+    reply();
+    let targets = call(
+        &core,
+        "nasDownload:nativeTargets",
+        json!({"kikoeruRootId":id}),
+    )
+    .await;
+    assert_eq!(
+        targets,
+        json!({"serverUrl":site.base,"libraries":["Voice"],"watcherEnabled":false})
+    );
+    let configure = |name: &str| {
+        core.dispatch(
+            "nasDownload:configure",
+            json!({"mode":"native","kikoeruRootId":id,"rootFolderName":name}),
+        )
+    };
+    reply();
+    assert!(configure("External").await.is_err());
+    assert_eq!(
+        call(&core, "nasDownload:config", Value::Null).await["serviceUrl"],
+        legacy.base
+    );
+    reply();
+    let native = configure("Voice").await.unwrap();
+    assert_eq!(native["status"]["native"], true);
+    assert_eq!(native["independentServiceUrl"], legacy.base);
+    assert_eq!(native["independentHasToken"], true);
+    assert_eq!(native["hasToken"], false);
+    assert!(!native.to_string().contains(NAS));
+    let old_selection = json!({"workId":ID,"sourceUrl":SERVER,
+        "manifestId":"preview-one","selectedPaths":["A"]});
+    assert!(core
+        .dispatch("nasDownload:enqueue", old_selection)
+        .await
+        .unwrap_err()
+        .contains("预览已失效"));
+    assert_eq!(legacy.requests().len(), 1);
+    drop(core);
+
+    let core = open(&dir);
+    let config = call(&core, "nasDownload:config", json!({"resume":true})).await;
+    assert_eq!(config["mode"], "native");
+    assert_eq!(config["rootFolderName"], "Voice");
+    site.json(json!({"id":1234567}));
+    assert_eq!(
+        call(&core, "nasDownload:inventory", json!({"workId":ID})).await["state"],
+        "exists"
+    );
+    assert!(site.requests().iter().all(|req| req["auth"].is_null()));
+    assert_eq!(legacy.requests().len(), 1);
+    legacy.json(status());
+    let saved = call(
+        &core,
+        "nasDownload:configure",
+        json!({"mode":"independent","serviceUrl":legacy.base}),
+    )
+    .await;
+    assert!(saved.get("mode").is_none());
+    assert_eq!(saved["hasToken"], true);
+    assert_eq!(legacy.requests()[1]["auth"], format!("Bearer {NAS}"));
+}
+
+#[tokio::test]
 async fn clearing_nas_forgets_only_the_active_credentials_after_restart() {
     let dir = tempfile::tempdir().unwrap();
     let core = open(&dir);
@@ -318,7 +403,7 @@ async fn nas_verifies_before_switching_and_filters_credentials() {
         )
         .await
         .unwrap_err()
-        .contains("密钥无效"));
+        .contains("下载服务 API 令牌无效"));
     assert_eq!(
         call(&core, "nasDownload:config", Value::Null).await["serviceUrl"],
         a.base
@@ -501,7 +586,12 @@ async fn inventory_retries_only_transient_reads_and_merges_evidence() {
     let missing = json!({"workId":ID,"state":"missing","indexed":false,"inLibrary":false,
         "job":null,"destination":null,"message":null});
     let lookup = || call(&core, "nasDownload:inventory", query.clone());
-    assert_eq!(lookup().await["state"], "unknown");
+    let unconfigured = lookup().await;
+    assert_eq!(unconfigured["state"], "unknown");
+    assert_eq!(
+        unconfigured["message"],
+        "尚未连接自建库，也未配置可用的下载服务。"
+    );
     download.import(&core);
     download.failure(503);
     download.json(missing.clone());
@@ -524,7 +614,12 @@ async fn inventory_retries_only_transient_reads_and_merges_evidence() {
     download.failure(403);
     library.failure(500);
     library.json(json!({"works":[{"id":1234567}],"pagination":{"totalCount":1,"currentPage":1}}));
-    assert_eq!(lookup().await["state"], "exists");
+    let found = lookup().await;
+    assert_eq!(found["state"], "exists");
+    assert_eq!(
+        found["message"],
+        "已连接的自建库中已有这部作品，无需重复下载。"
+    );
     assert_eq!(library.requests()[0]["path"], "/prefix/api/work/1234567");
     assert!(library.requests().iter().all(|req| req["auth"].is_null()));
     download.json(missing.clone());

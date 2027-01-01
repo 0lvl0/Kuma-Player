@@ -158,10 +158,12 @@ async fn send(
             10
         });
     let health = path == "/api/health";
-    // Catalog reads may stay within this server's /api/ mount. Identity and
-    // playlist requests, writes and anonymous latency checks never redirect.
-    let redirect =
-        !probe && body.is_none() && !path.starts_with("/api/playlist/") && path != "/api/auth/me";
+    // Only catalog reads may redirect within this server's /api/ mount.
+    let redirect = !probe
+        && body.is_none()
+        && !path.starts_with("/api/playlist/")
+        && !path.starts_with("/api/syncer")
+        && !matches!(path, "/api/auth/me" | "/api/config/admin");
     for _ in 0..=5 {
         if !api_resource(base, &url) {
             return Err(invalid("请求地址不在允许的 Kikoeru API 内。"));
@@ -454,7 +456,7 @@ impl ReadRetry {
     }
 }
 
-async fn authenticated(
+pub(super) async fn authenticated(
     core: &Arc<Core>,
     base: &str,
     root: Option<&Root>,
@@ -477,12 +479,52 @@ async fn authenticated(
         }
         result => result?,
     };
-    let result = if body.is_some() {
+    // Playlist writes can be empty. Native sync writes must acknowledge
+    // success explicitly (a proxy may return its own 200 HTML login page).
+    let result = if body.is_some() && !path.starts_with("/api/syncer") {
         Value::Null
     } else {
         decode(response).await?
     };
     check().await?;
+    Ok(result)
+}
+
+// This endpoint can remove an entire directory. Use exactly the route that
+// produced the confirmation. Never follow redirects or retry the mutation.
+pub(super) async fn delete_work(
+    core: &Arc<Core>,
+    root: &Root,
+    base: &str,
+    number: u32,
+    files: bool,
+) -> Result<Value, String> {
+    let url = format!("{base}/api/work/{number}?deleteFiles={files}");
+    if is_asmr(base) || !api_resource(base, &url) {
+        return Err(invalid("只能删除自建 Kikoeru 中的作品。"));
+    }
+    let (saved, _) = fresh(core, base, Instant::now(), Some(root)).await?;
+    let mut request = core
+        .http
+        .delete(url)
+        .timeout(Duration::from_secs(30))
+        .header("Accept", "application/json");
+    if let Some(session) = &saved {
+        request = request.bearer_auth(&session.token);
+    }
+    check_session(core, Some(root), saved.as_ref()).await?;
+    let uncertain = "未确认删除结果，请刷新 Kikoeru 并核对作品目录。播放器没有自动重试。";
+    let response = request.send().await.map_err(|_| uncertain)?;
+    match response.status().as_u16() {
+        401 | 403 => return Err(auth("请使用有管理权限的账号删除作品。")),
+        404 => return Err(invalid("未找到作品，请刷新资料库。")),
+        200 => (),
+        _ => return Err(uncertain.into()),
+    }
+    let result = decode(response).await.map_err(|_| uncertain)?;
+    if result["success"] != true {
+        return Err(uncertain.into());
+    }
     Ok(result)
 }
 

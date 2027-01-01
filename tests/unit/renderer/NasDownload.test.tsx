@@ -62,7 +62,7 @@ function install(overrides: Record<string, (payload?: unknown) => unknown> = {})
   return invoke;
 }
 async function openSelection() {
-  fireEvent.click(await screen.findByRole("button", { name: "保存到 NAS" }));
+  fireEvent.click(await screen.findByRole("button", { name: "保存到自建库" }));
   const dialog = await screen.findByRole("dialog", { name: "选择下载内容" });
   await within(dialog).findByRole("button", { name: "保存所选内容" });
   return dialog;
@@ -81,7 +81,7 @@ function deferred<T>() {
 afterEach(() => { vi.restoreAllMocks(); localStorage.clear(); });
 
 describe("NAS download entry", () => {
-  it("详情切换分屏宽度时保留播放列表草稿、焦点和 NAS 勾选，不重新加载预览", async () => {
+  it("详情切换分屏宽度时保留播放列表草稿、焦点和自建库下载勾选，不重新加载预览", async () => {
     const invoke = install();
     const viewport = Object.assign(new EventTarget(), { matches: false });
     vi.stubGlobal("matchMedia", () => viewport);
@@ -130,9 +130,12 @@ describe("NAS download entry", () => {
   it("integrates the button in ASMR work detail and hides it for NAS and local works", async () => {
     const invoke = install();
     const { rerender } = render(<WorkDetail work={work} onBack={vi.fn()} onSelectMedia={vi.fn()} onSelectSubtitle={vi.fn()} />);
-    const button = await screen.findByRole("button", { name: "保存到 NAS" });
+    const button = await screen.findByRole("button", { name: "保存到自建库" });
+    expect(button).toHaveTextContent("保存到自建库");
     fireEvent.click(button);
-    expect(await screen.findByRole("dialog", { name: "选择下载内容" })).toBeVisible();
+    const dialog = await screen.findByRole("dialog", { name: "选择下载内容" });
+    expect(within(dialog).getByText(config.serviceUrl)).toBeVisible();
+    expect(dialog).toHaveAccessibleDescription(/此下载服务配置的 Kikoeru 自建库/);
     expect(invoke).not.toHaveBeenCalledWith(channels.nasDownloadEnqueue, expect.anything());
     fireEvent.click(await screen.findByRole("button", { name: "保存所选内容" }));
     await waitFor(() => expect(invoke).toHaveBeenCalledWith(channels.nasDownloadEnqueue, {
@@ -140,7 +143,7 @@ describe("NAS download entry", () => {
     }));
     expect(await screen.findByRole("button", { name: "排队中" })).toHaveAccessibleDescription("2/5 个文件");
     rerender(<WorkDetail work={{ ...work, rootPaths: ["https://kikoeru.example.com"] }} onBack={vi.fn()} onSelectMedia={vi.fn()} onSelectSubtitle={vi.fn()} />);
-    expect(screen.queryByRole("button", { name: "保存到 NAS" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "保存到自建库" })).toBeNull();
   });
 
   it.each([{ serviceUrl: "", hasToken: false }, { serviceUrl: config.serviceUrl, hasToken: false }])(
@@ -159,11 +162,11 @@ describe("NAS download entry", () => {
     const read = vi.fn().mockRejectedValueOnce(new Error("暂不可读")).mockResolvedValue(config);
     const invoke = install({ [channels.nasDownloadConfig]: read });
     render(<NasSaveButton work={work} />);
-    const retry = await screen.findByRole("button", { name: "重新读取 NAS 设置" });
-    expect(retry).toHaveAccessibleDescription("读取 NAS 配置失败：暂不可读");
+    const retry = await screen.findByRole("button", { name: "重新读取下载设置" });
+    expect(retry).toHaveAccessibleDescription("读取下载服务配置失败：暂不可读");
     expect(invoke).not.toHaveBeenCalledWith(channels.nasDownloadInventory, expect.anything());
     fireEvent.click(retry);
-    expect(await screen.findByRole("button", { name: "保存到 NAS" })).toBeEnabled();
+    expect(await screen.findByRole("button", { name: "保存到自建库" })).toBeEnabled();
     expect(read).toHaveBeenCalledTimes(2);
     expect(invoke).toHaveBeenCalledWith(channels.nasDownloadInventory, { workId: job.workId });
   });
@@ -174,8 +177,8 @@ describe("NAS download entry", () => {
       [channels.nasDownloadJobs]: () => [{ ...job, workId: "rj1000001", state: "exists" }],
     });
     render(<NasSaveButton work={work} />);
-    expect(await screen.findByRole("button", { name: "已在 NAS 库中" })).toBeDisabled();
-    expect(screen.queryByText("NAS 已有这部作品，无需重复下载。")).toBeNull();
+    expect(await screen.findByRole("button", { name: "已入库" })).toBeDisabled();
+    expect(screen.queryByText("自建库已有这部作品，无需重复下载。")).toBeNull();
     expect(invoke).not.toHaveBeenCalledWith(channels.nasDownloadEnqueue, expect.anything());
   });
 
@@ -191,7 +194,7 @@ describe("NAS download entry", () => {
     expect(invoke).toHaveBeenCalledWith(channels.nasDownloadRetry, { jobId: job.id });
     expect(await screen.findByRole("button", { name: "重试入库" })).toHaveAccessibleDescription(/文件已保存，等待入库/);
     fireEvent.click(screen.getByRole("button", { name: "重新检查库存" }));
-    expect(await screen.findByRole("button", { name: "已在 NAS 库中" })).toBeDisabled();
+    expect(await screen.findByRole("button", { name: "已入库" })).toBeDisabled();
     expect(screen.queryByRole("button", { name: "重试入库" })).toBeNull();
     expect(invoke).not.toHaveBeenCalledWith(channels.nasDownloadPreview, expect.anything());
     expect(invoke).not.toHaveBeenCalledWith(channels.nasDownloadEnqueue, expect.anything());
@@ -200,8 +203,8 @@ describe("NAS download entry", () => {
   it("does not claim that files alone are indexed when there is no scan job", async () => {
     install({ [channels.nasDownloadInventory]: () => ({ ...inventory, state: "exists", inLibrary: true, mediaStatus: "present" }) });
     render(<NasSaveButton work={work} />);
-    expect(await screen.findByRole("button", { name: "NAS 已有文件" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "NAS 已有文件" })).toHaveAccessibleDescription(/尚未确认 Kikoeru 收录/);
+    expect(await screen.findByRole("button", { name: "已有文件" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "已有文件" })).toHaveAccessibleDescription(/尚未确认 Kikoeru 收录/);
   });
 
   it("keeps manual scan retry available on older services without claiming media is present", async () => {
@@ -231,9 +234,9 @@ describe("NAS download entry", () => {
     expect(button).toHaveAccessibleDescription(message);
     expect(button).not.toHaveAttribute("data-saved");
     expect(screen.getByText(message)).toBeVisible();
-    expect(screen.queryByRole("button", { name: "NAS 已有文件" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "已有文件" })).toBeNull();
     fireEvent.click(button);
-    expect(await screen.findByRole("button", { name: "保存到 NAS" })).toBeEnabled();
+    expect(await screen.findByRole("button", { name: "保存到自建库" })).toBeEnabled();
     expect(screen.queryByText(message)).toBeNull();
     expect(check).toHaveBeenCalledTimes(2);
     expect(invoke).not.toHaveBeenCalledWith(channels.nasDownloadPreview, expect.anything());
@@ -248,22 +251,22 @@ describe("NAS download entry", () => {
     });
     render(<NasSaveButton work={work} />);
     expect(await screen.findByRole("button", { name: "重新检查库存" })).toHaveAccessibleDescription(/历史任务.*库存/);
-    expect(screen.queryByRole("button", { name: "已在 NAS 库中" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "已入库" })).toBeNull();
     expect(screen.getByRole("button", { name: "重新检查库存" })).toBeEnabled();
-    expect(screen.queryByText("NAS 已有这部作品，无需重复下载。")).toBeNull();
+    expect(screen.queryByText("自建库已有这部作品，无需重复下载。")).toBeNull();
     expect(invoke).not.toHaveBeenCalledWith(channels.nasDownloadEnqueue, expect.anything());
     expect(invoke).not.toHaveBeenCalledWith(channels.nasDownloadPreview, expect.anything());
   });
 
   it("keeps the selected scope after a failed submission and retries that exact selection", async () => {
-    const enqueue = vi.fn().mockRejectedValueOnce(new Error("NAS 不在线")).mockResolvedValueOnce({ ...job, state: "queued" });
+    const enqueue = vi.fn().mockRejectedValueOnce(new Error("下载服务不在线")).mockResolvedValueOnce({ ...job, state: "queued" });
     install({ [channels.nasDownloadEnqueue]: enqueue });
     render(<NasSaveButton work={work} />);
     await openSelection();
     fireEvent.click(screen.getByRole("button", { name: "全不选" }));
     fireEvent.click(screen.getByRole("checkbox", { name: "选择 无 SE/WAV" }));
     fireEvent.click(screen.getByRole("button", { name: "保存所选内容" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("提交 NAS 下载失败：NAS 不在线");
+    expect(await screen.findByRole("alert")).toHaveTextContent("提交自建库下载失败：下载服务不在线");
     expect(screen.getByRole("checkbox", { name: "选择 无 SE/WAV" })).toBeChecked();
     expect(screen.getByRole("checkbox", { name: "选择 含 SE" })).not.toBeChecked();
     fireEvent.click(screen.getByRole("button", { name: "保存所选内容" }));
@@ -313,9 +316,9 @@ describe("NAS download entry", () => {
     await waitFor(() => expect(invoke).toHaveBeenCalledWith(channels.nasDownloadEnqueue, expect.anything()));
     expect(screen.getByRole("dialog")).toHaveAttribute("aria-busy", "true");
     rerender(<NasSaveButton work={{ ...work, rjCode: "RJ01000002", externalId: "RJ01000002" }} />);
-    await screen.findByRole("button", { name: "保存到 NAS" });
+    await screen.findByRole("button", { name: "保存到自建库" });
     await act(async () => enqueue.resolve({ ...job, state: "completed" }));
-    expect(screen.getByRole("button", { name: "保存到 NAS" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "保存到自建库" })).toBeEnabled();
     expect(screen.queryByText("所选文件已完整保存并加入 Kikoeru。")).toBeNull();
     expect(screen.queryByRole("dialog")).toBeNull();
   });
@@ -326,7 +329,7 @@ describe("NAS download entry", () => {
     const check = vi.fn().mockReturnValueOnce(lookup.promise).mockResolvedValue(inventory);
     const invoke = install({ [channels.nasDownloadInventory]: check, [channels.nasDownloadJobs]: list });
     const { container } = render(<NasSaveButton work={work} />);
-    const button = await screen.findByRole("button", { name: "正在检查 NAS 库存…" });
+    const button = await screen.findByRole("button", { name: "正在检查自建库…" });
     await waitFor(() => expect(list).toHaveBeenCalledTimes(1));
     expect(button.querySelector(".work-detail-spin")).toBeVisible();
     await act(async () => lookup.resolve({ ...inventory, state: "unknown", message: "库存未确认" }));
@@ -334,10 +337,10 @@ describe("NAS download entry", () => {
     expect(button.title).toContain("库存未确认");
     expect(button.title).toContain("下载服务请求超时");
     expect(button.firstElementChild).toHaveClass("nas-save-warning");
-    expect(container.textContent).toBe("NAS");
+    expect(container.textContent).toBe("重新检查库存");
     expect(screen.getAllByRole("button")).toHaveLength(1);
     fireEvent.click(button);
-    expect(await screen.findByRole("button", { name: "保存到 NAS" })).toBe(button);
+    expect(await screen.findByRole("button", { name: "保存到自建库" })).toBe(button);
     expect(button.querySelector(".nas-save-warning")).toBeNull();
     expect(list).toHaveBeenCalledTimes(2);
     expect(check).toHaveBeenCalledTimes(2);
@@ -351,27 +354,27 @@ describe("NAS download entry", () => {
     const list = vi.fn().mockReturnValueOnce(slow.promise).mockReturnValueOnce(retry.promise);
     const invoke = install({ [channels.nasDownloadJobs]: list });
     render(<NasSaveButton work={work} />);
-    const button = await screen.findByRole("button", { name: "保存到 NAS" });
+    const button = await screen.findByRole("button", { name: "保存到自建库" });
     await act(async () => slow.reject(new Error("下载服务超时")));
     expect(button.querySelector(".nas-save-warning")).toBeVisible();
     await act(async () => { fireEvent.click(button); });
     expect(button).toBeDisabled();
     expect(button.querySelector(".work-detail-spin")).toBeVisible();
     await act(async () => retry.resolve([]));
-    expect(button).toHaveAccessibleName("保存到 NAS");
+    expect(button).toHaveAccessibleName("保存到自建库");
     expect(button).toBeEnabled();
     expect(invoke).not.toHaveBeenCalledWith(channels.nasDownloadPreview, expect.anything());
   });
 
   it("blocks unknown inventory and permits a deliberate recheck", async () => {
-    const check = vi.fn().mockResolvedValueOnce({ ...inventory, state: "unknown", message: "测试 NAS 暂时不可达" }).mockResolvedValue(inventory);
+    const check = vi.fn().mockResolvedValueOnce({ ...inventory, state: "unknown", message: "测试下载服务暂时不可达" }).mockResolvedValue(inventory);
     const invoke = install({ [channels.nasDownloadInventory]: check });
     render(<NasSaveButton work={work} />);
     const retry = await screen.findByRole("button", { name: "重新检查库存" });
-    expect(retry).toHaveAccessibleDescription("测试 NAS 暂时不可达");
-    expect(screen.queryByRole("button", { name: "保存到 NAS" })).toBeNull();
+    expect(retry).toHaveAccessibleDescription("测试下载服务暂时不可达");
+    expect(screen.queryByRole("button", { name: "保存到自建库" })).toBeNull();
     fireEvent.click(retry);
-    expect(await screen.findByRole("button", { name: "保存到 NAS" })).toBeEnabled();
+    expect(await screen.findByRole("button", { name: "保存到自建库" })).toBeEnabled();
     expect(invoke).not.toHaveBeenCalledWith(channels.nasDownloadPreview, expect.anything());
     expect(invoke).not.toHaveBeenCalledWith(channels.nasDownloadEnqueue, expect.anything());
     expect(check).toHaveBeenCalledTimes(2);
@@ -382,10 +385,10 @@ describe("NAS download entry", () => {
     const invoke = install({ [channels.nasDownloadInventory]: check });
     render(<NasSaveButton work={work} />);
     const retry = await screen.findByRole("button", { name: "重新检查库存" });
-    expect(retry).toHaveAccessibleDescription("检查 NAS 库存失败：离线测试");
+    expect(retry).toHaveAccessibleDescription("检查自建库失败：离线测试");
     expect(retry.querySelector(".nas-save-warning")).toBeVisible();
     fireEvent.click(retry);
-    await waitFor(() => expect(screen.getByRole("button", { name: "保存到 NAS" })).toBeEnabled());
+    await waitFor(() => expect(screen.getByRole("button", { name: "保存到自建库" })).toBeEnabled());
     expect(invoke).not.toHaveBeenCalledWith(channels.nasDownloadEnqueue, expect.anything());
   });
 
@@ -395,7 +398,7 @@ describe("NAS download entry", () => {
     const invoke = install({ [channels.nasDownloadInventory]: check });
     render(<NasSaveButton work={work} />);
     await saveAllFiles();
-    expect(await screen.findByRole("button", { name: "已在 NAS 库中" })).toBeDisabled();
+    expect(await screen.findByRole("button", { name: "已入库" })).toBeDisabled();
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(invoke).not.toHaveBeenCalledWith(channels.nasDownloadEnqueue, expect.anything());
     expect(check).toHaveBeenCalledTimes(3);
@@ -485,7 +488,7 @@ describe("NAS download entry", () => {
     const load = vi.fn().mockRejectedValueOnce(new Error("请升级下载服务")).mockResolvedValueOnce(preview);
     const invoke = install({ [channels.nasDownloadPreview]: load });
     render(<NasSaveButton work={work} />);
-    fireEvent.click(await screen.findByRole("button", { name: "保存到 NAS" }));
+    fireEvent.click(await screen.findByRole("button", { name: "保存到自建库" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("读取下载内容失败：请升级下载服务");
     expect(screen.queryByRole("button", { name: "保存所选内容" })).toBeNull();
     expect(invoke).not.toHaveBeenCalledWith(channels.nasDownloadEnqueue, expect.anything());
@@ -498,13 +501,13 @@ describe("NAS download entry", () => {
     const pending = deferred<NasDownloadPreview>();
     const invoke = install({ [channels.nasDownloadPreview]: () => pending.promise });
     const { rerender } = render(<NasSaveButton work={work} />);
-    fireEvent.click(await screen.findByRole("button", { name: "保存到 NAS" }));
+    fireEvent.click(await screen.findByRole("button", { name: "保存到自建库" }));
     await waitFor(() => expect(invoke).toHaveBeenCalledWith(channels.nasDownloadPreview, { workId: job.workId, sourceUrl: job.sourceUrl }));
     rerender(<NasSaveButton work={{ ...work, rjCode: "RJ01000002", externalId: "RJ01000002" }} />);
-    await screen.findByRole("button", { name: "保存到 NAS" });
+    await screen.findByRole("button", { name: "保存到自建库" });
     await act(async () => pending.resolve(preview));
     expect(screen.queryByRole("dialog")).toBeNull();
-    expect(screen.getByRole("button", { name: "保存到 NAS" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "保存到自建库" })).toBeEnabled();
     expect(invoke).not.toHaveBeenCalledWith(channels.nasDownloadEnqueue, expect.anything());
   });
 
@@ -514,11 +517,11 @@ describe("NAS download entry", () => {
     const load = vi.fn().mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
     install({ [channels.nasDownloadPreview]: load });
     render(<NasSaveButton work={work} />);
-    fireEvent.click(await screen.findByRole("button", { name: "保存到 NAS" }));
+    fireEvent.click(await screen.findByRole("button", { name: "保存到自建库" }));
     await waitFor(() => expect(load).toHaveBeenCalledTimes(1));
     fireEvent.click(screen.getByRole("button", { name: "关闭下载内容选择" }));
     expect(screen.queryByRole("dialog")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "保存到 NAS" }));
+    fireEvent.click(screen.getByRole("button", { name: "保存到自建库" }));
     await waitFor(() => expect(load).toHaveBeenCalledTimes(2));
     await act(async () => first.resolve({ ...preview, title: "旧预览" }));
     expect(screen.getByText("正在检查库存并读取作品文件…")).toBeVisible();
@@ -534,17 +537,18 @@ describe("NAS download settings and jobs", () => {
   it("首次使用默认关闭，问号可用键盘查看，开启后才提供添加入口", async () => {
     const invoke = install({ [channels.nasDownloadConfig]: () => ({ serviceUrl: "", hasToken: false }) });
     render(<NasDownloadSettings />);
-    const toggle = screen.getByRole("switch", { name: "启用 NAS 下载" });
+    const toggle = screen.getByRole("switch", { name: "启用自建库下载" });
     await waitFor(() => expect(toggle).toBeEnabled());
     expect(toggle).not.toBeChecked();
-    const help = screen.getByRole("button", { name: "了解 NAS 下载" });
+    const help = screen.getByRole("button", { name: "了解自建库下载" });
     fireEvent.focus(help);
     expect(screen.getByRole("tooltip")).toHaveTextContent(/ASMR.ONE.*Kikoeru/);
+    expect(screen.getByRole("tooltip")).toHaveTextContent(/目标库由当前下载服务决定/);
     fireEvent.keyDown(help, { key: "Escape" });
     expect(screen.queryByRole("tooltip")).toBeNull();
-    expect(screen.queryByRole("button", { name: "添加NAS 下载服务" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "添加下载服务" })).toBeNull();
     fireEvent.click(toggle);
-    expect(await screen.findByRole("button", { name: "添加NAS 下载服务" })).toBeVisible();
+    expect(await screen.findByRole("button", { name: "添加下载服务" })).toBeVisible();
     expect(invoke).not.toHaveBeenCalledWith(channels.nasDownloadJobs);
   });
 
@@ -555,11 +559,11 @@ describe("NAS download settings and jobs", () => {
       const invoke = install({ [channels.nasDownloadJobs]: list });
       const view = render(<NasDownloadSettings />);
       await act(async () => {});
-      const toggle = () => screen.getByRole("switch", { name: "启用 NAS 下载" });
+      const toggle = () => screen.getByRole("switch", { name: "启用自建库下载" });
       expect(toggle()).toBeChecked();
       expect(screen.getByText(job.title)).toBeVisible();
       fireEvent.click(toggle());
-      expect(screen.queryByRole("heading", { name: "NAS 下载任务" })).toBeNull();
+      expect(screen.queryByRole("heading", { name: "自建库下载任务" })).toBeNull();
       await act(async () => vi.advanceTimersByTimeAsync(10_000));
       expect(list).toHaveBeenCalledTimes(1);
       expect(invoke).not.toHaveBeenCalledWith(channels.nasDownloadConfigure, expect.anything());
@@ -570,7 +574,7 @@ describe("NAS download settings and jobs", () => {
       expect(toggle()).not.toBeChecked();
       expect(invoke).not.toHaveBeenCalled();
       await act(async () => { fireEvent.click(toggle()); });
-      expect(screen.getByLabelText("已保存的NAS 下载服务")).toHaveValue(config.serviceUrl);
+      expect(screen.getByLabelText("已保存的下载服务")).toHaveValue(config.serviceUrl);
       expect(list).toHaveBeenCalledTimes(2);
     } finally { vi.useRealTimers(); }
   });
@@ -580,7 +584,7 @@ describe("NAS download settings and jobs", () => {
     render(<NasDownloadSettings />);
     await screen.findByText(job.title);
     vi.spyOn(Storage.prototype, "setItem").mockImplementationOnce(() => { throw new Error("full"); });
-    const toggle = screen.getByRole("switch", { name: "启用 NAS 下载" });
+    const toggle = screen.getByRole("switch", { name: "启用自建库下载" });
     fireEvent.click(toggle);
     expect(toggle).toBeChecked();
     expect(screen.getByRole("alert")).toHaveTextContent("开关保存失败");
@@ -591,13 +595,13 @@ describe("NAS download settings and jobs", () => {
     const invoke = install();
     window.dlsitePlayer.supportsNasDownload = false;
     const { rerender, container } = render(<SettingsView />);
-    expect(screen.queryByRole("form", { name: "NAS 下载连接设置" })).toBeNull();
+    expect(screen.queryByRole("form", { name: "下载服务连接设置" })).toBeNull();
     window.dlsitePlayer.supportsNasDownload = true;
     rerender(<SettingsView />);
-    expect(await screen.findByLabelText("已保存的NAS 下载服务")).toHaveValue(config.serviceUrl);
+    expect(await screen.findByLabelText("已保存的下载服务")).toHaveValue(config.serviceUrl);
     expect(screen.queryByLabelText("下载服务 API 令牌")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "编辑NAS 下载服务" }));
-    expect(screen.getByLabelText("NAS 下载服务地址")).toHaveValue(config.serviceUrl);
+    fireEvent.click(screen.getByRole("button", { name: "编辑下载服务" }));
+    expect(screen.getByLabelText("下载服务地址")).toHaveValue(config.serviceUrl);
     expect(screen.getByLabelText("下载服务 API 令牌")).toHaveValue("");
     expect(screen.getByLabelText("下载服务 API 令牌")).toHaveAttribute("type", "password");
     expect(screen.getByLabelText("下载服务 API 令牌")).toHaveAttribute("placeholder", "令牌已安全保存，留空可继续使用");
@@ -609,17 +613,17 @@ describe("NAS download settings and jobs", () => {
     const next = { ...config, serviceUrl: "http://nas.example.test:8081" };
     const invoke = install({ [channels.nasDownloadConfigure]: () => next });
     render(<NasDownloadSettings />);
-    fireEvent.click(await screen.findByRole("button", { name: "添加NAS 下载服务" }));
-    expect(screen.getByLabelText("NAS 下载服务地址")).toHaveValue("");
-    fireEvent.change(screen.getByLabelText("NAS 下载服务地址"), { target: { value: next.serviceUrl } });
+    fireEvent.click(await screen.findByRole("button", { name: "添加下载服务" }));
+    expect(screen.getByLabelText("下载服务地址")).toHaveValue("");
+    fireEvent.change(screen.getByLabelText("下载服务地址"), { target: { value: next.serviceUrl } });
     fireEvent.change(screen.getByLabelText("下载服务 API 令牌"), { target: { value: "secret-new-token" } });
-    expect(screen.queryByRole("button", { name: "检测 NAS 连接" })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "保存 NAS 设置" }));
+    expect(screen.queryByRole("button", { name: "检测下载服务" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "保存下载设置" }));
     await waitFor(() => expect(invoke).toHaveBeenCalledWith(channels.nasDownloadConfigure, { serviceUrl: next.serviceUrl, token: "secret-new-token" }));
-    expect(await screen.findByRole("status")).toHaveTextContent("NAS 下载设置已保存。");
+    expect(await screen.findByRole("status")).toHaveTextContent("下载设置已保存。");
     expect(screen.queryByLabelText("下载服务 API 令牌")).toBeNull();
-    expect(screen.getByLabelText("已保存的NAS 下载服务")).toHaveValue(next.serviceUrl);
-    const health = await screen.findByLabelText("NAS 下载服务状态");
+    expect(screen.getByLabelText("已保存的下载服务")).toHaveValue(next.serviceUrl);
+    const health = await screen.findByLabelText("下载服务状态");
     expect(health).toHaveTextContent("独立代理正常");
     expect(health).toHaveTextContent("剩余空间10.0 GB");
   });
@@ -627,13 +631,13 @@ describe("NAS download settings and jobs", () => {
   it("omits an empty token for the same service and keeps saved config after a connection failure", async () => {
     const invoke = install({ [channels.nasDownloadConfigure]: () => { throw new Error("代理不可用"); } });
     render(<NasDownloadSettings />);
-    fireEvent.click(await screen.findByRole("button", { name: "编辑NAS 下载服务" }));
-    fireEvent.click(screen.getByRole("button", { name: "保存 NAS 设置" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("保存或连接 NAS 失败：代理不可用");
+    fireEvent.click(await screen.findByRole("button", { name: "编辑下载服务" }));
+    fireEvent.click(screen.getByRole("button", { name: "保存下载设置" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("保存设置或连接下载服务失败：代理不可用");
     expect(invoke).toHaveBeenCalledWith(channels.nasDownloadConfigure, { serviceUrl: config.serviceUrl });
-    expect(screen.getByLabelText("NAS 下载服务地址")).toHaveValue(config.serviceUrl);
+    expect(screen.getByLabelText("下载服务地址")).toHaveValue(config.serviceUrl);
     fireEvent.click(screen.getByRole("button", { name: "取消" }));
-    expect(screen.getByLabelText("已保存的NAS 下载服务")).toHaveValue(config.serviceUrl);
+    expect(screen.getByLabelText("已保存的下载服务")).toHaveValue(config.serviceUrl);
   });
 
   it("switches by address alone and ignores the old server's late response", async () => {
@@ -646,7 +650,7 @@ describe("NAS download settings and jobs", () => {
       [channels.nasDownloadJobs]: list,
     });
     render(<NasDownloadSettings />);
-    const picker = await screen.findByLabelText("已保存的NAS 下载服务");
+    const picker = await screen.findByLabelText("已保存的下载服务");
     fireEvent.change(picker, { target: { value: next } });
     await waitFor(() => expect(picker).toHaveValue(next));
     expect(invoke).toHaveBeenCalledWith(channels.nasDownloadConfigure, { serviceUrl: next });
@@ -656,7 +660,7 @@ describe("NAS download settings and jobs", () => {
     expect(screen.getByText(/还没有下载任务/)).toBeVisible();
   });
 
-  it.each(["已缓存", "正在读取", "先离开设置", "无自建库时先离开设置"])("切换下载服务后重查同一作品，不复用旧 NAS 的仓检结果（%s）", async timing => {
+  it.each(["已缓存", "正在读取", "先离开设置", "无自建库时先离开设置"])("切换下载服务后重查同一作品，不复用旧服务的仓检结果（%s）", async timing => {
     const client = new QueryClient();
     const root = { id: 1, type: "kikoeru", path: "http://127.0.0.1:8081", name: "自建库", workDirectoryDepth: 1,
       status: "available", lastScannedAt: null, lastSeenAt: null, lastError: null, workCount: 0 } as const;
@@ -688,15 +692,19 @@ describe("NAS download settings and jobs", () => {
     }
     const page = (settings: boolean) => <QueryClientProvider client={client}><Page settings={settings} /></QueryClientProvider>;
     const view = render(page(false));
-    await screen.findByRole("button", { name: timing === "正在读取" ? "正在检查 NAS 库存…" : "NAS 已有文件" });
+    await screen.findByRole("button", { name: timing === "正在读取" ? "正在检查自建库…" : "已有文件" });
     view.rerender(page(true));
-    fireEvent.change(await screen.findByLabelText("已保存的NAS 下载服务"), { target: { value: next } });
-    if (!leaveEarly) await screen.findByText("NAS 下载设置已保存。");
+    fireEvent.change(await screen.findByLabelText("已保存的下载服务"), { target: { value: next } });
+    if (!leaveEarly) await screen.findByText("下载设置已保存。");
     view.rerender(page(false));
-    if (leaveEarly) await screen.findByRole("button", { name: "NAS 已有文件" });
+    if (leaveEarly) await screen.findByRole("button", { name: "已有文件" });
     await act(async () => { save.resolve(); old.resolve(); });
-    expect(await screen.findByRole("button", { name: "保存到 NAS" })).toBeEnabled();
+    expect(await screen.findByRole("button", { name: "保存到自建库" })).toBeEnabled();
     expect(check).toHaveBeenCalledTimes(standalone ? 3 : 2);
+    const dialog = await openSelection();
+    expect(within(dialog).getByText(next)).toBeVisible();
+    expect(dialog).not.toHaveTextContent(config.serviceUrl);
+    expect(dialog).not.toHaveTextContent(root.path);
   });
 
   it("切换服务时离开再回到设置，成功后同步更新服务地址和任务", async () => {
@@ -715,12 +723,12 @@ describe("NAS download settings and jobs", () => {
       },
     });
     const view = render(<NasDownloadSettings />);
-    fireEvent.change(await screen.findByLabelText("已保存的NAS 下载服务"), { target: { value: next } });
+    fireEvent.change(await screen.findByLabelText("已保存的下载服务"), { target: { value: next } });
     view.unmount();
     render(<NasDownloadSettings />);
     await screen.findByText(job.title);
     await act(async () => { save.resolve(); });
-    expect(screen.getByLabelText("已保存的NAS 下载服务")).toHaveValue(next);
+    expect(screen.getByLabelText("已保存的下载服务")).toHaveValue(next);
     expect(screen.queryByRole("button", { name: "暂停 " + job.workId })).toBeNull();
     expect(screen.getByText(/还没有下载任务/)).toBeVisible();
   });
@@ -734,10 +742,10 @@ describe("NAS download settings and jobs", () => {
     });
     render(<NasDownloadSettings />);
     await screen.findByText(job.title);
-    fireEvent.click(screen.getByRole("button", { name: "编辑NAS 下载服务" }));
+    fireEvent.click(screen.getByRole("button", { name: "编辑下载服务" }));
     fireEvent.change(screen.getByLabelText("下载服务 API 令牌"), { target: { value: "new-test-token" } });
-    fireEvent.click(screen.getByRole("button", { name: "保存 NAS 设置" }));
-    await screen.findByText(/读取 NAS 下载任务失败/);
+    fireEvent.click(screen.getByRole("button", { name: "保存下载设置" }));
+    await screen.findByText(/读取自建库下载任务失败/);
     expect(screen.queryByRole("button", { name: "暂停 " + job.workId })).toBeNull();
     expect(screen.queryByText(job.title)).toBeNull();
   });
@@ -745,11 +753,11 @@ describe("NAS download settings and jobs", () => {
   it("requires an explicit confirmation to remove a NAS connection", async () => {
     const invoke = install({ [channels.nasDownloadConfigure]: () => ({ serviceUrl: "", hasToken: false }) });
     render(<NasDownloadSettings />);
-    fireEvent.click(await screen.findByRole("button", { name: "编辑NAS 下载服务" }));
+    fireEvent.click(await screen.findByRole("button", { name: "编辑下载服务" }));
     fireEvent.click(screen.getByRole("button", { name: "移除连接" }));
     expect(invoke).not.toHaveBeenCalledWith(channels.nasDownloadConfigure, expect.anything());
     fireEvent.click(screen.getByRole("button", { name: "确认移除" }));
-    expect(await screen.findByRole("status")).toHaveTextContent("已移除 NAS 下载连接");
+    expect(await screen.findByRole("status")).toHaveTextContent("已移除下载服务连接");
     expect(invoke).toHaveBeenCalledWith(channels.nasDownloadConfigure, { serviceUrl: "" });
   });
 
@@ -831,12 +839,12 @@ describe("NAS download settings and jobs", () => {
   });
 
   it("preserves displayed jobs when refreshing fails and allows a later refresh", async () => {
-    const list = vi.fn().mockResolvedValueOnce([job]).mockRejectedValueOnce(new Error("NAS 暂时离线")).mockResolvedValueOnce([{ ...job, state: "completed" }]);
+    const list = vi.fn().mockResolvedValueOnce([job]).mockRejectedValueOnce(new Error("下载服务暂时离线")).mockResolvedValueOnce([{ ...job, state: "completed" }]);
     install({ [channels.nasDownloadJobs]: list });
     render(<NasDownloadSettings />);
     await screen.findByRole("button", { name: "暂停 RJ01000001" });
     fireEvent.click(screen.getByRole("button", { name: "刷新任务" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("读取 NAS 下载任务失败：NAS 暂时离线");
+    expect(await screen.findByRole("alert")).toHaveTextContent("读取自建库下载任务失败：下载服务暂时离线");
     expect(screen.getByRole("button", { name: "暂停 RJ01000001" })).toBeVisible();
     expect(screen.getByRole("progressbar", { name: "RJ01000001 下载进度" })).toHaveAttribute("value", "400");
     fireEvent.click(screen.getByRole("button", { name: "刷新任务" }));
@@ -880,9 +888,9 @@ describe("NAS download settings and jobs", () => {
     const load = vi.fn().mockRejectedValueOnce(new Error("暂不可读")).mockResolvedValueOnce(config);
     install({ [channels.nasDownloadConfig]: load });
     render(<NasDownloadSettings />);
-    expect(await screen.findByRole("alert")).toHaveTextContent("读取 NAS 配置失败：暂不可读");
-    expect(screen.queryByRole("button", { name: "添加NAS 下载服务" })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "重新读取 NAS 设置" }));
-    expect(await screen.findByLabelText("已保存的NAS 下载服务")).toHaveValue(config.serviceUrl);
+    expect(await screen.findByRole("alert")).toHaveTextContent("读取下载服务配置失败：暂不可读");
+    expect(screen.queryByRole("button", { name: "添加下载服务" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "重新读取下载设置" }));
+    expect(await screen.findByLabelText("已保存的下载服务")).toHaveValue(config.serviceUrl);
   });
 });

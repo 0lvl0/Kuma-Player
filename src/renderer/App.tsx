@@ -6,7 +6,8 @@ import { isOfflineWorkId } from "../shared/offline";
 import { api } from "./api/client";
 import connectionArt from "./assets/kuma-cloud-library.webp";
 import { useImageLightbox } from "./hooks/useImageLightbox";
-import { clearCoverPool, clearLocalCovers, prepareCatalogCovers } from "./hooks/coverPool";
+import { clearCoverPool, clearLocalCovers, imageChanged, prepareCatalogCovers } from "./hooks/coverPool";
+import { imageKey } from "./hooks/imageUpdate";
 import { cardPreview } from "./components/CardArtwork";
 import { clearLocalSubtitles, clearRemoteSubtitles, clearSourceSubtitles } from "./hooks/remoteSubtitles";
 import { useCachedMediaUrl } from "./hooks/useCachedMediaUrl";
@@ -17,6 +18,7 @@ import { useLibrarySearch } from "./hooks/useLibrarySearch";
 import { useRecentPlayback } from "./hooks/useRecentPlayback";
 import { applyWorkEdit, keepsLocalTitle, useWorkEdits, type WorkEdit } from "./hooks/useWorkEdits";
 import { readPreference, rememberPreference } from "./uiPreferences";
+import { readNasDownloadPreference } from "./nasDownloadPreference";
 import { PlaybackScrubContext, type PlaybackScrubScope } from "./hooks/usePlaybackScrub";
 import { useNowPlayingQueue } from "./hooks/useNowPlayingQueue";
 import { usePlayerTransition } from "./hooks/usePlayerTransition";
@@ -42,6 +44,7 @@ import { VoiceComicLibraryView, type VoiceComicVersion, type VoiceComicWork } fr
 import { ComicRemoteDialog } from "./components/ComicRemoteDialog";
 import { VoiceComicDetail } from "./components/VoiceComicDetail";
 import { WorkDetail, type MediaSelection } from "./components/WorkDetail";
+import type { KikoeruDeleteResult } from "./components/KikoeruDeleteButton";
 import { useKikoeruSource } from "./components/KikoeruSourceHint";
 import { FavoriteContext, remoteWorkSnapshot, resolveFavorites, useWorkFavorites } from "./components/WorkFavorites";
 import { DetailCollectionButton, type CollectionTarget } from "./components/DetailCollectionButton";
@@ -257,6 +260,14 @@ function formatScanProgress(progress: ScanProgress, importing: boolean): string 
 
 export default function App() {
   const desktop = window.dlsitePlayer;
+  const checkedDownloads = useRef(false);
+  useEffect(() => {
+    if (checkedDownloads.current || !desktop?.supportsNasDownload || readNasDownloadPreference() !== true) return;
+    checkedDownloads.current = true;
+    // Reading the local config resumes pending native jobs in the host. Let
+    // startup continue even when credentials are unavailable until unlock.
+    void api.invoke(channels.nasDownloadConfig, { resume: true }).catch(() => {});
+  }, [desktop?.supportsNasDownload]);
   const [queryClient] = useState(() => new QueryClient({
     defaultOptions: { queries: { refetchOnWindowFocus: false } },
   }));
@@ -2445,6 +2456,33 @@ function AppContent() {
     await handleRefreshKikoeruFiles(detail, !window.dlsitePlayer?.isTauri, !!warm);
   }, [cancelPendingPlayback, handleRefreshKikoeruFiles, queryClient, resolveWorkRoot, expiredAsmr, expiredKikoeru, openServerSettings]);
 
+  // A local history card can outlive its connection or point to an old
+  // account. Offer deletion only for the current self-hosted server's detail.
+  const kikoeruDeleteTarget = window.dlsitePlayer?.supportsKikoeruDelete && selectedWork?.sourceType === "kikoeru"
+    && !showingOffline && !detailCatalogHidden && detailRoot?.status === "available" && detailRoot === kikoeruRoot
+    && kikoeru.detailQuery.isSuccess && kikoeru.detailQuery.data?.id === selectedWork.id
+    ? { rootId: detailRoot.id, workId: upstreamWorkId(selectedWork) } : undefined;
+  const handleKikoeruDeleted = (result: KikoeruDeleteResult) => {
+    if (!selectedWork || !kikoeruDeleteTarget || !kikoeru.forgetDeletedWork(kikoeruDeleteTarget.workId, result.workId)) return;
+    const id = selectedWork.id;
+    if (preparing.current === id) cancelPendingPlayback();
+    playback.detachSource(work => work.id === id);
+    clearRemoteSubtitles(id);
+    const cover = selectedWork.coverPath && imageKey(selectedWork.coverPath);
+    if (cover) imageChanged({ removed: cover });
+    setDownloadSource(current => current?.id === id ? null : current);
+    setLocation(current => current?.origin?.work.id === id ? { ...current, origin: undefined } : current);
+    if (selectedWorkRef.current?.id === id) {
+      fileRefreshRequestRef.current++;
+      setFileRefresh(null);
+      lightbox.closeLightbox();
+      closeWork();
+    }
+    const text = result.filesDeleted ? `已删除 ${result.workId} 和服务器上的作品目录。`
+      : `已从 Kikoeru 移除 ${result.workId}，已保留作品文件。`;
+    setSuccessNotice({ text: result.warning || text });
+  };
+
   const listPaused = remote.listQuery.isPaused;
   const remoteListStatus = pageData ? "ready"
     : remotePending || (remoteRoot && remote.listQuery.isPending && !listPaused) ? "loading"
@@ -2604,6 +2642,7 @@ function AppContent() {
           if (!visible && settingsServer === "kikoeru") setSettingsRoute({ from: settingsSource });
         }}
         kikoeruServerUrl={kikoeruRoot?.path ?? ""}
+        kikoeruRootId={kikoeruRoot?.id}
         asmrServerUrl={asmrRoot?.path ?? ""}
         isConnectingKikoeru={startupConnectionPending || kikoeru.isConnecting}
         isConnectingAsmr={startupAsmrPending || asmrLibrary.isConnecting}
@@ -2706,6 +2745,8 @@ function AppContent() {
             ? () => downloads.setSource(selectedWork) : undefined}
           selfHostedSource={selfHostedSource}
           onOpenSelfHosted={handleOpenKikoeruDetails}
+          kikoeruDeleteTarget={kikoeruDeleteTarget}
+          onKikoeruDeleted={handleKikoeruDeleted}
           collectionAction={window.dlsitePlayer?.isTauri
             ? <DetailCollectionButton key={selectedWork.id} work={selectedWork} collections={storedCollections} onAdd={addCollectionItem} />
             : undefined}

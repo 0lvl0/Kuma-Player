@@ -80,6 +80,9 @@ pub(crate) async fn routes(
         service.read(core)
     };
     let mut profiles = core.blocking(load).await?;
+    if profiles.native.is_some() {
+        return Err("原生下载沿用 Kikoeru 的连接线路，请在 Kikoeru 设置中修改。".into());
+    }
     let p = profiles.current().ok_or(routes::CHANGED)?.clone();
     if input["primary"] != p.url {
         return Err(routes::CHANGED.into());
@@ -94,7 +97,7 @@ pub(crate) async fn routes(
             if !profiles.entries.contains_key(&pref.alternate) {
                 let token = input["token"].as_str().unwrap_or_default().trim();
                 if token != p.token {
-                    return Err("备用地址需使用同一服务的密钥。".into());
+                    return Err("备用地址需使用同一服务的访问凭据。".into());
                 }
                 profiles.select(
                     service,

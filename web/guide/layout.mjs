@@ -6,7 +6,7 @@ export const groups = [
     local: '本地文件', asmr: 'ASMR.ONE', kikoeru: 'Kikoeru', comics: '音声漫画', playback: '播放与字幕',
     lists: '收藏与列表', cache: '媒体缓存',
   }],
-  ['自建服务', 'database', { nas: 'NAS 下载', deploy: '部署下载服务' }],
+  ['自建服务', 'database', { nas: '自建库下载', deploy: '部署下载服务' }],
   ['帮助', 'question', { faq: '常见问题', diagnostics: '播放诊断' }],
 ]
 export const titles = Object.assign({}, ...groups.map(g => g[2]))
@@ -74,7 +74,7 @@ ${body}
   <nav aria-label="全部文章">${outline(id, base + 'wiki/')}</nav>
 </dialog>
 <dialog class="lookup" aria-label="搜索文档">
-  <div class="find-field">${icon('magnifying-glass')}<input type="search" aria-label="搜索关键词" placeholder="搜索文档，如 NAS、字幕、侧载" autocomplete="off" autofocus>${close}</div>
+  <div class="find-field">${icon('magnifying-glass')}<input type="search" aria-label="搜索关键词" placeholder="搜索文档，如自建库、字幕、侧载" autocomplete="off" autofocus>${close}</div>
   <p class="result-count" role="status"></p><div class="results"></div>
 </dialog>
 <dialog class="viewer" aria-label="查看大图">${close}<img alt=""></dialog>

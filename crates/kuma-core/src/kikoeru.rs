@@ -2,6 +2,8 @@
 //! ASMR origins share an account. No API secrets cross the renderer boundary.
 
 mod catalog;
+mod delete;
+pub(crate) mod native;
 mod playlists;
 mod session;
 #[cfg(test)]
@@ -39,6 +41,7 @@ pub(crate) const REMOVED_ROOT_PREFIX: &str = "kikoeru:removed:";
 
 #[derive(Default)]
 pub(crate) struct State {
+    pending_delete: Mutex<Option<delete::Confirmation>>,
     grant_epoch: Arc<AtomicU64>,
     probes: AsyncMutex<Option<(Instant, Vec<Value>)>>,
     renewals: Mutex<HashMap<[u8; 32], session::Renewal>>,
@@ -487,7 +490,7 @@ pub(crate) fn resource_scope(
     resource_owner(core, url, work_id).map(|(_, scope)| scope)
 }
 
-// Bind all requests in one NAS inventory check to the same logical sources.
+// Bind all requests in one self-hosted library inventory check to the same logical sources.
 // Token renewal and LAN/WAN changes do not change an account's identity.
 #[derive(PartialEq, Eq)]
 pub(crate) struct InventorySources(Vec<Root>);
@@ -663,6 +666,8 @@ pub async fn dispatch(core: &Arc<Core>, channel: &str, payload: Value) -> Result
                 .await
         }
         "kikoeru:connect" => session::connect(core, &payload).await,
+        "kikoeru:prepareDelete" => delete::prepare(core, &payload).await,
+        "kikoeru:deleteWork" => delete::execute(core, &payload).await,
         "kikoeru:asmrProbe" => {
             if payload.get("force").is_some_and(|v| !v.is_boolean()) {
                 return Err(invalid("测速参数无效。"));

@@ -35,7 +35,16 @@ Kuma Player 是一款跨平台音声播放器，支持 macOS、Windows、iOS、i
 
 [Windows 建库指南](https://0lvl0.github.io/Kuma-Player/wiki/kikoeru.html#windows) · [连接与线路设置](web/guide/articles/kikoeru.md) · [Kikoeru 服务端](https://number17.online/docs/kikoeru-server/) · [Docker 镜像说明](https://hub.docker.com/r/number17/kikoeru)
 
-使用 NAS 时，还可以配置[下载服务](docs/nas-download.md)，将选中的文件保存到 NAS 并交给 Kikoeru 扫描。
+## 保存作品到 Kikoeru 音声库
+
+**开发版**在「设置 → 自建库下载」选择下载方式，再到 ASMR.ONE 作品详情点「保存到自建库」。等任务显示「已入库」，在对应的 Kikoeru 音声库按 RJ 编号搜索和播放。
+
+- **Kikoeru 原生下载**　使用已连接的 Kikoeru，选择服务器上的本地音声库，无需另装下载服务。开启用户验证时需以 `admin` 登录。如果中途退出播放器，Kikoeru 会继续下载。重新打开播放器后，可继续请求扫描和确认入库。
+- **独立下载服务**　已有的服务地址和 API 令牌可以继续使用。需要关闭播放器后仍能自动下载、重试和请求扫描时，可[单独部署下载服务](web/guide/articles/deploy.md)。
+
+**已发布的 0.3.2** 使用独立下载服务，入口为「设置 → NAS 下载」。Kikoeru 原生下载和播放器内删除自建库作品仅在开发版提供。
+
+[两种下载方式的设置与限制](docs/nas-download.md) · [文件选择与任务状态](web/guide/articles/nas.md) · [删除作品和重新保存](docs/nas-download.md#删除作品和重新保存)
 
 ## 音声漫画
 

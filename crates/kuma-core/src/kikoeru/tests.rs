@@ -931,13 +931,13 @@ async fn inventory_rechecks_the_download_profile_after_waiting_for_kikoeru() {
                 resume.notify_one();
             }
         );
-        assert!(stale.unwrap_err().contains("NAS 配置已变更"));
+        assert!(stale.unwrap_err().contains("下载服务配置已变更"));
         assert_eq!(
             core.dispatch("nasDownload:inventory", query).await.unwrap()["state"],
             "missing"
         );
         drop(core);
-        // A catalog-only lookup does not require opening the NAS credential store.
+        // A catalog-only lookup does not require opening the downloader credential store.
         let locked =
             Core::with_key_source(temp.path().into(), || panic!("unexpected key access")).unwrap();
         let selected = locked
