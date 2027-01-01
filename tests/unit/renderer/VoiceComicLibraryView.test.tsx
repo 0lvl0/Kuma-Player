@@ -97,7 +97,7 @@ describe("VoiceComicLibraryView", () => {
     const onOpenSettings = vi.fn();
     render(<VoiceComicLibraryView unconnectedArt="kuma.jpg" onOpenSettings={onOpenSettings} />);
     expect(screen.getByAltText("")).toHaveAttribute("src", "kuma.jpg");
-    fireEvent.click(screen.getByRole("button", { name: "打开音声漫画设置" }));
+    fireEvent.click(screen.getByRole("button", { name: "设置远程音声漫画" }));
     expect(onOpenSettings).toHaveBeenCalledOnce();
   });
 

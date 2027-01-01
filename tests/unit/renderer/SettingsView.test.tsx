@@ -538,23 +538,23 @@ describe("SettingsView", () => {
     const onSetup = vi.fn().mockRejectedValueOnce(new Error("连接失败")).mockResolvedValueOnce(undefined);
     render(<SettingsView voiceComicEnabled voiceComicConnection={{ configured: true, needsSetup: false, serviceUrl: "https://comics.example.test/old" }}
       onSetupVoiceComic={onSetup} />);
-    const form = within(screen.getByRole("form", { name: "音声漫画连接" }));
-    fireEvent.click(form.getByRole("button", { name: "编辑音声漫画连接" }));
-    const address = form.getByRole("textbox", { name: "音声漫画服务地址" });
-    const token = form.getByLabelText("音声漫画访问密钥");
-    const save = form.getByRole("button", { name: "保存并连接音声漫画" });
+    const form = within(screen.getByRole("form", { name: "远程音声漫画连接" }));
+    fireEvent.click(form.getByRole("button", { name: "编辑远程音声漫画连接" }));
+    const address = form.getByRole("textbox", { name: "远程音声漫画服务地址" });
+    const token = form.getByLabelText("远程音声漫画访问密钥");
+    const save = form.getByRole("button", { name: "保存并连接远程音声漫画" });
     expect(address).toHaveValue("https://comics.example.test/old");
     expect(token).toHaveValue("");
     fireEvent.change(address, { target: { value: "https://media.example.test/comics" } });
-    fireEvent.change(form.getByLabelText("音声漫画访问密钥"), { target: { value: "fixture-token" } });
+    fireEvent.change(form.getByLabelText("远程音声漫画访问密钥"), { target: { value: "fixture-token" } });
     fireEvent.click(save);
     expect(await form.findByRole("alert")).toHaveTextContent("连接失败");
     expect(address).toHaveValue("https://media.example.test/comics");
-    expect(form.getByLabelText("音声漫画访问密钥")).toHaveValue("fixture-token");
+    expect(form.getByLabelText("远程音声漫画访问密钥")).toHaveValue("fixture-token");
     fireEvent.click(save);
     expect(onSetup).toHaveBeenLastCalledWith({ serviceUrl: "https://media.example.test/comics", token: "fixture-token" });
     expect(await form.findByRole("status")).toHaveTextContent("连接设置已保存。");
-    expect(form.queryByLabelText("音声漫画访问密钥")).toBeNull();
+    expect(form.queryByLabelText("远程音声漫画访问密钥")).toBeNull();
   });
 
   it("persists the selected library page size immediately", () => {

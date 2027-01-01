@@ -26,16 +26,20 @@ describe("最近播放来源与媒体类型", () => {
     expect(screen.getByText("音轨 · 01.wav").closest("small")).toHaveTextContent(`${name} · 音轨 · 01.wav`);
   });
 
-  it("漫画与普通视频区分标记并保留版本和进度，离开最近播放时去掉标记", () => {
-    const comic = { ...work, progress: 0.5, metadataJson: { voiceComicLastPlayedMediaId: "last" } };
-    const { rerender } = render(<WorkCard work={comic} recent showProgress onSelect={vi.fn()} />);
+  it.each([
+    ["local", "本地音声漫画"],
+    ["server", "远程音声漫画"],
+  ])("同名漫画标明来源 %s 并保留版本和进度，离开最近播放时去掉角标", (id, source) => {
+    const comic = { ...work, id: `voice-comic:${id}:work-1`, progress: 0.5, metadataJson: { voiceComicLastPlayedMediaId: "last" } };
+    const { rerender } = render(<WorkCard work={comic} recent distinguishSource showProgress onSelect={vi.fn()} />);
     expect(screen.getByRole("article")).toHaveAttribute("data-recent-source", "comic");
     expect(screen.getByText("漫画")).toBeVisible();
-    expect(screen.getByText("音声漫画").closest("small")).toHaveTextContent("音声漫画 · 日文原版");
-    expect(screen.getByRole("button")).toHaveAccessibleDescription("播放进度 50%");
+    expect(screen.getByText(source).closest("small")).toHaveTextContent(`${source} · 日文原版`);
+    expect(screen.getByRole("button", { name: `打开作品 测试漫画 · ${source}` })).toHaveAccessibleDescription("播放进度 50%");
     rerender(<WorkCard work={comic} showProgress onSelect={vi.fn()} />);
     expect(screen.getByRole("article")).not.toHaveAttribute("data-recent-source");
     expect(screen.queryByText("漫画")).toBeNull();
+    expect(screen.getByText(`${source} · 日文原版`)).toBeVisible();
   });
 
   it("离线下载和本地作品分开标记，没有播放类型信息时不猜测", () => {
@@ -60,14 +64,14 @@ describe("recent voice-comic card labels", () => {
     render(<WorkCard work={{ ...work, metadataJson: {
       voiceComicLastPlayedMediaId: "last-video", voiceComicEditions: { "last-video": edition },
     } }} onSelect={vi.fn()} />);
-    expect(screen.getByText(`音声漫画 · ${label}`)).toBeVisible();
+    expect(screen.getByText(`远程音声漫画 · ${label}`)).toBeVisible();
     expect(screen.queryByText("已同步")).toBeNull();
     expect(screen.queryByText(/手动|未知|有字幕|无字幕/)).toBeNull();
   });
 
   it("omits a version label when no last played version was recorded", () => {
     render(<WorkCard work={{ ...work, metadataJson: { voiceComicEditions: { first: "translated", second: "original" } } }} onSelect={vi.fn()} />);
-    expect(screen.getByText("音声漫画")).toBeVisible();
+    expect(screen.getByText("远程音声漫画")).toBeVisible();
     expect(screen.queryByText(/手动|未知|有字幕|无字幕/)).toBeNull();
   });
 
@@ -76,7 +80,7 @@ describe("recent voice-comic card labels", () => {
     const { rerender } = render(<WorkCard work={audio} onSelect={vi.fn()} />);
     expect(screen.getByText("手动 · 未知语言")).toBeVisible();
     expect(screen.queryByTitle("有字幕")).toBeNull();
-    expect(screen.queryByText("音声漫画")).toBeNull();
+    expect(screen.queryByText(/音声漫画/)).toBeNull();
     rerender(<WorkCard work={{ ...audio, hasSubtitles: true }} onSelect={vi.fn()} />);
     expect(screen.getByTitle("有字幕")).toBeVisible();
   });

@@ -39,9 +39,16 @@ Kuma Player 是一款跨平台音声播放器，支持 macOS、Windows、iOS、i
 
 ## 音声漫画
 
-只播放视频时，直接添加本地文件夹即可。想在「音声漫画」里按编号合并版本，可以下载[音声漫画服务包](https://github.com/0lvl0/Kuma-Player/releases/download/v0.3.2/Kuma-Voice-Comic-0.3.2.zip)。电脑上可用 Node.js 24 和 FFmpeg 直接启动，NAS 上用 Docker Compose 共享给多台设备。两种方式都能读取现有视频目录。
+**开发版**首次打开「音声漫画」时，按作品所在位置选择来源。之后可以在页面顶部切换。
 
-[本机启动和 NAS 部署](https://0lvl0.github.io/Kuma-Player/wiki/comics.html) · [从源码构建](docs/voice-comic-import.md) · [可选网页播放器](deploy/voice-comic-web/README.md)
+- **本地音声漫画**　直接选择文件夹，无需搭建服务。播放器自动识别作品名、编号、封面和标签，合并同一作品的不同版本。
+- **远程音声漫画**　填写已有服务的地址和访问密钥。
+
+本地音声漫画默认按作品编号向 DLsite 查询资料，结果只在播放器内展示，原文件和文件夹名称保持不变。只用本地资料时，选文件夹前点右上角的齿轮，关闭「在线补全资料」。
+
+使用**已发布的 0.3.2** 时，请在「设置 → 音声漫画」连接已有服务。也可下载[音声漫画服务包](https://github.com/0lvl0/Kuma-Player/releases/download/v0.3.2/Kuma-Voice-Comic-0.3.2.zip)，在电脑或 NAS 上启动。
+
+[添加文件夹与管理作品](web/guide/articles/comics.md) · [电脑启动和 NAS 部署](https://0lvl0.github.io/Kuma-Player/wiki/comics.html#folder) · [从源码构建服务](docs/voice-comic-import.md) · [可选网页播放器](deploy/voice-comic-web/README.md)
 
 ## 从源码运行
 

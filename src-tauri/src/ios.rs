@@ -97,3 +97,6 @@ pub extern "C" fn kuma_ios_event(code: i32) {
     };
     core.emit("kuma:ios-playback", name.into());
 }
+
+mod comic_folder;
+pub(super) use comic_folder::pick_comic_folder;

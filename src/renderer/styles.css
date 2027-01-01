@@ -1223,6 +1223,8 @@ h1 {
 .library-depth-dialog {
   width: min(460px, calc(100vw - 48px));
   min-width: 0;
+  max-height: calc(100dvh - 32px);
+  overflow-y: auto;
 }
 
 .library-depth-options {

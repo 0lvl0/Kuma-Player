@@ -3,6 +3,7 @@
 //! or credentials. Every remote read is tied to the current account.
 mod backoff;
 mod cache;
+mod comic;
 #[cfg(target_os = "macos")]
 mod compat;
 mod download;
@@ -31,6 +32,7 @@ use axum::{
 };
 pub(crate) use cache::LIMIT;
 use cache::{Cache, GIB};
+pub(crate) use comic::subtitle_bytes;
 pub(crate) use native::NativeRoute;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -42,7 +44,6 @@ use std::{
         Arc, OnceLock, RwLock, Weak,
     },
 };
-pub(crate) use stream::subtitle_bytes;
 pub(crate) use thumbnail::scaled_jpeg;
 use tokio::{
     io::{AsyncReadExt, AsyncSeekExt},
@@ -56,6 +57,7 @@ pub(crate) use web::MAX_URL;
 enum Source {
     Local(PathBuf),
     Indexed(indexed::Indexed),
+    Comic(comic::Comic),
     Cover(indexed::Cover),
     Remote(Remote),
     Native(Box<native::Resource>, tokio::sync::watch::Receiver<()>),
@@ -440,6 +442,9 @@ impl Gateway {
         if let Some(indexed) = indexed::Indexed::parse(id) {
             return Some(Source::Indexed(indexed));
         }
+        if let Some(comic) = comic::Comic::parse(id) {
+            return Some(Source::Comic(comic));
+        }
         if let Some(cover) = indexed::Cover::parse(id) {
             return Some(Source::Cover(cover));
         }
@@ -470,7 +475,8 @@ impl Gateway {
             Source::Remote(r) => (!r.scope.starts_with("kikoeru:")
                 || kikoeru::active_grant(db, &r.url, &r.scope))
             .then_some(r.url),
-            Source::Native(..) => None,
+            // Comic history uses a stable media ID, never a filesystem path.
+            Source::Comic(_) | Source::Native(..) => None,
         }
     }
     pub async fn dispatch(
@@ -500,6 +506,7 @@ impl Gateway {
                                 kikoeru::resource_scope(core, &r.url, work_id)? == r.scope
                             }
                             Source::Remote(r) => r.active_blocking(core),
+                            Source::Comic(file) => file.resolve(core).is_some(),
                             Source::Cover(cover) => cover
                                 .resolve(&*core.db.lock().map_err(|_| "资料库不可用。")?)
                                 .is_some(),
@@ -534,7 +541,7 @@ impl Gateway {
                                 Some(Source::Local(_) | Source::Indexed(_) | Source::Cover(_)) => {
                                     None
                                 }
-                                Some(Source::Native(..)) => None,
+                                Some(Source::Comic(_) | Source::Native(..)) => None,
                                 Some(Source::Remote(r)) => {
                                     if r.cache && r.active_blocking(core) {
                                         Some(r.key)
@@ -744,7 +751,7 @@ async fn serve(
                     .serve(core.clone(), source, range, method == Method::HEAD)
                     .await
             }
-            Some(local @ (Source::Local(_) | Source::Indexed(_))) => {
+            Some(local @ (Source::Local(_) | Source::Indexed(_) | Source::Comic(_))) => {
                 serve_local(
                     core.clone(),
                     local,
@@ -921,6 +928,9 @@ async fn serve_local(
 ) -> Response {
     let owner = core.clone();
     let path = tokio::task::spawn_blocking(move || {
+        if let Source::Comic(file) = local {
+            return file.resolve(&owner);
+        }
         let path = {
             let db = owner.db.lock().ok()?;
             match local {

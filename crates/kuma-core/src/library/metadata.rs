@@ -353,7 +353,7 @@ fn cover_url(raw: &str) -> Option<String> {
     Some(parsed.to_string())
 }
 
-fn parse(data: &Value, code: &str) -> Option<Value> {
+pub(crate) fn parse(data: &Value, code: &str) -> Option<Value> {
     // Recent product.json responses include nested image_main and genres.
     // Retain support for older clients' work_image, genre and maker shape.
     let rows = data.as_array()?;
@@ -421,7 +421,7 @@ fn product_formats_reject_mismatches_and_untrusted_hostnames() {
     assert!(cover_url("//127.0.0.1/media").is_none());
 }
 
-async fn fetch(core: &Core, url: &str, timeout: u64, max: usize) -> Option<Vec<u8>> {
+pub(crate) async fn fetch(core: &Core, url: &str, timeout: u64, max: usize) -> Option<Vec<u8>> {
     let mut response = core
         .http
         .get(url)
@@ -458,7 +458,7 @@ async fn download(core: &Core, code: &str, url: &str) -> Option<PathBuf> {
         .ok()?
 }
 
-fn store_cover(storage: &Path, name: &str, bytes: &[u8]) -> Option<PathBuf> {
+pub(crate) fn store_cover(storage: &Path, name: &str, bytes: &[u8]) -> Option<PathBuf> {
     use std::io::Write;
     let dir = scan::canonical(storage).ok()?.join("covers");
     std::fs::create_dir_all(&dir).ok()?;

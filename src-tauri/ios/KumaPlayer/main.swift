@@ -1,6 +1,7 @@
 import AVFAudio
 import Network
 import UIKit
+import UniformTypeIdentifiers
 
 // Tauri owns the application delegate, web view and Rust runtime.
 @_silgen_name("start_app")
@@ -17,6 +18,69 @@ private func registerAppearance(_ callback: @convention(c) (UnsafeMutableRawPoin
 
 @_silgen_name("kuma_register_video_status_bar")
 private func registerVideoStatusBar(_ callback: @convention(c) (UnsafeMutableRawPointer?, Bool) -> Void)
+
+@_silgen_name("kuma_register_comic_picker")
+private func registerComicPicker(
+    _ callback: @convention(c) (UnsafeMutableRawPointer?, UInt64, UnsafePointer<CChar>) -> Void)
+
+@_silgen_name("kuma_ios_comic_folder")
+private func comicFolderResult(_ request: UInt64, _ path: UnsafePointer<CChar>?, _ cancelled: Bool)
+
+@MainActor
+private final class ComicFolderPicker: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
+    // UIDocumentPicker keeps its delegate weakly. Retain only the current
+    // picker request, never the host view controller or the selected URL.
+    private static var active: ComicFolderPicker?
+    private let request: UInt64
+
+    private init(_ request: UInt64) { self.request = request }
+
+    static func present(on host: UIViewController, request: UInt64, storage: URL) {
+        guard active == nil, host.viewIfLoaded?.window != nil, host.presentedViewController == nil else {
+            comicFolderResult(request, nil, false)
+            return
+        }
+        do {
+            var folder = storage
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            try folder.setResourceValues(values)
+        } catch {
+            comicFolderResult(request, nil, false)
+            return
+        }
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder], asCopy: false)
+        let delegate = ComicFolderPicker(request)
+        active = delegate
+        picker.delegate = delegate
+        picker.presentationController?.delegate = delegate
+        host.present(picker, animated: true)
+    }
+
+    private func cancel() {
+        guard Self.active === self else { return }
+        Self.active = nil
+        comicFolderResult(request, nil, true)
+    }
+
+    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) { cancel() }
+    func presentationControllerDidDismiss(_ presentationController: UIPresentationController) { cancel() }
+
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        guard Self.active === self else { return }
+        guard let folder = urls.first else { return cancel() }
+        Self.active = nil
+        DispatchQueue.global(qos: .userInitiated).async { [request] in
+            let scoped = folder.startAccessingSecurityScopedResource()
+            defer { if scoped { folder.stopAccessingSecurityScopedResource() } }
+            var error: NSError?
+            NSFileCoordinator().coordinate(readingItemAt: folder, options: .withoutChanges, error: &error) { url in
+                url.path.withCString { comicFolderResult(request, $0, false) }
+            }
+            if error != nil { comicFolderResult(request, nil, false) }
+        }
+    }
+}
 
 private enum AppEvent: Int32 {
     case interrupted = 1, resumeAllowed, resumeDenied, headphonesRemoved, audioReset, memoryWarning
@@ -98,6 +162,17 @@ registerVideoStatusBar { pointer, hidden in
         // Tao's controller adds this setter and requests a UIKit appearance update.
         guard controller.responds(to: NSSelectorFromString("setPrefersStatusBarHidden:")) else { return }
         controller.setValue(hidden, forKey: "prefersStatusBarHidden")
+    }
+}
+registerComicPicker { pointer, request, directory in
+    guard let pointer, Thread.isMainThread else {
+        comicFolderResult(request, nil, false)
+        return
+    }
+    MainActor.assumeIsolated {
+        let host = Unmanaged<UIViewController>.fromOpaque(pointer).takeUnretainedValue()
+        let storage = URL(fileURLWithPath: String(cString: directory), isDirectory: true)
+        ComicFolderPicker.present(on: host, request: request, storage: storage)
     }
 }
 registerAudio(nativeAudioCommand)

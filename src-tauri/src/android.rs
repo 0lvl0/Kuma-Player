@@ -158,6 +158,52 @@ fn uri(file: &FilePath) -> Result<&str, String> {
     }
 }
 
+pub fn pick_comic_folder() -> Result<Option<FilePath>, String> {
+    let choice = application(
+        "无法打开文件夹选择器，请返回应用后重试。",
+        |env, app| {
+            let value = env
+                .call_method(app, "pickComicFolder", "()Ljava/lang/String;", &[])?
+                .l()?;
+            if value.is_null() {
+                return Ok(None);
+            }
+            let text: String = env.get_string(&JString::from(value))?.into();
+            let Ok(path) = text.parse::<FilePath>();
+            Ok(Some(path))
+        },
+    )?;
+    if let Some(path) = &choice {
+        uri(path)?;
+    }
+    Ok(choice)
+}
+
+pub type ComicChild = (String, bool, FilePath, Option<u64>);
+
+pub fn comic_children(folder: &FilePath) -> Result<Vec<ComicChild>, String> {
+    let parent = uri(folder)?;
+    const ERROR: &str = "无法完整读取漫画文件夹，请检查文件是否已下载并重新选择。";
+    let rows: String = application(ERROR, |env, app| {
+        let argument = env.new_string(parent)?;
+        let value = env
+            .call_method(
+                app,
+                "comicChildren",
+                "(Ljava/lang/String;)Ljava/lang/String;",
+                &[JValue::Object(&argument)],
+            )?
+            .l()?;
+        let text: String = env.get_string(&JString::from(value))?.into();
+        Ok(text)
+    })?;
+    let children: Vec<ComicChild> = serde_json::from_str(&rows).map_err(|_| ERROR)?;
+    for (_, _, file, _) in &children {
+        uri(file)?;
+    }
+    Ok(children)
+}
+
 pub fn display_name(file: &FilePath) -> Result<OsString, String> {
     let uri = uri(file)?;
     let name: String = application("无法读取文件名，请重新选择。", |env, app| {

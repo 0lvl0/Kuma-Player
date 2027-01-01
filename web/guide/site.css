@@ -117,7 +117,7 @@ article h3 {font-size:1.19em;line-height:1.5;margin:1.35em 0 .5em}
 figure {margin:1.55em 0}
 figure .zoom {margin:auto;border-radius:12px;box-shadow:0 0 0 1px var(--line);overflow:hidden}
 figure .zoom:hover {box-shadow:0 0 0 2px var(--focus)}
-figure img[src$="phone.webp"],figure img[src$="folder.webp"] {max-width:460px}
+figure img[src$="phone.webp"],figure img[src$="phone-comic.webp"],figure img[src$="folder.webp"] {max-width:460px}
 figcaption {text-align:center;font-size:.84em;color:var(--muted);margin-top:9px;line-height:1.6}
 .table-frame {overflow:auto;border-radius:10px;border:1px solid var(--line);margin:1.08em 0;scrollbar-width:thin}
 table {border-collapse:collapse;width:100%;font-size:.922em;line-height:1.65}

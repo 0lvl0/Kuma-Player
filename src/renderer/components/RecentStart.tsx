@@ -16,12 +16,14 @@ interface RecentStartProps {
   hasComics: boolean;
   connecting: boolean;
   onLocal?: () => void;
+  onOpenComics?: () => void;
+  localComicsBusy?: boolean;
   onOnline: () => void;
   onService: (service: SetupService) => void;
 }
 
 export function RecentStart({ pending, error, onRetry, hasLocal, mobile, showKikoeru = true, hasKikoeru, hasComics,
-  connecting, onLocal, onOnline, onService }: RecentStartProps) {
+  connecting, onLocal, onOpenComics, localComicsBusy, onOnline, onService }: RecentStartProps) {
   if (pending && mobile) return <LibraryPlaceholder label="正在读取播放记录…" />;
   if (pending) return <div className="recent-start" role="status">正在读取播放记录…</div>;
   if (error) return <section className="recent-start" aria-label="最近播放读取失败">
@@ -34,8 +36,8 @@ export function RecentStart({ pending, error, onRetry, hasLocal, mobile, showKik
   const services = [
     { id: "kikoeru", icon: Headphones, label: "Kikoeru", visible: showKikoeru,
       action: hasKikoeru ? "打开 Kikoeru" : "连接 Kikoeru", hint: hasKikoeru ? "浏览自建音声库" : "连接自己的音声资料库" },
-    { id: "voice-comic", icon: FilmStrip, label: "音声漫画", visible: window.dlsitePlayer?.supportsVoiceComics,
-      action: hasComics ? "打开音声漫画" : "连接音声漫画", hint: hasComics ? "浏览漫画和视频版本" : "用服务地址和密钥连接漫画库" },
+    { id: "voice-comic", icon: FilmStrip, label: "远程音声漫画", visible: !onOpenComics && window.dlsitePlayer?.supportsVoiceComics,
+      action: hasComics ? "打开远程音声漫画" : "连接远程音声漫画", hint: hasComics ? "浏览作品和视频版本" : "填写服务地址和密钥" },
     { id: "nas", icon: Database, label: "NAS 下载", visible: window.dlsitePlayer?.supportsNasDownload,
       action: "设置 NAS 下载", hint: "将 ASMR.ONE 作品保存到自建音声库" },
   ] as const;
@@ -44,7 +46,7 @@ export function RecentStart({ pending, error, onRetry, hasLocal, mobile, showKik
     <img src={libraryArt} alt="" />
     <h2>从哪里开始听？</h2>
     <p>播放过的作品会出现在这里，下次可以接着听。</p>
-    <div className="recent-start-actions">
+    <div className={onOpenComics ? "recent-start-actions with-comics" : "recent-start-actions"}>
       {onLocal && <button type="button" onClick={onLocal}>
         <FolderOpen size={20} aria-hidden="true" />
         {hasLocal ? (mobile ? "浏览本机文件" : "浏览本地文件夹") : (mobile ? "导入文件" : "添加文件夹")}
@@ -52,6 +54,9 @@ export function RecentStart({ pending, error, onRetry, hasLocal, mobile, showKik
       <button type="button" onClick={onOnline} disabled={connecting}>
         <Waveform size={20} aria-hidden="true" />{connecting ? "正在连接…" : "浏览 ASMR.ONE"}
       </button>
+      {onOpenComics && <button type="button" onClick={onOpenComics} disabled={localComicsBusy} aria-label="打开音声漫画">
+        <FilmStrip size={20} aria-hidden="true" />音声漫画
+      </button>}
     </div>
     {services.some(item => item.visible) && <div className="recent-start-services">
       <h3>自建服务</h3>

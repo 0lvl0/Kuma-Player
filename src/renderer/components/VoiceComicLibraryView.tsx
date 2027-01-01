@@ -1,4 +1,4 @@
-import { ArrowClockwise, ArrowSquareOut, Check, FilmSlate, FolderSimple, MagnifyingGlass, Play, Tag, X } from "@phosphor-icons/react";
+import { ArrowClockwise, ArrowSquareOut, Check, FilmSlate, FolderOpen, FolderSimple, GearSix, MagnifyingGlass, Play, Tag, X } from "@phosphor-icons/react";
 import { type RefObject, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ComicPaging } from "../hooks/usePagedVoiceComics";
 import { ScrollFeedEnd } from "../hooks/useScrollFeed";
@@ -8,12 +8,16 @@ import type { VoiceComicDlsiteTag } from "../../shared/voiceComics";
 import { ModalDialog } from "./ModalDialog";
 import { editionLabels, formatDuration, pageLayout, productCode, tagKey, useOfficialComicTags, versionFileLabels, withComicTags } from "./comicPresentation";
 import { ComicCover } from "./ComicCover";
+import { localCardPreview } from "./CardArtwork";
+import { ComicSourceChooser, ComicSourceManager, LocalComicSources, type LocalComicControls } from "./LocalComicSources";
 import { CatalogGrid } from "./CatalogGrid";
 import { catalogSelection, remountPosition, revealCard, useCatalogSnapshot, type CatalogPosition } from "../hooks/useCatalogSnapshot";
 import { FavoriteButton } from "./WorkFavorites";
 import { LibraryPageHeader, LibrarySearch } from "./LibraryPageHeader";
 import { getDlsiteProductPage } from "./workMetadata";
 import "./voice-comic-library.css";
+
+export type { LocalComicControls } from "./LocalComicSources";
 
 export interface VoiceComicVersion {
   id: string;
@@ -37,6 +41,7 @@ export interface VoiceComicWork {
 }
 
 export interface VoiceComicLibraryViewProps {
+  local?: LocalComicControls;
   paging?: ComicPaging;
   onOpenDetail?: (id: string) => void;
   returnPosition?: RefObject<CatalogPosition | null>;
@@ -66,10 +71,16 @@ export interface VoiceComicLibraryViewProps {
 const emptyWorks: VoiceComicWork[] = [];
 type Filter = "all" | "translated" | "original";
 export function VoiceComicLibraryView({
-  layout = "desktop", unconnectedArt, paging, onOpenDetail, returnPosition,
-  works = emptyWorks, preview = false, onShowPreview, onOpenSettings, onPlay, onLoadDlsiteTags, scan, connectionError, onReconnect, closeOnPlay = false, emptyTitle, emptyDescription,
+  layout = "desktop", unconnectedArt, paging, onOpenDetail, returnPosition, local,
+  works = emptyWorks, preview = false, onShowPreview, onOpenSettings, onPlay, onLoadDlsiteTags,
+  scan: serverScan, connectionError: serverError, onReconnect, closeOnPlay = false, emptyTitle, emptyDescription,
 }: VoiceComicLibraryViewProps) {
-  const mobile = window.dlsitePlayer?.isMobile;
+  const mobile = local?.mobile ?? window.dlsitePlayer?.isMobile;
+  const [managing, setManaging] = useState(false);
+  const firstSource = local && !local.hasServer && !local.roots.length;
+  const localLibrary = local?.active ? local : undefined;
+  const scan = localLibrary || firstSource ? undefined : serverScan;
+  const connectionError = localLibrary || firstSource ? null : serverError;
   const desktop = layout === "desktop";
   const [localQuery, changeQuery] = useState("");
   const [confirmingScan, setConfirmingScan] = useState<string | null>(null);
@@ -167,7 +178,7 @@ export function VoiceComicLibraryView({
   const fileLabels = selectedWork ? versionFileLabels(selectedWork.versions) : [];
   const playbackHint = !selectedVersion ? "这部作品尚无可播放版本。"
     : !onPlay ? "等待连接漫画服务后，即可播放所选版本。" : null;
-  useOfficialComicTags(dlsitePage ? selectedCode : null, onLoadDlsiteTags, setOfficialTags);
+  useOfficialComicTags(dlsitePage && !localLibrary ? selectedCode : null, onLoadDlsiteTags, setOfficialTags);
   const paged = Boolean(paging);
   const filteredWorks = useMemo(() => {
     if (paged) return displayWorks;
@@ -196,7 +207,7 @@ export function VoiceComicLibraryView({
   const tagLabel = (tag: string) => tagLabels.get(tagKey(tag)) ?? tag;
 
   const hasWorks = works.length > 0 || Boolean(paging?.available);
-  const showBrowse = hasWorks || (mobile && paging?.pending);
+  const showBrowse = !firstSource && (hasWorks || (mobile && paging?.pending));
   const hasFilters = Boolean(query.trim() || activeTag || filter !== "all");
   const waitingForFilter = paging?.waitingForNetwork && (hasFilters || sort !== "catalog");
   const tags = selectedWork && (
@@ -210,32 +221,44 @@ export function VoiceComicLibraryView({
   );
   const scanFeedback = scan?.error || scan?.message;
   const emptyScan = scan?.emptyScan;
+  const localFeedback = !managing && local && !local.loading && (local.error || local.message ||
+    (local.pending ? "正在读取本地音声漫画…" : null));
+  const emptyLocal = localLibrary && !works.length && !paging?.pending && !hasFilters;
+  const count = <span aria-live="polite">
+    {paging ? paging.waitingForNetwork ? "等待联网" : paging.retainingGrid && !connectionError ? "正在筛选…"
+      : paging.pending ? "正在加载…" : paging.total == null
+      ? `已加载 ${works.length} 部作品` : `${paging.total} 部作品`
+      : <>{hasFilters ? `显示 ${filteredWorks.length} / ` : ""}{works.length} 部作品</>}
+  </span>;
 
-  return <section className="voice-comic-page catalog-page" aria-label="音声漫画作品库">
+  return <section className="voice-comic-page catalog-page" aria-label="音声漫画作品库" data-comic-sources={local ? true : undefined}>
     <LibraryPageHeader
       title="音声漫画"
-      searchList={desktop ? scroll : undefined}
-      meta={showBrowse || scan || preview ? <>
-        {showBrowse || scan ? <span aria-live="polite">
-          {paging ? paging.waitingForNetwork ? "等待联网" : paging.retainingGrid && !connectionError ? "正在筛选…"
-            : paging.pending ? "正在加载…" : paging.total == null
-            ? `已加载 ${works.length} 部作品` : `${paging.total} 部作品`
-            : <>{hasFilters ? `显示 ${filteredWorks.length} / ` : ""}{works.length} 部作品</>}
-        </span> : null}
+      searchList={desktop && showBrowse ? scroll : undefined}
+      meta={!local && (showBrowse || scan || preview) ? <>
+        {showBrowse || scan ? count : null}
         {preview ? <span role="status">示例作品 · 仅用于预览界面</span> : null}
       </> : undefined}
-      actions={scan || (connectionError && onReconnect) ? <>
+      actions={local || scan || (connectionError && onReconnect) ? <>
         {connectionError && onReconnect ? <button type="button" className="library-header-action" onClick={onReconnect}>
-          <ArrowClockwise aria-hidden="true" size={16} />重新连接音声漫画
+          <ArrowClockwise aria-hidden="true" size={16} />重新连接远程音声漫画
         </button> : null}
         {scan ? <button type="button" className="library-header-action" disabled={scan.disabled}
           title={scan.scanUnavailable ? "当前服务未开放扫描接口。" : undefined}
           aria-describedby={scanFeedback ? `${dialogId}-scan` : undefined} onClick={scan.start}>
-          <FolderSimple aria-hidden="true" size={16} />{scan.scanUnavailable ? "扫描 NAS 目录（服务未开放）" : "扫描 NAS 目录"}
+          <FolderSimple aria-hidden="true" size={16} />{scan.scanUnavailable ? "扫描远程目录（服务未开放）" : "扫描远程目录"}
         </button> : null}
+        {local && <button type="button" className="comic-manage-sources" aria-label="管理来源" title="管理来源"
+          aria-haspopup="dialog" aria-expanded={managing} onClick={() => setManaging(true)}>
+          <GearSix size={21} aria-hidden="true" />
+        </button>}
       </> : undefined}
-      search={showBrowse ? <LibrarySearch value={query} onChange={setQuery} inputRef={searchRef}
-        label="搜索音声漫画" placeholder="搜索标题、编号、社团或标签" /> : undefined}
+      search={showBrowse || (local && !firstSource) ? <>
+        {local && <LocalComicSources local={local} onOpenSettings={onOpenSettings}
+          onManage={() => setManaging(true)} count={count} />}
+        {showBrowse && <LibrarySearch value={query} onChange={setQuery} inputRef={searchRef}
+          label="搜索音声漫画" placeholder="搜索标题、编号、社团或标签" />}
+      </> : undefined}
       controls={showBrowse ? <>
         <div className="library-header-segments" role="group" aria-label="作品筛选">
           {([["all", "全部"], ["translated", "汉化版"], ["original", "日文原版"]] as const).map(([value, label]) =>
@@ -254,7 +277,8 @@ export function VoiceComicLibraryView({
           <Tag size={16} aria-hidden="true" weight={activeTag ? "fill" : "regular"} />标签{activeTag ? " 1" : ""}
         </button>}
       </> : undefined}
-      notice={connectionError || scanFeedback || activeTag || waitingForFilter ? <>
+      notice={localFeedback || connectionError || scanFeedback || activeTag || waitingForFilter ? <>
+        {localFeedback && <span role={local?.error ? "alert" : "status"}>{localFeedback}</span>}
         {connectionError ? <span role="alert">{connectionError}</span> : null}
         {scanFeedback ? <span id={`${dialogId}-scan`} role={scan?.error ? "alert" : "status"}>{scanFeedback}</span> : null}
         {emptyScan && <button type="button" className="library-header-action" aria-haspopup="dialog"
@@ -271,13 +295,14 @@ export function VoiceComicLibraryView({
         </div> : null}
       </> : undefined}
     />
+    {managing && local && <ComicSourceManager local={local} onOpenSettings={onOpenSettings} onClose={() => setManaging(false)} />}
     {paging?.tagsOpen && <ComicTagPicker paging={paging} />}
     {emptyScan && confirmingScan === emptyScan.id && <ModalDialog
       role="alertdialog" initialFocusRef={keepIndex} titleId={`${dialogId}-empty-title`}
       descriptionId={`${dialogId}-empty-description`} onClose={() => setConfirmingScan(null)}>
-      <h3 id={`${dialogId}-empty-title`}>确认 NAS 目录已清空？</h3>
+      <h3 id={`${dialogId}-empty-title`}>确认远程目录已清空？</h3>
       <p className="dialog-description" id={`${dialogId}-empty-description`}>
-        如果 NAS 暂时断开，请保留原列表。确认后会重新扫描，仍未发现作品时才会清空服务端的 {emptyScan.workCount} 部作品索引，所有连接的设备都会受影响。原文件和播放记录会保留。
+        如果远程服务暂时断开，请保留原列表。确认后会重新扫描，仍未发现作品时才会清空服务端的 {emptyScan.workCount} 部作品索引，所有连接的设备都会受影响。原文件和播放记录会保留。
       </p>
       <div className="dialog-actions">
         <button type="button" ref={keepIndex} onClick={() => setConfirmingScan(null)}>保留原列表</button>
@@ -288,7 +313,15 @@ export function VoiceComicLibraryView({
       </div>
     </ModalDialog>}
     <div className="voice-comic-library" ref={scroll}>
-      {paging?.waitingForNetwork && !works.length ? <div className="voice-comic-empty" role="status">
+      {firstSource && local ? local.loading ? <div className="voice-comic-empty" role="status">正在读取音声漫画来源…</div>
+        : <ComicSourceChooser local={local} onOpenSettings={onOpenSettings} />
+      : emptyLocal && localLibrary ? <div className="voice-comic-empty comic-local-empty">
+        <FolderOpen aria-hidden="true" size={44} weight="duotone" />
+        <h2>{localLibrary.pending ? "正在读取本地音声漫画…" : "没有找到可播放的音声漫画"}</h2>
+        <button type="button" className="voice-comic-primary-button" disabled={localLibrary.pending} onClick={localLibrary.add}>
+          添加文件夹
+        </button>
+      </div> : paging?.waitingForNetwork && !works.length ? <div className="voice-comic-empty" role="status">
         网络已断开，联网后自动读取作品。
       </div> : paging?.pending && mobile ? <LibraryPlaceholder label="正在加载漫画作品…" comic />
         : paging?.pending ? <div className="voice-comic-empty" role="status">
@@ -299,8 +332,8 @@ export function VoiceComicLibraryView({
         <h2>{emptyTitle ?? (preview ? "暂无示例作品" : "尚未连接漫画资料库")}</h2>
         <p>{emptyDescription ?? (preview ? "添加示例作品后，可以在这里预览封面和版本选择。"
           : "连接后，作品封面和视频版本会显示在这里。")}</p>
-        {onOpenSettings ? <button type="button" className="voice-comic-primary-button" onClick={onOpenSettings}>
-          打开音声漫画设置
+        {!local && onOpenSettings ? <button type="button" className="voice-comic-primary-button" onClick={onOpenSettings}>
+          设置远程音声漫画
         </button> : null}
         {!preview && onShowPreview ? <button type="button" className="voice-comic-primary-button" onClick={onShowPreview}>
           查看示例作品
@@ -312,6 +345,7 @@ export function VoiceComicLibraryView({
             .filter((edition) => work.versions.some((version) => version.edition === edition));
           const facts = [work.code || "自定义作品", formatDuration(work.durationMs), `${work.versions.length} 个版本`].filter(Boolean);
           const editionText = editions.map((edition) => editionLabels[edition]).join("、");
+          const cover = localLibrary && work.coverUrl ? localCardPreview(work.coverUrl) : work.coverUrl;
           const card = <button type="button" className="voice-comic-card" data-context-action="details" data-work-id={work.id} key={work.id}
             aria-label={`查看作品 ${work.title}`}
             aria-description={desktop ? [editionText, ...facts].filter(Boolean).join(" · ") : editionText || undefined}
@@ -327,7 +361,11 @@ export function VoiceComicLibraryView({
                 versionId: (filter === "all" ? work.versions[0] : work.versions.find((version) => version.edition === filter))?.id ?? null,
               });
             }}>
-            <ComicCover key={work.coverUrl} url={work.coverUrl} title={work.title}>
+            <ComicCover key={cover} url={cover} title={work.title}
+              className={localLibrary && !cover ? "comic-library-artwork" : undefined}>
+              {local && work.versions.length > 1 && <span className="comic-version-count" aria-hidden="true">
+                {work.versions.length} 个版本
+              </span>}
               {editions.length > 0 && <span className="voice-comic-card-editions" aria-hidden="true">
                 {editions.map((edition) => <span key={edition} title={window.dlsitePlayer?.isTauri ? undefined : editionLabels[edition]}>
                   {edition === "translated" ? "中" : "日"}

@@ -32,9 +32,9 @@ it("同一个漫画反代地址省略协议时沿用原密钥，更改路径时�
   const onSetup = vi.fn().mockResolvedValue(undefined);
   render(<ServiceConnectionForm service="音声漫画" settings={{ serviceUrl: primary, hasToken: true }}
     heading="音声漫画" onSetup={onSetup} />);
-  fireEvent.click(screen.getByRole("button", { name: "编辑音声漫画连接" }));
-  const address = screen.getByLabelText("音声漫画服务地址");
-  const token = () => screen.getByLabelText("音声漫画访问密钥");
+  fireEvent.click(screen.getByRole("button", { name: "编辑远程音声漫画连接" }));
+  const address = screen.getByLabelText("远程音声漫画服务地址");
+  const token = () => screen.getByLabelText("远程音声漫画访问密钥");
   fireEvent.change(address, { target: { value: "nas.example.net:443/mount/" } });
   expect(token()).not.toBeRequired();
   fireEvent.change(token(), { target: { value: "typed" } });
@@ -44,7 +44,7 @@ it("同一个漫画反代地址省略协议时沿用原密钥，更改路径时�
   expect(token()).toHaveValue("");
   expect(token()).toBeRequired();
   fireEvent.change(address, { target: { value: "nas.example.net/mount" } });
-  fireEvent.submit(screen.getByRole("form", { name: "音声漫画连接" }));
+  fireEvent.submit(screen.getByRole("form", { name: "远程音声漫画连接" }));
   await waitFor(() => expect(onSetup).toHaveBeenCalledWith({ serviceUrl: primary }));
 });
 
@@ -114,6 +114,8 @@ it("手机端漫画在网络变化时重测，失败后恢复，不清空编辑�
   const onSetup = vi.fn();
   render(<ServiceConnectionForm service="音声漫画" settings={{serviceUrl:primary}}
     heading="音声漫画" onSetup={onSetup} />);
+  expect(screen.getByRole("group", { name: "远程音声漫画线路" })).toBeVisible();
+  expect(screen.getByRole("combobox", { name: "已保存的远程音声漫画连接" })).toHaveValue(primary);
   expect(await screen.findByText(/远程 · https/)).toBeVisible();
   vi.mocked(routes.check).mockRejectedValueOnce(new Error("当前离线"));
   await notify(null, { ...initial, alternate: lan, active:null });

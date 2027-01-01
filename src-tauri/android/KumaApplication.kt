@@ -13,6 +13,8 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.provider.DocumentsContract
+import android.provider.DocumentsContract.Document
 import android.provider.OpenableColumns
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
@@ -28,6 +30,7 @@ import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import org.json.JSONArray
 
 // Called by Rust from its blocking workers. No methods are exposed to JavaScript.
 @Keep
@@ -196,6 +199,56 @@ class KumaApplication : Application() {
         }
         check(file.readFully().contentEquals(record))
         return clear
+    }
+
+    // Only the picker runs on the main thread. Keep the temporary tree grant
+    // for this copy only, without persisting permissions or editing originals.
+    fun pickComicFolder(): String? {
+        check(Looper.myLooper() != Looper.getMainLooper())
+        val reply = CompletableFuture<Uri?>()
+        check(main.post {
+            val activity = foreground
+            if (activity == null) reply.completeExceptionally(IllegalStateException("No activity"))
+            else activity.requestComicFolder(reply)
+        })
+        val tree = reply.get() ?: return null
+        require(tree.scheme == "content" && DocumentsContract.isTreeUri(tree))
+        return DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree)).toString()
+    }
+
+    fun comicChildren(value: String): String {
+        val parent = Uri.parse(value)
+        val children = DocumentsContract.buildChildDocumentsUriUsingTree(parent, DocumentsContract.getDocumentId(parent))
+        val columns = arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME,
+            Document.COLUMN_MIME_TYPE, Document.COLUMN_SIZE, Document.COLUMN_FLAGS)
+        return requireNotNull(contentResolver.query(children, columns, null, null, null)).use { cursor ->
+            // Cloud providers may give a partial cursor while fetching more rows.
+            check(!cursor.extras.getBoolean(DocumentsContract.EXTRA_LOADING))
+            check(cursor.extras.getString(DocumentsContract.EXTRA_ERROR).isNullOrEmpty())
+            val count = cursor.count
+            check(count in 0..20_000)
+            val idColumn = cursor.getColumnIndexOrThrow(Document.COLUMN_DOCUMENT_ID)
+            val nameColumn = cursor.getColumnIndexOrThrow(Document.COLUMN_DISPLAY_NAME)
+            val typeColumn = cursor.getColumnIndexOrThrow(Document.COLUMN_MIME_TYPE)
+            val sizeColumn = cursor.getColumnIndex(Document.COLUMN_SIZE)
+            val flagsColumn = cursor.getColumnIndex(Document.COLUMN_FLAGS)
+            val rows = JSONArray()
+            while (cursor.moveToNext()) {
+                check(rows.length() < count)
+                val id = requireNotNull(cursor.getString(idColumn))
+                val name = requireNotNull(cursor.getString(nameColumn))
+                val directory = requireNotNull(cursor.getString(typeColumn)) == Document.MIME_TYPE_DIR
+                val size = if (sizeColumn < 0 || cursor.isNull(sizeColumn)) null
+                    else cursor.getLong(sizeColumn).takeIf { it >= 0 }
+                if (Build.VERSION.SDK_INT >= 29 && flagsColumn >= 0) {
+                    check((cursor.getInt(flagsColumn) and Document.FLAG_PARTIAL) == 0)
+                }
+                val uri = DocumentsContract.buildDocumentUriUsingTree(parent, id)
+                rows.put(JSONArray().put(name).put(directory).put(uri.toString()).put(size))
+            }
+            check(rows.length() == count)
+            rows.toString()
+        }
     }
 
     fun documentName(value: String): String {

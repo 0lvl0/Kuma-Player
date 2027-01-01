@@ -91,7 +91,7 @@ const bridge: RendererApi = {
   },
   isTauri: true, isMobile: Boolean(mobile),
   onAppearanceChange: platform === "win32" ? listener => subscribe("kuma:appearance", listener) : undefined,
-  platform, supportsMediaCache: true, supportsNasDownload: true, supportsVoiceComics: true,
+  platform, supportsMediaCache: true, supportsNasDownload: true, supportsVoiceComics: true, supportsLocalComics: true,
   addCollectionWorks: (collectionId, workIds) => request("collection:addWorks", { collectionId, workIds }),
   invoke(channel, payload) {
     if (!isIpcInvokeChannel(channel)) return Promise.reject(new Error("未知的播放器操作。"));

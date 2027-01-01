@@ -231,9 +231,9 @@ it("漫画验证失败后保持关闭，成功后直接打开资料库且不替�
   const setup = vi.fn().mockResolvedValueOnce({ error: "访问密钥错误" })
     .mockResolvedValue({ connection: { configured: true, serviceUrl: "http://192.168.1.8:8080" } });
   const invoke = start({ [channels.voiceComicSetup]: setup });
-  fireEvent.click(await button("连接音声漫画"));
-  fireEvent.change(await screen.findByLabelText("音声漫画服务地址"), {target: {value:"192.168.1.8"}});
-  fireEvent.change(screen.getByLabelText("音声漫画访问密钥"), {target: {value:"fixture"}});
+  fireEvent.click(await button("连接远程音声漫画"));
+  fireEvent.change(await screen.findByLabelText("远程音声漫画服务地址"), {target: {value:"192.168.1.8"}});
+  fireEvent.change(screen.getByLabelText("远程音声漫画访问密钥"), {target: {value:"fixture"}});
   fireEvent.click(await button("验证并启用"));
   expect(await screen.findByText("访问密钥错误")).toBeVisible();
   expect(invoke).toHaveBeenCalledWith(channels.voiceComicGetConnection, {firstSetup:true});

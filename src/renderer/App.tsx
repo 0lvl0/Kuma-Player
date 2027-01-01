@@ -39,6 +39,7 @@ import { SettingsView, type MobileSettingsSection } from "./components/SettingsV
 import { AsmrPlaylistEditor, asmrPlaylistKey } from "./components/AsmrPlaylistEditor";
 import { AsmrPlaylistsView } from "./components/AsmrPlaylistsView";
 import { VoiceComicLibraryView, type VoiceComicVersion, type VoiceComicWork } from "./components/VoiceComicLibraryView";
+import { ComicRemoteDialog } from "./components/ComicRemoteDialog";
 import { VoiceComicDetail } from "./components/VoiceComicDetail";
 import { WorkDetail, type MediaSelection } from "./components/WorkDetail";
 import { useKikoeruSource } from "./components/KikoeruSourceHint";
@@ -70,7 +71,7 @@ import { usePlaybackSubtitles } from "./hooks/usePlaybackSubtitles";
 import { SleepTimerContext, useSleepTimer } from "./hooks/useSleepTimer";
 import { isWorkFromKikoeruRoot, refreshKikoeruAccounts, upstreamWorkId, useKikoeruLibrary } from "./hooks/useKikoeruLibrary";
 import { readPlaybackSeekIntervals } from "./playbackPreferences";
-import { voiceComicEnabledSettingKey } from "../shared/voiceComics";
+import { isLocalComicId, voiceComicEnabledSettingKey, type VoiceComicSetupInput } from "../shared/voiceComics";
 import { DismissPane, MobilePages, DesktopPages, keepDesktopCatalog, MobilePage } from "./mobile/MobilePages";
 import { interruptsPlayback, isReconnecting, pauseStream, retryFailedStream } from "./tauri/mediaRecovery";
 import { useNativeAudio } from "./mobile/useNativeAudio";
@@ -393,6 +394,10 @@ function AppContent() {
   // only needs played works, even on a phone with thousands of local albums.
   const historyFirst = Boolean(mobile && window.dlsitePlayer?.nativeAudio);
   const [historyOnly, setHistoryOnly] = useState(historyFirst);
+  const [comicRemoteOpen, setComicRemoteOpen] = useState(false);
+  useEffect(() => {
+    if (activeView !== "voice-comic") setComicRemoteOpen(false);
+  }, [activeView]);
   const setupComic = activeView === "settings" && settingsServer === "voice-comic"
     && (voiceComicEnabled || window.dlsitePlayer?.isTauri === true);
   const [selectedCard, setSelectedWork] = useState<WorkSummary | null>(null);
@@ -402,7 +407,7 @@ function AppContent() {
     enabled: voiceComicEnabled,
     showCatalog: activeView === "voice-comic",
     showRecent: activeView === "recent",
-    showConnection: activeView === "settings" && (voiceComicEnabled || setupComic),
+    showConnection: comicRemoteOpen || (activeView === "settings" && (voiceComicEnabled || setupComic)),
     collectionIds: collectionComicIds,
   });
   const allWorks = useMemo(() => {
@@ -474,6 +479,9 @@ function AppContent() {
   const [scanMode, setScanMode] = useState<"waiting" | "running" | "paused" | "stoppingScan" | "stoppingImport">("waiting");
   const scanMessage = scanMode === "stoppingScan" ? "正在停止扫描…"
     : scanMode === "stoppingImport" ? "正在停止导入…" : statusMessage;
+  useEffect(() => {
+    if (activeView !== "voice-comic" && voiceComic.local?.error) setScanMessage(voiceComic.local.error);
+  }, [activeView, voiceComic.local?.error]);
   const [reconnectingRootId, setReconnectingRootId] = useState<number | null>(null);
   const [successNotice, setSuccessNotice] = useState<{ text: string; destination?: string } | null>(null);
   const [offlineError, setOfflineError] = useState<string | null>(null);
@@ -566,6 +574,29 @@ function AppContent() {
   const lastSubtitleTextRef = useRef<{ key: string } | null>(null);
   const subtitleSession = useRef(0);
   const playback = usePlaybackSession();
+  const reconcileLocalComic = useEffectEvent(async (signal: AbortSignal) => {
+    const id = playback.session?.work.id;
+    if (!id || !isLocalComicId(id)) return;
+    // A paused video can keep playing from the decoder buffer after its
+    // folder is removed. A merged work may still have other valid editions.
+    const hasRoots = voiceComic.local?.roots.length;
+    try {
+      const [updated] = hasRoots ? await api.invoke<WorkSummary[]>(channels.voiceComicLocalList,
+        { mode: "selection", sourceId: "local", ids: [id] }) : [];
+      if (signal.aborted) return;
+      const kept = new Set(updated?.mediaFiles.map(file => file.id));
+      playback.detachSource((work, track) => work.id === id && !kept.has(track.id));
+      if (updated) playback.reconcileWorks([updated]);
+    } catch {
+      if (!signal.aborted) setScanMessage("本地音声漫画播放信息暂时无法刷新。");
+    }
+  });
+  useEffect(() => {
+    if (!voiceComic.localRevision) return;
+    const controller = new AbortController();
+    void reconcileLocalComic(controller.signal);
+    return () => controller.abort();
+  }, [voiceComic.localRevision]);
   const selectedWorkRef = useRef<WorkSummary | null>(null);
   const playbackWork = playback.session?.work ?? null;
   const playingCard = useMemo(() => playbackWork?.id
@@ -698,7 +729,7 @@ function AppContent() {
   }, [cancelPendingPlayback, getActivePlaybackElement, playback.stop]);
   const sleepTimer = useSleepTimer(handleStopPlayback, decoderEntry, native.active);
   const playbackPlan = usePlaybackPlan(webSession, audioRef, pendingPlayId ? null : webUrl, sleepTimer.timer?.track);
-  const playingOffline = !!playbackWork && isOfflineWorkId(playbackWork.id);
+  const playingOffline = !!playbackWork && (isOfflineWorkId(playbackWork.id) || isLocalComicId(playbackWork.id));
   const scrub = useMemo<PlaybackScrubScope>(() => ({
     offline: playingOffline,
     mediaUrl: currentMediaUrl, transport: { current: native.active ? native.clock.transport : null },
@@ -2485,6 +2516,26 @@ function AppContent() {
   const asmrOperation = remoteBrowse.asmr.activeTags.length ? "标签筛选" : remoteBrowse.asmr.searchQuery.trim() ? "搜索" : "作品列表";
   const hasLocal = currentLibraryRoots.length > 0;
   const hasComics = voiceComicEnabled && !voiceComic.isUnconfigured;
+  const openComics = voiceComic.local ? () => handleNavigate("voice-comic") : undefined;
+  const setupVoiceComic = async (input: VoiceComicSetupInput) => {
+    const destination = navigation.current;
+    const saved = await voiceComic.setup(input);
+    if (saved.serviceUrl !== voiceComic.connection?.serviceUrl) {
+      playback.detachSource(work => isVoiceComicWork(work) && !isLocalComicId(work.id));
+    }
+    if (!voiceComicEnabled) {
+      try { await toggleComics.mutateAsync(true); }
+      catch { throw new Error("连接已保存，请重新开启音声漫画。"); }
+    }
+    if (setupComic && navigation.current === destination) setActiveView(current => current === "settings" ? "voice-comic" : current);
+  };
+  const addLocalComics = voiceComic.local ? async () => {
+    const destination = navigation.current;
+    setScanMessage(null);
+    if (await voiceComic.addLocal() && navigation.current === destination) {
+      handleNavigate("voice-comic");
+    }
+  } : undefined;
   const addLibrary = () => mobile ? void scanLibrary([{ rootType: "local", workDirectoryDepth: 0 }])
     : setLibraryDepthDialog({ rootType: "local" });
   const startHere = activeView === "recent" && !viewWorks.length && !searchQuery.trim() ? (
@@ -2496,6 +2547,8 @@ function AppContent() {
       hasLocal={hasLocal}
       hasKikoeru={Boolean(kikoeruRoot)}
       hasComics={hasComics}
+      onOpenComics={openComics}
+      localComicsBusy={voiceComic.local?.pending || toggleComics.isPending}
       connecting={!asmrRoot && (startupAsmrPending || asmrLibrary.isConnecting)}
       onLocal={showLocalLibrary ? () => {
         handleNavigate("library");
@@ -2559,24 +2612,16 @@ function AppContent() {
         onConnectKikoeru={connectKikoeruLibrary}
         onRemoveKikoeru={removeKikoeru}
         voiceComicEnabled={voiceComicEnabled}
+        onOpenComics={openComics}
+        localComicsBusy={voiceComic.local?.pending}
+        localComicRootCount={voiceComic.local?.roots.length}
         voiceComicPreferencePending={comicPreference.isLoading || toggleComics.isPending}
         voiceComicPreferenceError={toggleComics.isError ? "音声漫画开关保存失败，请重试。" : voiceComic.connectionError}
         onToggleVoiceComic={supportsVoiceComics
           ? (enabled, onSaved) => toggleComics.mutate(enabled, { onSuccess: onSaved })
           : undefined}
         voiceComicConnection={voiceComicEnabled || setupComic ? voiceComic.connection : undefined}
-        onSetupVoiceComic={(voiceComicEnabled || setupComic) ? async input => {
-          const destination = navigation.current;
-          const saved = await voiceComic.setup(input);
-          if (saved.serviceUrl !== voiceComic.connection?.serviceUrl) {
-            playback.detachSource(isVoiceComicWork);
-          }
-          if (!voiceComicEnabled) {
-            try { await toggleComics.mutateAsync(true); }
-            catch { throw new Error("连接已保存，请重新开启音声漫画。"); }
-          }
-          if (setupComic && navigation.current === destination) setActiveView(current => current === "settings" ? "voice-comic" : current);
-        } : undefined}
+        onSetupVoiceComic={voiceComicEnabled || setupComic ? setupVoiceComic : undefined}
         onBackgroundSaveError={setScanMessage}
         onPlaybackSeekIntervalsChange={setPlaybackSeekIntervals}
         playbackSeekIntervals={playbackSeekIntervals}
@@ -2647,7 +2692,7 @@ function AppContent() {
         voiceComic.paging?.change({ tag, query: "" });
         closeWork();
       })}
-      onLoadDlsiteTags={voiceComic.loadDlsiteTags}
+      onLoadDlsiteTags={isLocalComicId(comicId) ? undefined : voiceComic.loadDlsiteTags}
       lastVersionId={typeof selectedWork.metadataJson?.voiceComicLastPlayedMediaId === "string"
         ? selectedWork.metadataJson.voiceComicLastPlayedMediaId : undefined}
       onPlay={handleVoiceComicPlay} />
@@ -2699,8 +2744,9 @@ function AppContent() {
         />
       </>
     ) : null;
-  const catalog = settings ? null : (activeView === "voice-comic" && voiceComicEnabled ? (
+  const catalog = settings ? null : (activeView === "voice-comic" && (voiceComicEnabled || voiceComic.local) ? (
       <VoiceComicLibraryView
+        local={voiceComic.local}
         works={voiceComic.displayWorks}
         paging={voiceComic.paging}
         returnPosition={catalogReturn}
@@ -2713,19 +2759,20 @@ function AppContent() {
           }
         } : undefined}
         onPlay={handleVoiceComicPlay}
-        onLoadDlsiteTags={voiceComic.loadDlsiteTags}
+        onLoadDlsiteTags={voiceComic.local?.active ? undefined : voiceComic.loadDlsiteTags}
         connectionError={voiceComic.error}
         onReconnect={() => void voiceComic.refresh()}
         scan={voiceComic.scan}
         closeOnPlay
-        onOpenSettings={voiceComic.isUnconfigured ? () => openServerSettings("voice-comic") : undefined}
+        onOpenSettings={voiceComic.local ? () => setComicRemoteOpen(true)
+          : voiceComic.isUnconfigured ? () => openServerSettings("voice-comic") : undefined}
         unconnectedArt={voiceComic.isUnconfigured ? connectionArt : undefined}
         emptyTitle={voiceComic.isPending ? "正在连接音声漫画资料库"
           : voiceComic.isUnconfigured ? "尚未配置音声漫画资料库"
           : voiceComic.error ? "音声漫画资料库暂不可用" : "音声漫画资料库暂无作品"}
         emptyDescription={voiceComic.isPending ? "正在读取作品封面和视频版本。"
-          : voiceComic.isUnconfigured ? "在设置中填写音声漫画服务地址和访问密钥。"
-          : voiceComic.error ? "检查资料库服务和网络后，可以重新连接。" : voiceComic.scan?.scanUnavailable ? "请在漫画服务端扫描作品目录。" : "首次使用时，请点击「扫描 NAS 目录」导入作品。"}
+          : voiceComic.isUnconfigured ? "填写远程音声漫画的服务地址和访问密钥。"
+          : voiceComic.error ? "检查资料库服务和网络后，可以重新连接。" : voiceComic.scan?.scanUnavailable ? "请在漫画服务端扫描作品目录。" : "首次使用时，请点击「扫描远程目录」导入作品。"}
       />
     ) : activeView === "asmr-playlists" ? (
       <AsmrPlaylistsView
@@ -2881,7 +2928,7 @@ function AppContent() {
       onManageCollection={(collection, action) => setManagedCollection({ ...collection, confirmDelete: action === "delete" })}
       showKikoeru={showKikoeru}
       showLocalLibrary={showLocalLibrary}
-      showVoiceComics={voiceComicEnabled}
+      showVoiceComics={voiceComicEnabled || (activeView === "voice-comic" && !!voiceComic.local)}
       activeView={activeView}
       favoriteCount={favoriteCount}
       collections={collections}
@@ -3005,9 +3052,27 @@ function AppContent() {
           }}
         />
       ) : null}
+      {comicRemoteOpen && activeView === "voice-comic" && voiceComic.local && (
+        <ComicRemoteDialog
+          connection={voiceComic.connection}
+          error={voiceComic.connectionError}
+          kikoeru={kikoeruRoot?.path}
+          onRetry={voiceComic.retryConnection}
+          onSetup={setupVoiceComic}
+          onEnable={async () => {
+            await toggleComics.mutateAsync(true);
+            voiceComic.local?.select(false);
+          }}
+          onClose={() => setComicRemoteOpen(false)}
+        />
+      )}
       {libraryDepthDialog ? (
         <LibraryDepthDialog
           onCancel={() => setLibraryDepthDialog(null)}
+          onComicFolder={addLocalComics && !voiceComic.local?.pending ? () => {
+            setLibraryDepthDialog(null);
+            void addLocalComics();
+          } : undefined}
           onSubmit={(workDirectoryDepth) => {
             const { rootType } = libraryDepthDialog;
             setLibraryDepthDialog(null);

@@ -120,6 +120,10 @@ impl Core {
             // indexing problem must not block access to the online library.
             eprintln!("本机导入目录暂时无法恢复。");
         }
+        #[cfg(target_os = "ios")]
+        if services::restore_local_comics(&core).is_err() {
+            eprintln!("本地音声漫画目录暂时无法恢复。");
+        }
         if library::offline::recover(&core).is_err() {
             eprintln!("离线下载的临时文件暂时无法清理。");
         }
@@ -346,7 +350,10 @@ impl Core {
         .ok_or("设置名无效。")?;
         let flag = matches!(
             key,
-            "app.closeToTray" | "voiceComic.enabled" | "asmr.autoSelectLowestLatency"
+            "app.closeToTray"
+                | "voiceComic.enabled"
+                | "voiceComic.localOnlineMetadata"
+                | "asmr.autoSelectLowestLatency"
         );
         if channel == "settings:get"
             && (flag || matches!(key, "app.appearance" | "library.rootPath"))

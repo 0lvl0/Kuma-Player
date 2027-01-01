@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use std::{collections::HashSet, sync::LazyLock, time::Duration};
 
+pub(super) mod local;
 mod pages;
 pub(super) use pages::Catalog;
 
@@ -51,11 +52,64 @@ fn current(core: &Core, p: &Profile) -> Result<(), String> {
     Ok(())
 }
 
+fn recent_works(core: &Core) -> Result<Value, String> {
+    enabled(core)?;
+    let mut works = super::history::local_recent(core)?;
+    let profiles = match Service::Comic.read(core) {
+        Ok(profiles) => profiles,
+        Err(_) if !works.is_empty() => return Ok(Value::Array(works)),
+        Err(error) => return Err(error),
+    };
+    if let Some(p) = profiles.current() {
+        let mut remote = {
+            let catalog = core.services.catalog.lock().map_err(|_| CHANGED)?;
+            current(core, p)?;
+            super::history::recent(core, p, &catalog)?
+        };
+        let scope = p.scope();
+        remote.retain_mut(|work| attach_resources(core, p, &scope, work).is_ok());
+        current(core, p)?;
+        works.extend(remote);
+        works.sort_by(|a, b| b["lastPlayedAt"].as_str().cmp(&a["lastPlayedAt"].as_str()));
+    }
+    enabled(core)?;
+    Ok(Value::Array(works))
+}
+
 pub(super) async fn dispatch(
     core: &Arc<Core>,
     action: &str,
     payload: Value,
 ) -> Result<Value, String> {
+    // Local folders never require a NAS session or an unlocked NAS credential.
+    if matches!(
+        action,
+        "localRoots" | "localList" | "localRescan" | "localRemove" | "localEnrich"
+    ) {
+        core.blocking(enabled).await?;
+        if action == "localEnrich" {
+            if core.setting("voiceComic.localOnlineMetadata") == false {
+                return Ok(json!({"updated":0,"more":false}));
+            }
+            return local::enrich::refresh(core).await;
+        }
+        return local::dispatch(core, action, payload).await;
+    }
+    if action == "rememberWork"
+        && payload["workId"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("voice-comic:local:"))
+    {
+        return core
+            .blocking(move |core| {
+                enabled(core)?;
+                super::history::local_remember(core, &payload)
+            })
+            .await;
+    }
+    if action == "recentWorks" {
+        return core.blocking(recent_works).await;
+    }
     if action == "getConnection"
         && payload["firstSetup"] == true
         && core.blocking(enabled).await.is_err()
@@ -95,29 +149,11 @@ pub(super) async fn dispatch(
             )
         }
         "getConnection" => return Ok(profiles.public(Service::Comic)),
-        "recentWorks" if active.is_none() => return Ok(json!([])),
         _ => (),
     }
     let p = active.ok_or("尚未配置音声漫画资料库。")?;
     match action {
         "listWorks" => pages::list(core, p, payload).await,
-        "recentWorks" => {
-            let p = p.clone();
-            core.blocking(move |core| {
-                let mut works = {
-                    let catalog = core.services.catalog.lock().map_err(|_| CHANGED)?;
-                    current(core, &p)?;
-                    super::history::recent(core, &p, &catalog)?
-                };
-                // A malformed offline resource invalidates its snapshot, not
-                // other recent works. Keep the active profile check strict.
-                let scope = p.scope();
-                works.retain_mut(|work| attach_resources(core, &p, &scope, work).is_ok());
-                current(core, &p)?;
-                Ok(Value::Array(works))
-            })
-            .await
-        }
         "rememberWork" => {
             let p = p.clone();
             core.blocking(move |core| {

@@ -9,6 +9,7 @@ import type { CollectionSummary } from "./types";
 import { isWorkMetadataPending, normalizeWorkMetadata } from "./workMetadata";
 import { WorkCoverBadges } from "./WorkCoverBadges";
 import { isVoiceComicWork } from "../voiceComicAppCatalog";
+import { isLocalComicId } from "../../shared/voiceComics";
 import { isOfflineWorkId } from "../../shared/offline";
 import { CardArtwork, localCardPreview } from "./CardArtwork";
 import { ComicCover } from "./ComicCover";
@@ -141,7 +142,7 @@ export const WorkCard = memo(function WorkCard({
   const comicEdition = voiceComic ? voiceComicEditionLabel(work) : null;
   const offline = recent && isOfflineWorkId(work.id);
   const sourceKey = voiceComic ? "comic" : asmr ? "asmr" : offline ? "offline" : work.sourceType;
-  const source = sourceTypeLabel(sourceKey);
+  const source = isLocalComicId(work.id) ? "本地音声漫画" : sourceTypeLabel(sourceKey);
   const sourceLabel = recent ? <b className="recent-source">{source}</b> : source;
   const media = recent && (voiceComic ? "comic" : recentMedia(work));
   const badge = media && mediaBadges[media];
@@ -163,7 +164,9 @@ export const WorkCard = memo(function WorkCard({
         role={selecting ? "checkbox" : undefined} aria-checked={checked}
         className="work-card-main" data-context-action={selecting ? undefined : "details"} onClick={() => onSelect(work)} type="button">
         <div className="cover">
-          {voiceComic && work.coverPath ? <ComicCover key={work.coverPath} url={work.coverPath} title={title} layout="fill" fit="cover" recycle={recycle} />
+          {voiceComic && work.coverPath ? <ComicCover key={work.coverPath}
+            url={isLocalComicId(work.id) ? localCardPreview(work.coverPath) : work.coverPath}
+            title={title} layout="fill" fit="cover" recycle={recycle} />
             : work.coverPath
               ? <CardArtwork alt="" eager={eagerCover} url={gridArtwork(work, work.coverPath)} recycle={recycle} />
               : <span className="work-art-placeholder"><MediaIcon aria-hidden="true" size={46} weight="duotone" />无封面</span>}
@@ -284,7 +287,7 @@ function voiceComicEditionLabel(work: WorkSummary): string | null {
 
 function sourceTypeLabel(sourceType: WorkSummary["sourceType"] | "comic" | "asmr" | "offline"): string {
   const labels = {
-    comic: "音声漫画",
+    comic: "远程音声漫画",
     asmr: "ASMR.ONE",
     offline: "离线",
     local: "本地",

@@ -12,10 +12,14 @@
 | 手机或平板里的音轨 | 先在「设置」打开「在底栏显示『本机』」，再[导入文件](local.md#mobile) |
 | ASMR.ONE 在线作品 | 点「浏览 ASMR.ONE」，[先以访客身份播放](asmr.md#guest) |
 | 已有自建音声库地址 | 点「Kikoeru」，[填写服务地址](kikoeru.md#connect) |
-| 已有音声漫画服务和密钥 | 点「音声漫画」，[连接漫画库](comics.md#connect) |
-| 自己的视频文件夹 | [直接播放](local.md#desktop)，或在[本机](comics.md#local)、[NAS](comics.md#deploy) 上启动音声漫画服务 |
+| 已下载的漫画视频（开发版） | 点「音声漫画 → [本地音声漫画](comics.md#add)」，选择文件夹 |
+| 已有音声漫画服务 | 点「音声漫画 → [远程音声漫画](comics.md#connect)」，填写服务地址和密钥 |
 
-![电脑版首次打开时的「最近播放」页面](../assets/start.webp)
+本地音声漫画默认按编号向 DLsite 查询作品资料。只用本地资料时，在选文件夹前点「音声漫画」右上角的齿轮，关闭「在线补全资料」。
+
+已发布的 0.3.2 从「设置 → 音声漫画」[连接服务](comics.md#connect)。服务可在[电脑](comics.md#local)或 [NAS](comics.md#deploy) 上启动。
+
+![电脑版首次打开时的「最近播放」页面，点「音声漫画」选择来源](../assets/start.webp)
 
 ## 播放第一条音轨 {#listen}
 

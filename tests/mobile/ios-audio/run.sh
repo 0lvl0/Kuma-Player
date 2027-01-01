@@ -52,6 +52,10 @@ void kuma_register_native_audio(void (*callback)(const char *)) { audio_command 
 // This audio-only probe has no WebView.
 void kuma_register_appearance(void (*callback)(void *, int32_t)) { (void)callback; }
 void kuma_register_video_status_bar(void (*callback)(void *, _Bool)) { (void)callback; }
+void kuma_register_comic_picker(void (*callback)(void *, uint64_t, const char *)) { (void)callback; }
+void kuma_ios_comic_folder(uint64_t request, const char *path, _Bool cancelled) {
+    (void)request; (void)path; (void)cancelled;
+}
 void start_app(void) { probe_start(); }
 void kuma_ios_event(int event) {}
 void kuma_native_audio_event(const char *json) { probe_event(json); }

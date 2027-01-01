@@ -17,7 +17,7 @@ mod identity;
 mod imports;
 #[cfg(any(target_os = "ios", test))]
 pub(crate) mod ios_imports;
-mod metadata;
+pub(crate) mod metadata;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod mobile_import;
 mod network;
@@ -36,6 +36,7 @@ pub use mobile_import::import_files;
 pub(crate) use playback::refresh_track_links;
 pub(crate) use roots::rebind;
 pub use roots::{mark_remote, remote_roots, update_remote, upsert_remote};
+pub use scan::canonical;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 pub use scan::discard_failed_import;
 pub use scan::{allow_scan, classify, is_bound_path, ScanState};

@@ -13,6 +13,7 @@ interface ServiceConnectionProps {
   startAdding?: boolean;
   enableOnSave?: boolean;
   onEdit?: () => void;
+  onCancel?: () => void;
   children?: ReactNode;
 }
 
@@ -21,7 +22,7 @@ function addressKey(value: string) {
 }
 
 export function ServiceConnectionForm({ service, heading, settings, onSetup, disabled, onEdit, children, kikoeru,
-  startAdding, enableOnSave }: ServiceConnectionProps) {
+  startAdding, enableOnSave, onCancel }: ServiceConnectionProps) {
   const [draft, setDraft] = useState<string | null>(startAdding && !settings.serviceUrl ? "" : null);
   const [address, setAddress] = useState("");
   const [saving, setSaving] = useState(false);
@@ -30,7 +31,10 @@ export function ServiceConnectionForm({ service, heading, settings, onSetup, dis
   const [failedUrl, setFailedUrl] = useState("");
   const [confirmRemoval, setConfirmRemoval] = useState(false);
   const nas = service === "NAS";
-  const name = nas ? "NAS 下载服务" : "音声漫画连接";
+  const comicDialog = !nas && !!onCancel;
+  const name = nas ? "NAS 下载服务" : "远程音声漫画连接";
+  const saveLabel = comicDialog ? (draft ? "保存并连接" : "连接服务")
+    : enableOnSave ? "验证并启用" : nas ? "保存 NAS 设置" : "保存并连接远程音声漫画";
   const busy = saving || disabled;
   const urls = [settings.serviceUrl, ...(settings.otherServiceUrls ?? [])].filter(Boolean);
   const resolved = serviceAddress(address, service);
@@ -91,27 +95,28 @@ export function ServiceConnectionForm({ service, heading, settings, onSetup, dis
   return (
     <form className="settings-section" aria-label={nas ? "NAS 下载连接设置" : name}
       aria-busy={saving} onSubmit={handleSubmit}>
-      <div className="settings-connection-row">
+      {(!comicDialog || heading != null || draft === null) && <div className="settings-connection-row">
         {heading}
         {draft === null ? <ConnectionPicker name={name} current={settings.serviceUrl} disabled={Boolean(busy)}
           options={urls.map(url => ({ url }))} onEdit={edit} onSelect={url => void connect(url)}>
           {children}
-        </ConnectionPicker> : <span className="settings-field-hint">{draft ? "编辑连接" : "添加连接"}</span>}
-      </div>
+        </ConnectionPicker> : !comicDialog && <span className="settings-field-hint">{draft ? "编辑连接" : "添加连接"}</span>}
+      </div>}
       {draft === null && settings.serviceUrl && <ServiceRoutes key={settings.serviceUrl} primary={settings.serviceUrl}
         service={nas ? "nas" : "comic"} disabled={busy} />}
       {draft !== null && <>
         <div className="settings-field-grid">
-          <ServiceAddress service={service} value={address} autoFocus disabled={busy || confirmRemoval}
+          <ServiceAddress service={service} value={address} autoFocus compact={comicDialog} disabled={busy || confirmRemoval}
             kikoeru={kikoeru} onChange={value => { setAddress(value); setError(""); }} />
           <label>
-            <span>{nas ? "下载服务 API 令牌" : "音声漫画访问密钥"}</span>
+            <span>{nas ? "下载服务 API 令牌" : comicDialog ? "访问密钥" : "远程音声漫画访问密钥"}</span>
             <input key={resolved} name="token" type="password" maxLength={nas ? 4096 : 256}
-              placeholder={reuseToken ? (nas ? "令牌已安全保存，留空可继续使用" : "密钥已安全保存，留空可继续使用") : nas ? "输入下载服务的 API 令牌" : "输入漫画服务的访问密钥"}
+              placeholder={reuseToken ? (nas ? "令牌已安全保存，留空可继续使用" : "留空沿用已保存的密钥")
+                : nas ? "输入下载服务的 API 令牌" : "输入访问密钥"}
               disabled={busy || confirmRemoval} required={!reuseToken} autoComplete="off" onChange={() => setError("")} />
           </label>
         </div>
-        <ServiceHelp service={service} />
+        {!comicDialog && <ServiceHelp service={service} />}
         {draft && !sameAddress && <p className="settings-field-hint">更换地址会另存为新连接，原密钥不会发送到新地址。</p>}
         <div className="settings-card-footer">
           {confirmRemoval ? <>
@@ -119,10 +124,10 @@ export function ServiceConnectionForm({ service, heading, settings, onSetup, dis
             <button type="button" className="settings-secondary-button" disabled={busy}
               onClick={() => void connect("")}>确认移除</button>
           </> : <button type="submit" className="settings-save-button" disabled={busy || !address.trim()}>
-            {saving ? "正在连接…" : enableOnSave ? "验证并启用" : nas ? "保存 NAS 设置" : "保存并连接音声漫画"}
+            {saving ? "正在连接…" : saveLabel}
           </button>}
           <button type="button" className="settings-secondary-button" disabled={busy}
-            onClick={() => confirmRemoval ? setConfirmRemoval(false) : edit(null)}>取消</button>
+            onClick={() => confirmRemoval ? setConfirmRemoval(false) : comicDialog ? onCancel() : edit(null)}>取消</button>
           {canRemove && !confirmRemoval && <button type="button" className="settings-secondary-button settings-remove"
             disabled={busy} onClick={() => setConfirmRemoval(true)}>移除连接</button>}
         </div>

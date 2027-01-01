@@ -39,6 +39,8 @@
   background: var(--fs-accent-soft);
 }
 .recent-start-actions button:first-child { color: var(--fs-on-accent); background: var(--fs-accent); }
+.recent-start-actions.with-comics { width: 100%; flex-wrap: wrap; }
+.recent-start-actions.with-comics button { flex: 1 1 125px; min-width: 0; padding-inline: 6px; }
 .recent-start-services { width: 100%; text-align: start; }
 .recent-start-services h3 {
   font-size: 13px;
@@ -59,6 +61,7 @@
   .recent-start h2 { font-size: 22px; }
   .recent-start-actions { gap: 8px; width: 100%; }
   .recent-start-actions button { min-width: 0; flex: 1; padding-inline: 4px; gap: 5px; }
+  .recent-start-actions.with-comics button:nth-child(3) { flex-basis: 100%; }
   .recent-start-services h3 { padding-inline: 4px; }
   .recent-start-services button { padding-inline: 4px; gap: 10px; }
 }

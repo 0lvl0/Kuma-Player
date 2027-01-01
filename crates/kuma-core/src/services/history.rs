@@ -1,4 +1,7 @@
-use super::{comic::Catalog, Profile};
+use super::{
+    comic::{local, Catalog},
+    Profile,
+};
 use crate::Core;
 use chrono::{SecondsFormat, Utc};
 use rusqlite::{params, types::ValueRef, Connection, OptionalExtension, Row};
@@ -7,6 +10,10 @@ use std::collections::HashSet;
 
 const UNAVAILABLE: &str = "无法读写音声漫画历史。";
 const INVALID: &str = "漫画作品或版本不属于当前资料库，请刷新后重试。";
+const LOCAL: &str = "local";
+
+#[cfg(test)]
+mod local_tests;
 
 fn scoped(work: &Value, p: &Profile) -> bool {
     let prefix = format!("voice-comic:{}:", p.id);
@@ -59,12 +66,43 @@ pub(super) fn remember(
     {
         return Err(INVALID.into());
     }
+    record(&db, &p.id, work_id, media_id, &snapshot.to_string())
+}
+
+pub(super) fn local_remember(core: &Core, input: &Value) -> Result<Value, String> {
+    let work_id = input["workId"].as_str().ok_or(INVALID)?;
+    let media_id = input["mediaId"].as_str().ok_or(INVALID)?;
+    let db = core.db.lock().map_err(|_| UNAVAILABLE)?;
+    // Only the current index can authorize a local edition. A saved history
+    // row must not revive a removed folder or accept another work's video.
+    let valid = db
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM local_comic_files
+          WHERE work_id=? AND media_id=? AND kind='video')",
+        )
+        .and_then(|mut query| query.query_row([work_id, media_id], |row| row.get::<_, bool>(0)))
+        .map_err(|_| UNAVAILABLE)?;
+    if !valid {
+        return Err(INVALID.into());
+    }
+    // Local links are short lived. Never persist a gateway URL or a local
+    // path here, even if the file is still in the index.
+    record(&db, LOCAL, work_id, media_id, "{}")
+}
+
+fn record(
+    db: &Connection,
+    source: &str,
+    work_id: &str,
+    media_id: &str,
+    snapshot: &str,
+) -> Result<Value, String> {
     let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
     db.execute(
         "INSERT INTO voice_comic_history(source_id,work_id,snapshot_json,last_media_id,last_played_at)
          VALUES(?,?,?,?,?) ON CONFLICT(source_id,work_id) DO UPDATE SET
          snapshot_json=excluded.snapshot_json,last_media_id=excluded.last_media_id,last_played_at=excluded.last_played_at",
-        params![p.id, work_id, snapshot.to_string(), media_id, now],
+        params![source, work_id, snapshot, media_id, now],
     ).map_err(|_| UNAVAILABLE)?;
     Ok(json!({"lastPlayedAt":now}))
 }
@@ -195,6 +233,37 @@ pub(super) fn recent(core: &Core, p: &Profile, catalog: &Catalog) -> Result<Vec<
     Ok(result)
 }
 
+pub(super) fn local_recent(core: &Core) -> Result<Vec<Value>, String> {
+    let db = core.db.lock().map_err(|_| UNAVAILABLE)?;
+    // Keep bookmarks when a folder is removed, but only resolve IDs that
+    // still have at least one playable edition in a registered directory.
+    let mut query = db
+        .prepare_cached(
+            "SELECT h.work_id FROM voice_comic_history h
+              WHERE h.source_id=? AND EXISTS(SELECT 1 FROM local_comic_files f
+                WHERE f.work_id=h.work_id AND f.kind='video')",
+        )
+        .map_err(|_| UNAVAILABLE)?;
+    let mut rows = query.query([LOCAL]).map_err(|_| UNAVAILABLE)?;
+    let mut ids = Vec::new();
+    while let Some(row) = rows.next().map_err(|_| UNAVAILABLE)? {
+        if let Some(id) = text(row, 0)? {
+            ids.push(id.to_owned());
+        }
+    }
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut works = local::works(core, &db, Some(&ids))?;
+    local_merge(&db, &mut works)?;
+    works.retain(|work| {
+        work["lastPlayedAt"].is_string()
+            && work["metadataJson"]["voiceComicLastPlayedMediaId"].is_string()
+    });
+    works.sort_by(|a, b| b["lastPlayedAt"].as_str().cmp(&a["lastPlayedAt"].as_str()));
+    Ok(works)
+}
+
 // Keep offline history in sync only after a valid page/index has been accepted.
 // Store raw relative resources, never WebView routes, and preserve play times,
 // edition choices and history for works not included in the refreshed page.
@@ -238,6 +307,15 @@ pub(super) fn refresh_snapshots<'a>(
 }
 
 pub(super) fn merge(core: &Core, p: &Profile, works: &mut [Value]) -> Result<(), String> {
+    let db = core.db.lock().map_err(|_| UNAVAILABLE)?;
+    merge_source(&db, &p.id, works)
+}
+
+pub(super) fn local_merge(db: &Connection, works: &mut [Value]) -> Result<(), String> {
+    merge_source(db, LOCAL, works)
+}
+
+fn merge_source(db: &Connection, source: &str, works: &mut [Value]) -> Result<(), String> {
     if works.is_empty() {
         return Ok(());
     }
@@ -246,7 +324,6 @@ pub(super) fn merge(core: &Core, p: &Profile, works: &mut [Value]) -> Result<(),
         .map(|w| w["id"].as_str().ok_or(INVALID))
         .collect::<Result<Vec<_>, _>>()?;
     let batch = serde_json::to_string(&ids).map_err(|_| INVALID)?;
-    let db = core.db.lock().map_err(|_| UNAVAILABLE)?;
     // Walk the requested IDs in json_each, probing the composite primary key.
     // Its array index maps each hit directly back to the caller's ordering.
     let mut query = db
@@ -259,7 +336,9 @@ pub(super) fn merge(core: &Core, p: &Profile, works: &mut [Value]) -> Result<(),
           WHERE h.source_id=?1 AND h.work_id=batch.value",
         )
         .map_err(|_| UNAVAILABLE)?;
-    let mut rows = query.query(params![p.id, batch]).map_err(|_| UNAVAILABLE)?;
+    let mut rows = query
+        .query(params![source, batch])
+        .map_err(|_| UNAVAILABLE)?;
     while let Some(row) = rows.next().map_err(|_| UNAVAILABLE)? {
         let index = row.get::<_, usize>(0).map_err(|_| UNAVAILABLE)?;
         let work = works.get_mut(index).ok_or(INVALID)?;
@@ -269,7 +348,7 @@ pub(super) fn merge(core: &Core, p: &Profile, works: &mut [Value]) -> Result<(),
         apply(work, last_id, played.to_owned(), |file| {
             // Only a removed edition needs to probe its alternative files.
             if file["id"] != last_id {
-                return position(&db, file);
+                return position(db, file);
             }
             read_position(row, 3)
         })?;

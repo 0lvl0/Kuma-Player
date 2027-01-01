@@ -68,12 +68,14 @@ export function ManageCollectionDialog({ name, initialDelete = false, onCancel, 
 
 export function LibraryDepthDialog({
   onCancel,
+  onComicFolder,
   onSubmit,
 }: {
   onCancel: () => void;
+  onComicFolder?: () => void;
   onSubmit: (workDirectoryDepth: LibraryWorkDirectoryDepth) => void;
 }) {
-  const [workDirectoryDepth, setWorkDirectoryDepth] = useState<LibraryWorkDirectoryDepth>(1);
+  const [workDirectoryDepth, setWorkDirectoryDepth] = useState<LibraryWorkDirectoryDepth | "comic">(1);
 
   return (
     <ModalDialog className="library-depth-dialog" onClose={onCancel} titleId="library-depth-dialog-title">
@@ -106,10 +108,19 @@ export function LibraryDepthDialog({
             <small>文件夹内的音轨、图片和子目录会归到同一部作品。</small>
           </span>
         </label>
+        {onComicFolder && <label className={workDirectoryDepth === "comic" ? "selected" : ""}>
+          <input type="radio" name="work-directory-depth" value="comic"
+            checked={workDirectoryDepth === "comic"} onChange={() => setWorkDirectoryDepth("comic")} />
+          <span>
+            <strong>本地音声漫画</strong>
+            <small>自动合并同一作品的不同视频版本。</small>
+          </span>
+        </label>}
       </div>
       <div className="dialog-actions">
         <button onClick={onCancel} type="button">取消</button>
-        <button onClick={() => onSubmit(workDirectoryDepth)} type="button">选择文件夹</button>
+        <button onClick={() => workDirectoryDepth === "comic" ? onComicFolder?.() : onSubmit(workDirectoryDepth)}
+          disabled={workDirectoryDepth === "comic" && !onComicFolder} type="button">选择文件夹</button>
       </div>
     </ModalDialog>
   );

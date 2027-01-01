@@ -41,7 +41,7 @@ function suggestedHost(kikoeru?: string) {
   } catch { return ""; }
 }
 
-export function ServiceAddress({ service, value, onChange, kikoeru, disabled, autoFocus, allowClear }: {
+export function ServiceAddress({ service, value, onChange, kikoeru, disabled, autoFocus, allowClear, compact }: {
   service: Service;
   value: string;
   onChange: (value: string) => void;
@@ -49,23 +49,24 @@ export function ServiceAddress({ service, value, onChange, kikoeru, disabled, au
   disabled?: boolean;
   autoFocus?: boolean;
   allowClear?: boolean;
+  compact?: boolean;
 }) {
   const url = serviceAddress(value, service);
   const host = !value && suggestedHost(kikoeru);
   return <div className="settings-section">
     <label>
-      <span>{service === "NAS" ? "NAS 下载服务地址" : "音声漫画服务地址"}</span>
+      <span>{compact ? "服务地址" : service === "NAS" ? "NAS 下载服务地址" : "远程音声漫画服务地址"}</span>
       <input name="serviceUrl" type="text" inputMode="url" value={value} maxLength={2048} autoFocus={autoFocus}
-        placeholder={`192.168.1.10:${ports[service]} 或 nas.example.com`}
+        placeholder={compact ? `192.168.1.10:${ports[service]}` : `192.168.1.10:${ports[service]} 或 nas.example.com`}
         disabled={disabled} autoCapitalize="none" autoComplete="off" spellCheck={false}
         required={!allowClear} onChange={event => onChange(event.target.value)}
         onBlur={() => { if (value !== url) onChange(url); }} />
     </label>
     {host && <button type="button" className="settings-secondary-button" disabled={disabled}
       onClick={() => onChange(serviceAddress(host, service))}>使用同一台 NAS · {host}:{ports[service]}</button>}
-    <span className="settings-field-hint" aria-live="polite">
+    {(!compact || url !== value.trim()) && <span className="settings-field-hint" aria-live="polite">
       {url !== value.trim() ? `将连接 ${url}` : `域名默认使用 HTTPS。只填局域网 IP 时使用 HTTP 和端口 ${ports[service]}。`}
-    </span>
+    </span>}
   </div>;
 }
 
@@ -76,7 +77,7 @@ export function ServiceHelp({ service }: { service: Service | "Kikoeru" }) {
     </summary>
     {service === "Kikoeru" ? "在浏览器中打开自建 Kikoeru 首页，复制地址栏中的服务地址。直连 Docker 时请填写映射左侧的宿主机端口，例如 12345:8888 中的 12345。首次建库需要管理员在服务端扫描音声目录。"
       : service === "NAS" ? "请向管理员索取下载服务地址和 API 令牌。自行部署时，先在 NAS 上配置下载目录和 Kikoeru 扫描账号。项目模板的令牌在 deploy/nas-download/private/downloader/api-token。"
-      : "请向管理员索取漫画服务地址和访问密钥。自行部署时，先将漫画目录挂载到漫画服务。项目模板首次启动后会在容器内生成 /data/api-token。"}
+      : "向管理员索取远程音声漫画的服务地址和访问密钥。自行部署时，密钥在容器内的 /data/api-token。"}
   </details>;
 }
 

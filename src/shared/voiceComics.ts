@@ -1,4 +1,22 @@
 export const voiceComicEnabledSettingKey = "voiceComic.enabled";
+export const voiceComicMetadataKey = "voiceComic.localOnlineMetadata";
+
+export interface LocalComicRoot {
+  id: number;
+  name: string;
+  path: string;
+  imported: boolean;
+  workCount: number;
+}
+
+export interface LocalComicIndex {
+  roots: LocalComicRoot[];
+  workCount: number;
+}
+
+export function isLocalComicId(id: string) {
+  return id.startsWith("voice-comic:local:");
+}
 
 export interface VoiceComicPublicConfig {
   configured: boolean;

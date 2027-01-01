@@ -60,7 +60,7 @@ export function useVoiceComicScan(available: boolean, visible: boolean, onComple
       setSubmitIssue(null);
       onComplete();
     } else if (previous?.running && !running && !current.lastError && !current.lastCompletedAt) {
-      setSubmitIssue("NAS 扫描状态已重置，请重新扫描。");
+      setSubmitIssue("远程扫描状态已重置，请重新扫描。");
     }
   }, [available, current, onComplete, scanUnavailable, running]);
 
@@ -79,7 +79,7 @@ export function useVoiceComicScan(available: boolean, visible: boolean, onComple
       if (submission.current === request) queryClient.setQueryData(scanKey, result.status);
     } catch {
       if (submission.current !== request) return;
-      setSubmitIssue(confirmEmpty ? "未能确认清空，请核对最新扫描状态或重新扫描。" : "无法提交 NAS 扫描，请确认连接后重试。");
+      setSubmitIssue(confirmEmpty ? "未能确认清空，请核对最新扫描状态或重新扫描。" : "无法提交远程扫描，请确认连接后重试。");
       // A lost reply can still mean the NAS accepted the request. Read its state
       // without submitting another scan.
       void queryClient.invalidateQueries({ queryKey: scanKey, exact: true });
@@ -96,10 +96,10 @@ export function useVoiceComicScan(available: boolean, visible: boolean, onComple
     emptyScan: emptyScan ? { ...emptyScan, confirm: () => start(emptyScan.id) } : undefined,
     disabled,
     scanUnavailable,
-    message: submitting ? "正在提交扫描…" : running ? "正在扫描 NAS 目录…" : completed && !scanUnavailable
-      ? updating ? "NAS 目录扫描已完成，正在更新作品列表…" : "NAS 目录扫描已完成。" : null,
+    message: submitting ? "正在提交扫描…" : running ? "正在扫描远程目录…" : completed && !scanUnavailable
+      ? updating ? "远程目录扫描已完成，正在更新作品列表…" : "远程目录扫描已完成。" : null,
     error: scanUnavailable || submitting ? null : submitIssue ?? (status.isError ? "暂时无法读取扫描状态，请检查连接后重试。"
-      : emptyScan ? `未发现作品，已保留原有 ${emptyScan.workCount} 部作品。请检查 NAS 挂载和目录后重新扫描。`
-      : current?.lastError ? "NAS 目录扫描未完成，原列表已保留。请检查作品目录后重试。" : null),
+      : emptyScan ? `未发现作品，已保留原有 ${emptyScan.workCount} 部作品。请检查服务端目录和读取权限后重新扫描。`
+      : current?.lastError ? "远程目录扫描未完成，原列表已保留。请检查作品目录后重试。" : null),
   } : undefined;
 }

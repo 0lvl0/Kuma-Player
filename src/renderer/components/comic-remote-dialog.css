@@ -1,0 +1,10 @@
+.comic-remote-dialog .comic-remote-fields {
+  height: auto;
+  padding: 0;
+  overflow: visible;
+  background: transparent;
+}
+.comic-remote-fields .settings-field-grid { grid-template-columns: minmax(0, 1fr); }
+.comic-remote-fields .settings-card-footer { flex-direction: row-reverse; }
+.comic-remote-fields .settings-connection-row { flex-wrap: wrap; }
+.comic-remote-fields .settings-section { gap: 16px; }

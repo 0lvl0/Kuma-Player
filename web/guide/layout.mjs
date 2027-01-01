@@ -3,10 +3,10 @@ import { readFileSync } from 'node:fs'
 export const groups = [
   ['开始使用', 'rocket-launch', { start: '快速开始', install: '安装指南' }],
   ['播放与管理', 'headphones', {
-    local: '本地文件', asmr: 'ASMR.ONE', kikoeru: 'Kikoeru', playback: '播放与字幕',
+    local: '本地文件', asmr: 'ASMR.ONE', kikoeru: 'Kikoeru', comics: '音声漫画', playback: '播放与字幕',
     lists: '收藏与列表', cache: '媒体缓存',
   }],
-  ['自建服务', 'database', { nas: 'NAS 下载', deploy: '部署下载服务', comics: '音声漫画' }],
+  ['自建服务', 'database', { nas: 'NAS 下载', deploy: '部署下载服务' }],
   ['帮助', 'question', { faq: '常见问题', diagnostics: '播放诊断' }],
 ]
 export const titles = Object.assign({}, ...groups.map(g => g[2]))

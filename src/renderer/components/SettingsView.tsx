@@ -103,6 +103,9 @@ interface SettingsViewProps extends AsmrSettingsOptions, KikoeruVisibility {
   voiceComicPreferenceError?: string | null;
   onToggleVoiceComic?: (enabled: boolean, onSaved: () => void) => void;
   onSetupVoiceComic?: (input: VoiceComicSetupInput) => Promise<void>;
+  onOpenComics?: () => void;
+  localComicsBusy?: boolean;
+  localComicRootCount?: number;
   onBackgroundSaveError?: (message: string) => void;
   playbackSeekIntervals?: PlaybackSeekIntervals;
   onPlaybackSeekIntervalsChange?: (intervals: PlaybackSeekIntervals) => void;
@@ -637,6 +640,9 @@ export function SettingsView({
   voiceComicPreferenceError,
   onToggleVoiceComic,
   onSetupVoiceComic,
+  onOpenComics,
+  localComicsBusy,
+  localComicRootCount,
   onBackgroundSaveError,
   playbackSeekIntervals,
   onPlaybackSeekIntervalsChange,
@@ -696,7 +702,12 @@ export function SettingsView({
   const forward = useNumberPreference(intervals.current.forwardSeconds, value => saveSeek("forwardSeconds", value),
     () => setSeekErrors(errors => ({ ...errors, forwardSeconds: undefined })), 450);
   const startingComics = focusServer === "voice-comic" && !voiceComicConnection?.configured;
-  const showVoiceComicConnection = (voiceComicEnabled || startingComics) && !!onSetupVoiceComic && !!voiceComicConnection;
+  const showVoiceComicConnection = !onOpenComics && (voiceComicEnabled || startingComics) && !!onSetupVoiceComic && !!voiceComicConnection;
+  const showComicSettings = !!onToggleVoiceComic || !!onOpenComics || showVoiceComicConnection;
+  const comicSources = [
+    localComicRootCount ? "本地音声漫画" : null,
+    voiceComicConnection?.configured ? "远程音声漫画" : null,
+  ].filter(Boolean).join("、");
   const comicCard = useRef<HTMLElement>(null);
   useEffect(() => {
     if (focusServer === "voice-comic") comicCard.current?.scrollIntoView?.({ block: "center" });
@@ -706,7 +717,7 @@ export function SettingsView({
       <h2 className="settings-card-title"><FilmStrip aria-hidden="true" size={20} weight="duotone" />音声漫画</h2>
       {onToggleVoiceComic && <label className="settings-toggle-field">
         <input className="visually-hidden" aria-label="启用音声漫画" role="switch" type="checkbox" checked={voiceComicEnabled}
-          disabled={voiceComicPreferencePending}
+          disabled={voiceComicPreferencePending || localComicsBusy}
           onChange={event => onToggleVoiceComic(event.target.checked, showSaved)} />
         <span className="settings-toggle-state" aria-hidden="true" />
       </label>}
@@ -785,15 +796,24 @@ export function SettingsView({
           onSaved={showSaved}
         />}
 
-        {showSection("voice-comic") && (onToggleVoiceComic || showVoiceComicConnection) && (
+        {showSection("voice-comic") && showComicSettings && (
           <section ref={comicCard} className="settings-card settings-connection-card">
-            {showVoiceComicConnection ? <ServiceConnectionForm service="音声漫画" heading={comicHeading}
-              settings={voiceComicConnection} onSetup={onSetupVoiceComic} disabled={voiceComicPreferencePending}
+            {onOpenComics ? <div className="settings-connection-row">
+              {comicHeading}
+              <span id="settings-comic-sources" className="settings-field-hint">
+                {comicSources || (voiceComicEnabled ? "尚未选择来源" : "未启用")}
+              </span>
+              <button type="button" className="settings-secondary-button" onClick={onOpenComics}
+                aria-describedby="settings-comic-sources" disabled={localComicsBusy || voiceComicPreferencePending}>
+                {comicSources ? "打开音声漫画" : "选择来源"}<CaretRight size={16} aria-hidden="true" />
+              </button>
+            </div> : showVoiceComicConnection ? <ServiceConnectionForm service="音声漫画" heading={comicHeading}
+              settings={voiceComicConnection} onSetup={onSetupVoiceComic} disabled={voiceComicPreferencePending || localComicsBusy}
               startAdding={startingComics} enableOnSave={!voiceComicEnabled} kikoeru={showKikoeru ? kikoeruServerUrl : undefined} />
               : <div className="settings-connection-row">
                 {comicHeading}
                 {!voiceComicPreferenceError && <span className="settings-field-hint">{voiceComicEnabled || startingComics ? "正在读取连接…"
-                  : voiceComicConnection?.configured ? "已有连接，开启即可使用" : "开启后可连接自建漫画资料库"}</span>}
+                  : voiceComicConnection?.configured ? "已有连接，开启即可使用" : "开启后可连接远程音声漫画"}</span>}
               </div>}
             {voiceComicPreferenceError && <p className="settings-error" role="alert">{voiceComicPreferenceError}</p>}
           </section>
@@ -840,7 +860,7 @@ export function SettingsView({
           {([
             { id: "asmr", label: "ASMR.ONE", icon: Waveform, enabled: onConnectKikoeru },
             { id: "kikoeru", label: "Kikoeru", icon: Headphones, enabled: onConnectKikoeru },
-            { id: "voice-comic", label: "音声漫画", icon: FilmStrip, enabled: onToggleVoiceComic || showVoiceComicConnection },
+            { id: "voice-comic", label: "音声漫画", icon: FilmStrip, enabled: showComicSettings },
             { id: "nas", label: "NAS 下载", icon: Database, enabled: window.dlsitePlayer?.supportsNasDownload },
             { id: "cache", label: "媒体缓存", icon: HardDrive, enabled: window.dlsitePlayer?.supportsMediaCache },
             { id: "diagnostics", label: "播放诊断", icon: Pulse, enabled: window.dlsitePlayer?.diagnostics },

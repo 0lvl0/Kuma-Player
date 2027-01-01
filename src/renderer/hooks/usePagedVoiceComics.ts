@@ -1,4 +1,4 @@
-import { type InfiniteData, type QueryClient, onlineManager, useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
+import { type InfiniteData, type QueryClient, onlineManager, skipToken, useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { channels } from "../../main/ipc/channels";
 import type { LibraryWorkSummary } from "../../shared/types";
@@ -30,6 +30,8 @@ const empty: Work[] = [];
 const invalid = "漫画资料库返回的分页数据无效，请刷新重试。";
 const fold = (s: string) => s.trim().toLocaleLowerCase("zh-CN");
 const policy = { retry: false, staleTime: Infinity, gcTime: 0, refetchOnWindowFocus: false } as const;
+const offlinePolicy = { ...policy, networkMode: "always" } as const;
+const noSubscription = () => () => {};
 
 function checked(items: Work[]) {
   if (!Array.isArray(items)) throw new Error(invalid);
@@ -127,9 +129,13 @@ function usePageWindow(queryKey: readonly unknown[], { batch, initial = 1, detai
 }
 
 export function usePagedVoiceComics(enabled: boolean, batchSize: number | undefined, collection: string[], readCatalog = true,
-  selectedWork?: Work | null, showCatalog = true, unresolved = collection) {
+  selectedWork?: Work | null, showCatalog = true, unresolved = collection, local = false) {
   const client = useQueryClient();
-  const online = useSyncExternalStore(onlineManager.subscribe, () => onlineManager.isOnline());
+  const active = enabled && Boolean(batchSize);
+  const online = useSyncExternalStore(active && !local ? onlineManager.subscribe : noSubscription,
+    () => !active || local || onlineManager.isOnline());
+  const list = local ? channels.voiceComicLocalList : channels.voiceComicListWorks;
+  const listPolicy = local ? offlinePolicy : policy;
   const size = batchSize ?? tauriDefaultPageSize;
   const [generation, setGeneration] = useState(0);
   const [filters, setFilters] = useState(defaults);
@@ -150,41 +156,46 @@ export function usePagedVoiceComics(enabled: boolean, batchSize: number | undefi
     requestRefresh(false);
     setGeneration(n => n + 1);
   }, []);
-  const active = enabled && Boolean(batchSize);
   const config = useQuery({
-    ...policy, networkMode: "always", queryKey: ["voice-comic", "paged-config", generation, active], enabled: active,
-    queryFn: async () => {
+    ...offlinePolicy, queryKey: ["voice-comic", local ? "local-paged-config" : "paged-config", generation, active],
+    enabled: active && !local,
+    queryFn: local ? skipToken : async () => {
       const saved = await api.invoke<VoiceComicPublicConfig>(channels.voiceComicGetConfig);
       if (saved?.configured === false) return null;
       if (!saved?.sourceId) throw new Error(invalid);
-      return saved.sourceId;
+      let serverName: string | undefined;
+      try { serverName = new URL(saved.serviceUrl).host; } catch { /* A saved source can lack a display address. */ }
+      return { id: saved.sourceId, serverName };
     },
   });
-  const sourceId = config.data;
-  const refresh = useCallback(() => requestRefresh(true), []);
+  const sourceId = !active ? undefined : local ? "local" : config.data === null ? null : config.data?.id;
+  const refresh = useCallback(() => { if (active) requestRefresh(true); }, [active]);
   const reconnect = useCallback(async () => {
+    if (!active) return;
+    if (local) return refresh();
     const checked = await config.refetch({ cancelRefetch: false });
-    if (checked.data && checked.data === sourceId && !checked.isError) refresh();
-  }, [sourceId, config.refetch, refresh]);
+    if (checked.data && checked.data.id === sourceId && !checked.isError) refresh();
+  }, [active, local, sourceId, config.refetch, refresh]);
   const current = active && sourceId && selectedWork?.id.startsWith(`voice-comic:${sourceId}:`) ? selectedWork : null;
   const ready = active && readCatalog && Boolean(sourceId);
-  const key = ["voice-comic", "paged", generation, sourceId] as const;
-  const pageKey = useMemo(() => [...key, size], [generation, sourceId, size]);
+  const key = useMemo(() => ["voice-comic", local ? "local-paged" : "paged", generation, sourceId] as const,
+    [local, generation, sourceId]);
+  const pageKey = useMemo(() => [...key, size], [key, size]);
   // Compare request order, like the native catalog. Completion timestamps can
   // tie or arrive out of order when the page and full index refresh together.
   const sequence = useRef(0);
   const [saved, setSaved] = useState<Snapshot>();
   const snapshot = saved?.key === pageKey ? saved : undefined;
   const browseWindow = usePageWindow(pageKey, { batch: size, detailId: current?.id, snapshot });
-  const positions = useMemo(() => new Map<string, { id: string; top: number }>(), [generation, sourceId, size]);
+  const positions = useMemo(() => new Map<string, { id: string; top: number }>(), [pageKey]);
   // Keep the browsing cursor alive while a separate search is displayed.
   const catalogKey = [...pageKey, "catalog"];
   const catalog = useInfiniteQuery({
-    ...policy, queryKey: catalogKey, enabled: ready, select: browseWindow.select,
+    ...listPolicy, queryKey: catalogKey, enabled: ready, select: browseWindow.select,
     initialPageParam: null as string | null,
     queryFn: async ({ pageParam, signal }): Promise<Page> => {
       const revision = ++sequence.current;
-      const page = await api.invoke<Omit<Page, "revision">>(channels.voiceComicListWorks, {
+      const page = await api.invoke<Omit<Page, "revision">>(list, {
         mode: "page", sourceId, cursor: pageParam,
         // Keep the first page small. For subsequent cursors combine reads
         // within the existing 12/20/40/60 API, without changing the UI batch.
@@ -206,10 +217,10 @@ export function usePagedVoiceComics(enabled: boolean, batchSize: number | undefi
   const [search, setSearch] = useState("");
   const query = fold(filters.query);
   useEffect(() => {
-    if (!query) { setSearch(""); return; }
+    if (!active || !query) { setSearch(""); return; }
     const timer = window.setTimeout(() => setSearch(query), 220);
     return () => window.clearTimeout(timer);
-  }, [query]);
+  }, [active, query]);
   const filtering = Boolean(query || filters.tag || filters.edition !== "all" || filters.sort !== "catalog");
   const { tag, sort, edition } = filters;
   const translation = tag || query ? tagRevision : 0;
@@ -234,15 +245,26 @@ export function usePagedVoiceComics(enabled: boolean, batchSize: number | undefi
   const needsIndex = searchActive || (showCatalog && tagsOpen) || missing
     || Boolean(outsideCatalog && !wholeCatalog && catalog.isSuccess && !catalog.isFetching);
   const index = useQuery({
-    ...policy, queryKey: [...key, "index"],
+    ...listPolicy, queryKey: [...key, "index"],
     enabled: ready && online && needsIndex,
     queryFn: async () => {
       const revision = ++sequence.current;
-      const rows = await api.invoke<Work[]>(channels.voiceComicListWorks, { mode: "index", sourceId });
+      const rows = await api.invoke<Work[]>(list, { mode: "index", sourceId });
       if (!Array.isArray(rows)) throw new Error(invalid);
       return { revision, rows: mapServerWorks(rows).displayWorks };
     },
   });
+  // A local metadata batch can finish while scrolling, or with the catalog
+  // hidden. Refresh only existing reads, keeping the window and its anchors.
+  const refreshMetadata = useCallback(async () => {
+    if (!active || !local) return;
+    async function reload(queryKey: readonly unknown[], refetch: () => Promise<unknown>) {
+      const query = client.getQueryCache().find({ queryKey, exact: true });
+      if (query?.state.fetchStatus === "fetching") await query.promise?.catch(() => undefined);
+      if (query?.getObserversCount() && query.state.data) await refetch();
+    }
+    await Promise.all([reload([...pageKey, "catalog"], catalog.refetch), reload([...key, "index"], index.refetch)]);
+  }, [active, local, client, pageKey, key, catalog.refetch, index.refetch]);
   const indexRevision = index.data?.revision ?? 0;
   const indexedIds = useMemo(() => new Set(index.data?.rows.map(work => work.id)), [index.data?.rows]);
   const indexOffline = ready && !online && !index.data;
@@ -278,11 +300,11 @@ export function usePagedVoiceComics(enabled: boolean, batchSize: number | undefi
 
   async function select(keys: string[]) {
     if (!keys.length) return empty;
-    return checked(await api.invoke<Work[]>(channels.voiceComicListWorks, { mode: "selection", sourceId, ids: keys }));
+    return checked(await api.invoke<Work[]>(list, { mode: "selection", sourceId, ids: keys }));
   }
   const matchesWindow = usePageWindow(matchesKey, { initial: retained?.pages.length || 1 });
   const results = useInfiniteQuery({
-    ...policy, networkMode: "always", gcTime: filtering && !typing ? Infinity : 0,
+    ...offlinePolicy, gcTime: active && filtering && !typing ? Infinity : 0,
     enabled: ready && searchActive && Boolean(index.data),
     queryKey: matchesKey, select: matchesWindow.select,
     initialPageParam: 0,
@@ -320,6 +342,7 @@ export function usePagedVoiceComics(enabled: boolean, batchSize: number | undefi
       }
     }
     recentFilters.current = keep;
+    if (!active) return;
     const onPressure = (event: Event) => {
       if ((event as CustomEvent).detail !== "memory-warning") return;
       for (const previous of keep.slice(1)) {
@@ -369,7 +392,7 @@ export function usePagedVoiceComics(enabled: boolean, batchSize: number | undefi
   const extraIds = current && indexed && !detailRemoved && !members.includes(current.id)
     ? [...members, current.id] : members;
   const collectionQuery = (ids: string[], updated: number) => ({
-    ...policy, networkMode: "always" as const, queryKey: [...key, "collection", ids, size, updated],
+    ...offlinePolicy, queryKey: [...key, "collection", ids, size, updated],
     queryFn: async ({ signal }: {signal: AbortSignal}) => {
       const items: Work[] = [];
       for (let i = 0; i < ids.length && !signal.aborted; i += size) {
@@ -392,10 +415,11 @@ export function usePagedVoiceComics(enabled: boolean, batchSize: number | undefi
     }));
   }
   async function refreshCollection(memberIds: string[]) {
-    if (!active || !sourceId) throw new Error("音声漫画资料库尚未配置。");
-    if (!onlineManager.isOnline()) throw new Error("网络已断开，恢复后请重新刷新列表。");
+    if (!active) return;
+    if (!sourceId) throw new Error("音声漫画资料库尚未配置。");
     const localIds = memberIds.filter(id => id.startsWith(`voice-comic:${sourceId}:work:`));
     if (!localIds.length) return;
+    if (!local && !onlineManager.isOnline()) throw new Error("网络已断开，恢复后请重新刷新列表。");
     const updated = await index.refetch({cancelRefetch: false, throwOnError: true});
     if (!updated.data) throw new Error(invalid);
     await client.fetchQuery(collectionQuery(localIds, updated.data.revision));
@@ -433,8 +457,8 @@ export function usePagedVoiceComics(enabled: boolean, batchSize: number | undefi
   const waitingForNetwork = filtering ? indexOffline : ready && !online && (catalog.isPending || replacing);
   const failed = config.isError || (filtering && !indexOffline && index.isError)
     || (feed.isError && (replacing ? online && !feed.isFetching : !feed.isFetchNextPageError));
-  const pending = !failed && !waitingForNetwork && !retainedGrid
-    && (config.isPending || (ready && (typing || feed.isPending || replacing)));
+  const pending = active && !failed && !waitingForNetwork && !retainedGrid
+    && ((!local && config.isPending) || (ready && (typing || feed.isPending || replacing)));
   const { visible, target, extend } = filtering ? matchesWindow : browseWindow;
   const fetched = feed.data?.fetched ?? 0;
   const { hasNextPage, isFetching, isError, fetchNextPage } = feed;
@@ -492,7 +516,8 @@ export function usePagedVoiceComics(enabled: boolean, batchSize: number | undefi
     },
   };
   return {
-    displayWorks, libraryWorks, detail, refresh, reconnect, refreshCollection, removedMembers, reset, pending, failed, unconfigured: config.data === null,
+    sourceId, serverName: config.data?.serverName, displayWorks, libraryWorks, detail, refresh, refreshMetadata, reconnect, refreshCollection, removedMembers,
+    reset, pending, failed, unconfigured: sourceId === null,
     updating: refreshRequested || catalog.isRefetching || index.isRefetching || results.isRefetching,
     available: Boolean(catalog.data), resolving: extras.isFetching || (missing && index.isFetching),
     collectionError: extras.isError || (missing && (index.isError || indexOffline)),
@@ -506,7 +531,7 @@ export function usePagedVoiceComics(enabled: boolean, batchSize: number | undefi
         setTagsOpen(open);
       }, tags, official, setOfficial,
       tagsOffline: indexOffline, tagsLoading: index.isPending, tagsError: !index.data && index.isError,
-      retryTags: () => { if (onlineManager.isOnline()) void index.refetch(); },
+      retryTags: () => { if (active && sourceId && (local || onlineManager.isOnline())) void index.refetch(); },
       waitingForNetwork, retainingGrid: Boolean(retainedGrid),
       cancelFilter: () => setFilters(retainedGrid?.filters ?? defaults),
       total: filtering ? (index.data && !typing && !retainedGrid ? ids.length : null) : total ?? null,

@@ -292,7 +292,7 @@ fn selection(core: &Core, p: &Profile, ids: Vec<String>) -> Result<Value, String
     Ok(Value::Array(items))
 }
 
-fn index_entry(work: &Value) -> Result<Value, String> {
+pub(super) fn index_entry(work: &Value) -> Result<Value, String> {
     let mut entry = Value::Object(serde_json::Map::new());
     for (key, value) in work.as_object().ok_or(INVALID)? {
         match key.as_str() {

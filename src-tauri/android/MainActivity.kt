@@ -1,5 +1,6 @@
 package org.kumaplayer.mobile
 
+import android.net.Uri
 import android.os.Bundle
 import android.view.View
 import android.view.WindowManager
@@ -54,7 +55,29 @@ class MainActivity : TauriActivity() {
         }
     }
 
+    private var comicResult: CompletableFuture<Uri?>? = null
+    private val comicFolder = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        comicResult?.complete(uri)
+        comicResult = null
+    }
+
+    fun requestComicFolder(reply: CompletableFuture<Uri?>) {
+        if (isFinishing || isDestroyed || comicResult != null) {
+            reply.completeExceptionally(IllegalStateException("Folder picker unavailable"))
+            return
+        }
+        comicResult = reply
+        try {
+            comicFolder.launch(null)
+        } catch (error: RuntimeException) {
+            comicResult = null
+            reply.completeExceptionally(error)
+        }
+    }
+
     override fun onDestroy() {
+        comicResult?.complete(null)
+        comicResult = null
         networkResult?.complete(false)
         networkResult = null
         super.onDestroy()

@@ -21,18 +21,42 @@ mod tags;
 mod tests;
 
 pub use covers::cover;
+#[cfg(target_os = "ios")]
+pub(crate) fn restore_local_comics(core: &Core) -> Result<(), String> {
+    let roots = comic::local::restore(core);
+    let covers = comic::local::enrich::rebind_covers(core);
+    roots.and(covers)
+}
+
+/// The native importers must use the same filtering and limits as the catalog.
+pub mod comic_import {
+    pub use super::comic::local::scan::{ignored, sidecar, MAX_DEPTH, MAX_FILES, MAX_METADATA};
+    pub use crate::library::classify;
+}
+
+/// Only the native picker can provide a new root. IPC actions take saved IDs.
+pub async fn add_local_comic_folder(
+    core: &Arc<Core>,
+    path: std::path::PathBuf,
+) -> Result<Value, String> {
+    comic::local::add(core, path).await
+}
 
 #[derive(Default)]
 pub(crate) struct State {
     downloads: Mutex<nas::Downloads>,
     setup: tokio::sync::Mutex<()>,
     catalog: Mutex<comic::Catalog>,
+    local_scan: tokio::sync::Mutex<()>,
+    local_enrich: comic::local::enrich::Requests,
     active_scope: Mutex<Option<String>>,
     covers: covers::Cache,
     tags: tags::Requests,
 }
 
 pub fn init(db: &rusqlite::Connection) -> Result<(), String> {
+    comic::local::init(db)?;
+    comic::local::enrich::init(db)?;
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS voice_comic_history (
             source_id TEXT NOT NULL, work_id TEXT NOT NULL,
@@ -56,6 +80,9 @@ pub async fn dispatch(core: &Arc<Core>, channel: &str, payload: Value) -> Result
 
 impl State {
     pub(crate) fn invalidate_media(&self, key: &str) {
+        if matches!(key, "voiceComic.enabled" | "voiceComic.localOnlineMetadata") {
+            self.local_enrich.cancel();
+        }
         // Profile setup already holds the catalog lock and clears it itself.
         // Toggling the library also discards its cursor and in-flight results.
         if key == "voiceComic.enabled" {
@@ -234,6 +261,7 @@ impl Service {
                 || self.normalize(url).as_ref() != Ok(url)
                 || !self.valid_token(&p.token)
                 || !identifier(&p.id, 1, 128)
+                || (self == Self::Comic && p.id == "local")
         }) || profiles.active.is_some() && profiles.current().is_none()
         {
             return Err(invalid.into());

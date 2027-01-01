@@ -1,5 +1,7 @@
 #[cfg(target_os = "android")]
 mod android;
+#[cfg(any(mobile, test))]
+mod comic_import;
 #[cfg(target_os = "macos")]
 mod gallery_swipe;
 #[cfg(all(desktop, not(feature = "smoke")))]
@@ -190,6 +192,32 @@ async fn player(
     }
     match action {
         "app:update" if window.label() == "main" => updates::handle(app, &core, p).await,
+        // A renderer can request a picker, never authorize a path of its own.
+        "voiceComic:addLocalFolder" if window.label() == "main" => {
+            #[cfg(desktop)]
+            {
+                let picker = app
+                    .dialog()
+                    .file()
+                    .set_title("选择本地音声漫画文件夹")
+                    .set_parent(&window);
+                let Some(path) = tokio::task::spawn_blocking(move || picker.blocking_pick_folder())
+                    .await
+                    .map_err(message)?
+                else {
+                    return Ok(json!({"cancelled":true}));
+                };
+                kuma_core::services::add_local_comic_folder(
+                    &core,
+                    path.into_path().map_err(message)?,
+                )
+                .await
+            }
+            #[cfg(mobile)]
+            {
+                comic_import::add(&window, core.inner().clone()).await
+            }
+        }
         #[cfg(mobile)]
         "diagnostics:resources" => Ok(native_audio::resource_snapshot(&core)),
         #[cfg(desktop)]

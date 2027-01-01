@@ -68,4 +68,5 @@ export interface RendererApi {
   offline?: import("./offline.js").OfflineStore;
   supportsNasDownload?: boolean;
   supportsVoiceComics?: boolean;
+  supportsLocalComics?: boolean;
 }

@@ -1,8 +1,11 @@
 import { onlineManager, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { channels } from "../../main/ipc/channels";
 import type { LibraryWorkSummary } from "../../shared/types";
 import type { VoiceComicConnectionSettings, VoiceComicDlsiteTag, VoiceComicPublicConfig, VoiceComicSetupInput, VoiceComicSetupResult } from "../../shared/voiceComics";
+import { isLocalComicId } from "../../shared/voiceComics";
+import type { LocalComicControls } from "../components/LocalComicSources";
+import { useLocalComicFolders, useLocalComicMetadata } from "./useLocalComicFolders";
 import { api } from "../api/client";
 import { mapServerWorks } from "../voiceComicAppCatalog";
 import { useVoiceComicScan } from "./useVoiceComicScan";
@@ -57,9 +60,37 @@ export function useVoiceComicLibrary({ enabled, showCatalog, showRecent, showCon
     return collectionIds.filter((id) => !saved.has(id));
   }, [collectionIds, recent.data]);
   const needsCatalog = missingInHistory.length > 0 && recent.isFetched && !recent.isFetching;
-  const paged = usePagedVoiceComics(enabled, batchSize, collectionIds,
-    !window.dlsitePlayer?.isMobile || showCatalog || needsCatalog, detail, showCatalog,
-    needsCatalog ? missingInHistory : []);
+  const folders = useLocalComicFolders(enabled);
+  const supportsLocal = !!batchSize && folders.supported;
+  const hasFolders = supportsLocal && folders.index.roots.length > 0;
+  // A removed last folder must not leave a saved remote library hidden.
+  const preferLocal = supportsLocal && folders.preferred && (hasFolders || folders.loading);
+  const localMember = collectionIds.some(isLocalComicId);
+  const lookupLocal = needsCatalog && missingInHistory.some(isLocalComicId);
+  const lookupRemote = needsCatalog && missingInHistory.some(id => !isLocalComicId(id));
+  // Local and remote pages have independent cursors. A mixed playlist may
+  // require both sets of rows even when only one library is on screen.
+  const remote = usePagedVoiceComics(enabled, batchSize, collectionIds,
+    (!preferLocal && (!window.dlsitePlayer?.isMobile || showCatalog)) || lookupRemote,
+    detail, showCatalog && !preferLocal, lookupRemote ? missingInHistory : []);
+  const useLocal = supportsLocal && (!enabled || preferLocal || remote.unconfigured || (remote.failed && !remote.sourceId));
+  const local = usePagedVoiceComics(enabled && hasFolders, batchSize, collectionIds,
+    (useLocal && showCatalog) || lookupLocal || (localMember && !window.dlsitePlayer?.isMobile),
+    detail, showCatalog && useLocal, lookupLocal ? missingInHistory : [], true);
+  const paged = useLocal ? local : remote;
+  const detailSource = detail && isLocalComicId(detail.id) ? local : remote;
+  const both = useMemo(() => hasFolders ? [...remote.libraryWorks, ...local.libraryWorks] : remote.libraryWorks,
+    [hasFolders, remote.libraryWorks, local.libraryWorks]);
+  const { revision } = folders;
+  useEffect(() => {
+    if (!revision) return;
+    // The recent query can contain a now-removed edition even after the
+    // page query is reset. Re-read from the current local index.
+    void queryClient.invalidateQueries({ queryKey: recentKey });
+  }, [queryClient, revision]);
+  const refreshMetadata = useLocalComicMetadata(enabled && hasFolders && folders.onlineMetadata, revision, async () => {
+    await Promise.all([local.refreshMetadata(), queryClient.invalidateQueries({ queryKey: recentKey })]);
+  }, folders.setMessage);
   const catalog = useQuery({
     queryKey: catalogKey,
     enabled: !batchSize && enabled && (showCatalog || needsCatalog),
@@ -76,11 +107,11 @@ export function useVoiceComicLibrary({ enabled, showCatalog, showRecent, showCon
     },
   });
   const refreshScannedCatalog = useCallback(() => {
-    if (batchSize) return paged.refresh();
+    if (batchSize) return remote.refresh();
     void queryClient.invalidateQueries({ queryKey: catalogKey, exact: true });
-  }, [batchSize, paged.refresh, queryClient]);
-  const scan = useVoiceComicScan(enabled && (batchSize ? paged.available : Array.isArray(catalog.data)),
-    showCatalog, refreshScannedCatalog, batchSize ? paged.updating : catalog.isRefetching);
+  }, [batchSize, remote.refresh, queryClient]);
+  const scan = useVoiceComicScan(enabled && (batchSize ? remote.available : Array.isArray(catalog.data)),
+    showCatalog && !useLocal, refreshScannedCatalog, batchSize ? remote.updating : catalog.isRefetching);
   const connection = useQuery({
     queryKey: [...connectionKey, enabled],
     networkMode: "always",
@@ -97,14 +128,15 @@ export function useVoiceComicLibrary({ enabled, showCatalog, showRecent, showCon
     pendingWrites.current.clear();
     await queryClient.cancelQueries({ queryKey: connectionKey });
     queryClient.setQueryData([...connectionKey, true], result.connection);
-    if (batchSize) paged.reset();
+    if (batchSize) remote.reset();
+    if (supportsLocal) folders.select(false);
     await Promise.all([
       queryClient.resetQueries({ queryKey: catalogKey, exact: true }),
       queryClient.resetQueries({ queryKey: recentKey, exact: true }),
       queryClient.resetQueries({ queryKey: ["voice-comic", "scan-status"], exact: true }),
     ]);
     return result.connection;
-  }, [batchSize, enabled, paged.reset, queryClient]);
+  }, [batchSize, enabled, remote.reset, queryClient, supportsLocal, folders.select]);
   const loadDlsiteTags = useCallback((code: string) => queryClient.fetchQuery({
     queryKey: ["voice-comic", "dlsite-tags", code],
     queryFn: () => api.invoke<VoiceComicDlsiteTag[]>(channels.voiceComicDlsiteTags, code),
@@ -113,22 +145,25 @@ export function useVoiceComicLibrary({ enabled, showCatalog, showRecent, showCon
   }), [queryClient]);
   const classic = useMemo(() => mapServerWorks(catalog.data ?? noWorks), [catalog.data]);
   const mapped = batchSize ? paged : classic;
-  const pending = batchSize ? paged.pending || paged.resolving : catalog.isPending || catalog.isFetching;
+  const libraryWorks = batchSize ? both : classic.libraryWorks;
+  const pending = batchSize ? (useLocal && !hasFolders ? folders.loading : paged.pending || paged.resolving)
+    || (lookupLocal && hasFolders && (local.pending || local.resolving))
+    || (lookupRemote && (remote.pending || remote.resolving)) : catalog.isPending || catalog.isFetching;
   const failed = batchSize ? paged.failed : catalog.isError;
-  const unconfigured = batchSize ? paged.unconfigured : catalog.data === null;
+  const unconfigured = batchSize ? !hasFolders && remote.unconfigured : catalog.data === null;
   // A confirmed removal hides that list entry, without deleting its local
   // history snapshot or the saved member ID. Recent playback stays available.
   const recentWorks = useMemo(() => {
     const history = recent.data ?? noWorks;
-    const removed = paged.removedMembers;
-    return removed ? history.filter(work => !removed.has(work.id)) : history;
-  }, [recent.data, paged.removedMembers]);
+    if (!remote.removedMembers && !local.removedMembers) return history;
+    return history.filter(work => !remote.removedMembers?.has(work.id) && !local.removedMembers?.has(work.id));
+  }, [recent.data, remote.removedMembers, local.removedMembers]);
   const unresolved = useMemo(() => {
     if (!collectionIds.length) return 0;
-    const loaded = new Set(mapped.libraryWorks.map((work) => work.id));
+    const loaded = new Set(libraryWorks.map((work) => work.id));
     for (const work of recentWorks) loaded.add(work.id);
     return collectionIds.filter((id) => !loaded.has(id)).length;
-  }, [mapped.libraryWorks, recentWorks, collectionIds]);
+  }, [libraryWorks, recentWorks, collectionIds]);
   const collectionMessage = !enabled || !unresolved ? null
     : recent.isPending || recent.isFetching || pending
       ? "正在读取列表中的音声漫画…"
@@ -192,26 +227,60 @@ export function useVoiceComicLibrary({ enabled, showCatalog, showRecent, showCon
   }, [enabled, recent.refetch]);
   const refreshCollection = useCallback(async () => {
     if (!enabled || !collectionIds.length) return;
+    if (batchSize && supportsLocal && localMember) {
+      const remoteIds = collectionIds.filter(id => !isLocalComicId(id));
+      try {
+        if (hasFolders) await local.refreshCollection(collectionIds.filter(isLocalComicId));
+        if (remoteIds.length && onlineManager.isOnline()) await remote.refreshCollection(remoteIds);
+      } finally { await recent.refetch({ cancelRefetch: false }); }
+      return;
+    }
     if (batchSize && onlineManager.isOnline()) {
       // Explicit refresh includes played works, even off the first page.
       // Read local history after the connector has updated its snapshots.
-      try { await paged.refreshCollection(collectionIds); }
+      try { await remote.refreshCollection(collectionIds); }
       finally { await recent.refetch({ cancelRefetch: false }); }
       return;
     }
     const saved = await recent.refetch({ cancelRefetch: false });
     const available = new Set(saved.data?.map((work) => work.id));
     if (saved.isError || collectionIds.some((id) => !available.has(id))) {
-      if (batchSize) return paged.refreshCollection(collectionIds.filter(id => !available.has(id)));
+      if (batchSize) return remote.refreshCollection(collectionIds.filter(id => !available.has(id)));
       const fresh = await catalog.refetch({ cancelRefetch: false, throwOnError: true });
       if (!fresh.data) throw new Error("音声漫画资料库尚未配置。");
     }
-  }, [enabled, collectionIds, recent.refetch, catalog.refetch, batchSize, paged.refreshCollection]);
+  }, [enabled, collectionIds, recent.refetch, catalog.refetch, batchSize, supportsLocal, localMember,
+    hasFolders, local.refreshCollection, remote.refreshCollection]);
+  const changeFolders = async (op: "add" | "remove" | "rescan", id?: number) => {
+    const changed = await folders.update(op, id);
+    if (changed) {
+      pendingWrites.current.forEach(write => {
+        if (isLocalComicId(write.work.id)) pendingWrites.current.delete(write);
+      });
+      local.reset();
+    } else if (op === "rescan") local.refresh();
+    return changed;
+  };
+  const controls: LocalComicControls | undefined = supportsLocal ? {
+    active: useLocal, roots: enabled ? folders.index.roots : [], hasServer: !!remote.sourceId,
+    serverName: remote.serverName,
+    loading: enabled && (folders.loading || (remote.sourceId === undefined && !remote.failed && !preferLocal)),
+    pending: folders.pending || folders.loading || (hasFolders && local.pending && !local.available),
+    message: folders.message, error: folders.error ?? (useLocal && local.failed ? "本地音声漫画读取失败，请重新扫描。" : null),
+    select: folders.select, add: () => void changeFolders("add"),
+    refresh: () => void changeFolders("rescan"),
+    remove: id => void changeFolders("remove", id),
+    onlineMetadata: folders.onlineMetadata, setOnlineMetadata: folders.setOnlineMetadata,
+    onRefreshMetadata: refreshMetadata,
+  } : undefined;
   return {
-    displayWorks: mapped.displayWorks,
-    libraryWorks: mapped.libraryWorks,
-    detail: batchSize ? paged.detail : undefined,
-    paging: batchSize ? paged.paging : undefined,
+    local: controls,
+    localRevision: revision,
+    addLocal: () => changeFolders("add"),
+    displayWorks: useLocal && !hasFolders ? [] : mapped.displayWorks,
+    libraryWorks,
+    detail: batchSize ? detailSource.detail : undefined,
+    paging: batchSize ? (detail ? detailSource : paged).paging : undefined,
     collectionMessage,
     recentPending: enabled && showRecent && recent.isPending,
     recentWorks,
@@ -223,7 +292,8 @@ export function useVoiceComicLibrary({ enabled, showCatalog, showRecent, showCon
       ? "音声漫画最近播放暂时无法读取，请重试。" : null,
     dismissRecentError: () => setDismissedRecentError(recent.errorUpdatedAt),
     connection: connection.data,
-    connectionError: showConnection && connection.isError ? "音声漫画连接设置读取失败，请重新打开设置。" : null,
+    retryConnection: () => void connection.refetch(),
+    connectionError: showConnection && connection.isError ? "远程音声漫画连接设置读取失败。" : null,
     scan,
     setup,
     loadDlsiteTags,

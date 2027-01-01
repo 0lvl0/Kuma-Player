@@ -212,12 +212,12 @@ impl Drop for Running {
 }
 
 #[cfg(not(target_os = "windows"))]
-pub(super) fn canonical(path: &Path) -> io::Result<PathBuf> {
+pub fn canonical(path: &Path) -> io::Result<PathBuf> {
     fs::canonicalize(path)
 }
 
 #[cfg(target_os = "windows")]
-pub(super) fn canonical(path: &Path) -> io::Result<PathBuf> {
+pub fn canonical(path: &Path) -> io::Result<PathBuf> {
     // Preserve ordinary drive and UNC names in the UI and in playback keys.
     let absolute = fs::canonicalize(path)?;
     let s = absolute.to_string_lossy();

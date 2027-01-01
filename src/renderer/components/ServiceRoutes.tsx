@@ -30,7 +30,7 @@ export function ServiceRoutes({ service, primary, disabled }: {
   const password = useRef<HTMLInputElement>(null);
   const revision = useRef(0);
   const busy = disabled || pending !== null;
-  const name = names[service];
+  const name = service === "comic" ? "远程音声漫画" : names[service];
 
   useEffect(() => {
     if (!api || !primary) return;

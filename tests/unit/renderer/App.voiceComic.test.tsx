@@ -133,7 +133,7 @@ describe("App voice-comic playback", () => {
     render(<App />);
     fireEvent.click(await screen.findByRole("button", { name: mobile ? "漫画" : "音声漫画" }));
     const list = (await screen.findByText("漫画作品1")).closest(".voice-comic-library")!;
-    await screen.findByText("正在扫描 NAS 目录…");
+    await screen.findByText("正在扫描远程目录…");
     Object.defineProperties(list, { clientHeight: { value: 400 }, scrollHeight: { value: 1500 } });
     list.scrollTop = 1100;
     fireEvent.scroll(list);
@@ -697,17 +697,17 @@ describe("App regular voice-comic integration", () => {
     expect(invoke).toHaveBeenCalledWith(channels.voiceComicGetConfig);
     expect(invoke).not.toHaveBeenCalledWith(channels.voiceComicListWorks);
     expect(invoke).not.toHaveBeenCalledWith(channels.voiceComicGetScanStatus);
-    expect(screen.queryByRole("button", { name: "扫描 NAS 目录" })).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "打开音声漫画设置" }));
-    const form = within(await screen.findByRole("form", { name: "音声漫画连接" }));
+    expect(screen.queryByRole("button", { name: "扫描远程目录" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "设置远程音声漫画" }));
+    const form = within(await screen.findByRole("form", { name: "远程音声漫画连接" }));
     expect(form.getByRole("heading", { name: "音声漫画" })).toBeVisible();
-    expect(form.getByLabelText("音声漫画服务地址")).toHaveValue("");
-    fireEvent.change(form.getByLabelText("音声漫画服务地址"), { target: { value: "https://comic.example.test/prefix" } });
+    expect(form.getByLabelText("远程音声漫画服务地址")).toHaveValue("");
+    fireEvent.change(form.getByLabelText("远程音声漫画服务地址"), { target: { value: "https://comic.example.test/prefix" } });
     const token = "fixture-comic-token-123456789012345678901234";
-    fireEvent.change(form.getByLabelText("音声漫画访问密钥"), { target: { value: token } });
-    fireEvent.click(form.getByRole("button", { name: "保存并连接音声漫画" }));
+    fireEvent.change(form.getByLabelText("远程音声漫画访问密钥"), { target: { value: token } });
+    fireEvent.click(form.getByRole("button", { name: "保存并连接远程音声漫画" }));
     expect(await screen.findByRole("region", { name: "音声漫画作品库" })).toBeVisible();
-    expect(screen.queryByLabelText("音声漫画访问密钥")).toBeNull();
+    expect(screen.queryByLabelText("远程音声漫画访问密钥")).toBeNull();
     expect(invoke).toHaveBeenCalledWith(channels.voiceComicSetup, { serviceUrl: "https://comic.example.test/prefix", token });
     expect(await screen.findByRole("button", { name: "查看作品 海辺からの手紙" })).toBeVisible();
   });
@@ -730,12 +730,12 @@ describe("App regular voice-comic integration", () => {
     render(<App />);
     fireEvent.click(await within(screen.getByLabelText("资料库导航")).findByRole("button", { name: "音声漫画" }));
     await screen.findByRole("heading", { name: "音声漫画资料库暂无作品" });
-    const scanButton = screen.getByRole("button", { name: "扫描 NAS 目录" });
+    const scanButton = screen.getByRole("button", { name: "扫描远程目录" });
     await waitFor(() => expect(scanButton).toBeEnabled());
     expect(invoke).not.toHaveBeenCalledWith(channels.voiceComicStartScan);
     fireEvent.click(scanButton);
     fireEvent.click(scanButton);
-    expect(await screen.findByText("正在扫描 NAS 目录…")).toBeVisible();
+    expect(await screen.findByText("正在扫描远程目录…")).toBeVisible();
     expect(scanButton).toBeDisabled();
     expect(invoke.mock.calls.filter(([channel]) => channel === channels.voiceComicStartScan)).toHaveLength(1);
 
@@ -743,7 +743,7 @@ describe("App regular voice-comic integration", () => {
     try {
       status = { ...status, running: false, lastCompletedAt: "2026-11-18T02:00:05.000Z" };
       expect(await screen.findByRole("button", { name: "查看作品 海辺からの手紙" }, { timeout: 4000 })).toBeVisible();
-      expect(screen.getByText("NAS 目录扫描已完成。")).toBeVisible();
+      expect(screen.getByText("远程目录扫描已完成。")).toBeVisible();
       expect(scanButton).toBeEnabled();
       expect(invoke.mock.calls.filter(([channel]) => channel === channels.voiceComicStartScan)).toHaveLength(1);
     } finally { focusManager.setFocused(undefined); }
@@ -765,7 +765,7 @@ describe("App regular voice-comic integration", () => {
     render(<App />);
     fireEvent.click(await screen.findByRole("button", { name: mobile ? "漫画" : "音声漫画" }));
     expect(await screen.findByText(/未发现作品，已保留原有 9 部作品/)).toBeVisible();
-    expect(screen.getByRole("button", { name: "扫描 NAS 目录" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "扫描远程目录" })).toBeEnabled();
     const clear = screen.getByRole("button", { name: "清空索引…" });
     fireEvent.click(clear);
     const dialog = await screen.findByRole("alertdialog");
@@ -775,7 +775,7 @@ describe("App regular voice-comic integration", () => {
     expect(invoke.mock.calls.filter(([channel]) => channel === channels.voiceComicStartScan)).toHaveLength(0);
     fireEvent.click(clear);
     fireEvent.click(screen.getByRole("button", { name: "确认清空索引" }));
-    expect(await screen.findByText("正在扫描 NAS 目录…")).toBeVisible();
+    expect(await screen.findByText("正在扫描远程目录…")).toBeVisible();
     expect(invoke).toHaveBeenCalledWith(channels.voiceComicStartScan, { confirmEmpty: emptyScan.id });
     expect(screen.queryByRole("button", { name: "清空索引…" })).toBeNull();
   });
@@ -789,17 +789,17 @@ describe("App regular voice-comic integration", () => {
     render(<App />);
     const nav = within(screen.getByLabelText("资料库导航"));
     fireEvent.click(await nav.findByRole("button", { name: "音声漫画" }));
-    expect(await screen.findByText("正在扫描 NAS 目录…")).toBeVisible();
-    expect(screen.getByRole("button", { name: "扫描 NAS 目录" })).toBeDisabled();
+    expect(await screen.findByText("正在扫描远程目录…")).toBeVisible();
+    expect(screen.getByRole("button", { name: "扫描远程目录" })).toBeDisabled();
     fireEvent.click(nav.getByRole("button", { name: "设置" }));
     fireEvent.click(await nav.findByRole("button", { name: "音声漫画" }));
-    expect(await screen.findByText("正在扫描 NAS 目录…")).toBeVisible();
+    expect(await screen.findByText("正在扫描远程目录…")).toBeVisible();
 
     status = { ...status, running: false, lastError: "/private/test-directory" };
-    expect(await screen.findByText("NAS 目录扫描未完成，原列表已保留。请检查作品目录后重试。", {}, { timeout: 4000 })).toBeVisible();
+    expect(await screen.findByText("远程目录扫描未完成，原列表已保留。请检查作品目录后重试。", {}, { timeout: 4000 })).toBeVisible();
     expect(screen.queryByText(/private\/test-directory/)).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "查看作品 海辺からの手紙" })).toBeVisible();
-    expect(screen.getByRole("button", { name: "扫描 NAS 目录" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "扫描远程目录" })).toBeEnabled();
     expect(invoke).not.toHaveBeenCalledWith(channels.voiceComicStartScan);
   });
 
@@ -812,7 +812,7 @@ describe("App regular voice-comic integration", () => {
 
     render(<App />);
     fireEvent.click(await within(screen.getByLabelText("资料库导航")).findByRole("button", { name: "音声漫画" }));
-    const scan = await screen.findByRole("button", { name: "扫描 NAS 目录（服务未开放）" });
+    const scan = await screen.findByRole("button", { name: "扫描远程目录（服务未开放）" });
     expect(scan).toBeDisabled();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     fireEvent.click(scan);
@@ -825,7 +825,7 @@ describe("App regular voice-comic integration", () => {
     fireEvent(window, new Event("offline"));
     status = idleScan;
     fireEvent(window, new Event("online"));
-    await waitFor(() => expect(screen.getByRole("button", { name: "扫描 NAS 目录" })).toBeEnabled());
+    await waitFor(() => expect(screen.getByRole("button", { name: "扫描远程目录" })).toBeEnabled());
   });
 
   it("shows a scan-specific error when the scan status request fails", async () => {
@@ -838,7 +838,7 @@ describe("App regular voice-comic integration", () => {
     render(<App />);
     fireEvent.click(await within(screen.getByLabelText("资料库导航")).findByRole("button", { name: "音声漫画" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("暂时无法读取扫描状态");
-    expect(screen.getByRole("button", { name: "扫描 NAS 目录" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "扫描远程目录" })).toBeEnabled();
   });
 
   it("hides comics and avoids comic IPC until enabled, and stops comic playback when disabled", async () => {
@@ -850,7 +850,7 @@ describe("App regular voice-comic integration", () => {
     fireEvent.click(nav.getByRole("button", { name: "设置" }));
     const toggle = await screen.findByRole("switch", { name: "启用音声漫画" });
     await waitFor(() => expect(toggle).toBeEnabled());
-    expect(screen.queryByRole("form", { name: "音声漫画连接" })).toBeNull();
+    expect(screen.queryByRole("form", { name: "远程音声漫画连接" })).toBeNull();
     expect(invoke.mock.calls.some(([channel]) => channel.startsWith("voiceComic:"))).toBe(false);
 
     fireEvent.click(toggle);

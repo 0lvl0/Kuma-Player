@@ -840,7 +840,8 @@ export function PlayerBar({
         }, autoplay, busy => {
           setReconnecting(busy);
           if (busy) onPlaybackRecovered?.();
-        }, { local: workId?.startsWith("local:"), onUnsupported: () => onPlaybackError?.(describeMediaError(el)) });
+        }, { local: workId?.startsWith("local:") || workId?.startsWith("voice-comic:local:"),
+          onUnsupported: () => onPlaybackError?.(describeMediaError(el)) });
       }
       if (!resume && !restoresInMemoryPosition && !fromStart) {
         try {
