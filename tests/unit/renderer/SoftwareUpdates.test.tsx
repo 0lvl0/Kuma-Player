@@ -1,0 +1,498 @@
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { AppShell } from "../../../src/renderer/components/AppShell";
+import { SoftwareUpdates } from "../../../src/renderer/components/SoftwareUpdates";
+import type { AppUpdates, UpdateProgress } from "../../../src/shared/rendererApi";
+
+const prepare = vi.hoisted(() => vi.fn());
+vi.mock("../../../src/renderer/hooks/updatePlayback", () => ({ prepareUpdatePlayback: prepare }));
+
+const release = { version: "0.3.1", build: 1, notes: "修复正在播放页的字幕位置" };
+const channel = () => screen.getByRole("combobox", { name: "更新渠道" });
+const automatic = () => screen.getByRole("switch", { name: "自动检查更新" });
+const button = (name: string) => screen.getByRole("button", { name });
+const click = (name: string) => act(async () => { fireEvent.click(button(name)); });
+const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+
+function shell(settings = true) {
+  return <AppShell activeView={settings ? "settings" : "recent"} onNavigate={vi.fn()} player={null}>
+    {settings ? <SoftwareUpdates versionLabel="版本 0.3.0 · Build 8" /> : null}
+  </AppShell>;
+}
+
+function pending<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+function host(platform = "darwin", allowAutomaticCheck = true) {
+  const resume = vi.fn();
+  prepare.mockResolvedValue(resume);
+  let progress!: (value: UpdateProgress) => void;
+  const updates = {
+    hasBetaCode: vi.fn().mockResolvedValue(true),
+    currentVersion: vi.fn().mockResolvedValue({ version: "0.3.0", build: "8" }),
+    cancelCheck: vi.fn().mockResolvedValue(null),
+    check: vi.fn().mockResolvedValue(release),
+    open: vi.fn().mockResolvedValue(null),
+    download: vi.fn().mockResolvedValue(null),
+    cancel: vi.fn().mockResolvedValue(null),
+    install: vi.fn().mockResolvedValue(null),
+    onProgress(listener: typeof progress) { progress = listener; return () => {}; },
+  };
+  const isMobile = platform === "ios" || platform === "android";
+  const { check, open, hasBetaCode, currentVersion, cancelCheck, ...desktop } = updates;
+  const appUpdates: AppUpdates = { check, open, hasBetaCode, currentVersion, cancelCheck,
+    allowAutomaticCheck, desktop: isMobile ? undefined : desktop };
+  vi.stubGlobal("dlsitePlayer", { isTauri: true, platform, isMobile, appUpdates });
+  return { ...updates, resume, progress: (value: UpdateProgress) => progress(value) };
+}
+
+afterEach(() => {
+  localStorage.clear();
+  prepare.mockReset();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
+describe("软件更新", () => {
+  it.each(["ios", "android"])("%s 在确认后前往下载，避免走桌面安装流程", async platform => {
+    const updates = host(platform);
+    render(shell());
+    await click("检查更新");
+    expect(screen.getByText(release.notes)).toBeInTheDocument();
+    expect(screen.getByTitle("设置，有可用更新")).toHaveTextContent("设置");
+    expect(screen.queryByRole("button", { name: "仅下载" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "更新并重启" })).toBeNull();
+    expect(updates.open).not.toHaveBeenCalled();
+    await click("前往下载");
+    expect(updates.open.mock.calls).toEqual([["stable", release]]);
+    expect(updates.download).not.toHaveBeenCalled();
+    expect(prepare).not.toHaveBeenCalled();
+    expect(updates.install).not.toHaveBeenCalled();
+  });
+
+  it("桌面端手动下载只打开当前渠道的下载链接", async () => {
+    const updates = host();
+    render(shell());
+    await click("检查更新");
+    await click("手动下载");
+    expect(updates.open.mock.calls).toEqual([["stable", release]]);
+    expect(updates.download).not.toHaveBeenCalled();
+    expect(updates.install).not.toHaveBeenCalled();
+    expect(prepare).not.toHaveBeenCalled();
+  });
+
+  it("在设置页以外也会延迟检查正式版，发现更新只标记入口，一天内重新启动不重复请求", async () => {
+    vi.useFakeTimers();
+    const updates = host();
+    const first = render(shell(false));
+    await advance(14999);
+    expect(updates.check).not.toHaveBeenCalled();
+    await advance(1);
+    expect(updates.check.mock.calls).toEqual([["stable"]]);
+    expect(screen.getByTitle("设置，有可用更新")).toBeVisible();
+    expect(updates.download).not.toHaveBeenCalled();
+    first.rerender(shell());
+    expect(automatic()).toBeChecked();
+    expect(channel()).toHaveValue("stable");
+    expect(screen.getByText(release.notes)).toBeInTheDocument();
+    first.unmount();
+    const second = render(shell(false));
+    await advance(15000);
+    expect(updates.check).toHaveBeenCalledOnce();
+    second.unmount();
+    await advance(24 * 60 * 60 * 1000);
+    render(shell(false));
+    await advance(15000);
+    expect(updates.check).toHaveBeenCalledTimes(2);
+  });
+
+  it("宿主关闭自动检查时避免冷启动发送请求", async () => {
+    vi.useFakeTimers();
+    const updates = host("darwin", false);
+    render(shell(false));
+    await advance(15000);
+    expect(updates.check).not.toHaveBeenCalled();
+  });
+
+  it("自动检查失败不打扰用户，手动检查失败提供反馈并可再次检查", async () => {
+    vi.useFakeTimers();
+    const updates = host();
+    const offline = new Error("无法连接更新服务器");
+    updates.check.mockRejectedValueOnce(offline).mockRejectedValueOnce(offline).mockResolvedValueOnce(null);
+    render(shell());
+    await advance(15000);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByTitle("设置")).toBeVisible();
+    await click("检查更新");
+    expect(screen.getByRole("alert")).toBeVisible();
+    await click("检查更新");
+    expect(updates.check).toHaveBeenCalledTimes(3);
+    expect(screen.getByText(/正式版暂无更新/)).toBeVisible();
+    expect(updates.hasBetaCode).not.toHaveBeenCalled();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByRole("button", { name: "更新并重启" })).toBeNull();
+  });
+
+  it("切换测试版清除正式版提示，重启仍保留渠道和关闭自动检查的选择", async () => {
+    vi.useFakeTimers();
+    const updates = host("win32");
+    const view = render(shell());
+    fireEvent.click(automatic());
+    await click("检查更新");
+    expect(screen.getByText(release.notes)).toBeVisible();
+    updates.check.mockResolvedValue({ version: "0.3.0", build: 9, notes: "测试版说明" });
+    await act(async () => { fireEvent.change(channel(), { target: { value: "beta" } }); });
+    expect(screen.queryByText(release.notes)).toBeNull();
+    view.unmount();
+    const calls = updates.check.mock.calls.length;
+    render(shell());
+    await advance(15000);
+    expect(channel()).toHaveValue("beta");
+    expect(automatic()).not.toBeChecked();
+    expect(updates.check).toHaveBeenCalledTimes(calls);
+    await click("检查更新");
+    expect(updates.check).toHaveBeenLastCalledWith("beta");
+    expect(screen.getByText("测试版说明")).toBeVisible();
+    expect(screen.getByText(/Build 9/)).toBeVisible();
+    await click("仅下载");
+    expect(updates.download.mock.calls).toEqual([["beta", { version: "0.3.0", build: 9, notes: "测试版说明" }]]);
+    expect(updates.install).not.toHaveBeenCalled();
+    fireEvent.change(channel(), { target: { value: "stable" } });
+    expect(screen.queryByText("测试版说明")).toBeNull();
+    expect(screen.queryByRole("button", { name: "重启并安装" })).toBeNull();
+    expect(screen.getByTitle("设置，有可用更新")).toBeVisible();
+    expect(screen.getByText(release.notes)).toBeVisible();
+    expect(screen.getByText(/上次检查的结果/)).toBeVisible();
+    expect(updates.check).toHaveBeenCalledTimes(calls + 1);
+  });
+
+  it("首次输入后点空白处只提示尚未保存，验证通过后清空输入并显示本机保存状态", async () => {
+    const updates = host();
+    updates.hasBetaCode.mockResolvedValueOnce(false);
+    render(shell());
+    const field = () => screen.queryByLabelText("测试版访问码");
+    expect(field()).toBeNull();
+    await act(async () => { fireEvent.change(channel(), { target: { value: "beta" } }); });
+    expect(updates.check).not.toHaveBeenCalled();
+    expect(button("验证并保存")).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "检查更新" })).toBeNull();
+    const input = screen.getByLabelText("测试版访问码");
+    expect(input).toBeVisible();
+    expect(input).toHaveAttribute("type", "password");
+    const code = "sample-beta-pass";
+    fireEvent.change(input, { target: { value: code } });
+    fireEvent.blur(input);
+    expect(screen.getByText(/尚未保存/)).toBeVisible();
+    expect(updates.check).not.toHaveBeenCalled();
+    await click("验证并保存");
+    expect(updates.check).toHaveBeenLastCalledWith("beta", code);
+    expect(screen.getByText(release.notes)).toBeVisible();
+    expect(field()).toBeNull();
+    expect(screen.getByText("测试版访问码已保存到本机")).toBeVisible();
+    expect(input).toHaveValue("");
+    expect(JSON.stringify(localStorage)).not.toContain(code);
+    expect(JSON.stringify(sessionStorage)).not.toContain(code);
+    updates.check.mockRejectedValueOnce(new Error("请输入测试版访问码。"));
+    await click("检查更新");
+    expect(updates.check).toHaveBeenLastCalledWith("beta");
+    expect(field()).toHaveValue("");
+    expect(screen.getByRole("alert")).toHaveTextContent("访问码失效");
+    expect(screen.queryByText("测试版访问码已保存到本机")).toBeNull();
+  });
+
+  it("重启时从本机读取保存状态，关闭自动检查也显示，错误的新码可以取消", async () => {
+    localStorage.setItem("updates.channel", "beta");
+    localStorage.setItem("updates.automatic", "false");
+    const updates = host("ios");
+    render(shell());
+    expect(await screen.findByText("测试版访问码已保存到本机")).toBeVisible();
+    expect(updates.check).not.toHaveBeenCalled();
+    await click("更换访问码");
+    const field = screen.getByLabelText("测试版访问码");
+    expect(field).toHaveValue("");
+    fireEvent.change(field, { target: { value: "  invalid  " } });
+    updates.check.mockRejectedValueOnce(new Error("请输入测试版访问码。"));
+    await act(async () => { fireEvent.keyDown(field, { key: "Enter" }); });
+    expect(updates.check).toHaveBeenCalledWith("beta", "invalid");
+    expect(screen.getByRole("alert")).toHaveTextContent("已保留原访问码");
+    await click("取消");
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByText("测试版访问码已保存到本机")).toBeVisible();
+    await click("检查更新");
+    expect(updates.check).toHaveBeenLastCalledWith("beta");
+  });
+
+  it("输入过程中延迟检查不会覆盖草稿，保存完成之前不会提示成功", async () => {
+    vi.useFakeTimers();
+    const updates = host("android");
+    const response = pending<null>();
+    updates.hasBetaCode.mockResolvedValue(false);
+    updates.check.mockReturnValueOnce(response.promise);
+    render(shell());
+    await act(async () => { fireEvent.change(channel(), { target: { value: "beta" } }); });
+    fireEvent.change(screen.getByLabelText("测试版访问码"), { target: { value: "trial" } });
+    await advance(15_000);
+    expect(updates.check).not.toHaveBeenCalled();
+    await click("验证并保存");
+    expect(button("正在验证…")).toBeDisabled();
+    expect(screen.queryByText("测试版访问码已保存到本机")).toBeNull();
+    await act(async () => response.resolve(null));
+    expect(screen.getByText("测试版访问码已保存到本机")).toBeVisible();
+    expect(screen.getByText("测试版暂无更新。")).toBeVisible();
+  });
+
+  it("切回正式版后忽略迟到的本机访问码状态", async () => {
+    const updates = host();
+    const response = pending<boolean>();
+    updates.hasBetaCode.mockReturnValueOnce(response.promise);
+    render(shell());
+    fireEvent.change(channel(), { target: { value: "beta" } });
+    expect(screen.getByText("正在读取访问码状态…")).toBeVisible();
+    await act(async () => { fireEvent.change(channel(), { target: { value: "stable" } }); });
+    await act(async () => response.resolve(true));
+    expect(updates.check.mock.calls).toEqual([["stable"]]);
+    expect(screen.queryByText("测试版访问码已保存到本机")).toBeNull();
+  });
+
+  it("仅下载保留进度，离开设置后不会重启，回来明确确认并等待播放位置保存才安装", async () => {
+    const updates = host("win32");
+    const download = pending<null>();
+    const save = pending<() => void>();
+    prepare.mockReturnValueOnce(save.promise);
+    updates.download.mockReturnValueOnce(download.promise);
+    const view = render(shell());
+    await click("检查更新");
+    await click("仅下载");
+    act(() => updates.progress({ downloaded: 1048576, total: null }));
+    expect(screen.getByRole("progressbar")).not.toHaveAttribute("value");
+    act(() => updates.progress({ downloaded: 2097152, total: 4194304 }));
+    expect(screen.getByText("50%")).toBeVisible();
+    view.rerender(shell(false));
+    await act(async () => download.resolve(null));
+    expect(prepare).not.toHaveBeenCalled();
+    expect(updates.install).not.toHaveBeenCalled();
+    view.rerender(shell());
+    await click("重启并安装");
+    await waitFor(() => expect(prepare).toHaveBeenCalledOnce());
+    expect(updates.install).not.toHaveBeenCalled();
+    await act(async () => save.resolve(updates.resume));
+    expect(updates.download.mock.calls).toEqual([["stable", release]]);
+    expect(updates.install.mock.calls).toEqual([["stable", release]]);
+    expect(updates.resume).not.toHaveBeenCalled();
+  });
+
+  it("重复点击仅下载一次，取消后即使下载完成通知迟到也不能触发安装", async () => {
+    const updates = host();
+    const download = pending<null>();
+    updates.download.mockReturnValueOnce(download.promise);
+    render(shell());
+    await click("检查更新");
+    const update = button("更新并重启");
+    fireEvent.click(update);
+    fireEvent.click(update);
+    expect(channel()).toBeDisabled();
+    expect(updates.download).toHaveBeenCalledOnce();
+    await click("取消下载");
+    expect(updates.cancel.mock.calls).toEqual([["stable"]]);
+    await act(async () => download.resolve(null));
+    expect(channel()).toBeEnabled();
+    expect(screen.queryByRole("button", { name: "重启并安装" })).toBeNull();
+    expect(prepare).not.toHaveBeenCalled();
+    expect(updates.install).not.toHaveBeenCalled();
+  });
+
+  it("下载或签名校验失败时不暂停播放，也不执行安装", async () => {
+    const updates = host();
+    updates.download.mockRejectedValueOnce(new Error("更新包签名验证失败"));
+    render(shell());
+    await click("检查更新");
+    await click("更新并重启");
+    expect(screen.getByRole("alert")).toBeVisible();
+    expect(prepare).not.toHaveBeenCalled();
+    expect(updates.install).not.toHaveBeenCalled();
+  });
+
+  it("播放位置保存失败时中止一键更新", async () => {
+    const updates = host();
+    prepare.mockRejectedValueOnce(new Error("未能保存播放位置"));
+    render(shell());
+    await click("检查更新");
+    await click("更新并重启");
+    expect(await screen.findByRole("alert")).toBeVisible();
+    expect(updates.install).not.toHaveBeenCalled();
+  });
+
+  it("一键更新在安装失败时恢复先前的播放", async () => {
+    const updates = host();
+    updates.install.mockRejectedValueOnce(new Error("安装目录不可写"));
+    render(shell());
+    await click("检查更新");
+    await click("更新并重启");
+    expect(await screen.findByRole("alert")).toBeVisible();
+    expect(updates.download.mock.calls).toEqual([["stable", release]]);
+    expect(updates.install.mock.calls).toEqual([["stable", release]]);
+    expect(updates.resume).toHaveBeenCalledOnce();
+  });
+});
+
+describe("更新检查让位给用户操作", () => {
+  it.each(["win32", "darwin", "ios", "android"])("%s 可用同一请求手动接管慢检查，也能立即切换渠道", async platform => {
+    vi.useFakeTimers();
+    const api = host(platform);
+    const slow = pending<typeof release>();
+    api.check.mockReturnValueOnce(slow.promise).mockResolvedValueOnce({ ...release, notes: "来自新渠道" });
+    render(shell());
+    await advance(15000);
+    expect(channel()).toBeEnabled();
+    expect(button("检查更新")).toBeEnabled();
+    await click("检查更新");
+    expect(api.check).toHaveBeenCalledOnce();
+    expect(channel()).toBeEnabled();
+    await act(async () => { fireEvent.change(channel(), { target: { value: "beta" } }); });
+    expect(api.cancelCheck).toHaveBeenCalledExactlyOnceWith("stable");
+    expect(api.check.mock.calls).toEqual([["stable"], ["beta"]]);
+    await act(async () => slow.resolve(release));
+    expect(screen.getByText("来自新渠道")).toBeVisible();
+    expect(screen.queryByText(release.notes)).toBeNull();
+  });
+
+  it("关闭自动检查立即作废未完成的后台工作", async () => {
+    vi.useFakeTimers();
+    const api = host();
+    const slow = pending<typeof release>();
+    api.check.mockReturnValueOnce(slow.promise);
+    render(shell());
+    await advance(15000);
+    fireEvent.click(automatic());
+    expect(api.cancelCheck).toHaveBeenCalledExactlyOnceWith("stable");
+    await act(async () => slow.resolve(release));
+    await advance(2 * 86400000);
+    expect(api.check).toHaveBeenCalledOnce();
+    expect(screen.queryByText(release.notes)).toBeNull();
+  });
+
+  it("后台失败恢复联网可再查，刷新失败保留上次说明，第二天保持应用打开也能检查", async () => {
+    vi.useFakeTimers();
+    const api = host("ios");
+    api.check.mockRejectedValueOnce(new Error("网络不可用"));
+    const view = render(shell());
+    await advance(15000);
+    expect(screen.queryByRole("alert")).toBeNull();
+    fireEvent(window, new Event("online"));
+    await advance(1000);
+    expect(api.check).toHaveBeenCalledTimes(2);
+    api.check.mockRejectedValueOnce(new Error("网络不可用"));
+    await click("检查更新");
+    expect(screen.getByText(release.notes)).toBeVisible();
+    expect(screen.getByText(/上次检查的结果/)).toBeVisible();
+    expect(screen.getByRole("alert")).toHaveTextContent("网络不可用");
+    view.unmount();
+    render(shell());
+    await advance(15000);
+    expect(screen.getByText(release.notes)).toBeVisible();
+    expect(api.check).toHaveBeenCalledTimes(3);
+    await advance(86400000);
+    expect(api.check).toHaveBeenCalledTimes(4);
+    expect(screen.queryByText(/上次检查的结果/)).toBeNull();
+  });
+
+  it("历史提示不能跨已安装版本或直接授权打开另一个版本", async () => {
+    vi.useFakeTimers();
+    const api = host("android");
+    const view = render(shell());
+    await click("检查更新");
+    view.unmount();
+    const second = render(shell());
+    await advance(15000);
+    expect(screen.getByText(release.notes)).toBeVisible();
+    api.check.mockResolvedValueOnce({ ...release, build: 2, notes: "已替换版本" });
+    await click("前往下载");
+    expect(api.open).not.toHaveBeenCalled();
+    expect(screen.getByText("已替换版本")).toBeVisible();
+    second.unmount();
+    api.currentVersion.mockResolvedValueOnce({ version: "0.3.1", build: "2" });
+    render(shell());
+    await advance(10);
+    expect(screen.queryByText("已替换版本")).toBeNull();
+  });
+
+  it.each(["darwin", "win32"])("%s 退出后核实缓存并复用已下载包，未复核前不会重启", async platform => {
+    vi.useFakeTimers();
+    const api = host(platform);
+    api.download.mockResolvedValueOnce({ retained: true });
+    const view = render(shell());
+    await click("检查更新");
+    await click("仅下载");
+    expect(screen.getByText(/已验证并缓存在本机/)).toBeVisible();
+    view.unmount();
+    render(shell());
+    await advance(15000);
+    expect(api.install).not.toHaveBeenCalled();
+    expect(api.check).toHaveBeenCalledTimes(1);
+    expect(screen.getByText(/上次已下载/)).toBeVisible();
+    api.check.mockResolvedValueOnce({ ...release, cached: true });
+    await click("核对并重启安装");
+    expect(api.check).toHaveBeenCalledTimes(2);
+    expect(api.download).toHaveBeenCalledOnce();
+    expect(api.install).toHaveBeenCalledExactlyOnceWith("stable", { ...release, cached: true });
+  });
+
+  it("缓存过期先提示，不能直接重新下载或安装", async () => {
+    vi.useFakeTimers();
+    const api = host();
+    api.download.mockResolvedValueOnce({ retained: true });
+    const view = render(shell());
+    await click("检查更新");
+    await click("仅下载");
+    view.unmount();
+    render(shell());
+    await advance(15000);
+    await click("核对并重启安装");
+    expect(api.download).toHaveBeenCalledOnce();
+    expect(api.install).not.toHaveBeenCalled();
+    expect(screen.getByRole("alert")).toHaveTextContent("过期或不可用");
+    expect(button("仅下载")).toBeEnabled();
+  });
+});
+
+describe("后台任务的优先级", () => {
+  it("反复回到前台不会缩短失败重试间隔，手动操作可以立即检查", async () => {
+    vi.useFakeTimers();
+    const api = host("darwin");
+    api.check.mockRejectedValueOnce(new Error("暂不可用"));
+    render(shell());
+    await advance(15001);
+    for (let turn = 0; turn < 3; turn++) {
+      fireEvent(window, new Event("focus"));
+      await advance(1000);
+    }
+    expect(api.check).toHaveBeenCalledOnce();
+    await click("检查更新");
+    expect(api.check).toHaveBeenCalledTimes(2);
+    expect(screen.getByText(release.notes)).toBeVisible();
+  });
+
+  it("撤销中的后台检查不能把下一次操作转向没有确认过的新版", async () => {
+    vi.useFakeTimers();
+    const api = host("win32");
+    const delayed = pending<typeof release>();
+    api.check.mockResolvedValueOnce(release).mockReturnValueOnce(delayed.promise)
+      .mockResolvedValueOnce({ ...release, build: 6, notes: "后来上架的版本" });
+    render(shell());
+    await click("检查更新");
+    await advance(86400001);
+    expect(api.check).toHaveBeenCalledTimes(2);
+    fireEvent.click(automatic());
+    await act(async () => delayed.resolve({ ...release, build: 5, notes: "旧请求" }));
+    expect(screen.getByText(release.notes)).toBeVisible();
+    await click("更新并重启");
+    expect(api.check).toHaveBeenCalledTimes(3);
+    expect(screen.getByText("后来上架的版本")).toBeVisible();
+    expect(api.install).not.toHaveBeenCalled();
+    expect(api.download).not.toHaveBeenCalled();
+    expect(prepare).not.toHaveBeenCalled();
+  });
+});

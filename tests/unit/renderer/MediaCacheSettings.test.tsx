@@ -82,24 +82,35 @@ describe("MediaCacheSettings", () => {
     expect(limit).toBeEnabled();
   });
 
-  it("媒体缓存使用问号展示说明，点击、聚焦、悬停均可查看", async () => {
+  it("媒体缓存说明可点按、聚焦或鼠标悬停查看，触摸滑过不弹出，滚动设置页后收起", async () => {
     installBridge();
     render(<SettingsView />);
     await screen.findByText("已用 1.5 GB / 上限 5 GB");
     const help = screen.getByRole("button", { name: "了解媒体缓存" });
+    const pointer = (type: string, pointerType: "mouse" | "touch") =>
+      fireEvent(help, Object.assign(new MouseEvent(type, { bubbles: true }), { pointerType }));
     expect(screen.getByRole("heading", { name: "媒体缓存" })).not.toHaveAttribute("title");
+    pointer("pointerover", "touch");
+    pointer("pointermove", "touch");
+    fireEvent.mouseEnter(help);
     expect(screen.queryByRole("tooltip")).toBeNull();
     fireEvent.click(help);
     expect(screen.getByRole("tooltip")).toHaveTextContent("空间不足时优先清理较久未播放的内容");
+    const settings = screen.getByRole("region", { name: "设置" });
+    fireEvent.scroll(settings, { target: { scrollTop: 63 } });
+    expect(screen.queryByRole("tooltip")).toBeNull();
+    fireEvent.click(help);
+    expect(screen.getByRole("tooltip")).toBeVisible();
     fireEvent.keyDown(help, { key: "Escape" });
     expect(screen.queryByRole("tooltip")).toBeNull();
     fireEvent.focus(help);
+    fireEvent.scroll(settings);
     expect(screen.getByRole("tooltip")).toHaveTextContent("按回车或移开焦点后自动保存");
     fireEvent.blur(help);
     expect(screen.queryByRole("tooltip")).toBeNull();
-    fireEvent.mouseEnter(help);
+    pointer("pointermove", "mouse");
     expect(screen.getByRole("tooltip")).toBeVisible();
-    fireEvent.mouseLeave(help);
+    pointer("pointerout", "mouse");
     expect(screen.queryByRole("tooltip")).toBeNull();
   });
 

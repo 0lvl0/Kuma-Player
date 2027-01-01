@@ -2,7 +2,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { channels } from "../../main/ipc/channels";
 import type { LibraryRootSummary, LibraryWorkSummary } from "../../shared/types";
-import { normalizeNasWorkId, type NasWorkInventory } from "../../shared/nasDownload";
+import { nasInventoryNotice, normalizeNasWorkId, type NasWorkInventory } from "../../shared/nasDownload";
 import { isAsmrServerUrl } from "../../shared/kikoeruProvider";
 import { api } from "../api/client";
 import { readNasDownloadPreference } from "../nasDownloadPreference";
@@ -42,8 +42,9 @@ export function useKikoeruSource(work: LibraryWorkSummary | null, root: LibraryR
     message = "Kikoeru 已收录";
   } else if (match?.state === "conflict" || match?.state === "found") {
     message = "Kikoeru 的编号匹配不唯一，请在自建库核对。";
-  } else if (match?.state === "missing" && result?.inLibrary) {
-    message = "NAS 已有文件，当前 Kikoeru 尚未收录。";
+  } else if (match?.state === "missing") {
+    message = nasInventoryNotice(result)
+      ?? (result?.mediaStatus === "present" ? "NAS 已有文件，当前 Kikoeru 尚未收录。" : undefined);
   }
   return {
     key: JSON.stringify(options.queryKey), found, message, checking: query.isFetching,

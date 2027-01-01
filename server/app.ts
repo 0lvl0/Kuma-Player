@@ -4,7 +4,8 @@ import { isIP, SocketAddress } from "node:net";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { pipeline } from "node:stream/promises";
-import { timingSafeEqual } from "node:crypto";
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import type { VoiceComicScanStatus as ScanStatus } from "../src/shared/voiceComics.js";
 import { createRangeResponse } from "./range.js";
 import { scanMediaLibrary } from "./scanner.js";
 import { createIndexStore, type IndexStore } from "./store.js";
@@ -22,13 +23,6 @@ export interface NasServerOptions {
   libraryKind?: "voice-comic" | "voice-comic-test";
   resourceBaseUrl?: string;
   getVoiceComicCoverPath?: (code: string) => Promise<string | null>;
-}
-
-interface ScanStatus {
-  running: boolean;
-  lastStartedAt: string | null;
-  lastCompletedAt: string | null;
-  lastError: string | null;
 }
 
 export function createNasServer(options: NasServerOptions): http.Server {
@@ -169,7 +163,12 @@ export function createNasServer(options: NasServerOptions): http.Server {
       }
 
       if (request.method === "POST" && requestUrl.pathname === "/api/admin/scan") {
-        const accepted = startScan(libraryRoot, store, scanStatus, scanLibrary);
+        const confirmation = request.headers["x-kuma-confirm-empty"];
+        if (confirmation !== undefined && confirmation !== scanStatus.emptyScan?.id) {
+          sendJson(response, 409, { error: "empty_scan_expired" });
+          return;
+        }
+        const accepted = startScan(libraryRoot, store, scanStatus, scanLibrary, Boolean(options.libraryKind), confirmation !== undefined);
         sendJson(response, 202, { accepted, status: scanStatus });
         return;
       }
@@ -202,22 +201,35 @@ function startScan(
   store: IndexStore,
   scanStatus: ScanStatus,
   scanLibrary: typeof scanMediaLibrary,
+  voiceComic: boolean,
+  confirmEmpty: boolean,
 ): boolean {
   if (scanStatus.running) {
     return false;
   }
 
+  // A confirmation applies to one fresh scan only. A remounted library wins.
+  const confirmed = confirmEmpty ? scanStatus.emptyScan : undefined;
+  delete scanStatus.emptyScan;
   scanStatus.running = true;
   scanStatus.lastStartedAt = new Date().toISOString();
   scanStatus.lastError = null;
   void scanLibrary(libraryRoot)
     .then((index) => {
+      if (voiceComic && index.works.length === 0) {
+        const { workCount } = store.summary();
+        if (workCount > 0 && confirmed?.workCount !== workCount) {
+          scanStatus.emptyScan = { id: randomBytes(16).toString("hex"), workCount };
+          scanStatus.lastError = "未发现作品，原索引已保留。请检查 NAS 挂载和来源目录。";
+          return;
+        }
+      }
       store.saveIndex(index);
       scanStatus.lastCompletedAt = new Date().toISOString();
     })
     .catch((error) => {
       scanStatus.lastError = "扫描未完成，原索引已保留。请检查来源目录与服务日志。";
-      console.error("Media scan failed:", error instanceof Error ? error.message : "unknown error");
+      console.error(voiceComic ? "Voice comic scan failed:" : "Media scan failed:", error instanceof Error ? error.message : "unknown error");
     })
     .finally(() => {
       scanStatus.running = false;
@@ -273,6 +285,7 @@ function workToSummary(work: ServerWork, baseUrl: string) {
     creator: work.creator,
     title: work.title,
     circle: work.circle,
+    coverVersion: work.coverAssetId ? work.files.find((file) => file.id === work.coverAssetId)?.mediaVersion : undefined,
     coverPath: work.coverAssetId ? `${normalizedBaseUrl}/api/assets/${encodeURIComponent(work.coverAssetId)}` :
       typeof work.metadataJson?.voiceComicCoverCode === "string" && /^(?:RJ|BJ|VJ)\d{6,9}$/.test(work.metadataJson.voiceComicCoverCode)
         ? `${normalizedBaseUrl}/api/voice-comic/covers/${work.metadataJson.voiceComicCoverCode}` : null,
@@ -285,6 +298,7 @@ function workToSummary(work: ServerWork, baseUrl: string) {
     mediaFiles: work.files.filter(isPlayableMediaFile).sort(comparePlayableMedia).map((file): RemoteMediaItem => ({
       id: file.id,
       type: file.type,
+      ...(file.mediaVersion ? { sizeBytes: file.sizeBytes, mediaVersion: file.mediaVersion } : {}),
       path: file.relativePath,
       relativePath: file.relativePath,
       url: `${normalizedBaseUrl}/api/media/${encodeURIComponent(file.id)}`,

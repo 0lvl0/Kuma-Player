@@ -192,8 +192,8 @@ pub(super) fn local_grant(
 ) -> bool {
     db.prepare_cached(
         "SELECT EXISTS(
-           SELECT 1 FROM works w JOIN library_roots r ON w.root_id=r.id
-           WHERE w.stable_id=?1 AND r.type IN ('local','dlsite') AND r.status!='removed'
+           SELECT 1 FROM works w JOIN readable_local_roots r ON w.root_id=r.id
+           WHERE w.stable_id=?1
            AND ((?3 AND w.cover_path=?2) OR EXISTS(
              SELECT 1 FROM media_files f WHERE f.work_id=w.id AND f.path=?2
                AND f.type=?4 AND (?3 OR f.relative_path=?5)

@@ -1,4 +1,5 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { onlineManager } from "@tanstack/react-query";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import App from "../../../src/renderer/App";
 import { channels } from "../../../src/main/ipc/channels";
@@ -20,7 +21,7 @@ const roots = ["http://library.test", "https://api.asmr-200.com"].map((path, ind
 }));
 type Request = { mode?: string; cursor?: string; limit?: number; ids?: string[]; pageSize?: number; rootId?: number };
 
-function install({enabled = true, failOnce = false, collected = false, asmrFailure = false, indexFailure = false, expireOnOpen = 0} = {}) {
+function install({enabled = true, failOnce = false, collected = false, asmrFailure = false, indexFailure = false, expireOnOpen = 0, mobile = false} = {}) {
   const calls: Request[] = [];
   const remote: Request[] = [];
   const locked: LibraryWorkSummary = {
@@ -30,7 +31,7 @@ function install({enabled = true, failOnce = false, collected = false, asmrFailu
     rootPaths: expireOnOpen ? [roots[expireOnOpen - 1].path] : [], metadataJson: { kikoeruWorkId: "100001" },
   };
   window.dlsitePlayer = {
-    isTauri: true, supportsVoiceComics: true,
+    isTauri: true, supportsVoiceComics: true, isMobile: mobile,
     invoke: vi.fn(async (channel: string, raw: unknown) => {
       const args = raw as Request;
       switch (channel) {
@@ -181,6 +182,36 @@ it("searches unseen works and tags without consuming the normal cursor", async (
   await screen.findByText("漫画作品60");
   expect(calls.filter(r => r.mode === "index")).toHaveLength(1);
   expect(calls.filter(r => r.mode === "page").map(r => r.cursor)).toEqual([null,"40"]);
+});
+
+it.each([false, true])("只恢复当前页最后一次筛选，已有索引时离线也能换条件（移动端 %s）", async mobile => {
+  const { calls } = install({ mobile });
+  const tab = { name: mobile ? "漫画" : "音声漫画" };
+  fireEvent.click(await screen.findByRole("button", tab));
+  await screen.findByText("漫画作品1");
+  try {
+    fireEvent(window, new Event("offline"));
+    fireEvent.click(screen.getByRole("button", { name: "日文原版" }));
+    fireEvent.click(screen.getByRole("button", { name: "汉化版" }));
+    expect(screen.getByText("等待联网")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "最近播放" }));
+    await act(async () => { fireEvent(window, new Event("online")); });
+    expect(calls.map(row => row.mode)).toEqual(["page"]);
+    fireEvent.click(screen.getByRole("button", tab));
+    await screen.findByText("漫画作品65");
+    expect(screen.queryByText("漫画作品1")).toBeNull();
+    expect(calls.map(row => row.mode)).toEqual(["page", "index", "selection"]);
+    expect(calls[2].ids).toEqual([works[64].id]);
+    fireEvent(window, new Event("offline"));
+    fireEvent.click(screen.getByRole("button", { name: "日文原版" }));
+    await screen.findByText("漫画作品1");
+    expect(screen.queryByText("等待联网")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "汉化版" }));
+    expect(screen.getByText("漫画作品65")).toBeVisible();
+    expect(calls.map(row => row.mode)).toEqual(["page", "index", "selection", "selection"]);
+  } finally {
+    act(() => onlineManager.setOnline(true));
+  }
 });
 
 it.each([12, 20, 40, 60])("keeps saved page size %i and skips a disabled comic source", async size => {

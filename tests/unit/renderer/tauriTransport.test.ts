@@ -13,6 +13,31 @@ vi.mock("../../../src/renderer/tauri/mediaRecovery", () => ({
 }));
 beforeEach(() => vi.resetAllMocks());
 
+it("字幕开关在发出时就标记用户操作顺序，关闭不等待窗口创建", async () => {
+  vi.resetModules();
+  vi.mocked(listen).mockResolvedValue(vi.fn());
+  vi.stubGlobal("navigator", { platform: "Win32" });
+  vi.stubGlobal("document", document.implementation.createHTMLDocument());
+  vi.stubGlobal("dlsitePlayer", undefined);
+  try {
+    await import("../../../src/renderer/tauri/main");
+    let finish!: () => void;
+    vi.mocked(invoke).mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve; })).mockResolvedValue(null);
+    const frame = { text: "暂停时", style: { fontScale: "large" } };
+    const update = window.dlsitePlayer.invoke("subtitleWindow:update", frame);
+    await window.dlsitePlayer.invoke("subtitleWindow:show");
+    await window.dlsitePlayer.invoke("subtitleWindow:update", { text: "跳转后" });
+    await window.dlsitePlayer.invoke("subtitleWindow:hide");
+    const [first, start, seek, stop] = vi.mocked(invoke).mock.calls.slice(-4).map(([, args]) => args as { payload: { intent: number } });
+    expect(start.payload).toMatchObject({ frame });
+    expect(start.payload.intent).toBeGreaterThan(first.payload.intent);
+    expect(seek.payload.intent).toBeGreaterThan(start.payload.intent);
+    expect(stop.payload.intent).toBeGreaterThan(seek.payload.intent);
+    finish();
+    await update;
+  } finally { vi.unstubAllGlobals(); }
+});
+
 it.each([
   ["MacIntel", undefined, "darwin", false],
   ["MacIntel", "darwin", "darwin", false],
@@ -57,8 +82,9 @@ it("取消选择、本地编辑和零变更不打断正在读取的在线字幕�
     await request("library:refreshMetadata", {stableId:"local:1"});
     await request("library:offline", {op:"remove",id:"local:offline:b"});
     expect(coverGeneration()).toBe(generation);
-    finish([]);
-    await pending.request;
+    const cues = [{ startMs: 0, endMs: 1000, sourceText: "海边" }];
+    finish(cues);
+    await expect(pending.request).resolves.toEqual(cues);
     expect(pending.invalidated).toBeFalsy();
     expect(readSubtitle("kikoeru:root-34:1",file)).toBe(pending);
     expect(invokeSubtitle).toHaveBeenCalledOnce();

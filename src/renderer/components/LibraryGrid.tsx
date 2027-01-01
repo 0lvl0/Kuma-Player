@@ -1,10 +1,11 @@
 import { useLibraryPageSize } from "../hooks/useLibraryPageSize";
+import { useHideCoverBadges } from "../hooks/useCompactMobileLayout";
 import { createLibraryPositions, useLibraryPositions } from "../hooks/useLibraryPositions";
 import { librarySearchKey, type SearchMatches } from "../hooks/useLibrarySearch";
 import { readPreference, rememberPreference } from "../uiPreferences";
 import { type ReactNode, startTransition, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { useWorkAction } from "../hooks/useWorkAction";
-import { useCatalogSnapshot } from "../hooks/useCatalogSnapshot";
+import { catalogSelection, useCatalogSnapshot, type CatalogPosition } from "../hooks/useCatalogSnapshot";
 import { ScrollFeedEnd } from "../hooks/useScrollFeed";
 import libraryArt from "../assets/kuma-cloud-library.webp";
 import { ArrowsClockwise, ClockCounterClockwise, FolderOpen, Heart, MagnifyingGlass, Playlist, Plus, X } from "@phosphor-icons/react";
@@ -94,12 +95,13 @@ interface LibraryGridProps {
     footer: (work: WorkSummary, manage: () => void) => ReactNode;
     onManage: (work: WorkSummary) => void;
   };
-  returnPosition?: RefObject<{ id: string; top: number; path?: string | null; loadedCount?: number } | null>;
+  returnPosition?: RefObject<CatalogPosition | null>;
   mode?: LibraryMode;
   recentEmpty?: ReactNode;
   recentActions?: ReactNode;
   loading?: boolean;
   isScanning?: boolean;
+  canControlScan?: boolean;
   isScanPaused?: boolean;
   libraryRoot?: string | null;
   libraryRoots?: LibraryRootSummary[];
@@ -142,6 +144,7 @@ export function LibraryGrid({
   recentActions,
   loading = false,
   isScanning = false,
+  canControlScan = isScanning,
   isScanPaused = false,
   libraryRoot = null,
   libraryRoots = emptyRoots,
@@ -271,7 +274,7 @@ export function LibraryGrid({
   useCatalogSnapshot(viewportRef, ".work-card-main", returnPosition, visibleWorks, selectedPath);
   const savePosition = useWorkAction(work => {
     if (returnPosition) returnPosition.current = {
-      id: work.id, top: viewportRef.current?.scrollTop ?? 0, path: selectedPath,
+      ...catalogSelection(viewportRef, work.id, visibleWorks.findIndex(item => item.id === work.id)), path: selectedPath,
       loadedCount: continuous ? visibleWorks.length : undefined,
     };
   });
@@ -291,8 +294,14 @@ export function LibraryGrid({
     }
   }, [localPathTree, selectedPath, searchMatches, loading, isScanning]);
 
+  const compactTrack = useHideCoverBadges();
   // Playback ticks should not walk a long feed of already mounted cards.
   const grid = useMemo(() => {
+    const repeated = new Map<string, boolean>();
+    for (const work of visibleWorks) {
+      const title = displayTitle(work).trim();
+      repeated.set(title, repeated.has(title));
+    }
     const renderCard = (work: WorkSummary, index: number) => {
       const card = <WorkCard
         keepCover={visibleWorks.length <= 24}
@@ -305,9 +314,12 @@ export function LibraryGrid({
         onMetadataFilter={onSearchQueryChange}
         onRemoveFromCollection={onRemoveFromCollection}
         onSelect={selectWork}
+        recent={mode === "recent"}
         showProgress={mode === "recent" || mode === "offline"}
         footer={footer?.(work, () => manageOffline(work))}
         matchedAudio={searchMatches?.get(work.id)?.audio}
+        compactTrack={compactTrack}
+        distinguishSource={repeated.get(displayTitle(work).trim())}
         work={work}
       />;
       // CatalogGrid measures its immediate child. Include both the cover
@@ -323,7 +335,7 @@ export function LibraryGrid({
       : <div className="work-grid-viewport">
           <div className="work-grid">{visibleWorks.map(renderCard)}</div>
         </div>;
-  }, [activeCollectionId, collectionIdsByWorkId, collections, continuous, gridKey, mobile, mode, onAddToCollection,
+  }, [activeCollectionId, collectionIdsByWorkId, collections, compactTrack, continuous, gridKey, mobile, mode, onAddToCollection,
     onRemoveFromCollection, onSearchQueryChange, restore, selectWork, visibleWorks, searchMatches, footer, manageOffline]);
 
   const handlePageChange = (page: number) => {
@@ -364,7 +376,9 @@ export function LibraryGrid({
   return (
     <section aria-label={isTimeline ? title : "作品库"} className="local-library-page catalog-page">
       <LibraryPageHeader
+        key={`${mode}:${activeCollectionId}`}
         title={title}
+        searchList={viewportRef}
         onBack={onBack}
         meta={!showStart && !pending && (
           <>
@@ -412,12 +426,12 @@ export function LibraryGrid({
               <ArrowsClockwise aria-hidden="true" size={16} />
               {refreshingCollection && activeCollection ? "刷新中…" : "刷新"}
             </button>}
-            {isScanning ? (
+            {canControlScan ? (
               <button className="library-header-action" onClick={isScanPaused ? onScanResume : onScanPause} type="button">
                 {isScanPaused ? "继续" : "暂停"}
               </button>
             ) : null}
-            {isScanning && onScanStop ? (
+            {canControlScan && onScanStop ? (
               <button className="library-header-action" onClick={onScanStop} type="button">停止</button>
             ) : null}
             {collections.length > 0 && onAddAllToCollection && displayedWorks.length > 0 ? (
@@ -497,8 +511,9 @@ export function LibraryGrid({
           <div className="library-status" role="status">{collectionMessage}</div>
         ) : null}
         {!isTimeline && isScanning ? (
-          <div aria-label="资料库扫描进度" className="scan-progress" role="progressbar">
-            <span />
+          <div aria-label={mobile ? "本机文件处理进度" : "资料库扫描进度"} aria-valuetext={scanMessage ?? undefined}
+            className="scan-progress" role="progressbar">
+            <span style={isScanPaused ? { animationPlayState: "paused" } : undefined} />
           </div>
         ) : null}
         {hasMetadataFacets ? (
@@ -656,7 +671,7 @@ function useLibraryMenu<T = boolean>() {
       if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
       event.preventDefault();
       setOpen(false);
-      menu.current?.querySelector("button")?.focus();
+      menu.current?.querySelector("button")?.focus({ preventScroll: true });
     };
     document.addEventListener("pointerdown", outside);
     document.addEventListener("focusin", outside);
@@ -701,7 +716,7 @@ function LibrarySourcePanel({
         来源 ({roots.length})
       </button>
       {open ? (
-        <div className="source-panel-popup">
+        <div className="source-panel-popup" data-back-popover>
           <div className="source-panel-header">
             <strong>资料库来源</strong>
             <button
@@ -1054,7 +1069,7 @@ function BatchAddToCollectionButton({
       </button>
       {failed && <span role="alert">未能完成批量收藏，请刷新列表后重试。</span>}
       {batch ? (
-        <ul className="dropdown-menu">
+        <ul className="dropdown-menu" data-back-popover>
           <li className="batch-collection-scope">将 {batch.length} 部作品加入</li>
           {collections.map((col) => (
             <li key={col.id}>

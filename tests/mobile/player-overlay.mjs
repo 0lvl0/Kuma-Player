@@ -16,6 +16,7 @@ const bundle = await build({
     import { PlayerBar } from "./src/renderer/components/PlayerBar";
     import { NowPlayingView } from "./src/renderer/components/NowPlayingView";
     import { MobilePages } from "./src/renderer/mobile/MobilePages";
+    import { useMobileBack } from "./src/renderer/mobile/useMobileBack";
     import { useNowPlayingQueue } from "./src/renderer/hooks/useNowPlayingQueue";
     import { usePlayerTransition } from "./src/renderer/hooks/usePlayerTransition";
     import "./src/renderer/styles.css";
@@ -23,23 +24,30 @@ const bundle = await build({
     import "./src/renderer/transport.css";
     import "./src/renderer/tauri/mobile.css";
     const mobile = document.documentElement.classList.contains("mobile-app");
-    window.dlsitePlayer = { isTauri: true, isMobile: mobile, platform: mobile ? "ios" : "darwin" };
+    window.dlsitePlayer = { isTauri: true, isMobile: mobile, platform: mobile ? "ios" : "win32" };
     const queue = ["海边", "夜雨"].map(relativePath => ({ path: relativePath, relativePath }));
+    const subtitles = Array.from({length: 80}, (_, i) => ({path: String(i), relativePath: "第 " + (i + 1) + " 话.srt"}));
     function Fixture() {
       const [open, setOpen] = useState(false);
       const [preview, setPreview] = useState(false);
       const [id, change] = useState("album");
       window.changeAlbum = change;
       const toggle = usePlayerTransition(true, value => { setPreview(false); setOpen(value); }, mobile ? setPreview : undefined);
-      const detailQueue = useNowPlayingQueue({ enabled: open, hasLyrics: false, queueLength: 2 });
+      const pull = phase => { setPreview(phase === "start"); if (phase === "commit") setOpen(false); };
+      useMobileBack(mobile, () => { setOpen(false); return true; }, pull);
+      const [cues, setCues] = useState([]);
+      window.showLyrics = () => setCues([{ startMs: 0, endMs: 120000, sourceText: "雨声" }]);
+      const detailQueue = useNowPlayingQueue({ enabled: open, hasLyrics: !!cues.length, queueLength: 2 });
       const props = { audioRef: useRef(null), videoRef: useRef(null), trackName: "海边", queue, queueIndex: 0, detailQueue };
       return <AppShell activeView="recent" playerExpanded={open} playerPreview={preview}
         player={<PlayerBar {...props} currentMediaType="audio" workTitle="测试图集" hideWorkInfo={open && !preview}
           onOpenNowPlaying={() => toggle(true)} onCloseNowPlaying={() => toggle(false)} />}>
         {mobile ? <MobilePages view="recent" catalog={<p>最近播放</p>} playerOpen={open} preview={preview} /> : !open && <p>最近播放</p>}
         {open && <NowPlayingView {...props} work={{id, title: "测试图集", mediaFiles: []}} mediaType="audio"
-          onPlayerPull={phase => { setPreview(phase === "start"); if (phase === "commit") setOpen(false); }}
-          mediaUrl="test" cues={[]} availableSubtitles={[]} durationSeconds={120} currentTimeSeconds={60} onBack={() => toggle(false)} />}
+          onPlayerPull={pull}
+          mediaUrl="test" cues={cues} availableSubtitles={subtitles} currentSubtitlePath="67" onSelectSubtitle={() => {}}
+          subtitleFontScale="medium" subtitleTiming={{delayMs: 0, saved: true, hideFuture: false}}
+          durationSeconds={120} currentTimeSeconds={60} onBack={() => toggle(false)} />}
       </AppShell>;
     }
     createRoot(document.getElementById("root")).render(<Fixture />);
@@ -50,7 +58,7 @@ const browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_C
 try {
   for (const mobile of [true, false]) {
     const viewport = mobile ? { width: 1366, height: 1024 } : { width: 1180, height: 800 };
-    const page = await browser.newPage({ viewport, isMobile: mobile, hasTouch: mobile });
+    const page = await browser.newPage({ viewport, isMobile: mobile, hasTouch: true });
     page.setDefaultTimeout(4000);
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
@@ -152,6 +160,71 @@ try {
     assert.equal(await player.evaluate(el => el.getAnimations().length), 0);
     await page.keyboard.press("Escape");
     await player.waitFor({ state: "detached" });
+    if (mobile) {
+      for (const [width, height] of [[834, 1112], [393, 852], [844, 390], [320, 568], [700, 320]]) {
+        await page.setViewportSize({width, height});
+        await page.locator(open).tap();
+        const settings = page.getByRole("button", { name: "播放设置" });
+        await settings.tap();
+        const list = page.locator(".mobile-subtitle-files");
+        const current = list.getByRole("button", { name: "第 68 话.srt" });
+        await current.waitFor();
+        assert.ok(await current.evaluate(el => {
+          const r = el.getBoundingClientRect();
+          return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+        }), width + " selected subtitle not visible");
+        assert.ok(await page.getByRole("button", {name:"重置字幕校准"}).evaluate(el => {
+          const r = el.getBoundingClientRect();
+          return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+        }), width + " timing controls not visible");
+        await list.evaluate(el => el.scrollTop = 740);
+        await page.getByRole("button", {name:"关闭", exact:true}).tap();
+        await settings.tap();
+        assert.equal(await list.evaluate(el => el.scrollTop), 740);
+        await page.keyboard.press("Escape");
+        await page.keyboard.press("Escape");
+        await player.waitFor({state:"detached"});
+      }
+    }
+    // A swipe on the reading pane first turns to the neighbouring pane.
+    // A second right swipe from the lyrics (or a single cover) goes back.
+    await page.setViewportSize(viewport);
+    await page.evaluate(() => window.showLyrics());
+    const cdp = await page.context().newCDPSession(page);
+    const swipe = async (selector, dx) => {
+      const area = player.locator(selector);
+      await area.waitFor();
+      const box = await area.boundingBox();
+      const x = box.x + box.width / 2, y = box.y + box.height / 2;
+      const send = (type, offset) => cdp.send("Input.dispatchTouchEvent", {
+        type, touchPoints: offset === undefined ? [] : [{ x: x + offset, y, id: 1 }],
+      });
+      await send("touchStart", 0);
+      await send("touchMove", dx / 2);
+      await send("touchMove", dx);
+      await send("touchEnd");
+    };
+    const lyrics = mobile ? ".mobile-reading-lyrics" : ".now-playing-lyrics:not([inert])";
+    const queue = mobile ? ".mobile-reading-queue" : ".now-playing-inline-queue:not([inert])";
+    await page.locator(open).tap();
+    await swipe(lyrics, -170);
+    await swipe(queue, 170);
+    await swipe(lyrics, 170);
+    await player.waitFor({ state: "detached" });
+    if (mobile) {
+      await page.setViewportSize({ width: 393, height: 852 });
+      await page.locator(open).tap();
+      await page.getByLabel("展开同步字幕").tap();
+      await swipe(lyrics, -170);
+      await swipe(queue, 170);
+      await swipe(lyrics, 170);
+      await page.getByLabel("展开同步字幕").waitFor();
+      assert.ok(await player.isVisible(), "The first right swipe on phone lyrics should reveal the cover");
+      await page.emulateMedia({ reducedMotion: "no-preference" });
+      await swipe(".mobile-reel", 170);
+      await player.waitFor({ state: "detached" });
+    }
+    assert.ok(await audio.evaluate(node => node === document.querySelector("audio")));
     assert.deepEqual(errors, []);
     await page.close();
   }

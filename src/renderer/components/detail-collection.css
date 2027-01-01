@@ -26,7 +26,7 @@
   border-radius: var(--fs-radius-sm);
   padding: 6px;
 }
-.detail-collection-dialog button:enabled:hover { background: var(--fs-control-hover); }
+:where(html[data-mouse-hover]) .detail-collection-dialog button:enabled:hover { background: var(--fs-control-hover); }
 .detail-collection-choices {
   overflow-y: auto;
   max-height: min(36vh, 330px);
@@ -51,6 +51,6 @@
   background: var(--fs-accent);
   font-size: 14px;
 }
-.detail-collection-dialog form button:enabled:hover { background: var(--fs-accent-hover); }
+:where(html[data-mouse-hover]) .detail-collection-dialog form button:enabled:hover { background: var(--fs-accent-hover); }
 .detail-collection-dialog form button:disabled { opacity: .5; }
 .detail-collection-dialog [role="alert"] { color: var(--fs-danger); font-size: 13px; }

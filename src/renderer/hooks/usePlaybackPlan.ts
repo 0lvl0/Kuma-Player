@@ -52,7 +52,7 @@ export function watchNextAudio(element: HTMLAudioElement, candidate: ResolveMedi
 // critical path of the first play. Fall back to the local controls if the host
 // is older, or when the user skips faster than the previous reply can arrive.
 export function usePlaybackPlan(session: PlaybackSession | null, audio: RefObject<HTMLAudioElement | null>,
-  currentUrl: string | null) {
+  currentUrl: string | null, pauseAtTrackEnd = false) {
   const generation = useRef(0);
   const [result, setResult] = useState<{ source: PlaybackSession; plan: PlaybackPlan } | null>(null);
   useEffect(() => {
@@ -73,6 +73,8 @@ export function usePlaybackPlan(session: PlaybackSession | null, audio: RefObjec
 
   const plan = result?.source === session ? result.plan : undefined;
   useEffect(() => {
+    // Keep manual skips available. Arming the timer only retires the prefetch watcher.
+    if (pauseAtTrackEnd) return;
     const index = plan?.advanceIndex;
     if (index == null || !session || session.waitingForPlay || !currentUrl || !audio.current
         || session.track.type !== "audio") return;
@@ -84,6 +86,6 @@ export function usePlaybackPlan(session: PlaybackSession | null, audio: RefObjec
     return watchNextAudio(audio.current, {
       url, workId, type: "audio", relativePath: next.relativePath, sizeBytes: next.sizeBytes,
     });
-  }, [audio, currentUrl, plan, session]);
+  }, [audio, currentUrl, plan, session, pauseAtTrackEnd]);
   return plan;
 }

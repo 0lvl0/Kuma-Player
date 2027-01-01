@@ -106,7 +106,7 @@ it("读取本机索引时不闪现导入按钮，读取完毕后直接导入文�
   expect(props.onAddLibrary).toHaveBeenCalledOnce();
 });
 
-it("漫画收起筛选时保留搜索；弹窗先显示播放版本，关闭后保留列表滚动位置", () => {
+it("漫画收起筛选时保留搜索，弹窗先显示作品标签，关闭后保留列表滚动位置", () => {
   render(<VoiceComicLibraryView works={[{
     id: "comic", title: "星空车站", code: null, circle: null, coverUrl: null,
     durationMs: null, addedAt: "", tags: ["旅途"],
@@ -125,7 +125,7 @@ it("漫画收起筛选时保留搜索；弹窗先显示播放版本，关闭后�
   const dialog = within(screen.getByRole("dialog"));
   const radio = dialog.getByRole("radio");
   const tag = dialog.getByRole("button", { name: "按标签筛选 旅途" });
-  expect(radio.compareDocumentPosition(tag) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(tag).toAppearBefore(radio);
   fireEvent.click(dialog.getByRole("button", { name: "关闭作品详情" }));
   expect(restoreFocus).toHaveBeenCalledWith({ preventScroll: true });
   expect(list.scrollTop).toBe(246);

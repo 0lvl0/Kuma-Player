@@ -65,46 +65,92 @@ const AppearanceContext = createContext<{
   change: (value: Appearance, onSaved?: () => void) => void;
 } | null>(null);
 
+type AppearanceSave = { value: Appearance; onSaved?: () => void; recheck?: () => void };
+
+function startupAppearance() {
+  const value = document.documentElement.dataset.appearance;
+  return isAppearance(value) ? value : null;
+}
+
 // Keep the preference alive while switching pages. Opening Settings should
 // neither re-read it nor briefly select a different radio button.
 export function AppearanceProvider({ children }: { children: ReactNode }) {
-  const [choice, setChoice] = useState<Appearance | null>(null);
+  const [choice, setChoice] = useState<Appearance | null>(startupAppearance);
   const [error, setError] = useState("");
-  const latestRequest = useRef(0);
+  const confirmed = useRef<Appearance>(choice ?? "system");
+  const pending = useRef<AppearanceSave | null>(null);
+  const reading = useRef<symbol | null>(null);
+
+  function confirm(value: Appearance) {
+    confirmed.current = value;
+    // Only hosts that supplied a snapshot need to refresh it on retry/reload.
+    const root = document.documentElement;
+    if (!root.dataset.appearance || root.dataset.appearance === value) return;
+    root.dataset.appearance = value;
+    try { sessionStorage.setItem(appearanceSettingKey, value); }
+    catch { /* The selection is already saved by the native host. */ }
+  }
 
   useEffect(() => {
-    let initialReadPending = true;
-    const stop = window.dlsitePlayer?.onAppearanceChange?.(value => {
-      if (isAppearance(value)) {
-        initialReadPending = false;
-        setChoice(value);
+    async function read() {
+      const request = Symbol();
+      reading.current = request;
+      try {
+        const value = await api.invoke(channels.settingsGet, appearanceSettingKey);
+        if (reading.current !== request) return;
+        if (isAppearance(value)) confirm(value);
         setError("");
-      }
-    });
-    void api.invoke(channels.settingsGet, appearanceSettingKey).then(value => {
-      if (initialReadPending) setChoice(isAppearance(value) ? value : "system");
-    }).catch(() => {
-      if (initialReadPending) {
-        setChoice("system");
+      } catch {
+        if (reading.current !== request) return;
         setError("未能读取外观设置");
       }
+      reading.current = null;
+      setChoice(confirmed.current);
+    }
+    const stop = window.dlsitePlayer?.onAppearanceChange?.(value => {
+      // Windows also echoes local writes, without a request id. Verify a
+      // conflicting notification against storage before changing the UI.
+      if (!isAppearance(value)) return;
+      if (pending.current) {
+        if (value !== pending.current.value) pending.current.recheck = read;
+        return;
+      }
+      if (value !== confirmed.current || reading.current) void read();
     });
+    void read();
     return () => {
-      initialReadPending = false;
+      reading.current = null;
       stop?.();
     };
   }, []);
 
   async function change(value: Appearance, onSaved?: () => void) {
-    const request = ++latestRequest.current;
-    try {
-      await api.invoke(channels.settingsUpdate, { key: appearanceSettingKey, value });
-      if (request !== latestRequest.current) return;
-      setChoice(value);
-      setError("");
-      onSaved?.();
-    } catch {
-      if (request === latestRequest.current) setError("无法保存外观，请重试");
+    reading.current = null;
+    setChoice(value);
+    setError("");
+    // Apply the selection immediately, but serialize writes so an older
+    // request cannot win on disk. Keep just the latest queued selection.
+    const busy = pending.current !== null;
+    pending.current = { value, onSaved };
+    if (busy) return;
+    while (pending.current) {
+      const saving: AppearanceSave = pending.current;
+      try {
+        await api.invoke(channels.settingsUpdate, { key: appearanceSettingKey, value: saving.value });
+        confirm(saving.value);
+      } catch {
+        if (pending.current !== saving) continue;
+        pending.current = null;
+        setChoice(confirmed.current);
+        setError("无法保存外观，请重试");
+        return;
+      }
+      if (pending.current.value !== saving.value) continue;
+      const latest = pending.current;
+      pending.current = null;
+      latest.recheck?.();
+      latest.onSaved?.();
+      return;
     }
   }
 

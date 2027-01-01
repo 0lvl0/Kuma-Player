@@ -233,19 +233,22 @@ describe("音声漫画入库时间", () => {
     const dbPath = path.join(root, "index.sqlite");
     const seed = new IndexStore(dbPath);
     try { seed.saveIndex(index); } finally { seed.close(); }
-    // Reproduce the schema and data that shipped before per-work dates were recorded.
+    // Reproduce the schema that shipped before per-work dates and file versions were recorded.
     const legacy = new DatabaseSync(dbPath);
-    try { legacy.exec("ALTER TABLE works DROP COLUMN added_at"); } finally { legacy.close(); }
+    try { legacy.exec("ALTER TABLE works DROP COLUMN added_at; ALTER TABLE media_files DROP COLUMN media_version"); }
+    finally { legacy.close(); }
 
     const work = index.works[0]!;
     const migrated = new IndexStore(dbPath);
     try {
       expect(migrated.getWork(work.id)?.metadataJson?.created_at).toBe(new Date(1_600_000_000_000).toISOString());
+      expect(migrated.getFile(work.files[0].id)).not.toHaveProperty("mediaVersion");
       migrated.saveIndex(index);
     } finally { migrated.close(); }
     const reopened = new IndexStore(dbPath);
     try {
       expect(reopened.getWork(work.id)?.metadataJson?.created_at).toBe(work.sourceCreatedAt);
+      expect(reopened.getFile(work.files[0].id)?.mediaVersion).toBe(work.files[0].mediaVersion);
     } finally { reopened.close(); }
   });
 });

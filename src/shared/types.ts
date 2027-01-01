@@ -95,7 +95,10 @@ export interface LibraryScanResponse {
 }
 
 export interface ScanProgress {
-  phase: "started" | "scanning" | "paused" | "completed";
+  phase: "preparing" | "copying" | "started" | "scanning" | "paused" | "completed";
+  batch?: number;
+  totalFiles?: number;
+  copiedBytes?: number;
   rootPath: string;
   visitedDirectories: number;
   visitedFiles: number;

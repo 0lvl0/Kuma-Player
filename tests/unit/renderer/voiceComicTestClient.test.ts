@@ -41,6 +41,18 @@ describe("voiceComicTestResourceUrl", () => {
 });
 
 describe("voice comic test client", () => {
+  it("按媒体版本刷新网页视频和本地封面，保留版本 ID 并忽略无效指纹", async () => {
+    const raw = rawWork();
+    const mediaFiles = raw.mediaFiles.map((file, index) => ({ ...file, mediaVersion: index === 0 ? "a".repeat(24) : "&secret=test" }));
+    const fetcher = mockBackend((path) => path.startsWith("/api/works?")
+      ? { items: [{ ...raw, mediaFiles, coverPath: "/api/assets/test", coverVersion: "b".repeat(24) }] } : undefined);
+    const [work] = await createVoiceComicTestClient(fetcher).loadWorks();
+    expect(work.coverUrl).toBe(`${voiceComicTestPrefix}/api/assets/test?v=${"b".repeat(24)}`);
+    expect(work.versions[0]).toMatchObject({ id: raw.mediaFiles[0].id,
+      mediaUrl: `${voiceComicTestPrefix}${raw.mediaFiles[0].url}?v=${"a".repeat(24)}` });
+    expect(work.versions[1].mediaUrl).toBe(voiceComicTestPrefix + raw.mediaFiles[1].url);
+  });
+
   it("只读目录入口校验服务身份，不查询扫描状态", async () => {
     const fetcher = mockBackend();
     const works = await createVoiceComicTestClient(fetcher).loadWorks();

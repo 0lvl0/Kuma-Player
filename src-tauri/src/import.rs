@@ -98,3 +98,61 @@ fn consume(core: &Core, path: &str) -> Result<(), ()> {
     }
     Ok(())
 }
+
+#[cfg(all(unix, test))]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::path::Path;
+
+    const VALID: &str = r#"{"serviceUrl":"http://127.0.0.1:8092","token":"test-only"}"#;
+
+    fn write_config(path: &Path, data: &str, mode: u32) {
+        fs::write(path, data).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn imports_only_the_selected_private_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::open(dir.path().join("profile")).unwrap();
+        let file = dir.path().join("selected.json");
+        let sibling = dir.path().join("other.json");
+        write_config(&file, VALID, 0o600);
+        write_config(&sibling, VALID, 0o600);
+        consume(&core, file.to_str().unwrap()).unwrap();
+        assert!(!file.exists());
+        assert_eq!(fs::read_to_string(sibling).unwrap(), VALID);
+        let saved = core.secret("nasDownload.profiles").unwrap().unwrap();
+        let profiles: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(profiles["active"], "http://127.0.0.1:8092");
+    }
+
+    #[test]
+    fn invalid_or_shared_input_does_not_replace_the_profile_or_remove_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::open(dir.path().join("profile")).unwrap();
+        let file = dir.path().join("selected.json");
+        write_config(&file, VALID, 0o600);
+        consume(&core, file.to_str().unwrap()).unwrap();
+        let before = core.secret("nasDownload.profiles").unwrap();
+        let rejected = |path: &Path| {
+            assert!(consume(&core, path.to_str().unwrap()).is_err());
+            assert!(path.exists());
+            assert_eq!(core.secret("nasDownload.profiles").unwrap(), before);
+        };
+        let other = VALID.replace("8092", "8093");
+        write_config(&file, &other, 0o644);
+        rejected(&file);
+        write_config(&file, &other.replace('}', r#","extra":true}"#), 0o600);
+        rejected(&file);
+        write_config(&file, &other, 0o600);
+        let link = dir.path().join("link.json");
+        symlink(&file, &link).unwrap();
+        rejected(&link);
+        fs::hard_link(&file, dir.path().join("second-name.json")).unwrap();
+        rejected(&file);
+        assert_eq!(fs::read_to_string(file).unwrap(), other);
+    }
+}

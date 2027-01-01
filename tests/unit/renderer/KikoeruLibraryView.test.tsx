@@ -292,6 +292,7 @@ describe("KikoeruLibraryView", () => {
     fireEvent.keyDown(document, { key: "k", metaKey: true });
     expect(search).toHaveFocus();
     fireEvent.keyDown(search, { key: "Escape", isComposing: true });
+    fireEvent.keyDown(search, { key: "Escape", keyCode: 229 });
     expect(props.onSearchQueryChange).not.toHaveBeenCalled();
     fireEvent.keyDown(search, { key: "Escape" });
     expect(props.onSearchQueryChange).toHaveBeenCalledExactlyOnceWith("");
@@ -301,6 +302,21 @@ describe("KikoeruLibraryView", () => {
     rerender(<><KikoeruLibraryView {...props} /><div role="dialog" aria-modal="true" /></>);
     fireEvent.keyDown(document, { key: "k", ctrlKey: true });
     expect(screen.getByRole("searchbox")).not.toHaveFocus();
+  });
+
+  it("移动端搜索时确认候选不收起键盘，普通回车才失焦", () => {
+    vi.stubGlobal("dlsitePlayer", { isTauri: true, isMobile: true, platform: "ios" });
+    try {
+      const { props } = renderView({ searchQuery: "旅人", works: [] });
+      const search = screen.getByRole("searchbox");
+      search.focus();
+      fireEvent.keyDown(search, { key: "Enter", isComposing: true });
+      fireEvent.keyDown(search, { key: "Enter", keyCode: 229 });
+      expect(search).toHaveFocus();
+      expect(props.onSearchQueryChange).not.toHaveBeenCalled();
+      fireEvent.keyDown(search, { key: "Enter" });
+      expect(search).not.toHaveFocus();
+    } finally { vi.unstubAllGlobals(); }
   });
 
   it("统一旧的 ASMR.ONE 连接名称大小写，保留自定义节点名和实际域名", () => {
@@ -427,7 +443,7 @@ describe("KikoeruLibraryView", () => {
       target: { value: "ASMR" },
     });
     fireEvent.change(screen.getByRole("combobox", { name: "排序" }), { target: { value: "rating" } });
-    fireEvent.change(screen.getByRole("combobox", { name: "字幕筛选" }), { target: { value: "with" } });
+    fireEvent.click(screen.getByRole("button", { name: "仅看字幕", pressed: false }));
     fireEvent.click(screen.getByRole("button", { name: "本地" }));
     fireEvent.click(screen.getByRole("button", { name: "最近播放" }));
     fireEvent.click(screen.getByRole("button", { name: "下一页" }));
@@ -460,16 +476,32 @@ describe("KikoeruLibraryView", () => {
     expect(onTagFilterChange).toHaveBeenLastCalledWith([]);
   });
 
-  it("shows all subtitles and disables the unsupported filter when switching to ASMR.ONE", () => {
-    const { rerender, props } = renderView({ subtitleFilter: "without" });
-    expect(screen.getByRole("combobox", { name: "字幕筛选" })).toHaveValue("without");
-    expect(screen.getByRole("option", { name: "无字幕" })).toBeEnabled();
+  it.each(["kikoeru", "asmr"] as const)("%s 手机搜索栏可直接开关仅看字幕，空结果时也能取消", sourceScope => {
+    vi.stubGlobal("dlsitePlayer", { isMobile: true, platform: "ios" });
+    vi.stubGlobal("matchMedia", () => ({ matches: true }));
+    try {
+      const onSubtitleFilterChange = vi.fn();
+      const { rerender, props } = renderView({ sourceScope, onSubtitleFilterChange });
+      expect(screen.getByRole("button", { name: "筛选和排序" })).toHaveAttribute("aria-expanded", "false");
+      expect(screen.getByRole("searchbox", { name: "搜索作品、社团、声优或标签" })).toHaveAttribute("placeholder", "搜索作品");
+      const toggle = screen.getByRole("button", { name: "仅看字幕", pressed: false });
+      expect(toggle).toBeVisible();
+      fireEvent.click(toggle);
+      expect(onSubtitleFilterChange).toHaveBeenCalledExactlyOnceWith("with");
 
-    rerender(<KikoeruLibraryView {...props} root={{ ...root, path: "https://api.asmr-200.com" }} />);
-
-    expect(screen.getByRole("combobox", { name: "字幕筛选" })).toHaveValue("all");
-    expect(screen.getByRole("option", { name: "无字幕" })).toBeDisabled();
-    expect(screen.getByRole("option", { name: "有字幕" })).toBeEnabled();
+      rerender(<KikoeruLibraryView {...props} works={[]} totalCount={0} subtitleFilter="with" />);
+      expect(screen.getByText("没有符合条件的带字幕作品")).toBeVisible();
+      expect(screen.queryByText("作品库还是空的")).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "取消仅看字幕" }));
+      expect(onSubtitleFilterChange).toHaveBeenLastCalledWith("all");
+      fireEvent.click(screen.getByRole("button", { name: "仅看字幕", pressed: true }));
+      expect(onSubtitleFilterChange).toHaveBeenLastCalledWith("all");
+      fireEvent.click(screen.getByRole("button", { name: "筛选和排序" }));
+      expect(screen.getByRole("combobox", { name: "排序" })).toBeVisible();
+      expect(screen.queryByRole("combobox", { name: "字幕筛选" })).not.toBeInTheDocument();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it.each(["kikoeru", "asmr"] as const)("%s 按可见高度和实际列数补齐整行占位，加载结束后停止监听", sourceScope => {

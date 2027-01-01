@@ -3,6 +3,7 @@ import { createRef } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { PlayerBar } from "../../../src/renderer/components/PlayerBar";
 import { usePlaybackPlan, watchNextAudio } from "../../../src/renderer/hooks/usePlaybackPlan";
+import { useSleepTimer } from "../../../src/renderer/hooks/useSleepTimer";
 import type { PlaybackSession, PlayableMediaItem } from "../../../src/renderer/hooks/usePlaybackSession";
 import type { PlaybackPlan, PlaybackSnapshot } from "../../../src/shared/playbackRuntime";
 import type { RendererApi } from "../../../src/shared/rendererApi";
@@ -49,6 +50,7 @@ function player() {
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -114,6 +116,33 @@ it("混合队列依照下一首的作品授权、流地址、相对路径和文�
   tick(91);
   tick(96);
   expect(prefetchAudio.mock.calls).toEqual([[candidate]]);
+  expect(bridge.planPlayback).toHaveBeenCalledOnce();
+});
+
+it("播完本轨暂停时不预读，取消后恢复，再次设置只撤销进行中的预读，手动切歌计划不变", async () => {
+  vi.useFakeTimers();
+  const { audio, bridge, tick, prefetchAudio } = player();
+  prefetchAudio.mockImplementationOnce(() => new Promise(() => {}));
+  const { result } = renderHook(() => {
+    const sleep = useSleepTimer(vi.fn(), first.path);
+    const playback = usePlaybackPlan(session, audio, first.url, sleep.timer?.track);
+    return { playback, change: sleep.change };
+  });
+  await act(async () => { await result.current.change("track"); });
+  tick(91);
+  expect(prefetchAudio).not.toHaveBeenCalled();
+  expect(result.current.playback?.nextIndex).toBe(1);
+  await act(async () => { await result.current.change(null); });
+  tick(92);
+  expect(prefetchAudio.mock.calls).toEqual([[candidate]]);
+  await act(async () => { await result.current.change("track"); });
+  tick(94);
+  expect(prefetchAudio.mock.calls).toEqual([[candidate], [null]]);
+  expect(result.current.playback?.nextIndex).toBe(1);
+  await act(async () => { await result.current.change(15); });
+  await act(async () => tick(96));
+  await act(async () => { await result.current.change("track"); });
+  expect(prefetchAudio.mock.calls).toEqual([[candidate], [null], [candidate]]);
   expect(bridge.planPlayback).toHaveBeenCalledOnce();
 });
 

@@ -8,7 +8,7 @@ declare global {
     dlsitePlayer: RendererApi;
     subtitleOverlayHost?: {
       onUpdate(listener: (payload: unknown) => void): () => void;
-      reportLayout(size: { height: number; width: number }): void;
+      reportLayout(size: { height: number; width: number; session?: number }): void | Promise<void>;
       dismissAfterFailure?(): void;
     };
   }

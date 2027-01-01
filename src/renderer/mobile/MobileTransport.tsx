@@ -93,7 +93,7 @@ function SheetFrame({ name, action, inline, close, children }: {
     {children}
   </>;
   if (inline) return <section id="mobile-player-queue" className="mobile-player-sheet mobile-inline-queue"
-    data-no-swipe-back aria-labelledby={titleId}>{content}</section>;
+    aria-labelledby={titleId}>{content}</section>;
   return <ModalDialog className="mobile-player-sheet" onClose={close} titleId={titleId}>
     {content}
   </ModalDialog>;
@@ -113,8 +113,9 @@ export function MobileQueueSheet({ player, close, inline }: {
 
 // Measuring newly visible rows moves the absolute <li> wrappers frequently.
 // Leave formatting, icons and accessibility labels alone for unchanged tracks.
-const QueueTrack = memo(function QueueTrack({ item, index, status, inline, duration, select, navigate }: {
+const QueueTrack = memo(function QueueTrack({ item, workLabel, index, status, inline, duration, select, navigate }: {
   item: QueuePlayer["queue"][number];
+  workLabel?: string;
   index: number;
   status?: string;
   inline?: boolean;
@@ -127,38 +128,50 @@ const QueueTrack = memo(function QueueTrack({ item, index, status, inline, durat
   const filename = parts.pop() || "未命名媒体";
   const format = filename.match(/\.([a-z0-9]{2,5})$/i)?.[1].toUpperCase();
   const chapter = parts.at(-1);
-  const detail = [status, format, inline && item.matchedSubtitle ? "有字幕" : null,
+  const detail = [workLabel, status, format, inline && item.matchedSubtitle ? "有字幕" : null,
     chapter?.toUpperCase() === format ? null : chapter].filter(Boolean).join(" · ");
   return <button className="mobile-sheet-row" type="button" aria-pressed={!!status}
     data-queue-item={status ? undefined : item.path} data-queue-name={filename}
-    aria-label={`播放队列第 ${index + 1} 项：${filename}`} aria-description={path}
+    aria-label={`播放队列第 ${index + 1} 项：${workLabel ? workLabel + "，" : ""}${filename}`} aria-description={path}
     onKeyDown={event => navigate(event, index)} onClick={() => select(index)}>
     {status ? <Waveform size={21} /> : <small>{String(index + 1).padStart(2, "0")}</small>}
-    <span title={path}><span>{trackLabel(filename, index + 1)}</span>
-      {detail && <small>{detail}</small>}
+    <span title={workLabel ? workLabel + "\n" + path : path}><span>{trackLabel(filename, index + 1)}</span>
+      {detail && <small data-queue-work={workLabel ? true : undefined}>{detail}</small>}
     </span>
     {!!duration && <time>{formatTime(duration)}</time>}
   </button>;
 });
 
 const dragIcon = <DotsSixVertical size={22} weight="bold" />;
+type QueuePress = {
+  id: number;
+  handle: HTMLButtonElement;
+  x: number;
+  y: number;
+  timer?: number;
+};
 
 // Do not rebuild the queue when the media clock advances.
 const QueueContents = memo(function QueueContents({ queue, queueIndex, queueActions: actions, durationSeconds, playing,
   onPlayQueueItem, close, inline }: QueuePlayer & { close: () => void; inline?: boolean }) {
-  const { shuffle, restore } = actions ?? {};
+  const { shuffle, restore, workFor } = actions ?? {};
   const list = useRef<HTMLOListElement>(null);
   const [editing, setEditing] = useState<string | null>(null);
   const [drag, setDrag] = useState<{ from: number; to: number } | null>(null);
-  const dragged = useRef(false);
-  const dragStartY = useRef(0);
+  const suppressClick = useRef(false);
+  const press = useRef<QueuePress | null>(null);
   const autoScroll = useRef<number | undefined>(undefined);
   const drop = useRef<number | null>(null);
   const pendingScroll = useRef<number | "active" | null>("active");
   const pendingFocus = useRef(false);
+  const getItemKey = useCallback((i: number) => {
+    const item = queue[i];
+    const work = workFor?.(item);
+    return work ? work.id + "\0" + item.path : item.path;
+  }, [queue, workFor]);
   const rows = usePlayerRows(list, {
     count: queue.length, current: queueIndex, dragging: drag?.from, estimate: 66, padding: 2,
-    getItemKey: useCallback((i: number) => queue[i].path, [queue]),
+    getItemKey,
   });
   const { reveal } = rows;
 
@@ -229,13 +242,44 @@ const QueueContents = memo(function QueueContents({ queue, queueIndex, queueActi
     if (autoScroll.current !== undefined) cancelAnimationFrame(autoScroll.current);
     autoScroll.current = undefined;
   }
-  useLayoutEffect(() => cancelEdgeScroll, []);
-
-  function stopDrag() {
+  const stopDrag = useCallback(() => {
+    window.clearTimeout(press.current?.timer);
+    press.current = null;
     cancelEdgeScroll();
     drop.current = null;
     setDrag(null);
-  }
+  }, []);
+
+  // A queue change, second finger or app switch invalidates the origin row.
+  useLayoutEffect(() => {
+    const interrupt = () => { if (press.current) stopDrag(); };
+    window.addEventListener("pointerdown", interrupt, true);
+    window.addEventListener("blur", interrupt);
+    document.addEventListener("visibilitychange", interrupt);
+    return () => {
+      window.removeEventListener("pointerdown", interrupt, true);
+      window.removeEventListener("blur", interrupt);
+      document.removeEventListener("visibilitychange", interrupt);
+      interrupt();
+    };
+  }, [queue, stopDrag]);
+
+  // WebKit decides which moves are cancelable at touchstart. Only the handle
+  // needs a non-passive listener. A swipe before the hold stays fully native.
+  const handleRef = useCallback((button: HTMLButtonElement | null) => {
+    if (!button) return;
+    const touchMove = (event: TouchEvent) => {
+      const held = press.current;
+      if (held?.handle !== button || held.timer !== undefined) return;
+      if (event.cancelable && event.touches.length === 1) event.preventDefault();
+      else stopDrag();
+    };
+    button.addEventListener("touchmove", touchMove, { passive: false });
+    return () => {
+      button.removeEventListener("touchmove", touchMove);
+      if (press.current?.handle === button) stopDrag();
+    };
+  }, [stopDrag]);
 
   function dragOver(from: number, y: number) {
     const box = list.current;
@@ -243,11 +287,9 @@ const QueueContents = memo(function QueueContents({ queue, queueIndex, queueActi
     const { top, bottom, left } = box.getBoundingClientRect();
     const target = document.elementFromPoint(left + 12, Math.max(top + 3, Math.min(y, bottom - 3)))?.closest("li");
     const to = target?.parentElement === box ? Number(target.dataset.index) : -1;
-    if (!dragged.current && Math.abs(y - dragStartY.current) < 5) return;
-    dragged.current = true;
     if (drop.current !== to) {
       drop.current = to;
-      setDrag(to >= 0 && to !== from ? { from, to } : null);
+      setDrag({ from, to });
     }
     // A stationary finger at the edge generates no further pointer moves.
     const step = y < top + 20 ? -10 : y > bottom - 20 ? 10 : 0;
@@ -279,39 +321,60 @@ const QueueContents = memo(function QueueContents({ queue, queueIndex, queueActi
         const item = queue[i];
         const active = i === queueIndex;
         const duration = item.durationMs ? item.durationMs / 1000 : active ? durationSeconds : undefined;
-        const expanded = editing === item.path;
+        const key = getItemKey(i);
+        const workLabel = workFor?.(item)?.label;
+        const expanded = editing === key;
         const last = queue.length - 1;
-        return <li key={item.path} data-index={i} data-dragging={drag?.from === i || undefined}
+        const held = drag?.from === i;
+        return <li key={key} data-index={i} data-dragging={held && drag.to !== i || undefined}
           ref={rows.measure} style={top === undefined ? undefined : { top }}
           aria-posinset={i + 1} aria-setsize={queue.length}
-          data-drop={drag?.to === i ? (drag.from < i ? "after" : "before") : undefined}>
-          <QueueTrack item={item} index={i} duration={duration} inline={inline}
+          data-drop={!held && drag?.to === i ? (drag.from < i ? "after" : "before") : undefined}>
+          <QueueTrack item={item} workLabel={workLabel} index={i} duration={duration} inline={inline}
             status={active ? (playing ? "正在播放" : "已暂停") : undefined} select={select} navigate={navigate} />
-          {actions && last > 0 && <button className="mobile-queue-handle" type="button"
-            aria-label={`调整第 ${i + 1} 项顺序`} aria-expanded={expanded}
-            title="拖动排序，点按展开排序操作"
+          {actions && last > 0 && <button className="mobile-queue-handle" type="button" ref={handleRef}
+            aria-label={`调整第 ${i + 1} 项顺序${workLabel ? "，" + workLabel : ""}`} aria-expanded={expanded}
+            data-held={held || undefined} title="点按展开排序操作，触屏长按后拖动，鼠标可直接拖动"
+            onContextMenu={event => { if (press.current?.handle === event.currentTarget) event.preventDefault(); }}
             onPointerDown={event => {
               if (!event.isPrimary || event.button !== 0) return;
-              dragged.current = false;
-              dragStartY.current = event.clientY;
-              event.currentTarget.setPointerCapture?.(event.pointerId);
+              // Only a completed tap may toggle the menu. Interruptions and a
+              // stationary long press can otherwise send a trailing click.
+              suppressClick.current = true;
+              const start: QueuePress = { id: event.pointerId, handle: event.currentTarget, x: event.clientX, y: event.clientY };
+              press.current = start;
+              start.handle.setPointerCapture?.(start.id);
+              if (event.pointerType === "touch") {
+                start.timer = window.setTimeout(() => {
+                  start.timer = undefined;
+                  setDrag({ from: i, to: i });
+                }, 350);
+              }
             }}
             onPointerMove={event => {
-              if (!event.isPrimary || !event.currentTarget.hasPointerCapture?.(event.pointerId) || !list.current) return;
+              const start = press.current;
+              if (start?.id !== event.pointerId) return;
+              if (start.timer !== undefined) {
+                if (Math.hypot(event.clientX - start.x, event.clientY - start.y) > 8) stopDrag();
+                return;
+              }
+              if (drop.current === null && Math.abs(event.clientY - start.y) < 5) return;
               cancelEdgeScroll();
               dragOver(i, event.clientY);
             }}
             onPointerUp={event => {
-              if (!event.isPrimary) return;
+              const start = press.current;
+              if (start?.id !== event.pointerId) return;
+              suppressClick.current = drop.current !== null || (event.pointerType === "touch" && start.timer === undefined);
               if (drop.current !== null) move(i, drop.current);
               stopDrag();
             }}
-            onPointerCancel={stopDrag}
-            onLostPointerCapture={stopDrag}
+            onPointerCancel={event => { if (press.current?.id === event.pointerId) stopDrag(); }}
+            onLostPointerCapture={event => { if (press.current?.id === event.pointerId) stopDrag(); }}
             onClick={event => {
-              if (event.detail && dragged.current) return;
+              if (event.detail && suppressClick.current) return;
               pendingScroll.current = i;
-              setEditing(expanded ? null : item.path);
+              setEditing(expanded ? null : key);
             }}>{dragIcon}</button>}
           {expanded && <div className="mobile-queue-actions" role="group" aria-label="队列排序">
             <button type="button" disabled={!i} onClick={() => move(i, 0)}>置顶</button>
@@ -352,32 +415,79 @@ export function MobileCaptionButton({ visible, available, onToggle, className = 
   </button>;
 }
 
-type PlaybackSettings = Pick<MobilePlayerProps, "subtitleFontScale" | "onSubtitleFontScaleChange">
+type PlaybackSettings = Pick<MobilePlayerProps, "work" | "trackName" | "subtitleFontScale" | "onSubtitleFontScaleChange">
   & Partial<Pick<MobilePlayerProps, "availableSubtitles" | "currentSubtitlePath" | "onSelectSubtitle" | "subtitleTiming" | "subtitleSelection" | "mediaType">>;
 
-function MobilePlaybackSheet({ player, close }: {
+type SubtitleVisit = {
+  workId: string; track: string | null; path: string | null;
+  top: number; width: number; height: number;
+};
+
+function MobilePlaybackSheet({ player, close, visit }: {
   player: PlaybackSettings;
   close: () => void;
+  visit: RefObject<SubtitleVisit | null>;
 }) {
   const { availableSubtitles = [], currentSubtitlePath, onSelectSubtitle, subtitleSelection } = player;
+  const files = useRef<HTMLDivElement>(null);
+  const browsing = useRef(false);
+  const path = subtitleSelection?.pendingPath ?? currentSubtitlePath ?? null;
+  const { id: workId } = player.work;
+  const track = player.trackName;
+  useLayoutEffect(() => {
+    const list = files.current;
+    if (!list || !list.childElementCount || browsing.current) return;
+    const saved = visit.current;
+    const row = list.querySelector<HTMLElement>('[aria-busy="true"]') ??
+      list.querySelector<HTMLElement>('[aria-pressed="true"]');
+    // Only move the file list. Keep font size and timing controls within reach.
+    if (saved && saved.workId === workId && saved.track === track && saved.path === path &&
+        saved.width === list.clientWidth && saved.height === list.clientHeight) {
+      list.scrollTop = saved.top;
+    } else if (row) {
+      const rect = row.getBoundingClientRect();
+      const box = list.getBoundingClientRect();
+      if (rect.top < box.top || rect.bottom > box.bottom) {
+        list.scrollTop += rect.top - box.top - Math.max(0, (box.height - rect.height) / 2);
+      }
+    }
+    // Landscape phones may need both the outer settings pane and the file list.
+    const pane = list.closest<HTMLElement>(".mobile-sheet-body");
+    if (row && pane && pane.scrollHeight > pane.clientHeight) {
+      const target = row.getBoundingClientRect();
+      const bounds = list.getBoundingClientRect();
+      if (target.top >= bounds.top && target.bottom <= bounds.bottom) {
+        pane.scrollTop += Math.max(0, target.bottom - pane.getBoundingClientRect().bottom);
+      }
+    }
+  }, [workId, track, path, availableSubtitles.length, visit]);
+  const browse = () => { browsing.current = true; };
   return <SheetFrame name="options" close={close}>
-    <div className="mobile-sheet-body">
-      <Segments title="字幕字号" value={player.subtitleFontScale} onChange={player.onSubtitleFontScaleChange}
-        items={[["small", "小"], ["medium", "中"], ["large", "大"]]} />
-      {currentSubtitlePath && player.subtitleTiming && <SubtitleTimingControls
-        timing={player.subtitleTiming} video={player.mediaType === "video"} />}
-      <div className="mobile-option-group">
+    <div className="mobile-sheet-body mobile-playback-options" onPointerDown={browse} onWheel={browse} onKeyDown={browse}>
+      <div className="mobile-subtitle-controls">
+        <Segments title="字幕字号" value={player.subtitleFontScale} onChange={player.onSubtitleFontScaleChange}
+          items={[["small", "小"], ["medium", "中"], ["large", "大"]]} />
+        {currentSubtitlePath && player.subtitleTiming && <SubtitleTimingControls
+          timing={player.subtitleTiming} video={player.mediaType === "video"} />}
+      </div>
+      <div className="mobile-option-group mobile-subtitle-options">
         <h3>字幕文件</h3>
         <SubtitleStatus selection={subtitleSelection} switching={!!currentSubtitlePath} />
         {availableSubtitles.length === 0 && <p>当前作品没有字幕文件</p>}
-        {availableSubtitles.map(file => <button type="button" key={file.path} className="mobile-sheet-row"
-          aria-busy={file.path === subtitleSelection?.pendingPath}
-          aria-pressed={file.path === currentSubtitlePath} disabled={!onSelectSubtitle}
-          onClick={() => { onSelectSubtitle?.(file); close(); }}>
-          <FileText size={21} /><span>{file.relativePath}</span>
-          {file.path === subtitleSelection?.pendingPath ? <small>读取中</small>
-            : file.path === currentSubtitlePath && <Check size={20} weight="bold" />}
-        </button>)}
+        <div className="mobile-subtitle-files" ref={files}
+          onScroll={({ currentTarget }) => {
+            visit.current = { workId, track, path, top: currentTarget.scrollTop,
+              width: currentTarget.clientWidth, height: currentTarget.clientHeight };
+          }}>
+          {availableSubtitles.map(file => <button type="button" key={file.path} className="mobile-sheet-row"
+            aria-busy={file.path === subtitleSelection?.pendingPath}
+            aria-pressed={file.path === currentSubtitlePath} disabled={!onSelectSubtitle}
+            onClick={() => { onSelectSubtitle?.(file); close(); }}>
+            <FileText size={21} /><span>{file.relativePath}</span>
+            {file.path === subtitleSelection?.pendingPath ? <small>读取中</small>
+              : file.path === currentSubtitlePath && <Check size={20} weight="bold" />}
+          </button>)}
+        </div>
       </div>
     </div>
   </SheetFrame>;
@@ -389,13 +499,14 @@ export function PlayerSheet({ panels, player, viewImages }: {
   player: MobilePlayerProps & { compact?: boolean };
 }) {
   const { sheet: name, close } = panels;
+  const subtitleVisit = useRef<SubtitleVisit | null>(null);
   if (!name) {
     const preview = player.mediaType === "audio" && (player.compact || player.subtitleVisible) && !player.cues.length;
     if (player.playbackError || (player.subtitlePending && preview)) return null;
     return <SubtitleStatus selection={player.subtitleSelection} switching={!!player.currentSubtitlePath} floating />;
   }
   if (name === "queue") return <MobileQueueSheet player={player} close={close} />;
-  if (name === "options") return <MobilePlaybackSheet player={player} close={close} />;
+  if (name === "options") return <MobilePlaybackSheet player={player} close={close} visit={subtitleVisit} />;
   const { work, trackName } = player;
   return <SheetFrame name={name} close={close}>
     <div className="mobile-sheet-body">

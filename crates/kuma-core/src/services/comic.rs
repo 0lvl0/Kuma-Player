@@ -21,6 +21,8 @@ static WORK: LazyLock<Regex> = LazyLock::new(|| {
 });
 static FILE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^voice-comic-file[-:][a-f0-9]{64}$").unwrap());
+static VERSION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-f0-9]{24}$").unwrap());
+static EMPTY_SCAN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-f0-9]{32}$").unwrap());
 pub(super) static CODE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(?:RJ|BJ|VJ)[0-9]{6,9}$").unwrap());
 
@@ -122,7 +124,17 @@ pub(super) async fn dispatch(
             Err(e) => Err(e),
         },
         "startScan" => {
-            let data = request(core, p, "/api/admin/scan", true).await?;
+            let confirmation = match payload.get("confirmEmpty") {
+                None => None,
+                Some(value) => Some(
+                    value
+                        .as_str()
+                        .filter(|id| EMPTY_SCAN.is_match(id))
+                        .ok_or(INVALID)?,
+                ),
+            };
+            let data =
+                request_with_confirmation(core, p, "/api/admin/scan", true, confirmation).await?;
             let accepted = data["accepted"].as_bool().ok_or(INVALID)?;
             Ok(json!({"accepted":accepted,"status":scan_status(&data["status"])?}))
         }
@@ -184,6 +196,16 @@ pub(super) async fn verify(
 }
 
 async fn request(core: &Arc<Core>, p: &Profile, path: &str, active: bool) -> Result<Value, String> {
+    request_with_confirmation(core, p, path, active, None).await
+}
+
+async fn request_with_confirmation(
+    core: &Arc<Core>,
+    p: &Profile,
+    path: &str,
+    active: bool,
+    confirmation: Option<&str>,
+) -> Result<Value, String> {
     let check = || {
         let profile = p.clone();
         core.blocking(move |core| current(core, &profile))
@@ -192,7 +214,7 @@ async fn request(core: &Arc<Core>, p: &Profile, path: &str, active: bool) -> Res
         if path != "/api/library/summary" {
             return Err(DISABLED.into());
         }
-        return request_at(core, p, &p.url, path, false).await;
+        return request_at(core, p, &p.url, path, false, None).await;
     }
     let plan = Service::Comic.plan(core, p).await?;
     plan.run(
@@ -200,7 +222,7 @@ async fn request(core: &Arc<Core>, p: &Profile, path: &str, active: bool) -> Res
         path != "/api/admin/scan",
         |base| async move {
             check().await?;
-            request_at(core, p, base, path, true).await
+            request_at(core, p, base, path, true, confirmation).await
         },
         |r| r.as_ref().is_err_and(|e| e == OFFLINE),
     )
@@ -213,10 +235,15 @@ async fn request_at(
     base: &str,
     path: &str,
     active: bool,
+    confirmation: Option<&str>,
 ) -> Result<Value, String> {
     let url = format!("{base}{path}");
     let req = if path == "/api/admin/scan" {
-        core.http.post(url)
+        let post = core.http.post(url);
+        match confirmation {
+            Some(id) => post.header("X-Kuma-Confirm-Empty", id),
+            None => post,
+        }
     } else {
         core.http.get(url)
     };
@@ -271,10 +298,20 @@ fn scan_status(data: &Value) -> Result<Value, String> {
         Some(Value::String(_) | Value::Null) => Value::Null,
         _ => return Err(INVALID.into()),
     };
-    Ok(
-        json!({"running":running,"lastStartedAt":timestamp("lastStartedAt")?,
-        "lastCompletedAt":timestamp("lastCompletedAt")?,"lastError":error}),
-    )
+    let mut status = json!({"running":running,"lastStartedAt":timestamp("lastStartedAt")?,
+        "lastCompletedAt":timestamp("lastCompletedAt")?,"lastError":error});
+    if !running && !error.is_null() {
+        let empty = &data["emptyScan"];
+        if let (Some(id), Some(count)) = (
+            empty["id"].as_str().filter(|s| EMPTY_SCAN.is_match(s)),
+            empty["workCount"]
+                .as_u64()
+                .filter(|n| (1..=MAX_SAFE_INTEGER).contains(n)),
+        ) {
+            status["emptyScan"] = json!({"id":id, "workCount":count});
+        }
+    }
+    Ok(status)
 }
 
 fn text<'a>(v: &'a Value, max: usize, token: &str) -> Option<&'a str> {
@@ -293,6 +330,25 @@ fn duration(v: &Value) -> Option<&Value> {
 // Only fixed endpoint shapes can receive a token. Canonicalized paths, never
 // live proxy URLs or absolute host filenames, are stored in history snapshots.
 pub(super) fn resource(raw: &str) -> Result<String, String> {
+    if let Some((path, version)) = raw.split_once("?v=") {
+        if !VERSION.is_match(version) || path.starts_with("/api/voice-comic/") {
+            return Err(INVALID.into());
+        }
+        return Ok(format!("{}?v={version}", raw_resource(path)?));
+    }
+    raw_resource(raw)
+}
+
+// Never accept a query from the server's URL field. Generate it locally from
+// the file revision so only the cache key changes, never the playback ID.
+fn versioned(path: String, revision: &Value) -> String {
+    match revision.as_str().filter(|v| VERSION.is_match(v)) {
+        Some(v) if !path.starts_with("/api/voice-comic/") => format!("{path}?v={v}"),
+        _ => path,
+    }
+}
+
+fn raw_resource(raw: &str) -> Result<String, String> {
     if let Some(code) = raw
         .strip_prefix("/api/voice-comic/covers/")
         .filter(|id| CODE.is_match(id))
@@ -368,10 +424,11 @@ fn parse_work(raw: &Value, p: &Profile) -> Result<Value, String> {
                     && !s.contains(&p.token)
             })
             .ok_or(INVALID)?;
-        let url = resource(file["url"].as_str().ok_or(INVALID)?)?;
+        let url = raw_resource(file["url"].as_str().ok_or(INVALID)?)?;
         if url != format!("/api/media/{}", remote.replace(':', "%3A")) {
             return Err(INVALID.into());
         }
+        let url = versioned(url, &file["mediaVersion"]);
         let id = format!("voice-comic:{source}:media:{remote}");
         match file["type"].as_str() {
             Some("video") => {
@@ -404,7 +461,9 @@ fn parse_work(raw: &Value, p: &Profile) -> Result<Value, String> {
     }
     let cover = match &raw["coverPath"] {
         Value::Null => Value::Null,
-        Value::String(s) if !s.contains(&p.token) => json!(resource(s)?),
+        Value::String(s) if !s.contains(&p.token) => {
+            json!(versioned(raw_resource(s)?, &raw["coverVersion"]))
+        }
         _ => return Err(INVALID.into()),
     };
     let field = |k: &str| text(&raw[k], 4096, &p.token);

@@ -225,6 +225,18 @@ impl Core {
             .map_err(|_| "无法解密登录凭据，请重新登录。")?;
         String::from_utf8(decoded).map_err(|_| "登录凭据格式无效。".into())
     }
+    /// Check for a stored entry without fetching its ciphertext or unlocking the vault.
+    pub fn has_secret(&self, key: &str) -> Result<bool, String> {
+        self.store
+            .lock()
+            .map_err(|_| "凭据存储不可用")?
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM vault WHERE name=?1 AND length(value)>0)",
+                [key],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())
+    }
     pub fn secret(&self, key: &str) -> Result<Option<String>, String> {
         let val = self
             .store
@@ -386,7 +398,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let open = || Core::with_key_source(dir.path().into(), || Ok([29; 32])).unwrap();
         let c = open();
+        c.store
+            .lock()
+            .unwrap()
+            .execute("INSERT INTO vault VALUES('a', X'')", [])
+            .unwrap();
+        assert!(!c.has_secret("a").unwrap());
         c.set_secret("a", "test-only credential").unwrap();
+        assert!(c.has_secret("a").unwrap());
+        assert!(!c.has_secret("b").unwrap());
         let encoded = c.seal("a", "sample").unwrap();
         assert!(c.unseal("b", &encoded).is_err());
         assert!(c.preferences("settings:get", &json!("a")).is_err());

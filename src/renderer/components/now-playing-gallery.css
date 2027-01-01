@@ -70,7 +70,8 @@
   -webkit-user-drag: none;
 }
 
-.app-shell .now-playing-gallery-stage:has(.gallery-reel:active) .now-playing-gallery-navigation {
+:where(html[data-mouse-hover]) .app-shell .now-playing-gallery-stage:has(.gallery-reel:active) .now-playing-gallery-navigation,
+.app-shell .now-playing-gallery-stage:has(.gallery-reel[data-moving]:active) .now-playing-gallery-navigation {
   opacity: 0;
   pointer-events: none;
 }

@@ -2,12 +2,15 @@ import { useCallback, useEffect, useEffectEvent, useRef } from "react";
 import { flushSync } from "react-dom";
 import { detailTurn, type TabTurn } from "../hooks/useDetailPager";
 import { consumePanWheel, macTrackpad, trackpadBlocked, workspacePan, type WorkspacePan } from "../hooks/reelGesture";
+import { watchWorkspaceWheel } from "../hooks/workspaceWheel";
 import { releaseEasing, releaseProgress, releaseSlope } from "../hooks/gestureMotion";
+import { watchDetailPress } from "./detailPress";
 
 type Phase = "start" | "cancel" | "commit";
 type Dismiss = (close?: () => void) => void;
 type Direction = 1 | -1;
 type Turn = TabTurn | (Omit<TabTurn, "marker" | "markerStyle"> & { marker?: never });
+type Action = "back" | Turn | Pick<Turn, "select" | "valid">;
 
 interface Layer {
   owner: HTMLElement;
@@ -20,6 +23,7 @@ interface Layer {
   offset: number;
   animations: Animation[];
   frame?: number;
+  returning?: boolean;
   finish?: () => void;
 }
 interface Swipe {
@@ -27,9 +31,11 @@ interface Swipe {
   lastX: number; lastTime: number; velocity: number;
   direction: Direction;
   panel: HTMLElement;
-  library?: HTMLElement;
-  tab?: Turn;
-  horizontal?: boolean;
+  origin: Element;
+  backButton?: HTMLButtonElement;
+  scrollLeft: boolean;
+  scrollRight: boolean;
+  action?: Action;
   maxY: number;
   layer?: Layer;
 }
@@ -45,26 +51,30 @@ function dragOffset(layer: Layer, distance: number) {
   return layer.offset + delta * gain;
 }
 
-function topDialog() {
-  return Array.from(document.querySelectorAll<HTMLElement>('[aria-modal="true"]'))
-    .filter(el => !el.closest("[inert]")).at(-1);
-}
-function activeButton(selector: string) {
-  return Array.from(document.querySelectorAll<HTMLButtonElement>(selector)).find(el => !el.closest("[inert]"));
+const playerSelector = ".workspace > .mobile-player, .workspace > .mobile-video.video-immersive";
+const popoverSelector = "[data-back-popover]";
+const busyDialog = '[aria-modal="true"][aria-busy="true"]';
+
+function topOverlay() {
+  const active = (selector: string) => Array.from(document.querySelectorAll<HTMLElement>(selector))
+    .filter(el => !el.closest("[inert], [hidden]")).at(-1);
+  return active('[aria-modal="true"]') ?? document.querySelector<HTMLElement>(playerSelector) ?? active(popoverSelector);
 }
 
-const playerSelector = ".workspace > .mobile-player, .workspace > .mobile-video.video-immersive";
 function topPanel() {
-  const overlay = topDialog() ?? document.querySelector<HTMLElement>(playerSelector);
+  const overlay = topOverlay();
   if (overlay) return overlay;
-  if (macTrackpad()) {
-    const player = document.querySelector<HTMLElement>(".workspace > .audio-now-playing");
-    if (player) return player;
-  }
+  const player = document.querySelector<HTMLElement>(".workspace > .now-playing-view");
+  if (player) return player;
   const panel = Array.from(document.querySelectorAll<HTMLElement>(".mobile-page"))
     .filter(node => !node.closest("[inert]") && node.dataset.page !== "index").at(-1);
   if (panel) return panel.dataset.page === "recent" ? undefined : panel;
   return document.querySelector<HTMLElement>(".workspace > .detail-stack:not([inert])") ?? undefined;
+}
+
+function pageBackButton(panel?: HTMLElement) {
+  return Array.from(panel?.querySelectorAll<HTMLButtonElement>("button[data-page-back]") ?? [])
+    .find(el => !el.closest("[inert], [hidden]"));
 }
 
 // Both panes already have live scroll positions. Use the same control as the
@@ -91,20 +101,106 @@ function readingTurn(panel: HTMLElement, direction: Direction): Turn | undefined
   };
 }
 
-// A horizontal scroller keeps a contact to the end, even at its boundaries.
-// Single-image covers allow navigation. A paged cover owns both directions.
+// A touch during a snap lands on the viewport. The browser would retest
+// the same coordinates after the snap and could click a different file.
+// Hit-test only the pane that will stay, before finishing the animation.
+function landingButton(layer: Layer, touch: Touch) {
+  const pane = layer.panel.querySelector<HTMLElement>(layer.returning
+    ? ':scope > [role="tabpanel"]' : ':scope > .work-detail-tab-panel:not([hidden]):not([role="tabpanel"])');
+  if (!pane) return;
+  const inert = pane.inert;
+  const pointerEvents = pane.style.pointerEvents;
+  try {
+    pane.inert = false;
+    pane.style.pointerEvents = "auto";
+    const button = document.elementFromPoint(touch.clientX, touch.clientY)?.closest("button");
+    if (button && pane.contains(button)) return button;
+  } finally {
+    pane.style.pointerEvents = pointerEvents;
+    pane.inert = inert;
+  }
+}
+
+// Use the same track actions as the regular long press or desktop context
+// menu. Never retarget a hold if the row was unmounted or reused meanwhile.
+function trackHold(button: HTMLButtonElement | undefined, touch: Touch, mobile: boolean) {
+  if (!button?.matches(".work-detail-track-row")) return;
+  const file = button.dataset.queueItem;
+  return () => {
+    if (!button.isConnected || button.closest("[inert], [hidden], [data-departing]") ||
+        button.dataset.queueItem !== file || topOverlay()) return;
+    if (mobile) {
+      const more = button.nextElementSibling;
+      if (more instanceof HTMLButtonElement && more.matches(".mobile-track-more")) more.click();
+    } else if (!document.querySelector('[role="menu"]')) {
+      button.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true,
+        clientX: touch.clientX, clientY: touch.clientY }));
+    }
+  };
+}
+
+// Dedicated controls keep the whole contact. A single cover has no pages
+// to turn, so it behaves like the rest of the screen.
 function ownsGesture(target: Element, panel: HTMLElement) {
-  const reel = target.closest(".gallery-reel");
-  if (reel && !reel.matches(".work-detail-cover-view > .gallery-reel:not([data-paged])")) return true;
+  if (target.closest("label")?.control?.matches('[role="switch"], input[type="range"]')) return true;
+  const reel = target.closest(".gallery-reel, .mobile-reel");
+  if (reel && (reel.hasAttribute("data-paged") ||
+      !reel.closest(".work-detail-cover-view, .now-playing-gallery-stage, .mobile-player"))) return true;
+  if (target.closest(".now-playing-gallery-stage, .work-detail-cover-frame")?.querySelector(".gallery-reel[data-paged]")) return true;
   if (panel.matches(".mobile-art-viewer, .artwork-viewer, .lightbox-content, [data-pulling]") ||
-    target.closest('input, select, textarea, [contenteditable="true"], [role="slider"], [draggable="true"], ' +
-      '[data-no-swipe-back], .mobile-queue-handle, [data-dragging], .mobile-reel, .lightbox-content, ' +
+    target.closest('input, select, textarea, [role="switch"], [contenteditable="true"], [role="slider"], [draggable="true"], ' +
+      '[data-no-swipe-back], .mobile-queue-handle, [data-dragging], .lightbox-content, .now-playing-gallery-thumbnails, ' +
       '.mobile-tabs, .mobile-mini, .mobile-transport, .mobile-scrub')) return true;
-  for (let node: Element | null = target; node; node = node.parentElement) {
-    if (node.scrollWidth > node.clientWidth + 1 && /^(auto|scroll|overlay)$/.test(getComputedStyle(node).overflowX)) return true;
+  return false;
+}
+
+// Snapshot the range at contact. A native scroller may already have
+// reached the edge when the first touchmove arrives in the WebView.
+function startSwipe(panel: HTMLElement, origin: Element, id: Swipe["id"], x: number, y: number, time: number): Swipe | undefined {
+  if (ownsGesture(origin, panel)) return;
+  let scrollLeft = false, scrollRight = false;
+  for (let node: Element | null = origin; node; node = node.parentElement) {
+    const range = node.scrollWidth - node.clientWidth;
+    if (range > 1) {
+      const style = getComputedStyle(node);
+      if (/^(auto|scroll|overlay)$/.test(style.overflowX)) {
+        const left = node.scrollLeft + (style.direction === "rtl" ? range : 0);
+        scrollLeft ||= left > 1;
+        scrollRight ||= left < range - 1;
+        if (scrollLeft && scrollRight) return;
+      }
+    }
     if (node === panel) break;
   }
-  return false;
+  return { id, x, y, maxY: 0, panel, origin, backButton: pageBackButton(panel),
+    scrollLeft, scrollRight, direction: 1, lastX: x, lastTime: time, velocity: 0 };
+}
+
+// Lock one action for the entire stroke. A right swipe only falls back
+// to the page's Back action when no local control can go further.
+function horizontalAction({ origin, panel, direction, y, scrollLeft, scrollRight }: Swipe, mirrored: boolean): Action | undefined {
+  if (direction === 1 ? scrollLeft : scrollRight) return;
+  const library = panel.querySelector<HTMLElement>(".work-detail-library");
+  if (library) {
+    const turn = detailTurn(library, y, direction);
+    if (turn) return turn;
+  }
+  if (origin.closest(".now-playing-panel")) {
+    const turn = readingTurn(panel, direction);
+    if (turn) return turn;
+  }
+  // The mobile queue and compact lyrics use their own button animations.
+  if (origin.closest(".mobile-reading")) {
+    const queue = panel.querySelector<HTMLButtonElement>('button[aria-controls="mobile-player-queue"]');
+    const expanded = queue?.getAttribute("aria-expanded");
+    const button = expanded === String(direction === 1) ? queue
+      : direction === 1 && panel.querySelector<HTMLButtonElement>(".mobile-small-cover");
+    if (button && !button.disabled) return {
+      valid: () => button.isConnected && !button.disabled && queue?.getAttribute("aria-expanded") === expanded,
+      select: () => button.click(),
+    };
+  }
+  if (direction === 1 || (mirrored && !library)) return "back";
 }
 
 // Navigation lives in React. Only the interactive displacement runs outside
@@ -112,14 +208,17 @@ function ownsGesture(target: Element, panel: HTMLElement) {
 export function useMobileBack(mobile: boolean, onBack: () => boolean, preview?: (phase: Phase) => void) {
   const dismiss = useRef<Dismiss>(close => close?.());
   const back = useEffectEvent(() => {
-    const dialog = topDialog();
-    if (dialog || document.querySelector(".mobile-player")) {
+    const overlay = topOverlay();
+    const target = overlay?.matches(playerSelector) ? undefined : overlay;
+    if (target || document.querySelector(".mobile-player")) {
       const escape = new KeyboardEvent("keydown", {key: "Escape", bubbles: true, cancelable: true});
-      if (!(dialog ?? document).dispatchEvent(escape) || dialog) return true;
+      if (!(target ?? document).dispatchEvent(escape) || target) return true;
     }
-    const settings = activeButton(".mobile-settings-back, [data-playlist-back]");
-    if (settings) {
-      settings.click();
+    // Follow the visible page's own Back action, including local navigation
+    // state such as a selected playlist. Never click through a covered page.
+    const button = pageBackButton(topPanel());
+    if (button) {
+      button.click();
       return true;
     }
     return onBack();
@@ -141,8 +240,8 @@ export function useMobileBack(mobile: boolean, onBack: () => boolean, preview?: 
       detachMove = undefined;
     };
 
-    const prepare = (panel = topPanel(), direction: Direction = 1, tab?: Turn): Layer | undefined => {
-      if (!panel || reduced?.matches || !panel.animate || !panel.offsetWidth) return;
+    const prepare = (panel: HTMLElement | undefined, direction: Direction = 1, tab?: Turn): Layer | undefined => {
+      if (!panel || panel.matches(popoverSelector) || reduced?.matches || !panel.animate || !panel.offsetWidth) return;
       if (tab) {
         const width = tab.strip.offsetWidth;
         if (!width) return;
@@ -196,12 +295,14 @@ export function useMobileBack(mobile: boolean, onBack: () => boolean, preview?: 
     };
     const settle = (layer: Layer, speed: number | undefined, close?: () => void) => {
       settling = layer;
+      layer.returning = !close;
+      if (!close && !layer.tab && !layer.player) layer.panel.dataset.departing = "returning";
       const finish = () => {
         if (settling !== layer) return;
         settling = undefined;
         const tab = layer.tab;
-        const commit = !!close && layer.owner === topPanel() && (!tab || tab.valid()) &&
-          (!macTrackpad() || !trackpadBlocked());
+        const commit = !!close && layer.owner === topPanel() && !layer.owner.matches(busyDialog) && (!tab || tab.valid()) &&
+          (mobile || !trackpadBlocked());
         // Commit before removing the last keyframe. Otherwise the outgoing
         // page can reappear at x=0 for a frame when the renderer is busy.
         committing = true;
@@ -260,8 +361,17 @@ export function useMobileBack(mobile: boolean, onBack: () => boolean, preview?: 
     };
     const exit = (close?: () => void) => {
       if (committing) { close?.(); return true; }
-      if (settling || swipe?.layer) return true;
-      const layer = prepare();
+      // System Back is independent of a tab change. Finish that change first,
+      // but never pop twice while a page dismissal is already committed.
+      if (settling?.tab || settling?.returning) settling.finish?.();
+      if (settling) return true;
+      if (swipe) cancel();
+      // Decide at input time. A submission may fail while an exit animation
+      // would be running, making a delayed Escape discard the draft and error.
+      const panel = topPanel();
+      if (panel?.matches(busyDialog)) return true;
+      if (panel?.matches(popoverSelector)) return back();
+      const layer = prepare(panel);
       if (!layer) {
         if (!close) return back();
         close();
@@ -279,57 +389,82 @@ export function useMobileBack(mobile: boolean, onBack: () => boolean, preview?: 
     }
 
     const ios = window.dlsitePlayer?.platform === "ios";
+    const begin = (contact: Swipe, delta: number) => {
+      contact.direction = delta > 0 ? 1 : -1;
+      const action = horizontalAction(contact, ios && contact.x >= window.innerWidth - 24);
+      if (!action) return false;
+      contact.action = action;
+      if (action === "back") contact.layer = prepare(contact.panel, contact.direction);
+      else if ("strip" in action) contact.layer = prepare(contact.panel, contact.direction, action);
+      return true;
+    };
     document.addEventListener("touchstart", e => {
-      // A second flick starts on the destination, even during the first snap.
-      if (settling?.tab) settling.finish?.();
+      const snap = settling;
+      if (snap?.tab || snap?.returning) {
+        const touch = e.touches[0];
+        const capture = snap.tab?.marker && e.touches.length === 1 && !e.defaultPrevented &&
+          e.target instanceof Node && snap.panel.parentElement?.contains(e.target);
+        const button = capture ? landingButton(snap, touch) : undefined;
+        snap.finish?.();
+        if (capture) {
+          // Keep native scrolling and consecutive swipes available. Only a
+          // stationary touch can act on the original, still-mounted button.
+          watchDetailPress(touch, trackHold(button, touch, mobile), () => {
+            if (button?.isConnected && !button.closest("[inert], [hidden], [data-departing]") &&
+                snap.owner === topPanel()) button.click();
+          });
+        }
+      }
       if (settling) return;
       if (swipe) cancel();
-      const target = e.target;
-      if (e.defaultPrevented || e.touches.length !== 1 || !(target instanceof Element)) return;
-      if (!mobile && !target.closest(".workspace > .detail-stack")) return;
+      const origin = e.target;
+      if (e.defaultPrevented || e.touches.length !== 1 || !(origin instanceof Element)) return;
       const panel = topPanel();
-      if (!panel) return;
+      if (!panel || panel.matches(busyDialog) || (!mobile && trackpadBlocked())) return;
       const touch = e.touches[0];
-      const page = panel.matches(".mobile-page, .detail-stack");
-      if (page && !panel.contains(target)) return;
-      if (ownsGesture(target, panel)) return;
-      // Player and dialog controls retain their own drags and iOS edge exits.
-      // An ordinary page accepts a rightward drag from its entire surface.
-      const library = page ? panel.querySelector<HTMLElement>(".work-detail-library") ?? undefined : undefined;
-      const rightEdge = ios && !library && touch.clientX >= window.innerWidth - 24;
-      if (!page && (!ios || (!rightEdge && touch.clientX > 24))) return;
-      swipe = { id: touch.identifier, x: touch.clientX, y: touch.clientY, maxY: 0, panel, library,
-        direction: rightEdge ? -1 : 1, lastX: touch.clientX, lastTime: e.timeStamp, velocity: 0 };
+      if (!mobile && window.dlsitePlayer?.isTauri) {
+        const row = origin.closest<HTMLButtonElement>(".work-detail-track-row");
+        if (row) watchDetailPress(touch, trackHold(row, touch, false));
+      }
+      if (panel.matches('[aria-modal="true"]')) {
+        if (!ios || (touch.clientX > 24 && touch.clientX < window.innerWidth - 24)) return;
+      } else if (!panel.contains(origin)) return;
+      swipe = startSwipe(panel, origin, touch.identifier, touch.clientX, touch.clientY, e.timeStamp);
+      if (!swipe) return;
+      // A sync can replace the row under the finger. Touch events still
+      // target that detached node and no longer bubble to document.
+      const detached = (event: Event) => {
+        if (origin.isConnected || !(event instanceof TouchEvent)) return;
+        if (event.type === "touchmove") track(event);
+        else release(event);
+      };
+      origin.addEventListener("touchmove", detached, { passive: false });
+      origin.addEventListener("touchend", detached);
+      origin.addEventListener("touchcancel", detached);
       document.addEventListener("touchmove", track, { ...options, passive: false });
-      detachMove = () => document.removeEventListener("touchmove", track);
+      detachMove = () => {
+        document.removeEventListener("touchmove", track);
+        origin.removeEventListener("touchmove", detached);
+        origin.removeEventListener("touchend", detached);
+        origin.removeEventListener("touchcancel", detached);
+      };
     }, { ...options, passive: true });
 
     function track(e: TouchEvent) {
       if (!swipe) return;
       const touch = e.touches[0];
-      if (e.defaultPrevented || e.touches.length !== 1 || touch.identifier !== swipe.id) return cancel();
+      if (e.defaultPrevented || e.touches.length !== 1 || touch.identifier !== swipe.id ||
+          swipe.panel.matches(busyDialog)) return cancel();
       const delta = touch.clientX - swipe.x;
       const distance = Math.abs(delta);
       swipe.maxY = Math.max(swipe.maxY, Math.abs(touch.clientY - swipe.y));
-      if (!swipe.horizontal) {
+      if (!swipe.action) {
         if (Math.max(distance, swipe.maxY) < 10) return;
-        // WKWebView can deliver the entire drag as non-cancelable when
-        // touchmove was attached after touchstart. The detail's pan-y
-        // already reserves horizontal movement for us. Keep native scroll
-        // ownership elsewhere, and never reconsider a vertical start.
-        if (distance <= swipe.maxY * 1.55 || swipe.panel !== topPanel() ||
-          swipe.panel.matches("[data-pulling]") || (!e.cancelable && !(ios && swipe.library))) return cancel();
-        if (swipe.library) {
-          swipe.direction = delta > 0 ? 1 : -1;
-          const turn = detailTurn(swipe.library, swipe.y, swipe.direction);
-          if (turn === "stop") {
-            if (e.cancelable) e.preventDefault();
-            return cancel();
-          }
-          if (turn !== "back") swipe.tab = turn;
-        } else if (delta * swipe.direction < 0) return cancel();
-        swipe.horizontal = true;
-        swipe.layer = prepare(swipe.panel, swipe.direction, swipe.tab);
+        // WKWebView may mark the entire drag non-cancelable. The page
+        // reserves horizontal movement via pan-y, with or without tabs.
+        if (distance <= swipe.maxY * 1.55 || swipe.panel !== topPanel() || swipe.panel.matches("[data-pulling]")) return cancel();
+        if (!e.cancelable && swipe.panel.matches('[aria-modal="true"]')) return cancel();
+        if (!begin(swipe, delta)) return cancel();
       }
       if (e.cancelable) e.preventDefault();
       move(swipe, touch.clientX, e.timeStamp);
@@ -347,16 +482,18 @@ export function useMobileBack(mobile: boolean, onBack: () => boolean, preview?: 
       stopTracking();
       const contact = swipe;
       swipe = undefined;
-      if (!contact?.horizontal) return;
-      const abort = cancelled || contact.panel !== topPanel() || contact.panel.matches("[data-pulling]") ||
-        (contact.id === "trackpad" && trackpadBlocked()) ||
-        (contact.library && !contact.library.isConnected) || (contact.tab && !contact.tab.valid());
+      if (!contact?.action) return;
+      const replaced = !contact.origin.isConnected && (contact.action !== "back" ||
+        !contact.backButton || contact.backButton !== pageBackButton(contact.panel));
+      const abort = cancelled || replaced || contact.panel !== topPanel() || contact.panel.matches("[data-pulling]") ||
+        contact.panel.matches(busyDialog) ||
+        (!mobile && trackpadBlocked()) || (contact.action !== "back" && !contact.action.valid());
       const dx = contact.direction * (x - contact.x);
       const width = contact.layer?.width ?? window.innerWidth;
       const velocity = time - contact.lastTime > 90 ? 0 : contact.velocity;
       const commit = !abort && dx > Math.max(contact.maxY, Math.abs(y - contact.y)) * 1.4 &&
         ((dx >= Math.min(132, width * .31) && velocity > -.4) || (dx > 42 && velocity > .53));
-      const action = contact.tab?.select ?? back;
+      const action = contact.action === "back" ? back : contact.action.select;
       if (!contact.layer) {
         if (commit) action();
         return;
@@ -369,40 +506,38 @@ export function useMobileBack(mobile: boolean, onBack: () => boolean, preview?: 
       finish(touch?.clientX ?? 0, touch?.clientY ?? 0, e.timeStamp,
         e.type === "touchcancel" || !touch || swipe?.id !== touch.identifier || !!e.touches.length || e.defaultPrevented);
     };
-    if (!mobile && macTrackpad()) document.addEventListener(workspacePan, event => {
-      const { phase, distance, origin, y } = (event as CustomEvent<WorkspacePan>).detail;
-      // AppKit reports content offsets. The touch interaction uses finger displacement.
+    function pan({ phase, distance, origin, y }: WorkspacePan, time: number) {
+      // Both AppKit and wheel events report content offsets.
       const x = -distance;
       if (phase === "start") {
         if (settling?.tab) settling.finish?.();
-        if (settling || swipe || origin.closest('.now-playing-gallery-thumbnails, [role="menu"], [role="dialog"]')) return;
+        if (settling || swipe || trackpadBlocked()) return false;
         const panel = topPanel();
-        if (!panel || !panel.contains(origin) || panel.matches('[aria-modal="true"]') || ownsGesture(origin, panel)) return;
-        const library = panel.querySelector<HTMLElement>(".work-detail-library") ?? undefined;
-        const direction = x > 0 ? 1 : -1;
-        let tab: Turn | undefined;
-        if (origin.closest(".now-playing-panel")) {
-          tab = readingTurn(panel, direction);
-          if (!tab) return;
-        } else if (library) {
-          const turn = detailTurn(library, y, direction);
-          if (turn === "stop") return;
-          if (turn !== "back") tab = turn;
-        } else if (direction < 0) return;
-        swipe = { id: "trackpad", x: 0, y, maxY: 0, panel, library, tab, direction, horizontal: true,
-          lastX: 0, lastTime: event.timeStamp, velocity: 0, layer: prepare(panel, direction, tab) };
-        if (swipe.layer) {
+        if (!panel || !panel.contains(origin) || panel.matches('[aria-modal="true"]')) return false;
+        const contact = startSwipe(panel, origin, "trackpad", 0, y, time);
+        if (!contact || !begin(contact, x)) return false;
+        swipe = contact;
+        if (macTrackpad() && swipe.layer) {
           // A departing page stops receiving pointer events. The workspace stays put.
           const area = panel.closest<HTMLElement>(".workspace") ?? panel;
           area.addEventListener("wheel", consumePanWheel, { passive: false });
           detachMove = () => area.removeEventListener("wheel", consumePanWheel);
         }
       }
-      if (swipe?.id !== "trackpad") return;
-      if (phase === "cancel") return finish(x, y, event.timeStamp, true);
-      if (phase !== "end" || x !== swipe.lastX) move(swipe, x, event.timeStamp);
-      if (phase === "end") finish(x, y, event.timeStamp, false);
+      if (swipe?.id !== "trackpad") return false;
+      if (phase === "cancel") finish(x, y, time, true);
+      else {
+        if (phase !== "end" || x !== swipe.lastX) move(swipe, x, time);
+        if (phase === "end") finish(x, y, time, false);
+      }
+      return true;
+    }
+    if (!mobile && macTrackpad()) document.addEventListener(workspacePan, event => {
+      pan((event as CustomEvent<WorkspacePan>).detail, event.timeStamp);
     }, options);
+    if (!mobile && window.dlsitePlayer?.isTauri && window.dlsitePlayer.platform === "win32") {
+      watchWorkspaceWheel(controller.signal, pan);
+    }
     document.addEventListener("touchcancel", release, options);
     document.addEventListener("touchend", release, options);
     // The button or release has already chosen its destination. A resize

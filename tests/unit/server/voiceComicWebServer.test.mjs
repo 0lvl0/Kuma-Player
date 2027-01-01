@@ -91,7 +91,7 @@ before(async () => {
       response.write(media);
       return;
     }
-    if (request.url === "/api/media/sample") {
+    if (request.url === "/api/media/sample" || request.url === `/api/media/sample?v=${"c".repeat(24)}`) {
       respondWithMedia(request, response);
       return;
     }
@@ -240,6 +240,16 @@ test("streams ranges and HEAD, preserving Range status and leaving credentials o
   assert.ok(forwarded.every((call) => call.headers.cookie === undefined
     && call.headers.authorization === `Bearer ${token}`));
   assert.equal(forwarded.find((call) => call.url.startsWith("/api/works")).headers.range, undefined);
+});
+
+test("only forwards an exact file revision without extra query parameters", async () => {
+  const versioned = `/api/media/sample?v=${"c".repeat(24)}`;
+  for (const suffix of ["", "&token=private"]) {
+    const reply = await fetch(`${base}${api}${versioned}${suffix}`, { headers: { Cookie: cookie, Range: "bytes=2-7" } });
+    assert.equal(reply.status, 206);
+    assert.deepEqual(Buffer.from(await reply.arrayBuffer()), media.subarray(2, 8));
+    assert.equal(calls.at(-1).url, suffix ? "/api/media/sample" : versioned);
+  }
 });
 
 test("supports HEAD against GET-only legacy servers without returning the body", async () => {

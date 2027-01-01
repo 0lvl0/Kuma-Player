@@ -43,7 +43,7 @@ export function useVoiceComicLibrary({ enabled, showCatalog, showRecent, showCon
   }, [collectionIds, recent.data]);
   const needsCatalog = missingInHistory.length > 0 && recent.isFetched && !recent.isFetching;
   const paged = usePagedVoiceComics(enabled, batchSize, needsCatalog ? missingInHistory : [],
-    !window.dlsitePlayer?.isMobile || showCatalog || needsCatalog, detail);
+    !window.dlsitePlayer?.isMobile || showCatalog || needsCatalog, detail, showCatalog);
   const catalog = useQuery({
     queryKey: catalogKey,
     enabled: !batchSize && enabled && (showCatalog || needsCatalog),

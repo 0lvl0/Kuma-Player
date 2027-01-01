@@ -1,4 +1,4 @@
-import { focusManager } from "@tanstack/react-query";
+import { focusManager, onlineManager } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "../../../src/renderer/App";
@@ -167,7 +167,9 @@ describe("App voice-comic playback", () => {
     expect(card.closest(".voice-comic-library")!.scrollTop).toBe(1100);
     const search = screen.getByLabelText("搜索音声漫画");
     fireEvent.change(search, { target: { value: "漫画作品12" } });
-    expect((await screen.findByText("漫画作品12")).closest(".voice-comic-library")!.scrollTop).toBe(0);
+    // The old grid also contains the matching work until filtering finishes.
+    await screen.findByText("1 部作品");
+    expect(screen.getByText("漫画作品12").closest(".voice-comic-library")!.scrollTop).toBe(0);
     fireEvent.change(search, { target: { value: "" } });
     expect(screen.getByText("漫画作品60 新标题").closest(".voice-comic-library")!.scrollTop).toBe(1100);
     expect(cursors).toEqual([null, "40", null, "40"]);
@@ -207,6 +209,74 @@ describe("App voice-comic playback", () => {
     };
     return { invoke, work, open, unmount };
   }
+
+  it.each([false, true])("离线关闭漫画立即写入本地，失败可重试且重连不补写（移动端 %s）", async mobile => {
+    const { invoke } = pagedComics(mobile);
+    const nav = within(screen.getByLabelText("资料库导航"));
+    const tab = { name: mobile ? "漫画" : "音声漫画" };
+    await nav.findByRole("button", tab);
+    fireEvent.click(nav.getByRole("button", { name: "设置" }));
+    if (mobile) fireEvent.click(await screen.findByRole("button", { name: "音声漫画" }));
+    const toggle = () => screen.getByRole("switch", { name: "启用音声漫画" });
+    await waitFor(() => expect(toggle()).toBeChecked());
+    const original = invoke.getMockImplementation()!;
+    let attempts = 0;
+    invoke.mockImplementation(async (channel, payload) => {
+      if (channel === channels.settingsUpdate && ++attempts === 1) throw new Error("local write failed");
+      return original(channel, payload);
+    });
+    try {
+      fireEvent(window, new Event("offline"));
+      fireEvent.click(toggle());
+      expect(await screen.findByText("音声漫画开关保存失败，请重试。")).toBeVisible();
+      expect(toggle()).toBeChecked();
+      expect(toggle()).toBeEnabled();
+      fireEvent.click(toggle());
+      await waitFor(() => expect(toggle()).not.toBeChecked());
+      expect(invoke).toHaveBeenCalledWith(channels.settingsUpdate, { key: "voiceComic.enabled", value: false });
+      expect(attempts).toBe(2);
+      expect(nav.queryByRole("button", tab)).toBeNull();
+      expect(screen.queryByText("音声漫画开关保存失败，请重试。")).toBeNull();
+      fireEvent.click(nav.getByRole("button", { name: "最近播放" }));
+      await act(async () => { fireEvent(window, new Event("online")); });
+      expect(nav.getByRole("button", { name: "最近播放" })).toHaveAttribute("aria-current", "page");
+      expect(attempts).toBe(2);
+    } finally {
+      act(() => onlineManager.setOnline(true));
+    }
+  });
+
+  it.each([false, true])("离线筛选保留原卡片和位置，撤销或关闭标签后重连不读取索引（移动端 %s）", async mobile => {
+    const { invoke } = pagedComics(mobile);
+    fireEvent.click(await screen.findByRole("button", { name: mobile ? "漫画" : "音声漫画" }));
+    const card = await screen.findByRole("button", { name: "查看作品 海辺からの手紙" });
+    const list = card.closest(".voice-comic-library")!;
+    list.scrollTop = 318;
+    fireEvent.scroll(list);
+    try {
+      fireEvent(window, new Event("offline"));
+      fireEvent.click(screen.getByRole("button", { name: "汉化版" }));
+      expect(screen.getByText("暂时显示原列表，联网后自动筛选。")).toBeVisible();
+      expect(card).toBeVisible();
+      expect(list.scrollTop).toBe(318);
+      fireEvent.click(screen.getByRole("button", { name: "全部" }));
+      expect(screen.queryByText("等待联网")).toBeNull();
+      fireEvent.change(screen.getByLabelText("作品排序"), { target: { value: "name" } });
+      fireEvent.change(screen.getByLabelText("搜索音声漫画"), { target: { value: "海" } });
+      fireEvent.click(screen.getByRole("button", { name: "取消筛选" }));
+      expect(screen.getByLabelText("搜索音声漫画")).toHaveValue("");
+      expect(screen.getByLabelText("作品排序")).toHaveValue("catalog");
+      fireEvent.click(screen.getByRole("button", { name: "标签" }));
+      expect(screen.getByText("网络已断开，联网后自动读取标签。")).toBeVisible();
+      fireEvent.click(screen.getByRole("button", { name: "关闭标签筛选" }));
+      await act(async () => { fireEvent(window, new Event("online")); });
+      expect(invoke.mock.calls.filter(([name]) => name === channels.voiceComicListWorks)).toHaveLength(1);
+      expect(card).toBeVisible();
+      expect(list.scrollTop).toBe(318);
+    } finally {
+      act(() => onlineManager.setOnline(true));
+    }
+  });
 
   it.each([false, true])("Tauri 漫画详情直接播放指定版本，不提供队列菜单（移动端 %s）", async mobile => {
     const { invoke, work, open, unmount } = pagedComics(mobile);
@@ -251,10 +321,12 @@ describe("App voice-comic playback", () => {
     if (!mobile) expect(card).toHaveFocus();
   });
 
-  it("漫画独立详情的译名标签可回到全库筛选", async () => {
-    const { open, invoke } = pagedComics(true);
+  it.each([false, true])("漫画详情的标签排在播放版本之前，点击后回到全库筛选（移动端 %s）", async mobile => {
+    const { open, invoke } = pagedComics(mobile);
     const detail = await open();
-    fireEvent.click(await detail.findByRole("button", { name: "按标签筛选 治愈" }));
+    const tags = await detail.findByRole("region", { name: "作品标签" });
+    expect(tags).toAppearBefore(detail.getByRole("region", { name: "播放版本" }));
+    fireEvent.click(within(tags).getByRole("button", { name: "按标签筛选 治愈" }));
     await screen.findByRole("button", { name: "清除标签筛选 治愈" });
     expect(screen.queryByRole("region", { name: "音声漫画详情" })).toBeNull();
     await waitFor(() => expect(invoke).toHaveBeenCalledWith(channels.voiceComicListWorks,
@@ -633,6 +705,37 @@ describe("App regular voice-comic integration", () => {
       expect(scanButton).toBeEnabled();
       expect(invoke.mock.calls.filter(([channel]) => channel === channels.voiceComicStartScan)).toHaveLength(1);
     } finally { focusManager.setFocused(undefined); }
+  });
+
+  it.each([false, true])("keeps an empty NAS scan reversible and requires explicit confirmation (mobile %s)", async (mobile) => {
+    const { invoke, work } = installBridge();
+    window.dlsitePlayer = { ...window.dlsitePlayer, isTauri: true, isMobile: mobile, platform: mobile ? "ios" : "darwin" };
+    const invokeDefault = invoke.getMockImplementation()!;
+    const emptyScan = { id: "c".repeat(32), workCount: 9 };
+    invoke.mockImplementation(async (channel, payload) => {
+      if (channel === channels.voiceComicGetScanStatus) return { ...idleScan, lastError: "/private/nas", emptyScan };
+      if (channel === channels.voiceComicStartScan) return { accepted: true, status: { ...idleScan, running: true } };
+      if (channel === channels.voiceComicListWorks && (payload as { mode?: string })?.mode === "page") {
+        return { items: [work], nextCursor: null, totalCount: 1 };
+      }
+      return invokeDefault(channel, payload);
+    });
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: mobile ? "漫画" : "音声漫画" }));
+    expect(await screen.findByText(/未发现作品，已保留原有 9 部作品/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "扫描 NAS 目录" })).toBeEnabled();
+    const clear = screen.getByRole("button", { name: "清空索引…" });
+    fireEvent.click(clear);
+    const dialog = await screen.findByRole("alertdialog");
+    const cancel = within(dialog).getByRole("button", { name: "保留原列表" });
+    expect(cancel).toHaveFocus();
+    fireEvent.click(cancel);
+    expect(invoke.mock.calls.filter(([channel]) => channel === channels.voiceComicStartScan)).toHaveLength(0);
+    fireEvent.click(clear);
+    fireEvent.click(screen.getByRole("button", { name: "确认清空索引" }));
+    expect(await screen.findByText("正在扫描 NAS 目录…")).toBeVisible();
+    expect(invoke).toHaveBeenCalledWith(channels.voiceComicStartScan, { confirmEmpty: emptyScan.id });
+    expect(screen.queryByRole("button", { name: "清空索引…" })).toBeNull();
   });
 
   it("resumes monitoring a NAS scan after navigating and preserves the catalog when scanning fails", async () => {

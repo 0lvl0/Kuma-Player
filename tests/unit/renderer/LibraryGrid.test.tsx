@@ -443,9 +443,11 @@ describe("LibraryGrid", () => {
       />,
     );
 
+    const metadata = screen.getByText("DLsite").closest("small")!;
+    expect(metadata).toHaveTextContent("DLsite · 日文 · メタサークル");
     for (const target of [
       screen.getByText("サンプル音声"),
-      screen.getByText("DLsite · 日文 · メタサークル"),
+      metadata,
       screen.getByLabelText("作品标签"),
     ]) {
       fireEvent.click(target);

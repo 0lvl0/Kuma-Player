@@ -3,7 +3,7 @@ import { onlineManager, QueryClient, QueryClientProvider, useMutation, useQuery,
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { channels } from "../main/ipc/channels";
 import { api } from "./api/client";
-import connectionArt from "./assets/kuma-dusk.jpg";
+import connectionArt from "./assets/kuma-cloud-library.webp";
 import { useImageLightbox } from "./hooks/useImageLightbox";
 import { clearCoverPool, clearLocalCovers, prepareCatalogCovers } from "./hooks/coverPool";
 import { cardPreview } from "./components/CardArtwork";
@@ -11,8 +11,9 @@ import { clearLocalSubtitles, clearRemoteSubtitles, clearSourceSubtitles } from 
 import { useCachedMediaUrl } from "./hooks/useCachedMediaUrl";
 import { usePlaybackPlan } from "./hooks/usePlaybackPlan";
 import { useLibraryPageSize } from "./hooks/useLibraryPageSize";
-import { CatalogSnapshot } from "./hooks/useCatalogSnapshot";
+import { CatalogSnapshot, revealRetainedCatalog, type CatalogPosition } from "./hooks/useCatalogSnapshot";
 import { useLibrarySearch } from "./hooks/useLibrarySearch";
+import { applyWorkEdit, keepsLocalTitle, useWorkEdits, type WorkEdit } from "./hooks/useWorkEdits";
 import { readPreference, rememberPreference } from "./uiPreferences";
 import { PlaybackScrubContext, type PlaybackScrubScope } from "./hooks/usePlaybackScrub";
 import { useNowPlayingQueue } from "./hooks/useNowPlayingQueue";
@@ -31,7 +32,7 @@ import {
   type PlaybackTransportState,
 } from "./components/PlayerBar";
 import { SettingsView, type MobileSettingsSection } from "./components/SettingsView";
-import { AsmrPlaylistEditor } from "./components/AsmrPlaylistEditor";
+import { AsmrPlaylistEditor, asmrPlaylistKey } from "./components/AsmrPlaylistEditor";
 import { AsmrPlaylistsView } from "./components/AsmrPlaylistsView";
 import { VoiceComicLibraryView, type VoiceComicVersion, type VoiceComicWork } from "./components/VoiceComicLibraryView";
 import { VoiceComicDetail } from "./components/VoiceComicDetail";
@@ -65,7 +66,6 @@ import { isWorkFromKikoeruRoot, refreshKikoeruAccounts, upstreamWorkId, useKikoe
 import { readPlaybackSeekIntervals } from "./playbackPreferences";
 import { voiceComicEnabledSettingKey } from "../shared/voiceComics";
 import { DismissPane, MobilePages, DesktopPages, keepDesktopCatalog, MobilePage } from "./mobile/MobilePages";
-import { macTrackpad } from "./hooks/reelGesture";
 import { interruptsPlayback, isReconnecting, pauseStream, retryFailedStream } from "./tauri/mediaRecovery";
 import { useNativeAudio } from "./mobile/useNativeAudio";
 import { MobileMini } from "./mobile/MobileMini";
@@ -114,7 +114,8 @@ function storeConnectedRoot(roots: LibraryRootSummary[], connected: LibraryRootS
 }
 
 function filterWorksByView(works: WorkSummary[], view: string): WorkSummary[] {
-  if (view.startsWith("collection:")) return works;
+  // A missing collection must not expose the whole index while lists refresh.
+  if (view.startsWith("collection:")) return [];
   if (view === "kikoeru") return works.filter(isKikoeruWork);
   if (view === "recent") {
     return works
@@ -152,7 +153,9 @@ function isScanProgress(payload: unknown): payload is ScanProgress {
   if (!payload || typeof payload !== "object") return false;
   const candidate = payload as Partial<ScanProgress>;
   return (
-    (candidate.phase === "started" || candidate.phase === "scanning" || candidate.phase === "paused" || candidate.phase === "completed") &&
+    (candidate.phase === "preparing" || candidate.phase === "copying" || candidate.phase === "started" ||
+      candidate.phase === "scanning" || candidate.phase === "paused" || candidate.phase === "completed") &&
+    (candidate.batch === undefined || Number.isSafeInteger(candidate.batch)) &&
     typeof candidate.visitedDirectories === "number" &&
     typeof candidate.visitedFiles === "number" &&
     typeof candidate.worksFound === "number" &&
@@ -175,6 +178,8 @@ function isWorkSummary(payload: unknown): payload is LibraryWorkSummary {
     Array.isArray(candidate.subtitleFiles)
   );
 }
+
+type CollectionEdit = (lists: CollectionSummary[]) => CollectionSummary[];
 
 function isCollectionSummary(payload: unknown): payload is LibraryCollectionSummary {
   if (!payload || typeof payload !== "object") return false;
@@ -210,7 +215,20 @@ function upsertWorkSummary(works: WorkSummary[], work: WorkSummary): WorkSummary
   return works.map((item) => (item.id === work.id ? work : item));
 }
 
-function formatScanProgress(progress: ScanProgress): string {
+function formatScanProgress(progress: ScanProgress, importing: boolean): string {
+  if (progress.phase === "preparing") return "正在核对所选文件…";
+  if (progress.phase === "copying" || (progress.phase === "paused" && progress.totalFiles !== undefined)) {
+    if (!progress.totalFiles) return progress.phase === "paused" ? "导入已暂停。" : "正在复制文件…";
+    const current = Math.min(progress.visitedFiles + 1, progress.totalFiles);
+    const size = progress.copiedBytes ? `，已复制 ${(progress.copiedBytes / 1048576).toFixed(1)} MB` : "";
+    const action = progress.phase === "paused" ? "复制已暂停" : "正在复制";
+    return `${action} · 第 ${current} / ${progress.totalFiles} 个文件${size}`;
+  }
+  if (importing) {
+    if (progress.phase === "paused") return "入库已暂停。";
+    if (progress.phase === "completed") return "正在更新资料库…";
+    return "正在为导入文件建立索引…";
+  }
   if (progress.phase === "started") {
     return "正在准备扫描资料库...";
   }
@@ -218,8 +236,8 @@ function formatScanProgress(progress: ScanProgress): string {
     return `扫描已暂停：已检查 ${progress.visitedDirectories} 个目录 / ${progress.visitedFiles} 个文件，发现 ${progress.worksFound} 个作品。`;
   }
 
-  const prefix = progress.phase === "completed" ? "扫描完成" : "正在扫描";
-  return `${prefix}：已检查 ${progress.visitedDirectories} 个目录 / ${progress.visitedFiles} 个文件，发现 ${progress.worksFound} 个作品。`;
+  if (progress.phase === "completed") return "正在更新资料库…";
+  return `正在扫描：已检查 ${progress.visitedDirectories} 个目录 / ${progress.visitedFiles} 个文件，发现 ${progress.worksFound} 个作品。`;
 }
 
 export default function App() {
@@ -323,7 +341,7 @@ function AppContent() {
   // to a different form within the same desktop settings page.
   const navigation = useRef(0);
   const noteInteraction = useCallback(() => { navigation.current++; }, []);
-  const [scanMessage, setScanMessage] = useState<string | null>(null);
+  const [statusMessage, setScanMessage] = useState<string | null>(null);
   const [routeNotice, setRouteNotice] = useState<string | null>(null);
   const [nextNode, setNextNode] = useState<string | null>(null);
   const favorites = useWorkFavorites(setScanMessage);
@@ -332,7 +350,7 @@ function AppContent() {
   // Playback checkpoints update cards without changing searchable file names.
   const [mediaRevision, setMediaRevision] = useState(0);
   const [storedCollections, setCollections] = useState<CollectionSummary[]>([]);
-  const collectionsRevision = useRef(0);
+  const pendingCollectionReads = useRef(new Set<CollectionEdit[]>());
   const [creatingList, setCreatingList] = useState(false);
   const [managedCollection, setManagedCollection] = useState<(CollectionSummary & { confirmDelete?: boolean }) | null>(null);
   const activeCollection = storedCollections.find((list) => activeView === `collection:${list.id}`);
@@ -342,10 +360,15 @@ function AppContent() {
     [activeCollection, showingFavorites, favorites.entries],
   );
   // A service shortcut opens its setup form, while a row in Settings opens its overview.
-  const [settingsRoute, setSettingsRoute] = useState<{ server?: RemoteLibraryView | SetupService; section?: MobileSettingsSection }>({});
-  const { server: settingsServer } = settingsRoute;
+  const [settingsRoute, setSettingsRoute] = useState<{ from?: string; server?: RemoteLibraryView | SetupService; section?: MobileSettingsSection }>({});
+  const { server: settingsServer, from: settingsSource = "recent" } = settingsRoute;
+  const openSettings = useCallback((server?: RemoteLibraryView | SetupService) => {
+    setSettingsRoute(route => ({ server, from: activeView === "settings" ? route.from : activeView }));
+    setActiveView("settings");
+  }, [activeView]);
   const [loadingHistory, setLoadingHistory] = useState(true);
-  const historyRevision = useRef(0);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  const pendingWorkRead = useRef<{ additions: Set<string>; edits: WorkEdit[] } | null>(null);
   // Native playback can restore its own queue directly. The launch screen
   // only needs played works, even on a phone with thousands of local albums.
   const historyFirst = Boolean(mobile && window.dlsitePlayer?.nativeAudio);
@@ -418,7 +441,7 @@ function AppContent() {
     setRemoteBrowse((current) => ({ ...current, [view]: { ...current[view], ...update } }));
   }, []);
   const [libraryPositions] = useState(createLibraryPositions);
-  const catalogReturn = useRef<{ id: string; top: number } | null>(null);
+  const catalogReturn = useRef<CatalogPosition | null>(null);
   const catalogSnapshot = useRef<(() => void) | null>(null);
   const connectionInFlightRef = useRef(new Set<RemoteLibraryView>());
   const openPlaylistsAfterLoginRef = useRef(false);
@@ -428,7 +451,9 @@ function AppContent() {
   const [libraryRoot, setLibraryRoot] = useState<string | null>(null);
   const [libraryRoots, setLibraryRoots] = useState<LibraryRootSummary[]>([]);
   const [isScanning, setIsScanning] = useState(false);
-  const [isScanPaused, setIsScanPaused] = useState(false);
+  const [scanMode, setScanMode] = useState<"waiting" | "running" | "paused" | "stoppingScan" | "stoppingImport">("waiting");
+  const scanMessage = scanMode === "stoppingScan" ? "正在停止扫描…"
+    : scanMode === "stoppingImport" ? "正在停止导入…" : statusMessage;
   const [reconnectingRootId, setReconnectingRootId] = useState<number | null>(null);
   const [successNotice, setSuccessNotice] = useState<{ text: string; destination?: string } | null>(null);
   const [offlineError, setOfflineError] = useState<string | null>(null);
@@ -518,7 +543,8 @@ function AppContent() {
       window.removeEventListener("kuma:audio-session", suspend);
     };
   }, [cancelPendingPlayback]);
-  const lastSubtitleTextRef = useRef<string | null>(null);
+  const lastSubtitleTextRef = useRef<{ key: string } | null>(null);
+  const subtitleSession = useRef(0);
   const playback = usePlaybackSession();
   const selectedWorkRef = useRef<WorkSummary | null>(null);
   const playbackWork = playback.session?.work ?? null;
@@ -526,10 +552,15 @@ function AppContent() {
     ? allWorks.find(work => work.id === playbackWork.id) ?? null : null, [allWorks, playbackWork?.id]);
   const { work: indexedPlayback } = useIndexedFiles(playingCard && !isKikoeruWork(playingCard) ? playingCard : null);
   const toggleComics = useMutation({
+    networkMode: "always",
     mutationFn: (enabled: boolean) => api.invoke(channels.settingsUpdate, { key: voiceComicEnabledSettingKey, value: enabled }),
     onSuccess: (_, enabled) => {
       queryClient.setQueryData([voiceComicEnabledSettingKey], enabled);
-      if (!enabled) playback.detachSource(isVoiceComicWork);
+      if (!enabled) {
+        playback.detachSource(isVoiceComicWork);
+        // The user may already have left Settings while the local write finished.
+        setActiveView(view => view === "voice-comic" ? "recent" : view);
+      }
     },
   });
   useEffect(() => {
@@ -616,7 +647,24 @@ function AppContent() {
   } : undefined;
   // A non-null UI identity enables the timeline. It never becomes a media src.
   const currentMediaUrl = native.active ? "native:" + native.key : webUrl;
-  const playbackPlan = usePlaybackPlan(native.active ? null : playback.session, audioRef, pendingPlayId ? null : webUrl);
+  const getActivePlaybackElement = useCallback((): HTMLMediaElement | null => {
+    if (currentMediaType === "video") return videoRef.current;
+    if (currentMediaType === "audio") return audioRef.current;
+    return null;
+  }, [currentMediaType]);
+  const handleStopPlayback = useCallback(() => {
+    cancelPendingPlayback();
+    pauseStream(getActivePlaybackElement());
+    playback.stop();
+    setNowPlayingOpen(false);
+    setActiveMedia(null);
+    setCurrentTimeSeconds(0);
+    setOverlayTime(0);
+    setPlaybackErrorMessage(null);
+  }, [cancelPendingPlayback, getActivePlaybackElement, playback.stop]);
+  const sleepTimer = useSleepTimer(handleStopPlayback, playingMedia &&
+    [playbackWork?.id, playingMedia.type, playingMedia.id, playingMedia.relativePath].join("\0"), native.active);
+  const playbackPlan = usePlaybackPlan(webSession, audioRef, pendingPlayId ? null : webUrl, sleepTimer.timer?.track);
   const scrub = useMemo<PlaybackScrubScope>(() => ({
     mediaUrl: currentMediaUrl, transport: { current: native.active ? native.clock.transport : null },
   }), [currentMediaUrl, native.active, native.clock]);
@@ -643,14 +691,9 @@ function AppContent() {
     // A native skip may report its new selection and a denied grant together.
     if (!native.failed) resetWebFailure();
   }, [native.failed, resetWebFailure, currentFilePath, playbackWork?.id, webSource?.url, webSource?.streamUrl]);
-  const getActivePlaybackElement = useCallback((): HTMLMediaElement | null => {
-    if (currentMediaType === "video") return videoRef.current;
-    if (currentMediaType === "audio") return audioRef.current;
-    return null;
-  }, [currentMediaType]);
   const resumeCurrent = useCallback(() => {
     autoplayBlocked.current = false;
-    if (native.active) return native.issue({ op: "play" });
+    if (native.active) return native.playAt();
     if (retryMedia) return retryMedia();
     const element = getActivePlaybackElement();
     if (!element || !currentMediaUrl || retryFailedStream(element) || !element.paused) return;
@@ -659,16 +702,16 @@ function AppContent() {
       const message = describePlayRejection(error);
       if (message && playbackRequestRef.current === requestId && !isReconnecting(element)) reportWebFailure(message);
     });
-  }, [currentMediaUrl, getActivePlaybackElement, native.active, native.issue, retryMedia, reportWebFailure]);
+  }, [currentMediaUrl, getActivePlaybackElement, native.active, native.playAt, retryMedia, reportWebFailure]);
   const handlePlayQueueItem = useCallback((index: number) => {
     cancelPendingPlayback();
     if (playback.session?.queueIndex === index) resumeCurrent();
-    else if (native.active) native.issue({ op: "select", index });
+    else if (native.active) native.playAt(index);
     else playback.playAt(index);
-  }, [cancelPendingPlayback, native.active, native.issue, playback.playAt, playback.session?.queueIndex, resumeCurrent]);
+  }, [cancelPendingPlayback, native.active, native.playAt, playback.playAt, playback.session?.queueIndex, resumeCurrent]);
   const {
     cues: subtitleCues, path: currentSubtitlePath, selection: subtitleSelection, feedback: detailSubtitleFeedback,
-    select: handleSelectSubtitle, selectForDetail: handleSelectDetailSubtitle, timing: subtitleTiming,
+    select: handleSelectSubtitle, selectForDetail: handleSelectDetailSubtitle, timing: subtitleTiming, detailSelection: detailSubtitleSelection,
   } = usePlaybackSubtitles(playbackWork?.id, playingComic ? null : playingMedia, selectedWork?.id, playbackWork);
   const audioDetail = nowPlayingOpen && currentMediaType === "audio";
   const waitingForLyrics = Boolean(subtitleSelection?.pendingPath && !currentSubtitlePath);
@@ -742,6 +785,23 @@ function AppContent() {
   const asmr = useAsmrServers();
   const asmrUsername = kikoeru.accounts.find((account) => account.serverUrl === asmrRoot?.path)?.username ?? null;
 
+  // A trip to another screen keeps the account's lists warm. Losing the
+  // account (including expired credentials) must end that cache lifetime.
+  useLayoutEffect(() => {
+    if (!asmrRoot || !asmrUsername || asmrLibrary.authRequired) return;
+    const queryKey = asmrPlaylistKey(asmrRoot, asmrUsername);
+    const pressure = (event: Event) => {
+      if ((event as CustomEvent).detail !== "memory-warning") return;
+      queryClient.removeQueries({ queryKey, fetchStatus: "idle", predicate: query =>
+        !query.getObserversCount() && !queryClient.isMutating({ mutationKey: query.queryKey }) });
+    };
+    window.addEventListener("kuma:audio-session", pressure);
+    return () => {
+      window.removeEventListener("kuma:audio-session", pressure);
+      queryClient.removeQueries({ queryKey });
+    };
+  }, [queryClient, asmrUsername, asmrRoot?.id, asmrRoot?.path, asmrLibrary.authRequired]);
+
   useLayoutEffect(() => {
     setPlaylistError(null);
     setNextNode(null);
@@ -752,9 +812,8 @@ function AppContent() {
     cancelPendingPlayback();
     setSelectedWork(null);
     setActiveMedia(null);
-    setSettingsRoute({ server: view });
-    setActiveView("settings");
-  }, [cancelPendingPlayback]);
+    openSettings(view);
+  }, [cancelPendingPlayback, openSettings]);
 
   const refreshLibraryRoots = useCallback(async (): Promise<LibraryRootSummary[]> => {
     const roots = await api.invoke<LibraryRootSummary[]>(channels.libraryListRoots);
@@ -763,17 +822,43 @@ function AppContent() {
     return validRoots;
   }, []);
 
-  const refreshWorks = useCallback(async (recentOnly = false, changed?: (id: string) => boolean): Promise<WorkSummary[]> => {
-    const revision = ++historyRevision.current;
-    const updatedWorks = recentOnly
-      ? await api.invoke<WorkSummary[]>(channels.libraryListWorks, { recentOnly: true })
-      : await api.invoke<WorkSummary[]>(channels.libraryListWorks);
-    const validWorks = Array.isArray(updatedWorks) ? updatedWorks.filter(isWorkSummary) : [];
-    if (revision === historyRevision.current) {
-      setWorks(validWorks);
-      if (changed) setMediaRevision(value => value + 1);
-      setHistoryOnly(recentOnly);
-      setLoadingHistory(false);
+  const refreshWorks = useCallback(async (
+    recentOnly = false, changed?: (id: string) => boolean,
+    history?: { disposed?: () => boolean; retry?: boolean },
+  ): Promise<WorkSummary[]> => {
+    // Only fill gaps in this snapshot for works added to lists during the read.
+    // Use their live cards so a later checkpoint or removal is never rolled back.
+    const read = { additions: new Set<string>(), edits: [] as WorkEdit[] };
+    const { additions, edits } = read;
+    pendingWorkRead.current = read;
+    if (history?.retry) setLoadingHistory(true);
+    let validWorks: WorkSummary[];
+    try {
+      const updatedWorks = recentOnly
+        ? await api.invoke<WorkSummary[]>(channels.libraryListWorks, { recentOnly: true })
+        : await api.invoke<WorkSummary[]>(channels.libraryListWorks);
+      validWorks = Array.isArray(updatedWorks) ? updatedWorks.filter(isWorkSummary) : [];
+      if (pendingWorkRead.current === read && !history?.disposed?.()) {
+        if (edits.length) validWorks = validWorks.map(work => edits.reduce(applyWorkEdit, work));
+        setHistoryError(null);
+        if (additions.size) for (const row of validWorks) additions.delete(row.id);
+        setWorks(additions.size
+          ? current => [...validWorks, ...current.filter(row => additions.has(row.id))]
+          : validWorks);
+        if (changed) setMediaRevision(value => value + 1);
+        setHistoryOnly(recentOnly);
+      }
+    } catch (error) {
+      if (!history) throw error;
+      if (pendingWorkRead.current === read && !history.disposed?.()) {
+        setHistoryError(formatDesktopError(error, "").trim() || "播放记录暂时无法读取，请稍后重试。");
+      }
+      return [];
+    } finally {
+      if (pendingWorkRead.current === read) {
+        pendingWorkRead.current = null;
+        if (!history?.disposed?.()) setLoadingHistory(false);
+      }
     }
     // A rescan or a remounted share can change paths without changing the work ID.
     if (changed) await refreshDirectories(queryClient, changed);
@@ -802,16 +887,29 @@ function AppContent() {
     if (!historyOnly || !needsIndex) return;
     setLoadingHistory(true);
     void refreshWorks().catch(() => {
-      setLoadingHistory(false);
       setScanMessage("读取本机资料库失败，请重新打开本机页面。");
     });
   }, [historyOnly, needsIndex, refreshWorks]);
 
-  const refreshCollections = useCallback(async () => {
-    const revision = ++collectionsRevision.current;
-    const updatedCollections = await api.invoke<CollectionSummary[]>(channels.collectionList);
-    if (revision === collectionsRevision.current && Array.isArray(updatedCollections)) {
-      setCollections(updatedCollections.filter(isCollectionSummary));
+  // Replay only writes committed while a snapshot was in flight. This keeps
+  // unseen lists on startup without reviving a deleted list or undoing edits.
+  const commitCollectionEdit = useCallback((edit: CollectionEdit) => {
+    for (const pending of pendingCollectionReads.current) pending.push(edit);
+    setCollections(edit);
+  }, []);
+
+  const refreshCollections = useCallback(async (disposed?: () => boolean) => {
+    const pending = pendingCollectionReads.current;
+    const older = [...pending];
+    const edits: CollectionEdit[] = [];
+    pending.add(edits);
+    try {
+      const lists = await api.invoke<CollectionSummary[]>(channels.collectionList);
+      if (disposed?.() || !pending.has(edits) || !Array.isArray(lists)) return;
+      for (const read of older) pending.delete(read);
+      setCollections(edits.reduce((rows, edit) => edit(rows), lists.filter(isCollectionSummary)));
+    } finally {
+      pending.delete(edits);
     }
   }, []);
 
@@ -859,26 +957,32 @@ function AppContent() {
     force = false,
     refreshOnSuccess = true,
   ): Promise<LibraryRootReconnectResult | null> => {
-    setReconnectingRootId(root.id);
-    setScanMessage(`正在连接 ${root.name}...`);
+    // Startup and focus checks should never lock the source menu or replace
+    // feedback for a scan the user started while a share was offline.
+    if (force) {
+      setReconnectingRootId(root.id);
+      setScanMessage(`正在连接 ${root.name}...`);
+    }
     try {
       const result = await api.invoke<LibraryRootReconnectResult>(channels.libraryReconnectRoot, {
         rootId: root.id,
         ...(mountUrl ? { mountUrl } : {}),
         ...(force ? { force: true } : {}),
       });
-      setLibraryRoots((current) => [result.root, ...current.filter((item) => item.id !== result.root.id)]);
+      setLibraryRoots(current => current.map(item => item.id === root.id && item.status !== "removed"
+        && item.path === root.path ? result.root : item));
       if (result.connected) {
-        setLibraryRoot(result.root.path);
+        if (force) setLibraryRoot(result.root.path);
+        else setLibraryRoot(current => current === root.path ? result.root.path : current);
         if (refreshOnSuccess) await refreshWorks(false, id => id.startsWith(`local:root-${root.id}:`));
       }
-      setScanMessage(result.message);
+      if (force) setScanMessage(result.message);
       return result;
     } catch (error) {
-      setScanMessage(formatDesktopError(error, "NAS 重新连接失败。"));
+      if (force) setScanMessage(formatDesktopError(error, "NAS 重新连接失败。"));
       return null;
     } finally {
-      setReconnectingRootId((current) => current === root.id ? null : current);
+      if (force) setReconnectingRootId((current) => current === root.id ? null : current);
     }
   }, [refreshWorks]);
 
@@ -974,21 +1078,11 @@ function AppContent() {
     let disposed = false;
     void (async () => {
       // Show history independently of saved servers, their reachability and other caches.
-      const revision = ++historyRevision.current;
-      const initial = historyFirst
-        ? api.invoke<WorkSummary[]>(channels.libraryListWorks, { recentOnly: true })
-        : api.invoke<WorkSummary[]>(channels.libraryListWorks);
-      void Promise.resolve(initial).then(items => {
-        if (!disposed && revision === historyRevision.current && Array.isArray(items)) setWorks(items.filter(isWorkSummary));
-      }).catch(() => {
-        if (!disposed && revision === historyRevision.current) setScanMessage("读取最近播放失败，请点击最近播放重试。");
-      }).finally(() => {
-        if (!disposed && revision === historyRevision.current) setLoadingHistory(false);
-      });
+      void refreshWorks(historyFirst, undefined, { disposed: () => disposed });
       const cachedDataPromise = Promise.allSettled([
         api.invoke<string | null>(channels.settingsGet, libraryRootSettingKey),
-        api.invoke<CollectionSummary[]>(channels.collectionList),
-      ]).then(([rootPathResult, collectionsResult]) => {
+        refreshCollections(() => disposed),
+      ]).then(([rootPathResult]) => {
         if (disposed) return;
         if (
           rootPathResult.status === "fulfilled" &&
@@ -996,14 +1090,6 @@ function AppContent() {
           rootPathResult.value.length > 0
         ) {
           setLibraryRoot(rootPathResult.value);
-        }
-        if (collectionsResult.status === "fulfilled" && Array.isArray(collectionsResult.value)) {
-          const restored = collectionsResult.value.filter(isCollectionSummary);
-          setCollections(current => {
-            if (!collectionsRevision.current) return restored;
-            const known = new Set(current.map(list => list.id));
-            return [...restored.filter(list => !known.has(list.id)), ...current];
-          });
         }
       });
 
@@ -1067,16 +1153,27 @@ function AppContent() {
     return () => {
       disposed = true;
     };
-  }, [performLibraryRootReconnect, queryClient, historyFirst]);
+  }, [performLibraryRootReconnect, queryClient, historyFirst, refreshWorks, refreshCollections]);
 
+  const latestScanBatch = useRef(0);
+  const scanControl = useRef({
+    running: false, accepting: false, importing: false, stopRequested: false, batch: undefined as number | undefined,
+  });
   useEffect(() => {
     const dispose = api.on(channels.libraryScanProgress, (payload) => {
-      if (!isScanProgress(payload)) return;
-      if (payload.phase === "started") {
-        setLibraryRoot(payload.rootPath);
+      const control = scanControl.current;
+      if (!control.accepting || control.stopRequested || !isScanProgress(payload)) return;
+      if (control.batch !== undefined && payload.batch !== control.batch) return;
+      if (payload.batch !== undefined && control.batch === undefined) {
+        // A late message from the previous import must never enable controls
+        // while a new system picker is open.
+        if (payload.batch <= latestScanBatch.current) return;
+        latestScanBatch.current = payload.batch;
       }
-      setIsScanPaused(payload.phase === "paused");
-      setScanMessage(formatScanProgress(payload));
+      control.batch = payload.batch;
+      if (payload.phase === "completed") control.accepting = false;
+      setScanMode(!control.accepting || payload.batch === undefined ? "waiting" : payload.phase === "paused" ? "paused" : "running");
+      setScanMessage(formatScanProgress(payload, control.importing));
     });
     return () => {
       dispose?.();
@@ -1102,9 +1199,15 @@ function AppContent() {
       if (!update?.id || !update.metadataJson) return;
       setWorks((current) => current.map((work) => work.id === update.id ? {
         ...work,
-        title: update.title ?? work.title,
+        title: keepsLocalTitle(work.metadataJson) ? work.title : update.title ?? work.title,
         coverPath: update.coverPath ?? work.coverPath,
-        metadataJson: update.metadataJson,
+        metadataJson: {
+          ...update.metadataJson,
+          ...(work.metadataJson?.localMetadataOverride ? { localMetadataOverride: true } : {}),
+          ...(keepsLocalTitle(work.metadataJson) ? { localTitleOverride: true } : {}),
+          ...(work.metadataJson?.localCreatorOverride !== undefined
+            ? { localCreatorOverride: work.metadataJson.localCreatorOverride } : {}),
+        },
       } : work));
     });
     return () => {
@@ -1113,50 +1216,81 @@ function AppContent() {
     };
   }, []);
 
-  const scanControl = useRef({ running: false, stopped: false });
   const scanLibrary = useCallback(async (requests: LibraryScanPayload[]) => {
     if (scanControl.current.running || isClearingPendingMetadata) return;
     if (!requests.length) {
       setScanMessage("请先添加一个资料库。");
       return;
     }
-    const control = { running: true, stopped: false };
+    const importing = Boolean(mobile && !requests[0].rootPath);
+    const control: typeof scanControl.current = {
+      running: true, accepting: false, importing, stopRequested: false, batch: undefined,
+    };
     scanControl.current = control;
     setIsScanning(true);
     setSuccessNotice(null);
-    setScanMessage(requests[0].rootPath ? "正在重新扫描资料库..." : "请选择资料库目录...");
+    setScanMessage(requests[0].rootPath ? "正在重新扫描资料库..." : importing
+      ? "等待系统选取并准备文件…" : "请选择资料库目录...");
     const failures: string[] = [];
     const scanned: WorkSummary[] = [];
     let completed = 0;
+    let stopped = false;
+    let skipped = false;
     try {
       for (const request of requests) {
-        if (control.stopped) break;
+        if (stopped) break;
+        if (control.stopRequested) {
+          skipped = true;
+          break;
+        }
+        control.accepting = true;
+        control.batch = undefined;
+        // Only expose controls once the host has assigned this scan a batch.
+        setScanMode("waiting");
         try {
           const result = await api.invoke<LibraryScanResponse>(channels.libraryScan, request);
           if (result.cancelled) {
             setScanMessage(null);
             return;
           }
+          if (result.stopped && !result.rootPath && !result.works.length && request.rootPath
+              && !completed && !failures.length) {
+            // Stopped before indexing. Another full read would immediately
+            // launch new reachability checks for the share we just stopped.
+            setScanMessage("扫描已停止，已保留原有资料库索引。");
+            return;
+          }
           for (const work of result.works) if (isWorkSummary(work)) scanned.push(work);
-          setLibraryRoot(result.rootPath);
-          if (result.stopped) control.stopped = true;
+          if (result.rootPath) setLibraryRoot(result.rootPath);
+          if (result.stopped) stopped = true;
           else completed++;
         } catch (error) {
           const reason = formatDesktopError(error, "扫描失败，已继续显示上次索引。");
           failures.push(requests.length > 1 ? `${request.rootPath}（${reason}）` : reason);
+        } finally {
+          control.accepting = false;
+          setScanMode("waiting");
         }
       }
 
+      if (importing && stopped && !scanned.length) {
+        setScanMessage("导入已停止，本次没有新增作品。");
+        return;
+      }
+      if (importing && completed) setScanMessage("正在更新资料库…");
       const changed = new Set(scanned.map(work => work.id));
       clearLocalCovers(scanned.flatMap(work => work.coverPath ? [work.coverPath] : []));
       const refreshed = await Promise.allSettled([refreshWorks(false, id => changed.has(id)), refreshLibraryRoots(), refreshCollections()]);
       if (refreshed[0].status === "fulfilled" && !refreshed[0].value.length && scanned.length) setWorks(scanned);
       if (refreshed.some((result) => result.status === "rejected")) failures.push("界面刷新未完成，请刷新重试。");
-      const summary = requests.length === 1
+      const summary = importing ? `已导入 ${scanned.length} 个作品。` : requests.length === 1
         ? `已从该来源扫描 ${scanned.length} 个作品。`
         : `已扫描 ${completed} 个来源，共 ${scanned.length} 个作品。`;
-      if (control.stopped) {
-        setScanMessage(`扫描已停止，已保留本次扫描到的 ${scanned.length} 个作品。${failures.join(" ")}`);
+      if (stopped) {
+        const action = importing ? "导入" : "扫描";
+        setScanMessage(`${action}已停止，已保留本次${action}的 ${scanned.length} 个作品。${failures.join(" ")}`);
+      } else if (skipped) {
+        setScanMessage(`${summary}已停止扫描后续来源。${failures.join(" ")}`);
       } else if (failures.length) {
         setScanMessage((completed ? summary : "") + failures.join(" "));
       } else {
@@ -1166,9 +1300,8 @@ function AppContent() {
     } finally {
       control.running = false;
       setIsScanning(false);
-      setIsScanPaused(false);
     }
-  }, [isClearingPendingMetadata, refreshCollections, refreshLibraryRoots, refreshWorks]);
+  }, [isClearingPendingMetadata, mobile, refreshCollections, refreshLibraryRoots, refreshWorks]);
 
   const [refreshingCollection, setRefreshingCollection] = useState(false);
   const refreshActiveCollection = useCallback(async () => {
@@ -1220,8 +1353,9 @@ function AppContent() {
   const connectKikoeruLibrary = useCallback(async (
     serverUrl: string,
     credentials?: { username: string; password: string },
-    destination = navigation.current,
+    options?: { manualAsmrNode: true; destination: number },
   ): Promise<void> => {
+    const destination = options?.destination ?? navigation.current;
     const url = normalizeKikoeruBaseUrl(serverUrl.trim());
     const view = remoteLibraryView(url);
     const connecting = connectionInFlightRef.current;
@@ -1236,7 +1370,10 @@ function AppContent() {
       const previousRoot = view === "asmr" ? asmrRoot : kikoeruRoot;
       const previousUser = kikoeru.accounts.find(account => account.serverUrl === previousRoot?.path)?.username;
       const connect = view === "asmr" ? asmrLibrary.connect : kikoeru.connect;
-      const result = await connect({ serverUrl: url, ...credentials });
+      const result = await connect({
+        serverUrl: url, ...credentials,
+        ...(options?.manualAsmrNode && view === "asmr" ? { manualAsmrNode: true } : {}),
+      });
       if (view === "asmr") setRouteNotice(null);
       setQuickPlayError(null);
       setLibraryRoots((current) => storeConnectedRoot(current, result.root));
@@ -1266,22 +1403,23 @@ function AppContent() {
     refreshWorks, settingsServer, startupAsmrPending, startupConnectionPending, updateRemoteBrowse]);
 
   const switchingPlayback = Boolean(asmrRoot && playbackRoot === asmrRoot && !playback.session?.waitingForPlay);
-  const switchNode = async (serverUrl: string, background = false) => {
-    const destination = background ? -1 : navigation.current;
-    const automatic = asmr.autoSelect;
+  const switchNode = async (
+    serverUrl: string,
+    credentials?: { username: string; password: string },
+    destination = navigation.current,
+  ) => {
     setNextNode(null);
-    // The host ranks alternate mirrors when automatic selection is enabled.
-    // A rejected manual connection must leave the previous preference intact.
-    if (automatic) await asmr.setAutoSelect(false);
+    // Pin this request without changing the saved preference before login succeeds.
+    await connectKikoeruLibrary(serverUrl, credentials, { manualAsmrNode: true, destination });
+    if (!asmr.autoSelect) return;
     try {
-      await connectKikoeruLibrary(serverUrl, undefined, destination);
-    } catch (error) {
-      if (automatic) await asmr.setAutoSelect(true);
-      throw error;
+      await asmr.setAutoSelect(false);
+    } catch {
+      setRouteNotice("已切换节点，但未能关闭自动选择。请在设置中重试。");
     }
   };
   const applyNextNode = useEffectEvent((serverUrl: string) => {
-    void switchNode(serverUrl, true).then(() => setSuccessNotice({ text: "已切换 ASMR.ONE 节点。" }))
+    void switchNode(serverUrl, undefined, -1).then(() => setSuccessNotice({ text: "已切换 ASMR.ONE 节点。" }))
       .catch(() => setRouteNotice("ASMR.ONE 节点切换未完成，请在设置中检查连接。"));
   });
   useEffect(() => {
@@ -1297,9 +1435,8 @@ function AppContent() {
     if (serverUrl) {
       return connectKikoeruLibrary(serverUrl).catch(() => {});
     }
-    setSettingsRoute({ server: "kikoeru" });
-    setActiveView("settings");
-  }, [connectKikoeruLibrary]);
+    openSettings("kikoeru");
+  }, [connectKikoeruLibrary, openSettings]);
 
   const handleClearRootIndex = useCallback(async (root: LibraryRootSummary): Promise<void> => {
     try {
@@ -1349,19 +1486,26 @@ function AppContent() {
     setIsClearingPendingMetadata(false);
   }, [refreshCollections, refreshLibraryRoots, refreshWorks]);
 
-  const handleScanPause = useCallback(() => {
-    void api.invoke(channels.libraryScanPause).catch(error => setScanMessage(formatDesktopError(error, "暂停扫描失败。")));
-  }, []);
-
-  const handleScanResume = useCallback(() => {
-    void api.invoke(channels.libraryScanResume).catch(error => setScanMessage(formatDesktopError(error, "继续扫描失败。")));
-  }, []);
-
-  const handleScanStop = useCallback(() => {
-    scanControl.current.stopped = true;
-    setScanMessage("正在停止扫描…");
-    void api.invoke(channels.libraryScanStop).catch((error) => setScanMessage(formatDesktopError(error, "停止扫描失败。")));
-  }, []);
+  const controlScan = (action: "暂停" | "继续" | "停止") => {
+    const control = scanControl.current;
+    if (!control.accepting || control.stopRequested || control.batch === undefined) return;
+    const { batch } = control;
+    const operation = control.importing ? "导入" : "扫描";
+    const command = action === "停止" ? channels.libraryScanStop
+      : action === "暂停" ? channels.libraryScanPause : channels.libraryScanResume;
+    if (action === "停止") {
+      control.stopRequested = true;
+      setScanMode(control.importing ? "stoppingImport" : "stoppingScan");
+    }
+    setScanMessage(`正在${action}${operation}…`);
+    const pending = api.invoke(command, { batch });
+    void pending.catch(error => {
+      if (!control.accepting || control.batch !== batch || (control.stopRequested && action !== "停止")) return;
+      control.stopRequested = false;
+      setScanMode(scanMode);
+      setScanMessage(formatDesktopError(error, `${action}${operation}失败。`));
+    });
+  };
 
   const startMediaPlaybackNow = useCallback((work: WorkSummary, media: LibraryMediaItem,
     { saved, folderQueue }: StartMediaOptions, sameTrack = false) => {
@@ -1512,24 +1656,32 @@ function AppContent() {
     if (window.dlsitePlayer?.isMobile) return;
     if (!subtitleVisible) {
       if (lastSubtitleTextRef.current !== null) {
+        const closing = ++subtitleSession.current;
         lastSubtitleTextRef.current = null;
-        void Promise.resolve(api.invoke(channels.subtitleWindowHide)).catch(() => setScanMessage("字幕浮窗关闭失败。"));
+        void Promise.resolve(api.invoke(channels.subtitleWindowHide)).catch(() => {
+          if (subtitleSession.current === closing) setScanMessage("字幕浮窗关闭失败。");
+        });
       }
       return;
     }
     const text = currentSubtitleText(subtitleCues, overlayTime, subtitleTiming.delayMs);
     const dedupeKey = `${subtitleFontScale}|${text}`;
-    if (lastSubtitleTextRef.current === dedupeKey) return;
+    if (lastSubtitleTextRef.current?.key === dedupeKey) return;
     const opening = lastSubtitleTextRef.current === null;
-    lastSubtitleTextRef.current = dedupeKey;
+    const session = opening ? ++subtitleSession.current : subtitleSession.current;
+    const frame = { key: dedupeKey };
+    lastSubtitleTextRef.current = frame;
+    const failed = () => {
+      if (session !== subtitleSession.current) return;
+      setSubtitleEnabled(false);
+      setScanMessage("字幕浮窗更新失败，请重新打开。");
+    };
     // Prime the native window before showing it, even when playback is paused.
     const update = api.invoke(channels.subtitleWindowUpdate,
       subtitleFontScale === "medium" ? { text } : { style: { fontScale: subtitleFontScale }, text });
-    const show = opening ? api.invoke(channels.subtitleWindowShow) : undefined;
-    void Promise.all([update, show]).catch(() => {
-      if (lastSubtitleTextRef.current !== dedupeKey) return;
-      setSubtitleEnabled(false);
-      setScanMessage("字幕浮窗更新失败，请重新打开。");
+    if (opening) void Promise.resolve(api.invoke(channels.subtitleWindowShow)).catch(failed);
+    void Promise.resolve(update).catch(() => {
+      if (lastSubtitleTextRef.current === frame) failed();
     });
   }, [subtitleVisible, subtitleCues, overlayTime, subtitleFontScale, subtitleTiming.delayMs]);
 
@@ -1543,25 +1695,26 @@ function AppContent() {
     setNowPlayingOpen(open);
   }, [getActivePlaybackElement]);
 
+  const refreshHistory = useCallback(() => {
+    void refreshWorks(historyOnly, undefined, { retry: !!historyError });
+    if (voiceComicEnabled) void voiceComic.refreshRecent();
+  }, [refreshWorks, historyOnly, historyError, voiceComicEnabled, voiceComic.refreshRecent]);
+
   const handleNavigate = useCallback((view: string) => {
     cancelPendingPlayback();
     setQuickPlayError(null);
     catalogReturn.current = null;
     setOfflineManager("");
     openPlaylistsAfterLoginRef.current = false;
-    setActiveView(view);
-    setSelectedWork(null);
-    setSettingsRoute({});
-    setNowPlayingVisible(false);
-    if (view === "recent") {
-      void Promise.all([
-        refreshWorks(historyOnly),
-        ...(voiceComicEnabled ? [voiceComic.refreshRecent()] : []),
-      ]).catch((error) => {
-        setScanMessage(error instanceof Error ? error.message : "刷新最近播放失败。");
-      });
+    if (view === "settings") openSettings();
+    else {
+      setActiveView(view);
+      setSettingsRoute({});
     }
-  }, [cancelPendingPlayback, refreshWorks, setNowPlayingVisible, historyOnly, voiceComicEnabled, voiceComic.refreshRecent, setOfflineManager]);
+    setSelectedWork(null);
+    setNowPlayingVisible(false);
+    if (view === "recent") refreshHistory();
+  }, [cancelPendingPlayback, openSettings, refreshHistory, setNowPlayingVisible, setOfflineManager]);
 
   const transitionPlayer = usePlayerTransition(currentMediaType === "audio", setNowPlayingVisible,
     mobile ? setPreviewing : undefined);
@@ -1606,34 +1759,28 @@ function AppContent() {
       if (origin.loadingFiles) void handleRefreshKikoeruFiles(origin.work, false);
       return;
     }
-    if (mobile || keepDesktopCatalog()) catalogReturn.current = null;
+    if (mobile || keepDesktopCatalog()) revealRetainedCatalog(catalogReturn);
     setOfflineManager("");
     setSelectedWork(null);
     setActiveMedia(null);
     setNowPlayingVisible(false);
   };
+  // The destination can disappear while editing the visible services.
+  const settingsReturn = (settingsSource === "library" && !showLocalLibrary) ||
+    (settingsSource === "kikoeru" && !showKikoeru) || (settingsSource === "voice-comic" && !voiceComicEnabled) ||
+    (settingsSource === "offline" && !offline) ||
+    (settingsSource.startsWith("collection:") && !storedCollections.some(list => settingsSource === `collection:${list.id}`))
+    ? "recent" : settingsSource;
   const dismissPage = useMobileBack(Boolean(mobile), () => {
-    if (nowPlayingOpen && macTrackpad()) setNowPlayingVisible(false);
+    if (nowPlayingOpen && !mobile) setNowPlayingVisible(false);
     else if (nowPlayingOpen) handleCloseNowPlaying();
     else if (selectedWork || downloads.album) closeWork();
+    else if (activeView === "settings") handleNavigate(settingsReturn);
     else if (activeView === "asmr-playlists") handleNavigate("asmr");
     else if (activeView !== "recent") handleNavigate("recent");
     else return false;
     return true;
   }, onPlayerPull);
-
-  const handleStopPlayback = useCallback(() => {
-    cancelPendingPlayback();
-    pauseStream(getActivePlaybackElement());
-    playback.stop();
-    setNowPlayingOpen(false);
-    setActiveMedia(null);
-    setCurrentTimeSeconds(0);
-    setOverlayTime(0);
-    setPlaybackErrorMessage(null);
-  }, [cancelPendingPlayback, getActivePlaybackElement, playback.stop]);
-  const sleepTimer = useSleepTimer(handleStopPlayback, playingMedia &&
-    [playbackWork?.id, playingMedia.type, playingMedia.id, playingMedia.relativePath].join("\0"), native.active);
 
   const handleTogglePlayback = useCallback(() => {
     cancelPendingPlayback();
@@ -1652,7 +1799,7 @@ function AppContent() {
 
   const handleSeekBy = useCallback((offsetSeconds: number) => {
     if (preparing.current) cancelPendingPlayback();
-    if (native.active) return native.seek(native.clock.position() + offsetSeconds);
+    if (native.active) return native.seekBy(offsetSeconds);
     const element = getActivePlaybackElement();
     if (!element) return;
     const durationLimit = Number.isFinite(element.duration) && element.duration > 0
@@ -1663,7 +1810,7 @@ function AppContent() {
     element.currentTime = nextTime;
     setCurrentTimeSeconds(nextTime);
     setOverlayTime(nextTime);
-  }, [cancelPendingPlayback, getActivePlaybackElement, native.active, native.clock, native.seek, scrub]);
+  }, [cancelPendingPlayback, getActivePlaybackElement, native.active, native.seekBy, scrub]);
 
   const handleSeekTo = useCallback((timeSeconds: number) => {
     if (preparing.current) cancelPendingPlayback();
@@ -1746,14 +1893,19 @@ function AppContent() {
     setActiveMedia(null);
   }, [activeCollection, activeView, resolveWorkRoot, selectedWork, showLocalLibrary, updateRemoteBrowse]);
 
-  const handleUpdateWork = useCallback(async (data: { stableId: string; title?: string; creator?: string; tags?: string[] }) => {
-    try {
-      await api.invoke(channels.libraryUpdateWork, data);
-      await refreshWorks();
-    } catch (error) {
-      setScanMessage(formatDesktopError(error, "作品资料更新失败，请重试。"));
-    }
-  }, [refreshWorks]);
+  const commitWorkEdit = useCallback((edit: WorkEdit) => {
+    // A completed write is authoritative even if a separate list read fails
+    // or returns an older snapshot after this point.
+    pendingWorkRead.current?.edits.push(edit);
+    setWorks(current => current.map(work => applyWorkEdit(work, edit)));
+    setSelectedWork(current => current && applyWorkEdit(current, edit));
+    setLocation(current => {
+      if (!current?.origin || current.origin.work.id !== edit.stableId) return current;
+      const { origin } = current;
+      return { ...current, origin: { ...origin, work: applyWorkEdit(origin.work, edit) } };
+    });
+  }, []);
+  const workEdits = useWorkEdits(commitWorkEdit);
 
   const handleCreateCollection = useCallback(async (rawName: string) => {
     const name = rawName.trim();
@@ -1763,8 +1915,7 @@ function AppContent() {
     try {
       const created = await api.invoke<CollectionSummary>(channels.collectionCreate, { name });
       if (!isCollectionSummary(created)) throw new Error("暂时无法确认新列表，请刷新后检查。");
-      collectionsRevision.current++;
-      setCollections(current => current.some(list => list.id === created.id) ? current : [...current, created]);
+      commitCollectionEdit(current => current.some(list => list.id === created.id) ? current : [...current, created]);
       if (navigation.current !== destination) {
         setSuccessNotice({ text: `已创建列表「${created.name}」` });
         return;
@@ -1775,7 +1926,7 @@ function AppContent() {
     } finally {
       setCreatingList(false);
     }
-  }, [creatingList, handleNavigate]);
+  }, [creatingList, handleNavigate, commitCollectionEdit]);
 
   const handleCollectionChange = useCallback(async (change: CollectionChange) => {
     if (!managedCollection) throw new Error("请选择要管理的列表。");
@@ -1789,16 +1940,16 @@ function AppContent() {
       throw new Error(formatDesktopError(error, "列表更新失败，请重试。"));
     }
     if (change.action === "rename") {
-      setCollections((lists) => lists.map((list) => list.id === collectionId ? { ...list, name: change.name } : list));
+      commitCollectionEdit((lists) => lists.map((list) => list.id === collectionId ? { ...list, name: change.name } : list));
     } else {
-      setCollections((lists) => lists.filter((list) => list.id !== collectionId));
+      commitCollectionEdit((lists) => lists.filter((list) => list.id !== collectionId));
       const view = `collection:${collectionId}`;
       setSearchQueries((queries) => ({ ...queries, [view]: "" }));
       const destination = mobile ? "recent" : "library";
       setActiveView((current) => current === view ? destination : current);
       setSuccessNotice({ text: `已删除列表「${managedCollection.name}」`, destination });
     }
-  }, [managedCollection, mobile]);
+  }, [managedCollection, mobile, commitCollectionEdit]);
 
   const addCollectionItem = useCallback(async (target: CollectionTarget, work: WorkSummary) => {
     const remote = window.dlsitePlayer?.isTauri ? remoteWorkSnapshot(work) : null;
@@ -1808,12 +1959,15 @@ function AppContent() {
     if (typeof result?.added !== "boolean") throw new Error("添加到 Kuma 播放列表失败，请重试。");
     // Unplayed online works have no card in the local index yet. Keep existing
     // progress and the active queue untouched, and fetch tracks only on open.
-    if (remote) setWorks(current => current.some(row => row.id === remote.id) ? current : [...current, remote]);
+    if (remote) {
+      pendingWorkRead.current?.additions.add(remote.id);
+      setWorks(current => current.some(row => row.id === remote.id) ? current : [...current, remote]);
+    }
     const id = result.collectionId;
     if (window.dlsitePlayer?.isTauri && id) {
       // The insert has already committed. A follow-up read failure must not
       // prompt the user to create a second list with the same name.
-      setCollections(current => {
+      commitCollectionEdit(current => {
         if ("newName" in target && !current.some(list => list.id === id)) {
           return [...current, {id, name: target.newName, workIds: [work.id]}];
         }
@@ -1824,7 +1978,7 @@ function AppContent() {
       await refreshCollections();
     }
     setSuccessNotice({ text: `${result.added ? "已添加到 Kuma 播放列表" : "Kuma 播放列表已包含"}：${work.title ?? work.id}` });
-  }, [refreshCollections]);
+  }, [refreshCollections, commitCollectionEdit]);
 
   const handleAddToCollection = useCallback(async (collectionId: number, work: WorkSummary) => {
     try {
@@ -2196,7 +2350,9 @@ function AppContent() {
     : setLibraryDepthDialog({ rootType: "local" });
   const startHere = activeView === "recent" && !filteredWorks.length && !searchQuery.trim() ? (
     <RecentStart mobile={mobile}
-      pending={loadingHistory || startupConnectionPending || comicPreference.isLoading || voiceComic.recentPending}
+      error={historyError}
+      onRetry={refreshHistory}
+      pending={loadingHistory || (!historyError && (startupConnectionPending || comicPreference.isLoading || voiceComic.recentPending))}
       showKikoeru={showKikoeru}
       hasLocal={hasLocal}
       hasKikoeru={Boolean(kikoeruRoot)}
@@ -2217,14 +2373,14 @@ function AppContent() {
       }}
     />
   ) : null;
-  const settings = activeView === "settings" && (mobile || !playerOpen) ? (
+  const settings = activeView === "settings" ? (
       <SettingsView
         sleepTimer={sleepTimer}
         focusServer={settingsServer === "voice-comic" && !setupComic ? undefined : settingsServer}
         mobileSection={settingsRoute.section}
         onMobileSectionChange={section => {
           openPlaylistsAfterLoginRef.current = false;
-          setSettingsRoute({ section });
+          setSettingsRoute({ from: settingsSource, section });
         }}
         asmrLatencies={asmr.latencies}
         isMeasuringAsmr={asmr.isMeasuring}
@@ -2253,7 +2409,7 @@ function AppContent() {
         onKikoeruVisibilityChange={visible => {
           localStorage.setItem(showKikoeruStorageKey, String(visible));
           setShowKikoeru(visible);
-          if (!visible && settingsServer === "kikoeru") setSettingsRoute({});
+          if (!visible && settingsServer === "kikoeru") setSettingsRoute({ from: settingsSource });
         }}
         kikoeruServerUrl={kikoeruRoot?.path ?? ""}
         asmrServerUrl={asmrRoot?.path ?? ""}
@@ -2375,6 +2531,7 @@ function AppContent() {
           fileRefreshError={fileRefresh?.workId === selectedWork.id ? fileRefresh.error
             : directory.isError ? formatDesktopError(directory.error, "读取作品文件失败，请重试。") : null}
           subtitleFeedback={detailSubtitleFeedback}
+          subtitleSelection={detailSubtitleSelection}
           onBack={() => dismissPage(closeWork)}
           onRefreshMetadata={isKikoeruWork(selectedWork) || isRemoteNasWork(selectedWork) || isVoiceComicWork(selectedWork)
             ? undefined : () => void handleRefreshMetadata()}
@@ -2384,7 +2541,9 @@ function AppContent() {
           onResolvePlayback={resolveDetailPlayback}
           preparingPlayback={pendingPlayId === selectedWork.id}
           onSelectSubtitle={(subtitle) => void handleSelectDetailSubtitle(subtitle)}
-          onUpdateWork={(data) => void handleUpdateWork(data)}
+          onUpdateWork={workEdits.save}
+          drafts={workEdits.drafts.get(selectedWork.id)}
+          onDiscardEdit={field => workEdits.discard(selectedWork.id, field)}
           activeAudio={detailHasPlayer && playingMedia?.type === "audio" ? playingMedia : null}
           activeVideo={activeDetailVideo}
           work={selectedWork}
@@ -2398,7 +2557,7 @@ function AppContent() {
         />
       </>
     ) : null;
-  const catalog = settings ?? (activeView === "voice-comic" && voiceComicEnabled ? (
+  const catalog = settings ? null : (activeView === "voice-comic" && voiceComicEnabled ? (
       <VoiceComicLibraryView
         works={voiceComic.displayWorks}
         paging={voiceComic.paging}
@@ -2471,7 +2630,8 @@ function AppContent() {
         collections={collections}
         mode={showingOffline ? "offline" : showingFavorites ? "favorites" : activeView === "recent" ? "recent" : "library"}
         isScanning={isScanning}
-        isScanPaused={isScanPaused}
+        canControlScan={scanMode === "running" || scanMode === "paused"}
+        isScanPaused={scanMode === "paused"}
         libraryRoot={currentLibraryRootLabel}
         libraryRoots={activeCollection || showingFavorites ? [] : sourcePanelRoots}
         onAddLibrary={addLibrary}
@@ -2488,9 +2648,9 @@ function AppContent() {
         isClearingPendingMetadata={isClearingPendingMetadata}
         onReconnectRoot={handleReconnectLibraryRoot}
         reconnectingRootId={reconnectingRootId}
-        onScanPause={handleScanPause}
-        onScanResume={handleScanResume}
-        onScanStop={handleScanStop}
+        onScanPause={() => controlScan("暂停")}
+        onScanResume={() => controlScan("继续")}
+        onScanStop={() => controlScan("停止")}
         onAddToCollection={handleAddToCollection}
         onRemoveFromCollection={handleRemoveFromCollection}
         onAddAllToCollection={handleAddAllToCollection}
@@ -2537,6 +2697,8 @@ function AppContent() {
     : quickPlayError ? notice(quickPlayError, () => setQuickPlayError(null), "error")
     : playlistError ? notice(playlistError, () => setPlaylistError(null), "error")
     : offlineError ? notice(offlineError, () => setOfflineError(null), "error")
+    : activeView === "recent" && historyError && !startHere && !selectedWork && !playerOpen && !loadingHistory
+      ? notice(`最近播放刷新失败，已保留现有记录。${historyError}`, () => setHistoryError(null), "error")
     : showRecentError ? notice(showRecentError, voiceComic.dismissRecentError, "error")
     : !libraryStatusVisible && scanMessage ? notice(scanMessage, () => setScanMessage(null))
     : showMediaCacheWarning ? notice(mediaCacheWarning!, dismissMediaCacheWarning)
@@ -2645,11 +2807,11 @@ function AppContent() {
       )}
     >
       {mobile ? <DismissPane.Provider value={dismissPage}>
-        <MobilePages view={activeView} catalog={catalog} asmr={remoteLibrary} detail={detail}
+        <MobilePages view={settings ? settingsReturn : activeView} settings={settings} catalog={catalog} asmr={remoteLibrary} detail={detail}
           stacked={!!origin} playerOpen={playerOpen} preview={preview} />
-      </DismissPane.Provider> : <DesktopPages detail={detail} stacked={!!origin} playerOpen={playerOpen}
+      </DismissPane.Provider> : <DesktopPages detail={detail} stacked={!!origin} playerOpen={playerOpen} settings={settings}
         catalog={<CatalogSnapshot.Provider value={keepDesktopCatalog() ? null : catalogSnapshot}>
-          {macTrackpad() && isAsmrView ? <>
+          {keepDesktopCatalog() && isAsmrView ? <>
             <MobilePage name="index" covered={activeView === "asmr-playlists"}>{remoteLibrary}</MobilePage>
             {activeView === "asmr-playlists" && <MobilePage name="asmr-playlists" covered={false}>{catalog}</MobilePage>}
           </> : catalog}

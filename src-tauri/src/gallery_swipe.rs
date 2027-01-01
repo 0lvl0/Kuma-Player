@@ -2,7 +2,8 @@
 //! Observe only the main window and leave its original scroll stream untouched.
 use block2::RcBlock;
 use objc2_app_kit::{
-    NSEvent, NSEventMask, NSEventModifierFlags as Keys, NSEventPhase as Phase, NSWindow,
+    NSEvent, NSEventMask, NSEventModifierFlags as Keys, NSEventPhase as Phase, NSEventType,
+    NSWindow,
 };
 use std::{cell::Cell, ptr::NonNull};
 use tauri::{Emitter, WebviewWindow};
@@ -75,7 +76,22 @@ pub fn observe(window: WebviewWindow) -> Option<impl FnOnce()> {
     let handler = RcBlock::new(move |ptr: NonNull<NSEvent>| {
         // AppKit lends the event for the duration of this callback.
         let event = unsafe { ptr.as_ref() };
-        if event.windowNumber() == number && event.momentumPhase().is_empty() {
+        if event.windowNumber() != number {
+            return ptr.as_ptr();
+        }
+        // Keep WKWebView page zoom disabled. The renderer hit-tests the
+        // cursor and applies these per-event deltas to fullscreen photos only.
+        if event.r#type() == NSEventType::Magnify {
+            let delta = event.magnification();
+            if delta != 0. {
+                let point = event.locationInWindow();
+                let _ = window.emit_to(
+                    "main",
+                    "gallery:swipe",
+                    (point.x, point.y, delta, "magnify"),
+                );
+            }
+        } else if event.momentumPhase().is_empty() {
             let phase = event.phase();
             let dx = -event.scrollingDeltaX();
             let dy = -event.scrollingDeltaY();
@@ -110,7 +126,10 @@ pub fn observe(window: WebviewWindow) -> Option<impl FnOnce()> {
     // The block always returns its original event. Remove the same token once
     // on the main thread, before Tauri tears down the window.
     let token = unsafe {
-        NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::ScrollWheel, &handler)?
+        NSEvent::addLocalMonitorForEventsMatchingMask_handler(
+            NSEventMask::ScrollWheel | NSEventMask::Magnify,
+            &handler,
+        )?
     };
     Some(move || unsafe { NSEvent::removeMonitor(&token) })
 }

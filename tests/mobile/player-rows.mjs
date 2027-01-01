@@ -58,7 +58,7 @@ const bundle = await build({
       };
       function render(i = index, size = "medium") {
         const content = kind === "lyrics"
-          ? <MobileLyrics cues={cues} index={i} anchor={i} size={size} onSeek={seconds => { window.seek = seconds; render(seconds); }} />
+          ? <MobileLyrics cues={cues} count={count} index={i} anchor={i} size={size} onSeek={seconds => { window.seek = seconds; render(seconds); }} />
           : <MobileQueueSheet inline={kind === "queue"} close={pass}
               player={{ queue, queueIndex: queue.indexOf(playing), queueActions, playing: true, onPlayQueueItem: i => window.played = i }} />;
         root.render(<main className="app-shell" data-tauri-shell="true"><section className="workspace">
@@ -120,6 +120,11 @@ try {
   const pane = page.locator(".mobile-queue, .mobile-lyrics-scroll");
   const row = i => pane.locator(`[data-index="${i}"]`);
   const button = i => row(i).locator(".mobile-sheet-row");
+  const handle = i => row(i).locator(".mobile-queue-handle");
+  const handleCenter = async i => {
+    const r = await handle(i).boundingBox();
+    return [r.x + r.width / 2, r.y + r.height / 2];
+  };
   const centered = i => page.waitForFunction(index => {
     const row = document.querySelector('[data-index="' + index + '"]');
     if (!row) return false;
@@ -157,7 +162,7 @@ try {
   await page.locator(".mobile-queue-position").click();
   await centered(2501);
   // Expanding a row must leave the next row below all four sorting controls.
-  await row(2501).locator(".mobile-queue-handle").click();
+  await handle(2501).tap();
   assert.equal(await page.getByRole("button", { name: "移出队列" }).count(), 0);
   await page.waitForFunction(() => {
     const item = document.querySelector('[data-index="2501"]');
@@ -165,17 +170,31 @@ try {
   });
   await row(2501).getByRole("button", { name: "上移" }).click();
   await page.waitForFunction(() => window.moved?.join() === "2501,2500");
-  await row(2500).locator(".mobile-queue-handle").click();
+  await handle(2500).click();
   await page.locator(".mobile-queue-position").click();
   await centered(2500);
 
-  // Hold the drag past the overscan buffer. Unmounting the handle would
+  // A swipe starting on the handle must scroll, even after crossing into the row.
+  const [x, y] = await handleCenter(2500);
+  const scrollStart = await pane.evaluate(el => el.scrollTop);
+  await touch("touchStart", x, y);
+  for (const distance of [24, 52, 90, 125]) await touch("touchMove", x - distance / 2, y - distance);
+  await page.waitForFunction(top => document.querySelector(".mobile-queue").scrollTop > top + 60, scrollStart);
+  await touch("touchEnd");
+  assert.deepEqual(await page.evaluate(() => window.moved), [2501, 2500]);
+  assert.equal(await page.evaluate(() => window.played), undefined);
+  assert.equal(await pane.locator('[data-held], [data-drop], [aria-expanded="true"]').count(), 0);
+  await page.locator(".mobile-queue-position").tap();
+  await centered(2500);
+
+  // Long-press, then drag past the overscan buffer. Unmounting the handle would
   // silently lose capture and the eventual drop.
   const box = await pane.boundingBox();
-  const handle = await row(2500).locator(".mobile-queue-handle").boundingBox();
-  const x = handle.x + handle.width / 2;
-  await touch("touchStart", x, handle.y + handle.height / 2);
-  await touch("touchMove", x, box.y + box.height - 4);
+  const [dragX, dragY] = await handleCenter(2500);
+  await touch("touchStart", dragX, dragY);
+  await touch("touchMove", dragX - 2, dragY + 2);
+  await row(2500).locator("[data-held]").waitFor();
+  await touch("touchMove", dragX, box.y + box.height - 4);
   await page.waitForFunction(() => Number(document.querySelector("[data-drop]")?.dataset.index) > 2512);
   assert.ok(await row(2500).getAttribute("data-dragging"));
   await touch("touchEnd");
@@ -187,7 +206,7 @@ try {
   await centered(target);
   await button(target).click();
   assert.equal(await page.evaluate(() => window.played), target);
-  await row(target - 1).locator(".mobile-queue-handle").click();
+  await handle(target - 1).click();
   await page.getByRole("button", { name: "移出队列" }).tap();
   await page.waitForFunction(i => window.removed === i && document.activeElement.closest("li")?.dataset.index === String(i), target - 1);
   assert.equal(await button(target - 1).getAttribute("aria-pressed"), "true");
@@ -201,6 +220,36 @@ try {
   await page.evaluate(() => window.draw("queue", 30, 10));
   await centered(10);
   assert.equal(await pane.locator("li").count(), 30);
+
+  // Holding without a drag should neither expand nor reorder the row.
+  const previousMove = await page.evaluate(() => window.moved);
+  await touch("touchStart", ...await handleCenter(10));
+  await row(10).locator("[data-held]").waitFor();
+  await touch("touchEnd");
+  assert.equal(await handle(10).getAttribute("aria-expanded"), "false");
+
+  // Neither a second finger nor an OS cancellation may commit a pending drop.
+  for (const secondFinger of [false, true]) {
+    await touch("touchStart", ...await handleCenter(10));
+    await row(10).locator("[data-held]").waitFor();
+    const [x, y] = await handleCenter(11);
+    await touch("touchMove", x, y);
+    await pane.locator("[data-drop]").waitFor();
+    if (secondFinger) {
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y, id: 1 }, { x: x - 80, y, id: 2 }] });
+      await touch("touchEnd");
+    } else await touch("touchCancel");
+    assert.equal(await pane.locator("[data-held], [data-drop]").count(), 0);
+    assert.deepEqual(await page.evaluate(() => window.moved), previousMove);
+  }
+
+  // Mouse dragging still begins immediately.
+  await page.mouse.move(...await handleCenter(10));
+  await page.mouse.down();
+  await page.mouse.move(...await handleCenter(11));
+  await page.mouse.up();
+  await page.waitForFunction(() => window.moved?.join() === "10,11");
+  assert.equal(await handle(11).getAttribute("aria-expanded"), "false");
 
   await page.evaluate(() => window.draw("lyrics"));
   await centered(2500);
@@ -371,14 +420,13 @@ try {
     const list = document.querySelector(".mobile-queue");
     return list.scrollHeight - list.clientHeight - list.scrollTop < 4;
   });
-  const tabletQueue = await pane.boundingBox();
-  const tx = tabletQueue.x + tabletQueue.width / 2;
-  const ty = tabletQueue.y + 150;
+  const [tx, ty] = await handleCenter(9993);
   const end = await pane.evaluate(el => el.scrollTop);
   await touch("touchStart", tx, ty);
   for (const offset of [35, 80, 130, 220]) await touch("touchMove", tx, ty + offset);
   await touch("touchEnd");
   await page.waitForFunction(last => document.querySelector(".mobile-queue").scrollTop < last - 80, end);
+  assert.equal(await pane.locator('[data-held], [data-drop], [aria-expanded="true"]').count(), 0);
   await bounded();
 
   // At queue end a second tap in the same spot must never toggle playback.
@@ -404,6 +452,34 @@ try {
   assert.deepEqual(await page.evaluate(() => window.miniEvents), ["next"]);
   await play.tap();
   assert.deepEqual(await page.evaluate(() => window.miniEvents), ["next", "play"]);
+  await page.clock.install();
+  for (const [width, height, count] of [[390, 844, 30], [1024, 768, 5000]]) {
+    const current = count / 2;
+    await page.setViewportSize({ width, height });
+    await page.evaluate(n => { window.seek = null; window.draw("lyrics", n, n / 2); }, count);
+    await centered(current);
+    await pane.focus();
+    await page.keyboard.press("Tab");
+    await page.keyboard.press("End");
+    await centered(count - 1);
+    await page.evaluate(i => window.jump(i), current + 1);
+    await page.clock.fastForward(5000);
+    await centered(count - 1);
+    assert.ok(await row(count - 1).evaluate(el => el === document.activeElement));
+    await page.keyboard.press("Tab");
+    await page.clock.fastForward(5000);
+    assert.ok(await resume.evaluate(el => el === document.activeElement));
+    await page.keyboard.press("Enter");
+    await centered(current + 1);
+    assert.ok(await pane.evaluate(el => el === document.activeElement));
+    await page.keyboard.press("Enter");
+    assert.equal(await page.evaluate(() => window.seek), null, "Resume left a seek button focused");
+    await row(current + 1).press("Home");
+    await centered(0);
+    await page.keyboard.press("Enter");
+    await page.waitForFunction(() => window.seek === 0);
+    assert.ok(await pane.evaluate(el => el === document.activeElement));
+  }
   assert.deepEqual(errors, []);
   console.log("Passed mobile queue and lyric windowing, drag, keyboard, touch, resize and seek.");
 } finally {

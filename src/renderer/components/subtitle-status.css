@@ -37,6 +37,4 @@
 .mobile-app .subtitle-status { font-size: 14px; }
 .mobile-app .subtitle-status[data-floating] { background: #302437; padding-block: 4px; }
 .mobile-app .subtitle-status button { min-width: 44px; min-height: 44px; }
-@media (hover: hover) {
-  .subtitle-status button[type="button"]:hover { background: var(--fs-control-hover); }
-}
+:where(html[data-mouse-hover]) .subtitle-status button[type="button"]:hover { background: var(--fs-control-hover); }

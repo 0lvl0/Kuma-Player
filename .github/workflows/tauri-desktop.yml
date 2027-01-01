@@ -10,6 +10,10 @@ on:
       - 'vite.tauri.config.ts'
       - 'package*.json'
       - 'tools/desktop-build.mjs'
+      - 'tools/desktop-update-release.mjs'
+      - 'tools/publish-player-updates.py'
+      - 'tests/desktop-update-release.test.mjs'
+      - 'tests/test_publish_player_updates.py'
       - 'tools/build-counter.mjs'
       - 'tools/tauri-package.mjs'
       - 'tools/clean-build-cache.mjs'
@@ -62,16 +66,18 @@ jobs:
           npm test
           # Includes the mobile audio inbox and overload tests on both desktop hosts.
           cargo test --workspace --locked
+      - name: Exercise signed updates with disposable keys and a local receiver
+        if: runner.os == 'macOS'
+        run: |
+          node --test tests/desktop-update-release.test.mjs
+          python3 -B -m unittest discover -s tests -p test_publish_player_updates.py
       - name: Integration test with temporary library
         timeout-minutes: 20
         run: cargo run --release -p kuma-tauri --features smoke --locked
       - name: Build native desktop application
         run: npm run package:tauri:${{ matrix.bundle }}
-      - name: Preserve macOS bundle layout
-        if: runner.os == 'macOS'
-        run: ditto -c -k --keepParent "target/release/bundle/macos/Kuma Player.app" "KumaPlayer-mac.zip"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: KumaPlayer-${{ matrix.bundle }}-run-${{ github.run_number }}
-          path: ${{ runner.os == 'macOS' && 'KumaPlayer-mac.zip' || matrix.output }}
-          if-no-files-found: error
+      # Keep test builds on the runner, including for manual runs.
+      - name: Check that the desktop package exists
+        env:
+          PACKAGE_GLOB: ${{ matrix.output }}
+        run: compgen -G "$PACKAGE_GLOB"

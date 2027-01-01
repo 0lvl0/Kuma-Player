@@ -42,7 +42,7 @@
   border-radius: var(--fs-radius-sm);
 }
 
-.player-bar .player-info:not(:disabled):hover .player-cover { box-shadow: none; }
+:where(html[data-mouse-hover]) .player-bar .player-info:not(:disabled):hover .player-cover { box-shadow: none; }
 .player-bar .player-info:disabled { opacity: 1; }
 .player-bar .player-track-info { gap: 4px; }
 .player-bar .player-track-sub { font-size: 13px; }
@@ -57,9 +57,12 @@
 }
 
 .player-video-dock .player-expand { inset: 0; width: auto; height: auto; }
-.player-info:is(:hover, :focus-visible) .player-expand,
-.app-shell:has(.player-info:is(:hover, :focus-visible)) .player-video-dock .player-expand { opacity: 1; }
-.player-info:is(:hover, :focus-visible) .player-work-title { color: var(--fs-accent-hover); }
+:where(html[data-mouse-hover]) .player-info:hover .player-expand,
+.player-info:focus-visible .player-expand,
+:where(html[data-mouse-hover]) .app-shell:has(.player-info:hover) .player-video-dock .player-expand,
+.app-shell:has(.player-info:focus-visible) .player-video-dock .player-expand { opacity: 1; }
+:where(html[data-mouse-hover]) .player-info:hover .player-work-title,
+.player-info:focus-visible .player-work-title { color: var(--fs-accent-hover); }
 .player-bar .player-center { gap: 4px; max-width: 680px; }
 .player-bar .player-controls { gap: clamp(8px, 3vw - 22px, 20px); }
 
@@ -79,8 +82,8 @@
   background: var(--fs-play);
 }
 
-.player-bar .player-controls .player-primary-control:hover:enabled,
-.app-shell .now-playing-video-controls .now-playing-controls .now-playing-primary-control:hover:enabled {
+:where(html[data-mouse-hover]) .player-bar .player-controls .player-primary-control:hover:enabled,
+:where(html[data-mouse-hover]) .app-shell .now-playing-video-controls .now-playing-controls .now-playing-primary-control:hover:enabled {
   color: var(--fs-on-play);
   background: var(--fs-play-hover);
 }
@@ -145,6 +148,7 @@
 
 .player-bar .player-time:first-child { text-align: right; }
 .playback-scrubber { position: relative; min-width: 0; }
+:where(html:not([data-mouse-hover])) .playback-preview[data-hover] { display: none; }
 .playback-preview {
   position: absolute;
   bottom: calc(100% + 2px);
@@ -193,7 +197,8 @@
     box-shadow: 0 1px 4px rgb(0 0 0 / 25%);
   }
   .playback-range:disabled::-webkit-slider-thumb { opacity: 0; }
-  .playback-range:is(:hover, :focus-visible)::-webkit-slider-thumb { box-shadow: 0 0 0 4px var(--fs-accent-soft); }
+  :where(html[data-mouse-hover]) .playback-range:hover::-webkit-slider-thumb,
+  .playback-range:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 4px var(--fs-accent-soft); }
 }
 
 .player-bar .player-extra { gap: 8px; }
@@ -209,7 +214,8 @@
   background: var(--fs-accent-soft);
 }
 .app-shell .player-volume .player-volume-button[aria-pressed="true"] { color: var(--fs-accent); }
-.app-shell .player-extra :is(.player-icon-button, .player-volume-button, .player-volume-trigger):is(.active, [aria-pressed="true"], [aria-expanded="true"]):is(:hover, :focus-visible) {
+:where(html[data-mouse-hover]) .app-shell .player-extra :is(.player-icon-button, .player-volume-button, .player-volume-trigger):is(.active, [aria-pressed="true"], [aria-expanded="true"]):hover,
+.app-shell .player-extra :is(.player-icon-button, .player-volume-button, .player-volume-trigger):is(.active, [aria-pressed="true"], [aria-expanded="true"]):focus-visible {
   color: var(--fs-accent-hover);
   background: var(--fs-control-hover);
   box-shadow: inset 0 0 0 1px var(--fs-accent-soft);
@@ -263,7 +269,7 @@
   background: transparent;
 }
 .app-shell .player-queue-heading .queue-shuffle { color: var(--fs-accent); background: var(--fs-accent-soft); }
-.app-shell .player-queue-heading button:hover { color: var(--fs-text); background: var(--fs-control-hover); }
+:where(html[data-mouse-hover]) .app-shell .player-queue-heading button:hover { color: var(--fs-text); background: var(--fs-control-hover); }
 .app-shell .player-queue-list {
   grid-template-columns: minmax(0, 1fr);
   overscroll-behavior: contain;
@@ -282,7 +288,7 @@
   cursor: grab;
   user-select: none;
 }
-.queue-grip:hover { color: var(--fs-accent); }
+:where(html[data-mouse-hover]) .queue-grip:hover { color: var(--fs-accent); }
 .queue-grip:active { cursor: grabbing; }
 .queue-grip svg { pointer-events: none; }
 .app-shell .player-queue-list li[data-menu-open] button:not(.active) { background: var(--fs-control-hover); color: var(--fs-text); }
@@ -315,12 +321,13 @@
   background: transparent;
   font-size: 13px;
 }
-.app-shell .context-menu button:enabled:is(:hover, :focus-visible) {
+:where(html[data-mouse-hover]) .app-shell .context-menu button:enabled:hover,
+.app-shell .context-menu button:enabled:focus-visible {
   color: var(--fs-accent-hover);
   background: var(--fs-accent-soft);
   outline: none;
 }
-.app-shell .context-menu:has(button:hover) button:focus-visible:not(:hover) {
+:where(html[data-mouse-hover]) .app-shell .context-menu:has(button:hover) button:focus-visible:not(:hover) {
   color: inherit;
   background: transparent;
 }
@@ -328,7 +335,8 @@
   color: var(--fs-danger);
   border-top: 1px solid var(--fs-border);
 }
-.app-shell .context-menu .context-delete:enabled:is(:hover, :focus-visible) {
+:where(html[data-mouse-hover]) .app-shell .context-menu .context-delete:enabled:hover,
+.app-shell .context-menu .context-delete:enabled:focus-visible {
   color: var(--fs-danger);
   background: var(--fs-error-bg);
 }
@@ -481,7 +489,7 @@
 }
 .app-shell .now-playing-inline-queue .player-queue-heading { padding-inline: 0 10px; border: 0; }
 .now-playing-inline-queue .player-queue-list { align-content: start; padding: 0 4px 0 0; scroll-padding-block: 16px; }
-.now-playing-inline-queue li:hover .queue-grip { color: var(--fs-accent); }
+:where(html[data-mouse-hover]) .now-playing-inline-queue li:hover .queue-grip { color: var(--fs-accent); }
 .app-shell .now-playing-inline-queue .player-queue-list button { min-height: 44px; padding-inline: 14px; }
 .app-shell .now-playing-inline-queue .player-queue-list button > strong { font-size: 14px; }
 .app-shell .audio-now-playing .now-playing-lyrics { padding-inline: 4px; }
@@ -512,7 +520,7 @@
   background: rgb(255 253 250 / 87%);
   box-shadow: 0 3px 14px var(--fs-elevation);
 }
-.app-shell[data-cream-player] .now-playing-gallery-navigation:hover {
+:where(html[data-mouse-hover]) .app-shell[data-cream-player] .now-playing-gallery-navigation:hover {
   background: var(--fs-surface-raised);
   color: var(--fs-accent-hover);
 }
@@ -529,7 +537,7 @@
   border-color: var(--fs-accent-soft);
   background: var(--fs-nav-fill);
 }
-.app-shell[data-cream-player] .player-queue-list button:not(.active):hover {
+:where(html[data-mouse-hover]) .app-shell[data-cream-player] .player-queue-list button:not(.active):hover {
   background: var(--fs-control-hover);
   color: var(--fs-accent-hover);
 }
@@ -580,8 +588,13 @@
   .player-extra :is(.player-icon-button, .player-volume-button, .player-volume-trigger) {
     transition: color 140ms ease, background-color 140ms ease, opacity 140ms ease, transform 140ms ease;
   }
-  .player-controls button:active:enabled, .now-playing-controls button:active:enabled,
-  .player-extra :is(.player-icon-button, .player-volume-button, .player-volume-trigger):active:enabled { transform: scale(.94); }
+  :where(html[data-mouse-hover]) .player-controls button:active:enabled,
+  :where(html[data-mouse-hover]) .now-playing-controls button:active:enabled,
+  :where(html[data-mouse-hover]) .player-extra :is(.player-icon-button, .player-volume-button, .player-volume-trigger):active:enabled,
+  :is(.player-controls, .now-playing-controls) button:active:enabled:focus-visible,
+  .player-extra :is(.player-icon-button, .player-volume-button, .player-volume-trigger):active:enabled:focus-visible {
+    transform: scale(.94);
+  }
   .player-queue-popover, .now-playing-subtitle-popover {
     animation: player-reveal 140ms var(--fs-ease);
   }

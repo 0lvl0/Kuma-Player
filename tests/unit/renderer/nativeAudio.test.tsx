@@ -69,6 +69,71 @@ it("锁屏暂停和手动切歌撤销待播，自然推进、重复通知和旧�
   expect(opts.onPlaybackIntent).toHaveBeenCalledTimes(2);
 });
 
+it.each([true, false])("系统暂停和选曲回执交错，只立即撤销一次待播，暂停先到 %s", async early => {
+  const { command, result, start, emit, opts } = suite();
+  const revision = start();
+  emit(state({ revision }));
+  let finish!: (s: NativeAudioState) => void;
+  command.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  act(() => result.current.playAt(1));
+  const pause = state({ revision, sequence: 4, index: 1, autoplay: false, phase: "paused", remoteControl: true });
+  if (early) {
+    emit(pause);
+    expect(opts.onPlaybackIntent).toHaveBeenCalledOnce();
+  }
+  await act(async () => finish(state({ revision, sequence: 3, index: 1 })));
+  if (!early) emit(pause);
+  expect(result.current.session?.track).toBe(b);
+  expect(result.current.transport.playing).toBe(false);
+  expect(opts.onPlaybackIntent).toHaveBeenCalledOnce();
+});
+
+it("旧轨系统操作立即生效，后到的更新选曲回执仍可切歌", async () => {
+  const { command, result, start, emit, opts } = suite();
+  const revision = start();
+  emit(state({ revision }));
+  let finish!: (s: NativeAudioState) => void;
+  command.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  act(() => result.current.playAt(1));
+  emit(state({ revision, sequence: 2, autoplay: false, phase: "paused", remoteControl: true }));
+  expect(opts.onPlaybackIntent).toHaveBeenCalledOnce();
+  await act(async () => finish(state({ revision, sequence: 3, index: 1 })));
+  expect(result.current.session?.track).toBe(b);
+  expect(result.current.transport.playing).toBe(true);
+  expect(opts.onPlaybackIntent).toHaveBeenCalledOnce();
+});
+
+it("连续选曲间去除重复和过期系统指令，同轨新指令和新队列独立生效", async () => {
+  const { command, result, start, emit, opts, actions } = suite();
+  const revision = start();
+  emit(state({ revision }));
+  const replies: ((s: NativeAudioState) => void)[] = [];
+  command.mockImplementation(() => new Promise(resolve => { replies.push(resolve); }));
+  act(() => result.current.playAt(1));
+  const pause = state({ revision, sequence: 4, index: 1, autoplay: false, phase: "paused", remoteControl: true });
+  emit(pause);
+  emit({ ...pause });
+  expect(opts.onPlaybackIntent).toHaveBeenCalledOnce();
+  act(() => result.current.playAt(0));
+  emit({ ...pause });
+  emit({ ...pause, sequence: 3 });
+  expect(opts.onPlaybackIntent).toHaveBeenCalledOnce();
+  emit(state({ revision, sequence: 6, remoteControl: true }));
+  emit({ ...pause, sequence: 7, index: 0 });
+  expect(opts.onPlaybackIntent).toHaveBeenCalledTimes(3);
+  await act(async () => replies[1](state({ revision, sequence: 5 })));
+  await act(async () => replies[0](state({ revision, sequence: 2, index: 1 })));
+  expect(result.current.session?.track).toBe(a);
+  expect(result.current.transport.playing).toBe(false);
+  expect(opts.onPlaybackIntent).toHaveBeenCalledTimes(3);
+  act(() => result.current.queueActions.cycleRepeat!());
+  const edit = actions("edit")[0] as { revision: number };
+  emit(state({ revision, sequence: 8, remoteControl: true }));
+  expect(opts.onPlaybackIntent).toHaveBeenCalledTimes(3);
+  emit(state({ revision: edit.revision, remoteControl: true }));
+  expect(opts.onPlaybackIntent).toHaveBeenCalledTimes(4);
+});
+
 it("原生音频从整部作品切到当前目录时只更新队列，保留播放位置", () => {
   const { result, actions, emit } = suite();
   const branch = item("YES/next.wav");
@@ -176,6 +241,98 @@ it("锁屏暂停、拖动预览、连续切歌和主动停止均使用同一条�
   expect(result.current.session).toBeNull();
   expect(actions("stop")).toHaveLength(0);
 });
+
+it("切曲时连续后退和快进按新曲的恢复位置逐次截断，只提交最后一个位置", async () => {
+  const { result, start, emit, actions, command } = suite();
+  const revision = start();
+  emit(state({ revision, durationMs: 600000, positionMs: 240000 }));
+  command.mockResolvedValueOnce(state({ revision, sequence: 2, index: 1, positionMs: 3000, durationMs: 30000 }));
+  const { transport } = result.current;
+  await act(async () => {
+    transport.issue({ op: "next" });
+    transport.seekBy(-10);
+    transport.seekBy(15);
+    transport.seekBy(15);
+    transport.seekBy(15);
+    transport.seekBy(-5);
+    expect(actions("seek")).toHaveLength(0);
+  });
+  expect(actions("seek")).toEqual([{ op: "seek", revision, positionMs: 25000 }]);
+  expect(transport.clock.position()).toBe(25);
+  act(() => result.current.transport.playAt(1));
+  expect(actions("play")).toHaveLength(1);
+  expect(actions("select")).toHaveLength(0);
+});
+
+it("改选后旧回执不再跳转，最新音轨上的手动拖动覆盖更早的快进", async () => {
+  const { result, start, emit, actions, command, opts } = suite();
+  const revision = start();
+  emit(state({ revision }));
+  let finish!: (s: NativeAudioState) => void;
+  command.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }))
+    .mockResolvedValueOnce(state({ revision, sequence: 3, positionMs: 3000 }));
+  const { transport } = result.current;
+  await act(async () => {
+    transport.playAt(1);
+    transport.seekBy(15);
+    transport.issue({ op: "previous" });
+    transport.seekBy(15);
+    transport.clock.transport.seek(25);
+    transport.seekBy(-5);
+  });
+  await act(async () => finish(state({ revision, sequence: 2, index: 1 })));
+  expect(actions("seek")).toEqual([{ op: "seek", revision, positionMs: 20000 }]);
+  expect(opts.onPlaybackIntent).toHaveBeenCalledOnce();
+  expect(result.current.session?.track).toBe(a);
+});
+
+it("切歌途中锁屏选曲生效，旧切歌请求的拒绝不能再覆盖播放状态", async () => {
+  const { result, start, emit, actions, command } = suite();
+  const revision = start();
+  emit(state({ revision }));
+  command.mockRejectedValueOnce(new Error("rejected"));
+  act(() => {
+    result.current.transport.issue({ op: "next" });
+    result.current.transport.seekBy(15);
+  });
+  emit(state({ revision, sequence: 2, id: 2, index: 1, remoteControl: true }));
+  emit(state({ revision, sequence: 3, id: 2, index: 1, positionMs: 4000 }));
+  await act(async () => {});
+  expect(actions("seek")).toHaveLength(0);
+  expect(result.current.session?.track).toBe(b);
+  expect(result.current.transport.clock.position()).toBe(4);
+  expect(result.current.transport.playing).toBe(true);
+});
+
+it.each(["系统暂停", "自动换轨", "停止", "拒绝", "空回执", "播放失败", "过期回执"])(
+  "切歌时遇到%s，后到的回执不能把之前的快进带到当前音轨", async mode => {
+    const { result, start, emit, actions, command } = suite();
+    const revision = start();
+    emit(state({ revision, sequence: 2 }));
+    const target = state({ revision, sequence: 3, index: 1, id: 2 });
+    if (mode === "拒绝") command.mockRejectedValueOnce(new Error("rejected"));
+    else if (mode === "空回执") command.mockResolvedValueOnce(null);
+    else command.mockResolvedValueOnce(mode === "播放失败" ? { ...target, phase: "error" } :
+      mode === "过期回执" ? { ...target, sequence: 1 } : target);
+    act(() => {
+      result.current.transport.issue({ op: "next" });
+      result.current.transport.seekBy(15);
+      if (mode === "系统暂停") {
+        emit({ ...target, sequence: 4, remoteControl: true, autoplay: false, phase: "paused" });
+        emit({ ...target, sequence: 5, autoplay: false, phase: "paused" });
+      }
+      if (mode === "自动换轨") emit(state({ revision, sequence: 4, id: 3 }));
+    });
+    if (mode === "停止") act(() => result.current.stop());
+    await act(async () => {});
+    expect(actions("seek")).toHaveLength(0);
+    if (mode === "系统暂停") expect(result.current.transport.playing).toBe(false);
+    if (mode !== "停止") {
+      emit(state({ revision, sequence: 6 }));
+      act(() => result.current.transport.seekBy(5));
+      expect(actions("seek")).toEqual([{ op: "seek", revision, positionMs: 17000 }]);
+    }
+  });
 
 it("授权拒绝与断网不直连，只有明确的解码交接可以走网页路径", () => {
   const {result,start,emit,actions,opts}=suite();

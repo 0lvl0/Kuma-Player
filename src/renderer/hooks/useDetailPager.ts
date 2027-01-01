@@ -19,18 +19,18 @@ export function detailTurn(library: HTMLElement, startY: number, direction: 1 | 
   const tabs = library.querySelector<HTMLElement>('[role="tablist"]');
   // Use the sticky header's actual position. Side margins and the space below
   // a short list belong to the same page as the rows.
-  if (direction === 1 && (!tabs || startY < tabs.getBoundingClientRect().top)) return "back";
-  return pagers.get(library)?.(-direction) ?? (direction === 1 ? "back" : "stop");
+  if (!tabs || (direction === 1 && startY < tabs.getBoundingClientRect().top)) return;
+  return pagers.get(library)?.(-direction);
 }
 
 export function useDetailPager<T extends string>(
   library: RefObject<HTMLElement | null>, tabs: readonly { id: T }[], active: T | undefined, select: (tab: T) => void,
-  retain: readonly T[],
+  retain: readonly T[], resolveOffset?: (tab: T) => number | undefined,
 ) {
-  const [preview, setPreview] = useState<{ id: T; step: number; top: number; height: number }>();
+  const [preview, setPreview] = useState<{ id: T; step: number; top: number; height: number; saved: number }>();
   const [prepared, setPrepared] = useState<T[]>(() => active && retain.includes(active) ? [active] : []);
   const offsets = useRef(new Map<T, number>());
-  const restore = useRef<{ id: T; scrollTop: number } | undefined>(undefined);
+  const restore = useRef<{ id: T; base: number; saved: number } | undefined>(undefined);
   if (active && retain.includes(active) && !prepared.includes(active)) setPrepared([...prepared, active]);
   const pending = !preview ? retain.find(id => !prepared.includes(id)) : undefined;
 
@@ -83,15 +83,47 @@ export function useDetailPager<T extends string>(
     // Reserve only the visible part of a short pane. Apply a deep position
     // after mounting its rows so a shorter outgoing pane cannot clamp it.
     detail.style.minHeight = base ? `calc(100% + ${base}px)` : "";
-    restore.current = hidden || saved ? { id, scrollTop: base + saved } : undefined;
+    restore.current = hidden || saved ? { id, base, saved } : undefined;
   };
 
+  // Resolve a reflowed pane after its rows mount. A preview only moves its
+  // own wrapper, never the shared scroll surface of the outgoing tab.
+  const offset = (id: T, saved: number) => saved ? resolveOffset?.(id) ?? saved : 0;
   useLayoutEffect(() => {
     const next = restore.current;
     restore.current = undefined;
     const stack = library.current?.closest<HTMLElement>(".detail-stack");
-    if (stack && next && next.id === active) stack.scrollTop = next.scrollTop;
+    if (!stack || !next || next.id !== active) return;
+    stack.scrollTop = next.base + offset(next.id, next.saved);
+
+    // At the very start of a new pane a taller hero can unpin the tabs.
+    // Preserve that boundary only while the user hasn't moved away from it.
+    if (next.saved || !next.base || typeof ResizeObserver === "undefined") return;
+    const bar = library.current?.querySelector<HTMLElement>('[role="tablist"]');
+    const detail = library.current?.closest<HTMLElement>(".work-detail");
+    const hero = detail?.querySelector(".work-detail-hero");
+    if (!bar || !detail || !hero) return;
+    let placed = stack.scrollTop;
+    const resize = new ResizeObserver(() => {
+      if (stack.scrollTop !== placed) return resize.disconnect();
+      const gap = bar.getBoundingClientRect().top - stack.getBoundingClientRect().top - parseFloat(getComputedStyle(bar).top);
+      if (gap > 1) {
+        detail.style.minHeight = `calc(100% + ${placed + gap}px)`;
+        stack.scrollTop = placed + gap;
+        placed = stack.scrollTop;
+      }
+    });
+    resize.observe(hero);
+    return () => resize.disconnect();
   }, [active, library]);
+
+  useLayoutEffect(() => {
+    if (!preview?.saved) return;
+    const saved = resolveOffset?.(preview.id);
+    if (saved === undefined) return;
+    const pane = library.current?.querySelector<HTMLElement>('.work-detail-tab-panel[inert]:not([hidden])');
+    if (pane) pane.style.top = preview.top + preview.saved - saved + "px";
+  }, [library, preview]);
 
   const turn = useEffectEvent((step: number): TabTurn | undefined => {
     const index = tabs.findIndex(tab => tab.id === active);
@@ -107,7 +139,7 @@ export function useDetailPager<T extends string>(
     const destination = to.getBoundingClientRect();
     const distance = destination.left - origin.left;
     const scale = (destination.width - origin.width) / (marker.offsetWidth || 1);
-    const { top, height } = placement(next.id, bar, strip);
+    const { top, height, saved, hidden } = placement(next.id, bar, strip);
     const keep = retain.includes(next.id);
     const pane = keep && strip.querySelector<HTMLElement>(`[data-detail-pane="${next.id}"]`);
     return {
@@ -118,7 +150,7 @@ export function useDetailPager<T extends string>(
       preview: show => {
         if (!pane) {
           if (show && keep) setPrepared(ids => ids.includes(next.id) ? ids : [...ids, next.id]);
-          setPreview(show ? { id: next.id, step, top, height } : undefined);
+          setPreview(show ? { id: next.id, step, top, height, saved } : undefined);
           return;
         }
         // The pane is already inert. Only move its wrapper. A cancelled
@@ -126,7 +158,7 @@ export function useDetailPager<T extends string>(
         viewport.style.minHeight = show ? height + "px" : "";
         pane.hidden = !show && !pane.hasAttribute("role");
         pane.toggleAttribute("data-neighbour", show);
-        pane.style.top = show ? top + "px" : "";
+        pane.style.top = show ? hidden - offset(next.id, saved) + "px" : "";
         pane.style.translate = show ? `${step * 100}% 0` : "";
       },
       select: () => switchTab(next.id),

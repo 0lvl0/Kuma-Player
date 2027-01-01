@@ -13,7 +13,11 @@
   aspect-ratio: 4 / 3;
 }
 
-.app-shell [data-tauri-stage] > .work-detail-hero-copy {
+.work-detail-column {
+  display: contents;
+}
+
+.app-shell [data-tauri-stage] .work-detail-hero-copy {
   grid-area: 1 / 2;
   gap: 13px;
   padding-top: 0;
@@ -22,6 +26,30 @@
 .app-shell [data-tauri-stage] .work-detail-stage-title {
   min-width: 0;
   flex: 1;
+}
+
+.app-shell .work-edit-feedback {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--fs-danger);
+  font-size: 13px;
+}
+
+.app-shell .work-edit-feedback button {
+  min-height: 36px;
+  border: 0;
+  padding: 0;
+  color: var(--fs-accent);
+  background: transparent;
+  cursor: pointer;
+}
+
+:where(html[data-mouse-hover]) .app-shell .work-edit-feedback button:hover {
+  text-decoration: underline;
 }
 
 .app-shell [data-tauri-stage] .work-detail-stage-title h1 {
@@ -57,7 +85,7 @@
   transform: rotate(180deg);
 }
 
-.app-shell [data-tauri-stage] .work-detail-title-toggle:hover {
+:where(html[data-mouse-hover]) .app-shell [data-tauri-stage] .work-detail-title-toggle:hover {
   color: var(--fs-accent-hover);
   text-decoration: underline;
   text-underline-offset: 3px;
@@ -83,7 +111,7 @@
   gap: clamp(8px, 1.4vw, 18px);
 }
 
-.app-shell [data-tauri-stage] > .work-detail-actions {
+.app-shell [data-tauri-stage] .work-detail-actions {
   grid-area: 2 / 2;
   align-self: end;
   min-width: 0;
@@ -93,7 +121,7 @@
   flex-wrap: wrap-reverse;
 }
 
-.app-shell [data-tauri-stage] > .work-detail-actions:empty {
+.app-shell [data-tauri-stage] .work-detail-actions:empty {
   display: none;
 }
 
@@ -135,22 +163,28 @@
     justify-self: center;
     max-width: 320px;
   }
-  .app-shell [data-tauri-stage] > .work-detail-hero-copy {
+  .app-shell [data-tauri-stage] .work-detail-hero-copy {
     grid-area: 3 / 1;
   }
-  .app-shell [data-tauri-stage] > .work-detail-actions {
+  .app-shell [data-tauri-stage] .work-detail-actions {
     grid-area: 4 / 1;
     flex-wrap: wrap;
   }
 }
 
-/* Keep vertical scrolling native. The detail owns horizontal movement only
-   after direction lock. Nested scrollable controls keep their own pan. */
-.detail-stack:has(.work-detail-library) { touch-action: pan-y pinch-zoom; }
 .work-detail-viewport { overflow: clip; }
 .work-detail-strip { position: relative; }
 .work-detail-strip[data-turning] { pointer-events: none; }
 .work-detail-strip > [data-neighbour] { position: absolute; inset-inline: 0; }
+
+.app-shell .work-detail-tree-error {
+  display: block;
+  overflow: hidden;
+  color: var(--fs-text-muted);
+  font-size: 12px;
+  line-height: 14px;
+  text-overflow: ellipsis;
+}
 
 /* Only bounded desktop panes get a laid-out, non-interactive offscreen
    position. Keep them outside the active page's scroll height. */

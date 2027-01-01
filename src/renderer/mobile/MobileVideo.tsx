@@ -1,5 +1,5 @@
 import { ArrowClockwise, ArrowCounterClockwise, DeviceRotate, Pause, Play } from "@phosphor-icons/react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { currentSubtitleText } from "../subtitleTimeline";
 import { PlayerNotice } from "../components/PlayerNotice";
 import { SleepTimerButton } from "../components/SleepTimerButton";
@@ -21,8 +21,9 @@ export function MobileVideo(player: MobilePlayerProps) {
   const [turn, setTurn] = useState<"portrait" | "landscape" | undefined>();
   const [visible, setVisible] = useState(true);
   const [touching, setTouching] = useState(false);
+  const [keyboardActive, setKeyboardActive] = useState(false);
   const { tap, hint, cancelTap } = useVideoTaps(docked ? null : mediaUrl, () => setVisible(current => !current), player);
-  const show = visible || !!panels.sheet || !!playbackError || !!player.buffering;
+  const show = visible || keyboardActive || !!panels.sheet || !!playbackError || !!player.buffering;
   const comic = isVoiceComicWork(work);
   const title = (comic ? work.title : trackName) || work.title || work.externalId || "正在播放视频";
   const cue = !docked && subtitleVisible && !comic
@@ -32,14 +33,44 @@ export function MobileVideo(player: MobilePlayerProps) {
     setVisible(true);
     setTouching(false);
     setTurn(undefined);
-    if (docked) panels.close();
+    if (docked) {
+      setKeyboardActive(false);
+      panels.close();
+    }
   }, [docked, mediaUrl, panels.close]);
 
   useEffect(() => {
-    if (docked || !visible || touching || !playing || panels.sheet || player.buffering || playbackError) return;
+    if (docked || !visible || touching || keyboardActive || !playing || panels.sheet || player.buffering || playbackError) return;
     const timeout = window.setTimeout(() => setVisible(false), 3000);
     return () => window.clearTimeout(timeout);
-  }, [visible, touching, playing, panels.sheet, player.buffering, playbackError, docked, mediaUrl]);
+  }, [visible, touching, keyboardActive, playing, panels.sheet, player.buffering, playbackError, docked, mediaUrl]);
+
+  function revealForKeyboard() {
+    cancelTap();
+    setKeyboardActive(true);
+    setVisible(true);
+  }
+
+  // While the controls are inert the stage itself is the Tab entry point.
+  // Move straight to a real control once it is focusable again.
+  useLayoutEffect(() => {
+    if (!docked && show && keyboardActive && stage.current === document.activeElement) {
+      stage.current?.querySelector<HTMLButtonElement>(".now-playing-video-back")?.focus({ preventScroll: true });
+    }
+  }, [docked, show, keyboardActive]);
+
+  const back = useEffectEvent(onBack);
+  useEffect(() => {
+    if (docked || panels.sheet) return;
+    function escape(event: KeyboardEvent) {
+      if (event.defaultPrevented || event.key !== "Escape" || event.isComposing || event.keyCode === 229
+        || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey || document.querySelector('[aria-modal="true"]')) return;
+      event.preventDefault();
+      back();
+    }
+    document.addEventListener("keydown", escape);
+    return () => document.removeEventListener("keydown", escape);
+  }, [docked, panels.sheet]);
 
   useEffect(() => {
     const media = window.matchMedia?.("(orientation: landscape)");
@@ -60,7 +91,15 @@ export function MobileVideo(player: MobilePlayerProps) {
       aria-label={docked ? undefined : "正在播放详情"}>
     <div className={"now-playing-video-stage " + (show ? "controls-visible" : "controls-hidden")}
         data-controls-visible={show} data-video-turn={!docked ? turn : undefined} ref={stage}
+        tabIndex={docked ? undefined : show ? -1 : 0}
+        onFocusCapture={event => {
+          if (!docked && event.target.matches(":focus-visible")) revealForKeyboard();
+        }}
+        onBlurCapture={event => {
+          if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setKeyboardActive(false);
+        }}
         onPointerDown={event => {
+          setKeyboardActive(false);
           if (event.target !== event.currentTarget && event.target !== videoRef.current) {
             cancelTap();
             setTouching(true);
@@ -70,8 +109,14 @@ export function MobileVideo(player: MobilePlayerProps) {
         onPointerCancel={() => setTouching(false)}
         onPointerUp={() => setTouching(false)}
         onKeyDown={event => {
-          if (!docked && event.key === "Escape" && !panels.sheet) onBack();
-          setVisible(true);
+          if (docked || event.defaultPrevented || event.key === "Escape") return;
+          if (event.target === event.currentTarget) {
+            // A tap can leave focus on the stage. Let Shift+Tab arrive as
+            // one gesture and don't step past the newly focused back button.
+            if (["Shift", "Control", "Alt", "Meta"].includes(event.key)) return;
+            if (event.key === "Tab") event.preventDefault();
+          }
+          revealForKeyboard();
         }}
         onClick={event => {
           if (docked || (event.target !== event.currentTarget && event.target !== videoRef.current)) return;

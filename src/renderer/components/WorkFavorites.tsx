@@ -1,5 +1,5 @@
 import { Heart } from "@phosphor-icons/react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { replaceEqualDeep, useQuery, useQueryClient } from "@tanstack/react-query";
 import { createContext, useCallback, useContext, useMemo, useRef, useState } from "react";
 import { channels } from "../../main/ipc/channels";
 import { isAsmrServerUrl } from "../../shared/kikoeruProvider";
@@ -9,6 +9,8 @@ import { upstreamWorkId } from "../hooks/useKikoeruLibrary";
 import { getWorkTiming, normalizeWorkMetadata } from "./workMetadata";
 
 type Card = LibraryWorkSummary | Pick<LibraryWorkSummary, "id" | "title">;
+type FavoriteEdit = (entries: FavoriteWork[]) => FavoriteWork[];
+type FavoriteRead = { result?: FavoriteWork[]; edits: FavoriteEdit[] };
 const queryKey = [channels.favoriteList];
 const empty: FavoriteWork[] = [];
 
@@ -49,14 +51,34 @@ export function resolveFavorites(entries: FavoriteWork[], library: LibraryWorkSu
 export function useWorkFavorites(reportError: (message: string) => void) {
   const client = useQueryClient();
   const pending = useRef(new Set<string>());
-  const { data: entries = empty, isError, isPending, isFetching, refetch } = useQuery({
+  const reading = useRef<FavoriteRead | null>(null);
+  const { data, isError, isPending, refetch } = useQuery({
     queryKey, staleTime: Infinity, retry: false, networkMode: "always",
     queryFn: async () => {
-      const result = await api.invoke<FavoriteWork[]>(channels.favoriteList);
-      if (!Array.isArray(result)) throw new Error("读取喜欢的作品失败。");
-      return result;
+      const read: FavoriteRead = { edits: [] };
+      reading.current = read;
+      try {
+        const result = await api.invoke<FavoriteWork[]>(channels.favoriteList);
+        if (!Array.isArray(result)) throw new Error("读取喜欢的作品失败。");
+        read.result = result;
+        return result;
+      } catch (error) {
+        if (reading.current === read) reading.current = null;
+        throw error;
+      }
+    },
+    // A save can finish even between queryFn resolving and the query committing
+    // its snapshot. Replay confirmed edits at publication, never on manual sets.
+    structuralSharing(previous, incoming) {
+      const read = reading.current;
+      if (read?.result && incoming === read.result) {
+        reading.current = null;
+        incoming = read.edits.reduce((rows, edit) => edit(rows), read.result);
+      }
+      return replaceEqualDeep(previous, incoming);
     },
   });
+  const entries = data ?? empty;
   const toggle = useCallback(async (work: Card, liked: boolean) => {
     const id = favoriteId(work);
     if (pending.current.has(id)) return;
@@ -64,10 +86,12 @@ export function useWorkFavorites(reportError: (message: string) => void) {
     try {
       const entry: FavoriteWork = { id, remote: liked ? remoteWorkSnapshot(work) : null };
       await api.invoke(channels.favoriteSet, { ...entry, liked });
-      client.setQueryData<FavoriteWork[]>(queryKey, (current = empty) => {
+      const edit = (current: FavoriteWork[] = empty) => {
         const others = current.filter(item => item.id !== id);
         return liked ? [entry, ...others] : others;
-      });
+      };
+      reading.current?.edits.push(edit);
+      client.setQueryData<FavoriteWork[]>(queryKey, edit);
     } catch {
       reportError("未能保存喜欢的作品，请重试。");
     } finally {
@@ -75,21 +99,21 @@ export function useWorkFavorites(reportError: (message: string) => void) {
     }
   }, [client, reportError]);
   const controls = useMemo(() => ({
-    ids: new Set(entries.map(entry => entry.id)), toggle, disabled: isError || isFetching,
-  }), [entries, toggle, isError, isFetching]);
+    ids: new Set(entries.map(entry => entry.id)), toggle, disabled: !data,
+  }), [entries, toggle, data]);
   return { entries, controls, refetch, isError, isPending };
 }
 
 export const FavoriteContext = createContext<ReturnType<typeof useWorkFavorites>["controls"] | null>(null);
 
-export function FavoriteButton({ work }: { work: Card }) {
+export function FavoriteButton({ work, label = work.title || work.id }: { work: Card; label?: string }) {
   const favorites = useContext(FavoriteContext);
   const [saving, setSaving] = useState(false);
   if (!favorites) return null;
   const liked = favorites.ids.has(favoriteId(work));
   const action = liked ? "取消喜欢" : "加入我喜欢的";
   return <button type="button" className="work-favorite" data-context-action={liked ? "unlike" : "like"} aria-pressed={liked} disabled={saving || favorites.disabled}
-    title={window.dlsitePlayer?.isTauri ? undefined : action} aria-label={`${action} ${work.title || work.id}`}
+    title={window.dlsitePlayer?.isTauri ? undefined : action} aria-label={`${action} ${label}`}
     onClick={async () => {
       setSaving(true);
       await favorites.toggle(work, !liked);

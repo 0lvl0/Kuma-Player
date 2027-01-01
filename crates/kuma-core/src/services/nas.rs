@@ -474,6 +474,8 @@ fn validate_status(mut data: Value, p: &Profile) -> Result<Value, String> {
 
 pub(super) async fn inventory(core: &Arc<Core>, p: &Profile, id: &str) -> Result<Value, String> {
     let mut result = request(core, p, "/api/inventory", Some(&json!({"workId":id}))).await?;
+    // Older services report only whether a matching directory was found.
+    let media = result.get("mediaStatus").cloned();
     fields(
         &mut result,
         &[
@@ -499,10 +501,21 @@ pub(super) async fn inventory(core: &Arc<Core>, p: &Profile, id: &str) -> Result
     if !result["job"].is_null() {
         validate_job(&mut result["job"], &p.token)?;
     }
+    if let Some(status) = media {
+        match status.as_str() {
+            Some("present") if result["inLibrary"] == true && result["state"] == "exists" => {}
+            Some("placeholder" | "link" | "unreadable")
+                if result["inLibrary"].is_null() && result["state"] != "missing" => {}
+            _ => return Err(INVALID.into()),
+        }
+        result["mediaStatus"] = status;
+    }
     if work_id(&result["workId"])? != id
         || (!result["job"].is_null() && work_id(&result["job"]["workId"])? != id)
         || (result["state"] == "missing"
-            && (result["inLibrary"] != false || result["indexed"] != false))
+            && (result["inLibrary"] != false
+                || result["indexed"] != false
+                || !result["destination"].is_null()))
         || (result["state"] == "exists" && result["inLibrary"] != true && result["indexed"] != true)
     {
         return Err("NAS 仓检响应不一致，请升级下载服务后重试。".into());

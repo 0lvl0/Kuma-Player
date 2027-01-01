@@ -44,7 +44,7 @@ interface TimelineProps {
 export function PlaybackTimeline({ video = false, position, duration, onSeek, scrub }: TimelineProps) {
   const [hover, setHover] = useState<number | null>(null);
   const total = Number.isFinite(duration) && duration > 0 ? duration : 0;
-  const { draft, begin, change, mediaUrl } = useScrubGesture(total, onSeek, scrub);
+  const { draft, begin, change, mediaUrl, inputRevision } = useScrubGesture(total, onSeek, scrub);
   const elapsed = draft ?? (Number.isFinite(position) ? Math.max(0, position) : 0);
   const fraction = total ? Math.min(1, elapsed / total) : 0;
   const preview = draft === null ? hover : fraction;
@@ -56,20 +56,20 @@ export function PlaybackTimeline({ video = false, position, duration, onSeek, sc
       <span className="player-time">{currentLabel}</span>
       <div className="playback-scrubber">
         <input
-          key={mediaUrl}
+          key={`${inputRevision}:${mediaUrl ?? ""}`}
           aria-label={video ? "播放详情进度" : "播放进度"}
           aria-valuetext={`${currentLabel} / ${durationLabel}`}
           className="playback-range"
           disabled={!total}
           max={total}
           min="0"
-          onPointerDown={begin && ((event) => {
+          onPointerDown={(event) => {
             setHover(null);
-            begin(event);
-          })}
+            begin?.(event);
+          }}
           onChange={(event) => change(event.currentTarget.valueAsNumber)}
           onPointerMove={(event) => {
-            if (!total || (begin && (draft !== null || event.buttons))) return;
+            if (event.pointerType !== "mouse" || !total || (begin && (draft !== null || event.buttons))) return;
             const { left, width } = event.currentTarget.getBoundingClientRect();
             // Chromium maps the two range endpoints to the centers of the 12px thumbs.
             const fraction = (event.clientX - left - 6) / Math.max(1, width - 12);
@@ -83,7 +83,8 @@ export function PlaybackTimeline({ video = false, position, duration, onSeek, sc
           value={Math.min(elapsed, total)}
         />
         {preview !== null && total > 0 && (
-          <div aria-hidden="true" className="playback-preview" style={{ left: `${preview * 100}%` }}>
+          <div aria-hidden="true" className="playback-preview" data-hover={draft === null || undefined}
+            style={{ left: `${preview * 100}%` }}>
             {formatTime(draft ?? preview * total)}
           </div>
         )}
@@ -129,7 +130,7 @@ export function TransportButtons({
             aria-pressed={Boolean(queueActions?.restore)}
             disabled={!queueActions?.shuffle && !queueActions?.restore}
             onClick={queueActions?.restore ?? queueActions?.shuffle}
-            title={queueActions?.restore ? "关闭随机播放，恢复之前的队列" : "随机播放当前作品，优先保留当前音频格式"}
+            title={queueActions?.restore ? "关闭随机播放，恢复之前的队列" : "随机播放当前队列，优先保留当前音频格式"}
             type="button"
           >
             <Shuffle aria-hidden="true" size={21} weight="bold" />
@@ -327,15 +328,16 @@ export const PlaybackQueue = memo(function PlaybackQueue({ queue, queueIndex, pa
         <ol className="player-queue-list" ref={listRef}>
           {queue.map((item, index) => {
             const active = index === queueIndex;
+            const work = actions?.workFor?.(item);
             const parts = item.relativePath.split(/[\\/]/);
             const file = parts.pop() || "未命名媒体";
             const title = file.replace(/\.[^.]+$/, "");
             const format = file.match(/\.([a-z0-9]{2,5})$/i)?.[1].toUpperCase();
             const chapter = parts[parts.length - 1];
-            const detail = [format, chapter?.toUpperCase() === format ? null : chapter].filter(Boolean).join(" · ");
+            const detail = [work?.label, format, chapter?.toUpperCase() === format ? null : chapter].filter(Boolean).join(" · ");
             return (
               <li
-                key={`${item.path}:${item.relativePath}`}
+                key={`${work?.id ?? ""}\0${item.path}:${item.relativePath}`}
                 data-menu-open={menuIndex === index || undefined}
                 onContextMenu={canMove || onPlay ? event => setMenu({ item, ...menuPoint(event) }) : undefined}
                 className={dragFrom === index ? "dragging" : dragFrom !== null && dragOver === index
@@ -372,7 +374,7 @@ export const PlaybackQueue = memo(function PlaybackQueue({ queue, queueIndex, pa
                 <button
                   aria-keyshortcuts={canMove ? "Alt+ArrowUp Alt+ArrowDown Alt+Home Alt+End" : undefined}
                   aria-description={item.relativePath}
-                  aria-label={`播放队列第 ${index + 1} 项：${title}`}
+                  aria-label={`播放队列第 ${index + 1} 项：${work ? work.label + "，" : ""}${title}`}
                   aria-pressed={active}
                   className={active ? "active" : ""}
                   onClick={() => onPlay?.(index)}
@@ -380,7 +382,7 @@ export const PlaybackQueue = memo(function PlaybackQueue({ queue, queueIndex, pa
                   type="button"
                 >
                   <span>{String(index + 1).padStart(2, "0")}</span>
-                  <strong title={item.relativePath}>
+                  <strong title={work ? work.label + "\n" + item.relativePath : item.relativePath}>
                     {formatTrackTitle(title, index)}
                     {detail && <span className="queue-track-detail">{detail}</span>}
                   </strong>

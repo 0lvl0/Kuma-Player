@@ -1,9 +1,11 @@
-import { act, renderHook } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { LibraryMediaItem, LibraryWorkSummary } from "../../../src/shared/types";
 import { rememberPlayback, resumeTarget } from "../../../src/renderer/playbackHistory";
 import { usePlaybackSession } from "../../../src/renderer/hooks/usePlaybackSession";
+import { PlaybackQueue } from "../../../src/renderer/components/PlaybackControls";
+import { MobileQueueSheet } from "../../../src/renderer/mobile/MobileTransport";
 
 function media(id: string, type: LibraryMediaItem["type"] = "audio"): LibraryMediaItem {
   return {
@@ -39,7 +41,89 @@ function work(mediaFiles: LibraryMediaItem[]): LibraryWorkSummary {
 }
 
 describe("usePlaybackSession", () => {
-  afterEach(() => localStorage.clear());
+  afterEach(() => {
+    localStorage.clear();
+    vi.unstubAllGlobals();
+  });
+
+  it.each(["桌面", "移动"])("%s混合队列重排后能看到并读出所属作品，同名同路径也能区分", (device) => {
+    const albums = ["夜间列车", "海边的旅店", "海边的旅店"].map((title, i) => ({
+      ...work([media("WAV/01.wav")]), id: "local:" + i, title,
+    }));
+    const { result } = renderHook(() => usePlaybackSession());
+    act(() => albums.forEach(album => result.current.enqueue(album, album.mediaFiles[0], "end")));
+    const view = () => {
+      const { session, queueActions, playAt } = result.current;
+      const { queue, queueIndex } = session!;
+      return device === "移动"
+        ? <MobileQueueSheet inline close={vi.fn()} player={{ queue, queueIndex, queueActions, playing: false, onPlayQueueItem: playAt }} />
+        : <PlaybackQueue queue={queue} queueIndex={queueIndex} paused actions={queueActions} onPlay={playAt} />;
+    };
+    const { rerender } = render(view());
+    const second = () => screen.getByRole("button", { name: /^播放队列第 2 项/ });
+    expect(screen.getByRole("button", { name: /^播放队列第 1 项/ })).toHaveTextContent("夜间列车");
+    expect(second()).toHaveAccessibleName(/本地 1 · 海边的旅店/);
+    expect(second()).toHaveTextContent("本地 1 · 海边的旅店");
+    fireEvent.keyDown(second(), { key: "ArrowDown", altKey: true });
+    rerender(view());
+    expect(second()).toHaveAccessibleName(/本地 2 · 海边的旅店/);
+    expect(second()).toHaveTextContent("本地 2 · 海边的旅店");
+    fireEvent.click(second());
+    expect(result.current.session?.work).toBe(albums[2]);
+    act(() => {
+      result.current.queueActions.remove!(2);
+      result.current.queueActions.remove!(0);
+    });
+    rerender(view());
+    expect(result.current.queueActions.workFor).toBeUndefined();
+    expect(screen.getByRole("button", { name: /^播放队列第 1 项/ })).not.toHaveTextContent("海边的旅店");
+  });
+
+  it.each([
+    ["缺失", undefined],
+    ["异常", () => { throw new Error(); }],
+    ["拒绝", () => Promise.reject(new Error())],
+    ["返回重复索引", async () => [0, 0]],
+  ] as const)("随机命令%s时只合并同作品的同名不同格式，切歌还原后保持归属", async (_, shuffleQueue) => {
+    vi.stubGlobal("dlsitePlayer", { shuffleQueue });
+    const current = media("MP3/01.mp3"), alternate = media("WAV/01.wav"), other = media("WAV/01.wav");
+    const first = work([current, alternate]);
+    const second = { ...work([other]), id: "work-2", sourceType: "kikoeru" as const, rootPaths: ["https://api.asmr-200.com"] };
+    const { result } = renderHook(() => usePlaybackSession());
+    act(() => result.current.start({ work: first, track: current }));
+    act(() => result.current.enqueue(second, other, "end"));
+    await act(async () => result.current.queueActions.shuffle!());
+    expect(result.current.session?.queue).toHaveLength(2);
+    expect(result.current.session?.queue[0]).toBe(current);
+    expect(result.current.session?.queue[1]).toBe(other);
+    expect(result.current.queueActions.workFor?.(other)?.label).toContain("ASMR.ONE");
+    act(() => result.current.next());
+    act(() => result.current.queueActions.restore!());
+    expect(result.current.session?.queue).toEqual([current, alternate, other]);
+    expect(result.current.session?.queueIndex).toBe(2);
+    expect(result.current.session?.work).toBe(second);
+  });
+
+  it("混合队列打乱后不显示已隐藏作品的标识，迟到的失败也不能打断主动切歌", async () => {
+    const first = work([media("01.mp3"), media("02.mp3")]);
+    const video = { ...work([media("01.mp4", "video")]), id: "video", title: null, rjCode: "RJ123456" };
+    const { result } = renderHook(() => usePlaybackSession());
+    act(() => result.current.start({ work: first, track: first.mediaFiles[0] }));
+    act(() => result.current.enqueue(video, video.mediaFiles[0], "end"));
+    const mixed = result.current.session?.queue;
+    let reject!: () => void;
+    vi.stubGlobal("dlsitePlayer", { shuffleQueue: () => new Promise((_, fail) => { reject = fail; }) });
+    act(() => result.current.queueActions.shuffle!());
+    act(() => result.current.playAt(1));
+    await act(async () => reject());
+    expect(result.current.session?.queue).toBe(mixed);
+    expect(result.current.session?.track).toBe(first.mediaFiles[1]);
+    vi.unstubAllGlobals();
+    act(() => result.current.queueActions.shuffle!());
+    expect(result.current.queueActions.workFor).toBeUndefined();
+    act(() => result.current.queueActions.restore!());
+    expect(result.current.queueActions.workFor?.(video.mediaFiles[0])?.label).toBe("RJ123456");
+  });
 
   it("文件点播替换已有临时队列，刷新和还原不引入子目录，也不覆盖作品的手动顺序", () => {
     const [a, b, child] = ["A/1.wav", "A/2.wav", "A/YES/3.wav"].map(name => media(name));

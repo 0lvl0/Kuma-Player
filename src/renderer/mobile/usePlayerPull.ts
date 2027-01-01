@@ -108,6 +108,7 @@ function attach(section: HTMLElement, options: () => PullOptions) {
 
   function interrupt() {
     if (!touch && !preview && !committed) return;
+    if (touch) suppressClick = true;
     if (touch?.axis === "page") touch.paging?.end(0, 0, true, touch.time);
     touch = null;
     if (section.dataset.pulling !== "button") clear();
@@ -121,7 +122,16 @@ function attach(section: HTMLElement, options: () => PullOptions) {
       return;
     }
     const target = event.target;
-    if (!(target instanceof Element) || target.closest("button, input, select, textarea")) return;
+    if (!(target instanceof Element)) return;
+    const control = target.closest("button, input, select, textarea");
+    if (control) {
+      // The locate button's ::after stretches over the title. Only the button
+      // itself is a dedicated control; let a drag on the title pull as usual.
+      if (!control.matches(".playing-title-link > button")) return;
+      const box = control.getBoundingClientRect();
+      if (event.clientX >= box.left && event.clientX < box.right &&
+          event.clientY >= box.top && event.clientY < box.bottom) return;
+    }
     const { enabled, reel } = options();
     const art = target.closest(".mobile-reel");
     const paging = art && (enabled || art.closest(".mobile-art-viewer")) ? reel?.current : null;

@@ -3,6 +3,7 @@ use std::fs;
 use tempfile::{tempdir, TempDir};
 
 mod catalog;
+mod identity;
 mod local_roots;
 mod read_only;
 
@@ -243,6 +244,28 @@ async fn scan_defers_file_manifests_and_reloads_only_the_selected_work() {
 }
 
 #[tokio::test]
+async fn blank_title_does_not_replace_the_name_or_mark_it_as_a_manual_override() {
+    let (_tmp, core, path) = fixture();
+    fs::write(path.join("track.mp3"), b"audio").unwrap();
+    let scanned = scan(&core, &path, 0).await;
+    let id = &scanned["works"][0]["id"];
+    let before = invoke(&core, "library:listWorks", Value::Null).await;
+    for empty in ["", "   ", "\t　"] {
+        let result = dispatch(
+            &core,
+            "library:updateWork",
+            json!({"stableId":id,"title":empty}),
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(
+            invoke(&core, "library:listWorks", Value::Null).await,
+            before
+        );
+    }
+}
+
+#[tokio::test]
 async fn local_edits_resume_and_collections_survive_rescan_and_restart() {
     let (tmp, core, path) = fixture();
     fs::write(path.join("music.mp3"), b"sound").unwrap();
@@ -479,7 +502,7 @@ async fn cancelled_scan_keeps_the_old_index_and_completed_scan_reconciles_it() {
             weak.upgrade()
                 .unwrap()
                 .scan
-                .control("library:scanPause")
+                .control("library:scanPause", None)
                 .unwrap();
         }
         if channel == "library:scanProgress" && data["phase"] == "paused" {
@@ -512,6 +535,206 @@ async fn cancelled_scan_keeps_the_old_index_and_completed_scan_reconciles_it() {
         .unwrap()
         .iter()
         .any(|w| w["title"] == "renamed"));
+}
+
+#[tokio::test]
+async fn mobile_import_pauses_mid_file_and_stop_discards_only_its_own_batch() {
+    let (_dir, core, library) = fixture();
+    let source = library.join("album.wav");
+    let data = vec![8; 1024 * 1024];
+    fs::write(&source, &data).unwrap();
+    let previous = scan(&core, &library, 1).await;
+    let weak = Arc::downgrade(&core);
+    let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
+    core.events(move |channel, data| {
+        if channel != "library:scanProgress" {
+            return;
+        }
+        if data["phase"] == "copying" && data["copiedBytes"].as_u64().is_some_and(|n| n > 0) {
+            weak.upgrade()
+                .unwrap()
+                .scan
+                .control("library:scanPause", data["batch"].as_u64())
+                .unwrap();
+        }
+        if data["phase"] == "paused" {
+            let _ = send.send(data);
+        }
+    });
+    let owner = core.clone();
+    let input = source.clone();
+    let worker = tokio::spawn(async move {
+        import_files(
+            &owner,
+            vec![input],
+            |_| Ok("album.wav".into()),
+            |file, _| Ok(Some(fs::File::open(file).unwrap())),
+        )
+        .await
+    });
+    let paused = tokio::time::timeout(Duration::from_secs(4), receive.recv()).await;
+    let Ok(Some(paused)) = paused else {
+        invoke(&core, "library:scanStop", Value::Null).await;
+        panic!("复制未暂停");
+    };
+    assert!(paused["copiedBytes"].as_u64().unwrap() < data.len() as u64);
+    assert!(!worker.is_finished());
+    let storage = core.data_dir.join("imports");
+    let batch = fs::read_dir(&storage)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let partial = batch.join("album/album.wav");
+    assert_eq!(fs::metadata(&partial).unwrap().len(), paused["copiedBytes"]);
+    let another = dispatch(
+        &core,
+        "library:scan",
+        json!({"rootPath":previous["rootPath"]}),
+    )
+    .await;
+    invoke(&core, "library:scanStop", json!({"batch":paused["batch"]})).await;
+    let result = worker.await.unwrap().unwrap();
+    assert!(another.is_err());
+    assert_eq!(result["stopped"], true);
+    assert_eq!(result["works"], json!([]));
+    assert!(!batch.exists());
+    assert_eq!(fs::read(source).unwrap(), data);
+    assert_eq!(core.setting("library.rootPath"), previous["rootPath"]);
+    assert_eq!(
+        invoke(&core, "library:listWorks", Value::Null)
+            .await
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn mobile_import_resumes_and_keeps_its_batch_through_indexing() {
+    let (_dir, core, library) = fixture();
+    let source = library.join("track.mp3");
+    fs::write(&source, vec![5; 900_000]).unwrap();
+    let weak = Arc::downgrade(&core);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let log = events.clone();
+    core.events(move |channel, data| {
+        if channel != "library:scanProgress" {
+            return;
+        }
+        let owner = weak.upgrade().unwrap();
+        let batch = data["batch"].as_u64().unwrap();
+        let phase = data["phase"].as_str().unwrap();
+        let mut log = log.lock().unwrap();
+        if phase == "copying" && data["copiedBytes"] != 0 && !log.iter().any(|(_, p)| p == "paused")
+        {
+            owner
+                .scan
+                .control("library:scanPause", Some(batch))
+                .unwrap();
+        } else if phase == "paused" {
+            owner
+                .scan
+                .control("library:scanResume", Some(batch))
+                .unwrap();
+        } else if phase == "started" {
+            owner
+                .scan
+                .control("library:scanStop", Some(batch - 1))
+                .unwrap();
+        }
+        log.push((batch, phase.to_owned()));
+    });
+    let result = import_files(
+        &core,
+        vec![source.clone()],
+        |_| Ok("track.mp3".into()),
+        |file, _| Ok(Some(fs::File::open(file).unwrap())),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["works"].as_array().unwrap().len(), 1);
+    let copied = Path::new(result["rootPath"].as_str().unwrap()).join("track.mp3");
+    assert_eq!(fs::read(copied).unwrap(), fs::read(source).unwrap());
+    let log = events.lock().unwrap();
+    assert!(log.iter().all(|(batch, _)| *batch == log[0].0));
+    assert!(log.iter().any(|(_, p)| p == "paused"));
+    assert_eq!(log.last().unwrap().1, "completed");
+}
+
+#[tokio::test]
+async fn mobile_import_stop_at_index_start_rolls_back_the_new_empty_root() {
+    let (_dir, core, library) = fixture();
+    let source = library.join("file.mp3");
+    fs::write(&source, b"music").unwrap();
+    let old = scan(&core, &library, 1).await;
+    let weak = Arc::downgrade(&core);
+    core.events(move |event, data| {
+        if event == "library:scanProgress" && data["phase"] == "started" {
+            weak.upgrade()
+                .unwrap()
+                .scan
+                .control("library:scanStop", data["batch"].as_u64())
+                .unwrap();
+        }
+    });
+    let result = import_files(
+        &core,
+        vec![source],
+        |_| Ok("file.mp3".into()),
+        |file, _| Ok(Some(fs::File::open(file).unwrap())),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["stopped"], true);
+    assert!(result["rootPath"].is_null());
+    assert_eq!(core.setting("library.rootPath"), old["rootPath"]);
+    assert_eq!(
+        fs::read_dir(core.data_dir.join("imports")).unwrap().count(),
+        0
+    );
+    assert_eq!(
+        invoke(&core, "library:listRoots", Value::Null)
+            .await
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn mobile_import_copy_error_keeps_unselected_entries_and_rejects_duplicates() {
+    let (_dir, core, _) = fixture();
+    let result = import_files(
+        &core,
+        vec![1, 2],
+        |_| Ok("file.mp3".into()),
+        |_, _| panic!("duplicated names must be rejected before copying"),
+    )
+    .await;
+    assert!(result.unwrap_err().contains("重名"));
+    let result = import_files(
+        &core,
+        vec![1, 2],
+        |n| Ok(format!("{n}.mp3").into()),
+        |_, path| {
+            fs::write(path.with_file_name("2.mp3"), b"unrelated").unwrap();
+            Err("模拟读取失败".into())
+        },
+    )
+    .await;
+    assert!(result.unwrap_err().contains("模拟读取失败"));
+    let batch = fs::read_dir(core.data_dir.join("imports"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert!(!batch.join("1/1.mp3").exists());
+    assert_eq!(fs::read(batch.join("1/2.mp3")).unwrap(), b"unrelated");
 }
 
 #[tokio::test]
@@ -679,7 +902,7 @@ async fn stopping_scan_with_pending_metadata_cancels_only_its_own_batch() {
             weak.upgrade()
                 .unwrap()
                 .scan
-                .control("library:scanStop")
+                .control("library:scanStop", None)
                 .unwrap();
         }
     });

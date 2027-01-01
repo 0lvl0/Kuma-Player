@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { channels } from "../../../src/main/ipc/channels";
 import { normalizeNasWorkId, type NasDownloadConfig, type NasDownloadJob, type NasDownloadStatus, type NasDownloadPreview, type NasWorkInventory } from "../../../src/shared/nasDownload";
 import { NasDownloadSettings } from "../../../src/renderer/components/NasDownloadSettings";
+import { DetailCollectionButton } from "../../../src/renderer/components/DetailCollectionButton";
 import { getNasDownloadSource, NasSaveButton } from "../../../src/renderer/components/NasSaveButton";
 import { SettingsView } from "../../../src/renderer/components/SettingsView";
 import { WorkDetail } from "../../../src/renderer/components/WorkDetail";
@@ -78,6 +79,42 @@ function deferred<T>() {
 afterEach(() => { vi.restoreAllMocks(); localStorage.clear(); });
 
 describe("NAS download entry", () => {
+  it("详情切换分屏宽度时保留播放列表草稿、焦点和 NAS 勾选，不重新加载预览", async () => {
+    const invoke = install();
+    const viewport = Object.assign(new EventTarget(), { matches: false });
+    vi.stubGlobal("matchMedia", () => viewport);
+    vi.stubGlobal("dlsitePlayer", { ...window.dlsitePlayer, isMobile: true, isTauri: true, platform: "ios" });
+    const resize = (compact: boolean) => {
+      viewport.matches = compact;
+      act(() => { viewport.dispatchEvent(new Event("change")); });
+    };
+    try {
+      render(<WorkDetail work={work} onBack={vi.fn()} onSelectMedia={vi.fn()} onSelectSubtitle={vi.fn()}
+        collectionAction={<DetailCollectionButton work={work} collections={[]} onAdd={vi.fn()} />} />);
+      const trigger = screen.getByRole("button", { name: "添加到 Kuma 播放列表" });
+      trigger.focus();
+      fireEvent.click(trigger);
+      const input = screen.getByRole("textbox", { name: "新列表名称" });
+      fireEvent.change(input, { target: { value: "留到晚上" } });
+      resize(true);
+      expect(input).toHaveFocus();
+      expect(input).toHaveValue("留到晚上");
+      fireEvent.click(screen.getByRole("button", { name: "关闭列表选择" }));
+      expect(trigger).toHaveFocus();
+
+      const dialog = await openSelection();
+      fireEvent.click(screen.getByRole("button", { name: "全不选" }));
+      fireEvent.click(screen.getByRole("checkbox", { name: "选择 无 SE/WAV" }));
+      resize(false);
+      expect(dialog).toBeVisible();
+      expect(screen.getByRole("checkbox", { name: "选择 无 SE/WAV" })).toBeChecked();
+      expect(screen.getByRole("checkbox", { name: "选择 含 SE" })).not.toBeChecked();
+      expect(invoke.mock.calls.filter(([channel]) => channel === channels.nasDownloadPreview)).toHaveLength(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("recognizes the actual ASMR source and RJ code, including legacy numeric IDs", () => {
     expect(getNasDownloadSource(work)).toEqual({ workId: "RJ01000001", sourceUrl: "https://api.asmr-200.com" });
     expect(getNasDownloadSource({ ...work, rjCode: null, externalId: "12345", metadataJson: null })?.workId).toBe("RJ012345");
@@ -142,7 +179,7 @@ describe("NAS download entry", () => {
 
   it("retries indexing existing files without a second download, until the index confirms the work", async () => {
     const pending = { ...job, state: "scan_pending" };
-    const stored = { ...inventory, state: "exists", inLibrary: true, job: pending };
+    const stored = { ...inventory, state: "exists", inLibrary: true, mediaStatus: "present", job: pending };
     const invoke = install({
       [channels.nasDownloadInventory]: vi.fn().mockResolvedValueOnce(stored).mockResolvedValue({ ...stored, indexed: true }),
       [channels.nasDownloadRetry]: () => pending,
@@ -159,10 +196,46 @@ describe("NAS download entry", () => {
   });
 
   it("does not claim that files alone are indexed when there is no scan job", async () => {
-    install({ [channels.nasDownloadInventory]: () => ({ ...inventory, state: "exists", inLibrary: true }) });
+    install({ [channels.nasDownloadInventory]: () => ({ ...inventory, state: "exists", inLibrary: true, mediaStatus: "present" }) });
     render(<NasSaveButton work={work} />);
     expect(await screen.findByRole("button", { name: "NAS 已有文件" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "NAS 已有文件" })).toHaveAccessibleDescription(/尚未确认 Kikoeru 收录/);
+  });
+
+  it("keeps manual scan retry available on older services without claiming media is present", async () => {
+    const pending = { ...job, state: "scan_pending" };
+    const invoke = install({
+      [channels.nasDownloadInventory]: () => ({ ...inventory, state: "exists", inLibrary: true, job: pending }),
+      [channels.nasDownloadRetry]: () => pending,
+    });
+    render(<NasSaveButton work={work} />);
+    const retry = await screen.findByRole("button", { name: "重试入库" });
+    expect(retry).toHaveAccessibleDescription(/旧版下载服务/);
+    expect(retry).not.toHaveAccessibleDescription(/文件已保存/);
+    expect(screen.getByRole("button", { name: "重新检查库存" })).toBeEnabled();
+    await act(async () => { fireEvent.click(retry); });
+    expect(invoke).toHaveBeenCalledWith(channels.nasDownloadRetry, { jobId: job.id });
+    expect(invoke).not.toHaveBeenCalledWith(channels.nasDownloadEnqueue, expect.anything());
+  });
+
+  it.each([
+    ["placeholder", /同名路径/], ["link", /链接/], ["unreadable", /读取权限/], [undefined, /旧版下载服务/],
+  ] as const)("shows a visible warning for %s and lets the user recheck without enqueueing", async (mediaStatus, message) => {
+    const check = vi.fn().mockResolvedValueOnce({ ...inventory, mediaStatus, destination: job.workId,
+      state: mediaStatus ? "unknown" : "exists", inLibrary: mediaStatus ? null : true }).mockResolvedValue(inventory);
+    const invoke = install({ [channels.nasDownloadInventory]: check });
+    render(<NasSaveButton work={work} />);
+    const button = await screen.findByRole("button", { name: "重新检查库存" });
+    expect(button).toHaveAccessibleDescription(message);
+    expect(button).not.toHaveAttribute("data-saved");
+    expect(screen.getByText(message)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "NAS 已有文件" })).toBeNull();
+    fireEvent.click(button);
+    expect(await screen.findByRole("button", { name: "保存到 NAS" })).toBeEnabled();
+    expect(screen.queryByText(message)).toBeNull();
+    expect(check).toHaveBeenCalledTimes(2);
+    expect(invoke).not.toHaveBeenCalledWith(channels.nasDownloadPreview, expect.anything());
+    expect(invoke).not.toHaveBeenCalledWith(channels.nasDownloadEnqueue, expect.anything());
   });
 
   it.each(["completed", "exists"])("does not confuse a historical %s job with current NAS inventory", async (state) => {
@@ -236,6 +309,7 @@ describe("NAS download entry", () => {
     const { rerender } = render(<NasSaveButton work={work} />);
     await saveAllFiles();
     await waitFor(() => expect(invoke).toHaveBeenCalledWith(channels.nasDownloadEnqueue, expect.anything()));
+    expect(screen.getByRole("dialog")).toHaveAttribute("aria-busy", "true");
     rerender(<NasSaveButton work={{ ...work, rjCode: "RJ01000002", externalId: "RJ01000002" }} />);
     await screen.findByRole("button", { name: "保存到 NAS" });
     await act(async () => enqueue.resolve({ ...job, state: "completed" }));
@@ -334,6 +408,25 @@ describe("NAS download entry", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("测试连接中断");
     expect(screen.getByRole("dialog")).toBeVisible();
     expect(invoke).not.toHaveBeenCalledWith(channels.nasDownloadEnqueue, expect.anything());
+  });
+
+  it("keeps the user's selection if an occupied path appears after preview", async () => {
+    const check = vi.fn().mockResolvedValueOnce(inventory).mockResolvedValueOnce(inventory)
+      .mockResolvedValueOnce({ ...inventory, state: "unknown", inLibrary: null, mediaStatus: "link" })
+      .mockResolvedValue(inventory);
+    const invoke = install({ [channels.nasDownloadInventory]: check });
+    render(<NasSaveButton work={work} />);
+    await openSelection();
+    fireEvent.click(screen.getByRole("button", { name: "全不选" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "选择 无 SE/WAV" }));
+    fireEvent.click(screen.getByRole("button", { name: "保存所选内容" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/链接/);
+    expect(screen.getByRole("checkbox", { name: "选择 无 SE/WAV" })).toBeChecked();
+    expect(invoke).not.toHaveBeenCalledWith(channels.nasDownloadEnqueue, expect.anything());
+    fireEvent.click(screen.getByRole("button", { name: "保存所选内容" }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith(channels.nasDownloadEnqueue,
+      expect.objectContaining({ selectedPaths: ["无 SE/WAV"] })));
+    expect(invoke.mock.calls.filter(([channel]) => channel === channels.nasDownloadPreview)).toHaveLength(1);
   });
 
   it("keeps selections across ranges without mounting the entire manifest", async () => {

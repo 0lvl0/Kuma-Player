@@ -19,6 +19,8 @@ import {
 import { type FormEvent, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { catalogScrollRoot } from "../hooks/useNearComicViewport";
+import { AppUpdateContext, useAppUpdates } from "../hooks/useAppUpdates";
+import { usePointerInput } from "../hooks/usePointerInput";
 import type { CollectionSummary } from "./types";
 import { useDarkAppearance } from "../appearance";
 import { ContextMenu, menuPoint, type MenuPoint } from "./ContextMenu";
@@ -103,6 +105,9 @@ export function AppShell({
   notice = null,
   onDismissNotice,
 }: AppShellProps) {
+  usePointerInput();
+  const { updates, available } = useAppUpdates();
+  const updateTitle = available ? "设置，有可用更新" : undefined;
   const mobile = window.dlsitePlayer?.isMobile;
   const workspaceRef = useRef<HTMLElement>(null);
   // Native scrolling moves many cards under a stationary pointer. Only
@@ -185,7 +190,7 @@ export function AppShell({
       <PlayerNotice key={notice.kind + notice.text} text={notice.text} onDismiss={onDismissNotice}
         className={`app-notice ${notice.kind === "error" ? "app-notice-error" : "app-notice-info"}`} role="status" />
     ) : null}
-    {children}
+    <AppUpdateContext.Provider value={updates}>{children}</AppUpdateContext.Provider>
   </section>;
 
   return (
@@ -194,7 +199,8 @@ export function AppShell({
       {mobile ? (
         <nav inert={playerExpanded} aria-hidden={playerExpanded || undefined} className="mobile-tabs" aria-label="资料库导航">
           {mobileTabs.map(({ id, icon: Icon, label }) =>
-            <button key={id} type="button" aria-current={currentTab === id ? "page" : undefined} onClick={() => onNavigate(id)}>
+            <button key={id} type="button" aria-current={currentTab === id ? "page" : undefined} onClick={() => onNavigate(id)}
+              data-has-update={(id === "settings" && available) || undefined} title={id === "settings" ? updateTitle : undefined}>
               <Icon aria-hidden="true" size={24} weight={currentTab === id ? "fill" : "regular"} />{label}
             </button>)}
         </nav>
@@ -204,7 +210,7 @@ export function AppShell({
           aria-label="设置"
           className="brand-settings"
           onClick={() => onNavigate("settings")}
-          title="设置"
+          title={updateTitle ?? "设置"}
           type="button"
         >
           <img src={dark ? darkAppIcon : appIcon} alt="Kuma Player" />
@@ -299,7 +305,9 @@ export function AppShell({
                     name="collectionName"
                     onChange={(event) => setCollectionName(event.target.value)}
                     onKeyDown={(event) => {
-                      if (event.key !== "Escape" || event.nativeEvent.isComposing) return;
+                      if (event.key !== "Escape") return;
+                      event.stopPropagation();
+                      if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
                       setCollectionName("");
                       setIsCreatingCollection(false);
                     }}
@@ -373,7 +381,8 @@ export function AppShell({
             aria-current={activeView === "settings" ? "page" : undefined}
             className={`nav-item ${activeView === "settings" ? "active" : ""}`}
             onClick={() => onNavigate("settings")}
-            title="偏好设置"
+            data-has-update={available || undefined}
+            title={available ? "偏好设置，有可用更新" : "偏好设置"}
             type="button"
           >
             <Gear aria-hidden="true" className="nav-icon" size={20} />

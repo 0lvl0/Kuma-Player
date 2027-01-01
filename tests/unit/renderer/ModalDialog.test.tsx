@@ -43,6 +43,47 @@ describe("ModalDialog", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
+  it("lets the IME handle Escape before dismissing the dialog", () => {
+    const { onClose } = renderDialog();
+    const input = screen.getByLabelText("输入");
+    expect(fireEvent.keyDown(input, { key: "Escape", isComposing: true })).toBe(true);
+    expect(fireEvent.keyDown(input, { key: "Escape", keyCode: 229 })).toBe(true);
+    expect(onClose).not.toHaveBeenCalled();
+    expect(fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" })).toBe(false);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("accepts backdrop taps but ignores drags, canceled presses and releases across the dialog boundary", () => {
+    const { onClose } = renderDialog();
+    const overlay = screen.getByRole("dialog").parentElement!;
+    const input = screen.getByLabelText("输入");
+    const pointer = (target: HTMLElement, type: string, clientX = 0) => {
+      const event = new MouseEvent(type, { bubbles: true, clientX });
+      fireEvent(target, Object.assign(event, { pointerId: 1, isPrimary: true }));
+    };
+    const release = (target = overlay) => {
+      pointer(target, "pointerup", 2);
+      fireEvent.click(overlay, { detail: 1 });
+    };
+    pointer(input, "pointerdown");
+    release();
+    pointer(overlay, "pointerdown");
+    release(input);
+    pointer(overlay, "pointerdown");
+    pointer(overlay, "pointermove", 20);
+    release();
+    pointer(overlay, "pointerdown");
+    pointer(overlay, "pointercancel");
+    release();
+    expect(onClose).not.toHaveBeenCalled();
+
+    pointer(overlay, "pointerdown");
+    release();
+    expect(onClose).toHaveBeenCalledTimes(1);
+    fireEvent.click(overlay); // 使用辅助技术或程序触发，无指针序列
+    expect(onClose).toHaveBeenCalledTimes(2);
+  });
+
   it("focuses the initial focus target on mount and restores focus on unmount", () => {
     const outside = document.createElement("button");
     outside.textContent = "外部按钮";
@@ -57,6 +98,21 @@ describe("ModalDialog", () => {
     // 关闭后焦点恢复到打开前的元素
     expect(document.activeElement).toBe(outside);
     document.body.removeChild(outside);
+  });
+
+  it("keeps the user's focus when late data changes the initial target", () => {
+    const field = createRef<HTMLInputElement>();
+    const dialog = (loaded: boolean) => (
+      <ModalDialog titleId="title" initialFocusRef={loaded ? undefined : field} onClose={vi.fn()}>
+        <h3 id="title">列表</h3>
+        <button type="button">关闭</button>
+        <input ref={field} aria-label="名称" />
+      </ModalDialog>
+    );
+    const { rerender } = render(dialog(false));
+    expect(field.current).toHaveFocus();
+    rerender(dialog(true));
+    expect(field.current).toHaveFocus();
   });
 
   it("keeps Tab focus inside the dialog (wraps from last to first and back)", () => {

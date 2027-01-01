@@ -4,7 +4,7 @@ import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { channels } from "../../../src/main/ipc/channels";
 import { AsmrPlaylistsView, type AsmrPlaylistsViewProps } from "../../../src/renderer/components/AsmrPlaylistsView";
-import { AsmrPlaylistEditor } from "../../../src/renderer/components/AsmrPlaylistEditor";
+import { AsmrPlaylistEditor, asmrPlaylistKey } from "../../../src/renderer/components/AsmrPlaylistEditor";
 import { KikoeruLibraryView } from "../../../src/renderer/components/KikoeruLibraryView";
 import { gallerySwipeRouter } from "../../../src/renderer/hooks/reelGesture";
 import { DesktopPages, MobilePage } from "../../../src/renderer/mobile/MobilePages";
@@ -150,6 +150,27 @@ describe("AsmrPlaylistsView", () => {
     expect(button).toBeEnabled();
   });
 
+  it.each([false, true])("同步时改看另一歌单，当前歌单刷新失败不会夹带旧的成功提示，移动端 %s", async mobile => {
+    tauriWorks(mobile, page => playlistPage(page, 12, 2));
+    setup();
+    fireEvent.click(await screen.findByRole("button", { name: /睡前收藏/ }));
+    await screen.findByText("作品 1");
+    let finish!: (snapshot: AsmrPlaylistsSnapshot) => void;
+    const invoke = vi.mocked(window.dlsitePlayer.invoke);
+    invoke.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    fireEvent.click(await screen.findByRole("button", { name: "从 ASMR.ONE 同步" }));
+    await waitFor(() => expect(finish).toBeDefined());
+    fireEvent.click(screen.getByRole("button", { name: "全部播放列表" }));
+    fireEvent.click(screen.getByRole("button", { name: /雨声合集/ }));
+    const card = await screen.findByText("作品 2");
+    invoke.mockRejectedValueOnce(new Error("KIKOERU_ERROR:offline:连接中断。"));
+    finish({ ...snapshot, playlists: [snapshot.playlists[0], { ...snapshot.playlists[1], workCount: 3 }] });
+    expect(await screen.findByRole("alert")).toHaveTextContent("连接中断。 已保留当前作品。");
+    expect(await screen.findByRole("button", { name: "从 ASMR.ONE 同步" })).toBeEnabled();
+    expect(screen.queryByText("已同步")).toBeNull();
+    expect(card).toBeVisible();
+  });
+
   it("只在收藏分类为空时说明如何收藏别人分享的歌单", async () => {
     vi.mocked(window.dlsitePlayer!.invoke).mockResolvedValue({ ...snapshot, playlists: snapshot.playlists.slice(0, 1) });
     setup();
@@ -226,6 +247,97 @@ describe("AsmrPlaylistsView", () => {
     expect(requests().map(input => (input as { page: number }).page)).toEqual([1, 2, 2, 3]);
   });
 
+  it.each([false, true])("只在当前歌单逐页搜索，复用已读批次，清空恢复浏览位置，移动端 %s", async mobile => {
+    const requests = tauriWorks(mobile, (page, id) => {
+      const result = playlistPage(page, 12, id === "mine" ? 37 : 2);
+      if (page === 4) result.items[0].metadataJson = { voiceActors: ["小雨"], genres: ["睡前"] };
+      return result;
+    });
+    const { container } = setup();
+    fireEvent.click(await screen.findByRole("button", { name: /睡前收藏/ }));
+    await screen.findByText("作品 12");
+    const list = playlistScroll(container)(2400);
+    await screen.findByText("作品 24");
+    const search = screen.getByRole("searchbox", { name: "搜索此播放列表" });
+    expect(requests()).toHaveLength(2);
+    await act(async () => { fireEvent.change(search, { target: { value: "xiao" } }); });
+    expect(requests()).toHaveLength(2);
+    fireEvent.change(search, { target: { value: "作者 小雨　睡前" } });
+    expect(screen.queryByText("没有找到匹配的作品")).toBeNull();
+    expect(await screen.findByText("作品 37")).toBeVisible();
+    expect(screen.queryByText("作品 1")).toBeNull();
+    expect(list.scrollTop).toBe(0);
+    fireEvent.change(search, { target: { value: "没有的作品" } });
+    expect(screen.getByText("没有找到匹配的作品")).toBeVisible();
+    await act(async () => { fireEvent.change(search, { target: { value: "" } }); });
+    expect(screen.getByText("作品 24")).toBeVisible();
+    expect(screen.queryByText("作品 25")).toBeNull();
+    expect(list.scrollTop).toBe(2400);
+    expect(requests()).toEqual([1, 2, 3, 4].map(page => ({ rootId: 3, username: "alice", playlistId: "mine", page, pageSize: 12 })));
+    expect(vi.mocked(window.dlsitePlayer.invoke).mock.calls.every(([channel]) =>
+      [channels.asmrPlaylistsGet, channels.asmrPlaylistsSync, channels.asmrPlaylistsWorks].some(name => name === channel))).toBe(true);
+  });
+
+  it("歌单搜索中途失败时仅重试缺页，另一个歌单保持独立", async () => {
+    let failed = false;
+    const requests = tauriWorks(true, (page, id) => {
+      if (page === 2 && !failed) {
+        failed = true;
+        throw new Error("KIKOERU_ERROR:offline:连接中断。");
+      }
+      return playlistPage(page, 12, id === "mine" ? 13 : 2);
+    });
+    setup();
+    fireEvent.click(await screen.findByRole("button", { name: /睡前收藏/ }));
+    await screen.findByText("作品 12");
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "作品 13" } });
+    fireEvent.click(await screen.findByRole("button", { name: "重新加载" }));
+    expect(await screen.findByText("作品 13")).toBeVisible();
+    expect(requests().map(input => (input as { page: number }).page)).toEqual([1, 2, 2]);
+    fireEvent.click(screen.getByRole("button", { name: "全部播放列表" }));
+    expect(screen.getByRole("searchbox")).toHaveValue("");
+    fireEvent.click(screen.getByRole("button", { name: /雨声合集/ }));
+    expect(await screen.findByText("作品 2")).toBeVisible();
+    expect(screen.getByRole("searchbox")).toHaveValue("");
+    fireEvent.click(screen.getByRole("button", { name: "全部播放列表" }));
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: /睡前收藏/ })); });
+    expect(screen.getByRole("searchbox")).toHaveValue("作品 13");
+    expect(screen.getByText("作品 13")).toBeVisible();
+    expect(requests()).toHaveLength(4);
+  });
+
+  it("下拉只聚焦可见层，歌单匹配足一批时按滚动继续搜，清空停止追页", async () => {
+    let finish!: (page: KikoeruWorksPage) => void;
+    const requests = tauriWorks(true, page => page === 1 ? playlistPage(1, 12, 48)
+      : new Promise(resolve => { finish = resolve; }));
+    const { container } = setup();
+    const pull = (element: HTMLElement) => {
+      const at = (clientY: number) => ({ identifier: 1, clientX: 80, clientY });
+      fireEvent.touchStart(element, { touches: [at(180)] });
+      fireEvent.touchMove(element, { touches: [at(320)] });
+      fireEvent.touchEnd(element, { touches: [], changedTouches: [at(320)] });
+    };
+    const playlist = await screen.findByRole("button", { name: /睡前收藏/ });
+    pull(playlist);
+    expect(screen.getByRole("searchbox", { name: "搜索播放列表" })).toHaveFocus();
+    fireEvent.click(playlist);
+    pull(await screen.findByText("作品 1"));
+    const input = screen.getByRole("searchbox", { name: "搜索此播放列表" });
+    expect(input).toHaveFocus();
+    pull(playlist);
+    expect(input).toHaveFocus();
+    fireEvent.change(input, { target: { value: "作品" } });
+    expect(requests()).toHaveLength(1);
+    playlistScroll(container)(2400);
+    await waitFor(() => expect(finish).toBeDefined());
+    fireEvent.change(input, { target: { value: "无匹配" } });
+    fireEvent.change(input, { target: { value: "" } });
+    await act(async () => finish(playlistPage(2, 12, 48)));
+    expect(requests()).toHaveLength(2);
+    expect(screen.getByText("作品 12")).toBeVisible();
+    expect(screen.queryByText("作品 13")).toBeNull();
+  });
+
   it("在移动端进入详情时暂停补齐首批，返回后继续，切换歌单丢弃之前的迟到响应", async () => {
     let finish!: (page: KikoeruWorksPage) => void;
     const requests = tauriWorks(true, (page, id) => id === "liked" ? playlistPage(1, 12, 1)
@@ -270,6 +382,144 @@ describe("AsmrPlaylistsView", () => {
     expect(requests()).toHaveLength(3);
   });
 
+  it.each([false, true])("跨页面折返保留目录搜索、滚动位置和各歌单已读批次，无需重载，移动端 %s", async mobile => {
+    const requests = tauriWorks(mobile, (page, id) => playlistPage(page, 12, id === "mine" ? 60 : 2));
+    const first = setup();
+    await screen.findByRole("button", { name: /睡前收藏/ });
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "睡前" } });
+    fireEvent.click(screen.getByRole("button", { name: "我创建的" }));
+    fireEvent.scroll(first.container.querySelector(".asmr-playlists-directory")!, { target: { scrollTop: 85 } });
+    fireEvent.click(screen.getByRole("button", { name: /睡前收藏/ }));
+    await screen.findByText("作品 12");
+    playlistScroll(first.container)(2400);
+    await screen.findByText("作品 24");
+    first.unmount();
+
+    const next = setup(first.props, first.client);
+    expect(screen.getByText("作品 24")).toBeVisible();
+    expect(next.container.querySelector(".fs-library-results")?.scrollTop).toBe(2400);
+    fireEvent.click(screen.getByRole("button", { name: "全部播放列表" }));
+    expect(screen.getByRole("searchbox")).toHaveValue("睡前");
+    expect(screen.getByRole("button", { name: "我创建的" })).toHaveAttribute("aria-pressed", "true");
+    expect(next.container.querySelector(".asmr-playlists-directory")?.scrollTop).toBe(85);
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "全部列表" }));
+    fireEvent.click(screen.getByRole("button", { name: /雨声合集/ }));
+    await screen.findByText("作品 2");
+    expect(next.container.querySelector(".fs-library-results")?.scrollTop).toBe(0);
+    fireEvent.click(screen.getByRole("button", { name: "全部播放列表" }));
+    fireEvent.click(screen.getByRole("button", { name: /睡前收藏/ }));
+    expect(screen.getByText("作品 24")).toBeVisible();
+    expect(next.container.querySelector(".fs-library-results")?.scrollTop).toBe(2400);
+    expect(requests()).toEqual(["mine", "mine", "liked"].map((playlistId, i) =>
+      ({ rootId: 3, username: "alice", playlistId, page: i === 1 ? 2 : 1, pageSize: 12 })));
+    expect(vi.mocked(window.dlsitePlayer.invoke).mock.calls.filter(([name]) => name === channels.asmrPlaylistsSync)).toHaveLength(1);
+    next.unmount();
+  });
+
+  it.each([false, true])("切走时尚未返回的第二页仍能复用，目录时间变化不会重拉作品，移动端 %s", async mobile => {
+    let finish!: (page: KikoeruWorksPage) => void;
+    const requests = tauriWorks(mobile, page => page === 1 ? playlistPage(1, 12, 60)
+      : new Promise(resolve => { finish = resolve; }));
+    const first = setup();
+    fireEvent.click(await screen.findByRole("button", { name: /睡前收藏/ }));
+    await screen.findByText("作品 12");
+    playlistScroll(first.container)(2400);
+    await waitFor(() => expect(finish).toBeDefined());
+    first.unmount();
+    setup(first.props, first.client);
+    await act(async () => finish(playlistPage(2, 12, 60)));
+    expect(await screen.findByText("作品 24")).toBeVisible();
+    vi.mocked(window.dlsitePlayer.invoke).mockResolvedValueOnce({ ...snapshot, syncedAt: "2026-11-05T08:01:00.000Z" });
+    await act(() => first.client.invalidateQueries({ queryKey: [...asmrPlaylistKey(root, "alice"), "sync"] }));
+    expect(requests()).toHaveLength(2);
+  });
+
+  it("数量不变的旧歌单在稍后回访时先展示原内容，再核对替换的作品", async () => {
+    let finish!: (data: KikoeruWorksPage) => void;
+    let reads = 0;
+    tauriWorks(true, () => ++reads === 1 ? playlistPage(1, 12, 60)
+      : new Promise(resolve => { finish = resolve; }));
+    const first = setup();
+    fireEvent.click(await screen.findByRole("button", { name: /睡前收藏/ }));
+    await screen.findByText("作品 1");
+    first.unmount();
+    const key = [...asmrPlaylistKey(root, "alice"), "works", "mine", "scroll", 12];
+    first.client.setQueryData(key, first.client.getQueryData(key), { updatedAt: Date.now() - 301_000 });
+    const next = setup(first.props, first.client);
+    expect(screen.getByText("作品 1")).toBeVisible();
+    await waitFor(() => expect(reads).toBe(2));
+    await act(async () => finish(playlistPage(1, 12, 60, 2)));
+    expect(await screen.findByText("作品 13")).toBeVisible();
+    expect(screen.queryByText("作品 1")).toBeNull();
+    next.unmount();
+  });
+
+  it("启动同步跨页面复用，较慢的旧响应不能覆盖主动修改后的目录", async () => {
+    const invoke = vi.mocked(window.dlsitePlayer.invoke);
+    let finish!: (value: AsmrPlaylistsSnapshot) => void;
+    invoke.mockResolvedValueOnce(snapshot).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const first = setup();
+    await waitFor(() => expect(finish).toBeDefined());
+    first.unmount();
+    const next = setup(first.props, first.client);
+    expect(screen.getByRole("button", { name: /睡前收藏/ })).toBeVisible();
+    expect(invoke).toHaveBeenCalledTimes(2);
+    act(() => {
+      next.client.setQueryData([...asmrPlaylistKey(root, "alice"), "snapshot"], {
+        ...snapshot, playlists: [{ ...snapshot.playlists[0], workCount: 61 }],
+      });
+    });
+    await screen.findByRole("button", { name: /睡前收藏 61 部作品/ });
+    await act(async () => finish(snapshot));
+    await screen.findByRole("button", { name: "从 ASMR.ONE 同步" });
+    expect(screen.getByRole("button", { name: /睡前收藏 61 部作品/ })).toBeVisible();
+  });
+
+  it.each([false, true])("歌单超过缓存预算时先释放最久没有再打开的歌单，移动端 %s", async mobile => {
+    const limit = mobile ? 8 : 16;
+    const lists = Array.from({ length: limit + 1 }, (_, i) => ({ ...snapshot.playlists[0],
+      id: String(i), name: `列表 ${i}`, workCount: 1 }));
+    const requests = tauriWorks(mobile, () => playlistPage(1, 12, 1));
+    vi.mocked(window.dlsitePlayer.invoke).mockResolvedValueOnce({ ...snapshot, playlists: lists })
+      .mockResolvedValueOnce({ ...snapshot, playlists: lists });
+    const { client } = setup();
+    await screen.findByRole("button", { name: /列表 0 / });
+    for (const i of [...Array(limit).keys(), 0, limit]) {
+      fireEvent.click(screen.getByRole("button", { name: new RegExp(`^列表 ${i} `) }));
+      await screen.findByText("作品 1");
+      fireEvent.click(screen.getByRole("button", { name: "全部播放列表" }));
+    }
+    expect(requests()).toHaveLength(limit + 1);
+    const cached = client.getQueriesData({ queryKey: [...asmrPlaylistKey(root, "alice"), "works"] })
+      .filter(([, data]) => data).map(([key]) => key[5]);
+    expect(cached).toHaveLength(limit);
+    expect(cached).toContain("0");
+    expect(cached).not.toContain("1");
+  });
+
+  it("同名账号换来源和清理缓存后不会带入原来的搜索、批次或位置", async () => {
+    const requests = tauriWorks(false, page => playlistPage(page, 12, 60));
+    const first = setup();
+    await screen.findByRole("button", { name: /睡前收藏/ });
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "睡前" } });
+    fireEvent.click(screen.getByRole("button", { name: /睡前收藏/ }));
+    await screen.findByText("作品 12");
+    playlistScroll(first.container)(2400);
+    await screen.findByText("作品 24");
+    first.rerenderProps({ root: { ...root, id: 4 } });
+    expect(await screen.findByRole("button", { name: /雨声合集/ })).toBeVisible();
+    expect(screen.getByRole("searchbox")).toHaveValue("");
+    first.unmount();
+    first.client.removeQueries({ queryKey: ["asmr-playlists"] });
+    const next = setup(first.props, first.client);
+    expect(await screen.findByText("作品 12")).toBeVisible();
+    expect(next.container.querySelector(".fs-library-results")?.scrollTop).toBe(0);
+    expect(requests()).toHaveLength(3);
+    fireEvent.click(screen.getByRole("button", { name: "全部播放列表" }));
+    expect(screen.getByRole("searchbox")).toHaveValue("");
+  });
+
   it("Tauri 冷启动沿用已选歌单，忽略旧手动翻页的页码", async () => {
     sessionStorage.setItem("asmr.playlists.selection:alice", JSON.stringify({ id: "mine", page: 6, filter: "owned" }));
     const requests = tauriWorks(false, page => playlistPage(page, 12, 120));
@@ -297,9 +547,9 @@ describe("AsmrPlaylistsView", () => {
     expect(screen.getByRole("button", { name: "我收藏的" })).toHaveAttribute("aria-pressed", "true");
   });
 
-  it("Mac 触控板从详情逐层右滑回歌单、目录和作品库，只有可见层响应 ⌘K", async () => {
+  it.each(["darwin", "win32"] as const)("%s 从详情逐层右滑回歌单、目录和作品库，只有可见层响应 ⌘K", async platform => {
     const requests = tauriWorks(false, () => playlistPage(1, 12, 1));
-    window.dlsitePlayer.platform = "darwin";
+    window.dlsitePlayer.platform = platform;
     expect(navigator.maxTouchPoints ?? 0).toBe(0);
     function Workspace() {
       const [playlists, showPlaylists] = useState(false);
@@ -332,10 +582,18 @@ describe("AsmrPlaylistsView", () => {
       const hit = document.elementFromPoint;
       document.elementFromPoint = () => origin;
       try {
-        act(() => route([150, 200, -10, "start"]));
-        act(() => route([150, 200, -180, "move"]));
+        const send = (phase: "start" | "move" | "end", dx: number) => {
+          if (platform === "darwin") return act(() => route([150, 200, -dx, phase]));
+          const contact = { identifier: 1, clientX: 150 + dx, clientY: 200 };
+          if (phase === "start") fireEvent.touchStart(origin, { touches: [contact] });
+          else if (phase === "move") fireEvent.touchMove(origin, { touches: [contact] });
+          else fireEvent.touchEnd(origin, { touches: [], changedTouches: [contact] });
+        };
+        send("start", platform === "darwin" ? 10 : 0);
+        send("move", 180);
         expect(under.closest("[data-revealed][inert]")).not.toBeNull();
-        act(() => route([150, 200, -400, "end"]));
+        send("move", 400);
+        send("end", 400);
         expect(under.closest("[data-revealed], [inert]")).toBeNull();
       } finally {
         document.elementFromPoint = hit;
@@ -352,7 +610,8 @@ describe("AsmrPlaylistsView", () => {
     fireEvent.change(directory, { target: { value: "雨声" } });
     fireEvent.click(playlist);
     const card = await screen.findByRole("button", { name: "选择作品 作品 1" });
-    expect(shortcut()).toBe(true);
+    shortcut();
+    expect(screen.getByRole("searchbox", { name: "搜索此播放列表" })).toHaveFocus();
     fireEvent.click(card);
     back(screen.getByRole("heading", { name: "作品详情" }), card);
     expect(card).toHaveFocus();

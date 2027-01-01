@@ -1,10 +1,9 @@
 //! Filesystem roots are rechecked independently of listing cached cards.
 //! SMB discovery and opening are isolated from the portable SQLite index.
 use super::*;
-use std::collections::HashMap;
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-use std::time::Instant;
+use std::{collections::HashMap, time::Instant};
 use tokio::{sync::Mutex as AsyncMutex, task::JoinHandle, time::timeout};
+use tokio_util::sync::CancellationToken;
 
 #[derive(Default)]
 pub(super) struct State {
@@ -13,7 +12,7 @@ pub(super) struct State {
     volumes: smb::Discovery,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Retry {
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     failures: u32,
@@ -92,22 +91,66 @@ async fn available(path: &Path) -> bool {
 }
 
 pub(super) async fn reconnect(core: &Arc<Core>, p: &Value) -> Fallible<Value> {
+    reconnect_cancellable(core, p, &CancellationToken::new())
+        .await?
+        .ok_or_else(|| "已取消连接检查。".into())
+}
+
+struct Probe {
+    identity: identity::Evidence,
+    raw: String,
+    next: PathBuf,
+    mount_url: Option<String>,
+    mount_path: Option<String>,
+    connected: bool,
+    configure: bool,
+    message: &'static str,
+}
+
+pub(super) async fn reconnect_cancellable(
+    core: &Arc<Core>,
+    p: &Value,
+    cancel: &CancellationToken,
+) -> Fallible<Option<Value>> {
     let id = index(&p["rootId"])?;
-    #[cfg(target_os = "macos")]
     let requested = Instant::now();
     let slot = lock(&core.scan.network.roots)?
         .entry(id)
         .or_default()
         .clone();
-    let guard = slot.lock().await;
+    // Stopping a scan drops only its waiter or its own probe. Other callers
+    // (including a manual mount) have independent lifetimes.
+    let Some(mut guard) = cancel.run_until_cancelled(slot.lock()).await else {
+        return Ok(None);
+    };
+    let mut retry = guard.clone();
+    let Some(result) = cancel
+        .run_until_cancelled(probe(core, p, id, requested, &mut retry))
+        .await
+    else {
+        return Ok(None);
+    };
+    if cancel.is_cancelled() {
+        return Ok(None);
+    }
+    // Once submitted, await the catalog write before releasing the root.
+    // Dropping a spawn_blocking handle would allow stale writes after stop.
+    let result = commit(core, id, result?).await?;
+    *guard = retry;
+    Ok(Some(result))
+}
+
+async fn probe(
+    core: &Arc<Core>,
+    p: &Value,
+    id: u64,
+    requested: Instant,
+    retry: &mut Retry,
+) -> Fallible<Probe> {
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let _ = (requested, retry);
     #[cfg(target_os = "macos")]
     let forced = p["force"] == true || p.get("mountUrl").is_some();
-    #[cfg(target_os = "macos")]
-    let requested = if forced { Instant::now() } else { requested };
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    let mut retry = guard;
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let _guard = guard;
     let (raw, mut mount_url, mount_path) = with_catalog(core, move |_, db| {
         db.query_row(
             "SELECT path,mount_url,mount_path FROM library_roots
@@ -127,7 +170,15 @@ pub(super) async fn reconnect(core: &Arc<Core>, p: &Value) -> Fallible<Value> {
     .await?;
     let path = Path::new(&raw);
     let next = path.to_owned();
-    let connected = available(path).await;
+    // A retry completed while this request waited for the same root. Reuse
+    // its negative result only for overlapping requests; a later manual
+    // request or an edited share address always gets a fresh attempt.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    let just_attempted = p.get("mountUrl").is_none() && retry.last.is_some_and(|t| t >= requested);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let just_attempted = false;
+    let connected = !just_attempted && available(path).await;
+    let raw_available = connected;
     let configure = false;
     let message = if connected {
         "资料库目录可用。"
@@ -179,7 +230,8 @@ pub(super) async fn reconnect(core: &Arc<Core>, p: &Value) -> Fallible<Value> {
             let sub = path.strip_prefix(&base)?;
             let cooldown =
                 Duration::from_secs((30_u64 << retry.failures.saturating_sub(1).min(4)).min(300));
-            let can_retry = forced || retry.last.is_none_or(|t| t.elapsed() > cooldown);
+            let can_retry =
+                !just_attempted && (forced || retry.last.is_none_or(|t| t.elapsed() > cooldown));
             let mut mounted = smb::choose(&volumes, url, &base, sub).await;
             if mounted.is_none() && can_retry && discovery.open(url).await {
                 for _ in 0..14 {
@@ -204,6 +256,7 @@ pub(super) async fn reconnect(core: &Arc<Core>, p: &Value) -> Fallible<Value> {
                 *retry = Retry::default();
             } else {
                 connected = false;
+                configure = just_attempted && forced;
                 if can_retry {
                     // A successful open(1) only means macOS accepted the request.
                     // A missing share after polling must still allow address edits.
@@ -221,6 +274,8 @@ pub(super) async fn reconnect(core: &Arc<Core>, p: &Value) -> Fallible<Value> {
     #[cfg(target_os = "windows")]
     if connected {
         *retry = Retry::default();
+    } else if just_attempted {
+        message = "无法访问网络共享，请检查 Windows 网络凭据和资源管理器中的映射盘。";
     } else if windows::network_path(&raw).await {
         let cooldown =
             Duration::from_secs((30_u64 << retry.failures.saturating_sub(1).min(4)).min(300));
@@ -238,11 +293,61 @@ pub(super) async fn reconnect(core: &Arc<Core>, p: &Value) -> Fallible<Value> {
             message = "NAS 离线，稍后将自动重试。";
         }
     }
+    let identity = if connected {
+        identity::probe(core, id, &raw, &next, mount_url.as_deref()).await
+    } else if raw_available {
+        // The directory exists but SMB discovery rejected the share mounted
+        // there. Do not let previously issued links follow a different disk.
+        identity::Evidence::Conflict
+    } else {
+        identity::Evidence::Offline
+    };
+    Ok(Probe {
+        identity,
+        raw,
+        next,
+        mount_url,
+        mount_path,
+        connected,
+        configure,
+        message,
+    })
+}
+
+async fn commit(core: &Arc<Core>, id: u64, result: Probe) -> Fallible<Value> {
+    let Probe {
+        identity,
+        raw,
+        next,
+        mount_url,
+        mount_path,
+        connected,
+        configure,
+        message,
+    } = result;
     with_catalog(core, move |core, db| {
         let tx = db.unchecked_transaction()?;
         let current = roots::by_id(&tx, id)?;
         if current["path"] != raw || current["status"] == "removed" {
             return Err("资料库来源已变更，请刷新。".into());
+        }
+        let failure = match identity {
+            identity::Evidence::Conflict => Some(identity::CHANGED),
+            identity::Evidence::Unavailable => Some(identity::WAIT),
+            identity::Evidence::Verified(token) if !identity::accept(&tx, id, &raw, &token)? => Some(identity::CHANGED),
+            _ => None,
+        };
+        if let Some(reason) = failure {
+            if reason == identity::CHANGED {
+                tx.execute("INSERT OR IGNORE INTO local_source_conflicts(root_id) VALUES(?)", [id])?;
+            }
+            mark_remote(&tx, id, Some(reason))?;
+            tx.commit()?;
+            return Ok(json!({"connected":false,"needsConfiguration":false,
+                "message":reason,"root":roots::by_id(db,id)?}));
+        }
+        if connected {
+            tx.execute("DELETE FROM local_source_conflicts WHERE root_id=?", [id])?;
         }
         let next = next.to_str().ok_or("路径编码无效。")?;
         roots::rebind(&tx, id, &raw, next, false)?;
@@ -267,6 +372,68 @@ pub(super) async fn reconnect(core: &Arc<Core>, p: &Value) -> Fallible<Value> {
             "message":message,"root":root}),
         )
     }).await
+}
+
+#[tokio::test]
+async fn stopping_a_scan_waiting_for_a_root_allows_an_immediate_retry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let core = Core::open(tmp.path().join("state")).unwrap();
+    let path = tmp.path().join("share");
+    std::fs::create_dir(&path).unwrap();
+    let path = scan::canonical(&path).unwrap();
+    let id = {
+        let db = core.db.lock().unwrap();
+        let id = roots::register_local(&db, path.to_str().unwrap(), "local", 1).unwrap();
+        mark_remote(&db, id, Some("offline")).unwrap();
+        id
+    };
+    let slot = Arc::new(AsyncMutex::new(Retry::default()));
+    core.scan
+        .network
+        .roots
+        .lock()
+        .unwrap()
+        .insert(id, slot.clone());
+    let background = slot.lock().await;
+    let (started, mut batches) = tokio::sync::mpsc::unbounded_channel();
+    core.events(move |event, data| {
+        if event == "library:scanProgress" && data["phase"] == "started" {
+            let _ = started.send(data["batch"].as_u64().unwrap());
+        }
+    });
+    let scan = || {
+        let owner = core.clone();
+        let request = json!({"rootPath":path});
+        tokio::spawn(async move { scan::start(&owner, &request).await.unwrap() })
+    };
+    let limit = Duration::from_secs(2);
+    let first = scan();
+    let batch = timeout(limit, batches.recv()).await.unwrap().unwrap();
+    timeout(limit, async {
+        // The map and test hold two references. The third is the queued scan.
+        while Arc::strong_count(&slot) < 3 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    core.scan.control("library:scanStop", Some(batch)).unwrap();
+    let second = scan();
+    let stopped = timeout(limit, first).await.unwrap().unwrap();
+    assert_eq!(stopped["stopped"], true);
+    assert!(stopped["rootPath"].is_null());
+    let retry = timeout(limit, batches.recv()).await.unwrap().unwrap();
+    assert!(retry > batch);
+    assert_eq!(
+        roots::by_id(&core.db.lock().unwrap(), id).unwrap()["status"],
+        "unreachable"
+    );
+    core.scan.control("library:scanStop", Some(batch)).unwrap();
+    drop(background);
+    let completed = timeout(limit, second).await.unwrap().unwrap();
+    assert_ne!(completed["stopped"], true);
+    assert_eq!(completed["rootPath"], json!(path));
+    assert!(!core.scan.busy().unwrap());
 }
 
 mod smb {
@@ -306,7 +473,12 @@ mod smb {
 
         pub(super) async fn wait(&self) {
             #[cfg(test)]
-            if self.simulated.get().is_some() {
+            if let Some(sim) = self.simulated.get() {
+                let wait = sim.hold_poll.lock().unwrap().take();
+                if let Some(entered) = wait {
+                    let _ = entered.send(());
+                    std::future::pending::<()>().await;
+                }
                 return;
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -435,6 +607,61 @@ mod smb {
     struct Simulation {
         probes: Mutex<usize>,
         opens: Mutex<Vec<String>>,
+        hold_poll: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn stopping_a_mount_poll_releases_the_share_without_a_retry_penalty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let core = Core::open(tmp.path().into()).unwrap();
+        let sim = core
+            .scan
+            .network
+            .volumes
+            .simulated
+            .get_or_init(Default::default);
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        *sim.hold_poll.lock().unwrap() = Some(entered);
+        let path = format!("/Volumes/{}/album", uuid::Uuid::new_v4());
+        let id = {
+            let db = core.db.lock().unwrap();
+            let id = roots::register_local(&db, &path, "local", 1).unwrap();
+            db.execute(
+                "UPDATE library_roots SET mount_url='smb://nas/share' WHERE id=?",
+                [id],
+            )
+            .unwrap();
+            id
+        };
+        let owner = core.clone();
+        let scan = tokio::spawn(async move {
+            scan::start(&owner, &json!({"rootPath":path}))
+                .await
+                .unwrap()
+        });
+        let limit = Duration::from_secs(2);
+        timeout(limit, waiting).await.unwrap().unwrap();
+        core.scan.control("library:scanStop", None).unwrap();
+        assert_eq!(
+            timeout(limit, scan).await.unwrap().unwrap()["stopped"],
+            true
+        );
+        assert_eq!(
+            roots::by_id(&core.db.lock().unwrap(), id).unwrap()["status"],
+            "available"
+        );
+        // An overlapping forced check joins the full retry already in flight.
+        let request = json!({"rootId":id});
+        let manual = json!({"rootId":id,"force":true});
+        let (background, manual) = timeout(limit, async {
+            tokio::join!(biased; reconnect(&core, &request), reconnect(&core, &manual))
+        })
+        .await
+        .unwrap();
+        assert_eq!(background.unwrap()["connected"], false);
+        assert_eq!(manual.unwrap()["needsConfiguration"], true);
+        assert_eq!(sim.opens.lock().unwrap().len(), 2);
     }
 
     #[cfg(target_os = "macos")]

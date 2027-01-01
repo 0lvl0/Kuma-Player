@@ -29,7 +29,7 @@ export const MobilePage = memo(function MobilePage({ name, covered, children, vi
   // surface is not part of the back stack and retains no detail component.
   const dormant = viewport && !content;
   return <div className={dormant ? undefined : viewport ? "mobile-page detail-stack" : "mobile-page"}
-    onClickCapture={macTrackpad() ? event => {
+    onClickCapture={!window.dlsitePlayer?.isMobile && keepDesktopCatalog() ? event => {
       openedFrom.current = event.target instanceof Element
         ? event.target.closest<HTMLElement>('[data-context-action="details"], .asmr-playlist-card') : null;
     } : undefined}
@@ -66,32 +66,34 @@ export function DetailPages({ detail, playerOpen, stacked = false, mobile }: Det
   </>;
 }
 
-// A swipe can reveal the actual catalog at any point, including on Macs
-// whose trackpads report zero DOM touch points.
+// Trackpads can reveal the catalog even on laptops with no touchscreen.
 export function keepDesktopCatalog() {
-  return navigator.maxTouchPoints > 0 || macTrackpad();
+  const host = window.dlsitePlayer;
+  return navigator.maxTouchPoints > 0 || macTrackpad() || (host?.isTauri && host.platform === "win32");
 }
 
-export function DesktopPages({ catalog, ...props }: DetailProps & { catalog: ReactNode }) {
+export function DesktopPages({ catalog, settings, ...props }: DetailProps & { catalog: ReactNode; settings?: ReactNode }) {
   const covered = !!props.detail || props.playerOpen;
   return <>
-    {keepDesktopCatalog()
-      ? <MobilePage name="index" covered={covered}>{catalog}</MobilePage>
-      : !covered && catalog}
+    {keepDesktopCatalog() ? <>
+      <MobilePage name="index" covered={covered || !!settings}>{catalog}</MobilePage>
+      {settings && <MobilePage name="settings" covered={covered}>{settings}</MobilePage>}
+    </> : !covered && (settings ?? catalog)}
     {props.detail && <DetailPages {...props} />}
   </>;
 }
 
-export function MobilePages({ view, catalog, asmr, detail, stacked, playerOpen, preview }: DetailProps & {
-  view: string; catalog: ReactNode; asmr: ReactNode; preview: boolean;
+export function MobilePages({ view, catalog, settings, asmr, detail, stacked, playerOpen, preview }: DetailProps & {
+  view: string; catalog: ReactNode; settings?: ReactNode; asmr: ReactNode; preview: boolean;
 }) {
   const home = view === "recent";
-  const covered = !!detail || playerOpen;
+  const covered = !!detail || playerOpen || !!settings;
   return <div className="mobile-pages-stack" data-preview={preview || undefined}>
     <MobilePage name="recent" covered={!home || covered}>{home && catalog}</MobilePage>
     {(view === "asmr" || view === "asmr-playlists") &&
       <MobilePage name="asmr" covered={view === "asmr-playlists" || covered}>{asmr}</MobilePage>}
     {!home && view !== "asmr" && <MobilePage key={view} name={view} covered={covered}>{catalog}</MobilePage>}
+    {settings && <MobilePage name="settings" covered={playerOpen}>{settings}</MobilePage>}
     <DetailPages mobile detail={detail} stacked={stacked} playerOpen={playerOpen} />
   </div>;
 }

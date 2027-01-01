@@ -23,7 +23,7 @@ const bundle = await build({
     const root = createRoot(document.querySelector("#root"));
     const videoRef = createRef();
     const album = length => ({ id: "album", title: "测试图集", mediaFiles: Array.from({ length }, (_, i) => ({
-      type: "image", url: "data:image/svg+xml," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="320" height="300"><text x="40" y="80">' + i + '</text></svg>'),
+      type: "image", url: "data:image/svg+xml," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1500"><text x="40" y="80">' + i + '</text></svg>'),
     })) });
     let work = album(6);
     window.largeAlbum = () => { work = album(10000); window.draw(); };
@@ -34,6 +34,7 @@ const bundle = await build({
     const fail = () => { throw Error("Unexpected fallback close or tap"); };
     window.events = [];
     window.seeks = [];
+    window.locates = 0;
     window.draw = (mode = 'audio', queueIndex = 0, lyricTime) => {
       const docked = mode === 'dock';
       root.render(<main className="app-shell" data-tauri-shell="true">
@@ -41,8 +42,9 @@ const bundle = await build({
           <MobileNowPlaying key={mode === 'audio' ? 'audio' : 'video'} work={work}
             mediaType={mode === 'audio' ? 'audio' : 'video'} mediaUrl="local" videoDocked={docked}
             videoRef={videoRef} trackName="测试轨道" currentTimeSeconds={lyricTime ?? 10} durationSeconds={120}
-            onSeekTo={seconds => window.seeks.push(seconds)}
-            onBack={fail} onSeekBy={fail} onTogglePlay={fail} onPlayerPull={phase => window.events.push(phase)}
+            onSeekTo={seconds => window.seeks.push(seconds)} onLocate={() => window.locates++}
+            playing={mode === "keys"} onBack={mode === "keys" ? () => window.events.push("back") : fail}
+            onSeekBy={fail} onTogglePlay={fail} onPlayerPull={phase => window.events.push(phase)}
             cues={lyricTime == null ? [] : lines} subtitleTiming={{hideFuture: true}}
             queue={queue} queueIndex={queueIndex} availableSubtitles={[]} subtitleFontScale="medium" />
         </section>
@@ -83,6 +85,50 @@ try {
   await page.waitForFunction(() => document.querySelector(".mobile-queue-preview span:last-child")?.textContent.includes("海边"));
   assert.ok(await original.evaluate(node => node.isConnected && node.getAnimations().length === 1),
     "the queue hint should replay on the existing element");
+
+  // The locate button's stretched hit area covers the title. Only its icon
+  // is a dedicated control. A drag on the text belongs to the player.
+  const locates = () => page.evaluate(() => window.locates);
+  const titlePoint = async () => {
+    const box = await page.locator(".playing-title-link > h1").boundingBox();
+    return [box.x + box.width / 2, box.y + box.height / 2];
+  };
+  const checkTitle = async () => {
+    const [tx, ty] = await titlePoint();
+    const before = await locates();
+    await page.touchscreen.tap(tx, ty);
+    assert.equal(await locates(), before + 1);
+    await down(tx, ty);
+    await move(tx, ty + 105);
+    await frame();
+    assert.ok(Math.abs(await top() - 105) < 2, "dragging the title should pull the player");
+    await send("touchCancel");
+    await last("cancel");
+    assert.equal(await top(), 0);
+    assert.equal(await locates(), before + 1);
+    await page.evaluate(() => { window.events = []; });
+  };
+  await checkTitle();
+  const [tx, ty] = await titlePoint();
+  await down(tx, ty);
+  await move(tx + 50, ty);
+  await move(tx, ty);
+  await up();
+  // An interruption between press and release can still produce a browser click.
+  await down(tx, ty);
+  await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+  await up();
+  assert.equal(await locates(), 1);
+  const locate = page.locator(".playing-title-link > button");
+  const icon = await locate.boundingBox();
+  await down(icon.x + icon.width / 2, icon.y + icon.height / 2);
+  await move(icon.x + icon.width / 2, icon.y + 130);
+  await up();
+  assert.deepEqual(await phases(), []);
+  assert.equal(await locates(), 1);
+  await locate.tap();
+  await locate.press("Enter");
+  assert.equal(await locates(), 3);
 
   // A drag starts at the playback clock regardless of where the finger lands.
   const slider = page.getByRole("slider", { name: "播放进度" });
@@ -191,14 +237,15 @@ try {
 
   // Delay the actual shell commit. The player must stay below the viewport
   // even if React doesn't flush the new page in the same animation frame.
-  await down(160, 150);
-  await move(160, 210);
-  await move(160, 560);
+  await down(tx, ty);
+  await move(tx, ty + 60);
+  await move(tx, ty + 410);
   await up();
   await last("commit");
   await frame();
   assert.ok(await top() >= 844);
   assert.deepEqual((await phases()).slice(-2), ["start", "commit"]);
+  assert.equal(await locates(), 3);
 
   await page.evaluate(() => { window.events = []; window.draw("video"); });
   const video = await page.waitForSelector("video");
@@ -212,6 +259,7 @@ try {
   await up();
   assert.deepEqual((await seeks()).map(Math.round), [22, 60, 70]);
   await page.getByRole("button", { name: "恢复屏幕方向" }).tap();
+  await checkTitle();
   await down(171, 246);
   await move(170, 312);
   await move(185, 645);
@@ -257,14 +305,53 @@ try {
   assert.equal(await page.locator(".mobile-reel").evaluate(reel => reel.scrollWidth), width);
   await page.setViewportSize({width: 834, height: 1194});
   await page.locator(".mobile-player[data-tablet]").waitFor();
+  await checkTitle();
   await checkSlide(12);
   await page.locator(".mobile-reel").click();
-  await page.locator(".mobile-art-viewer").waitFor();
+  await page.locator(".mobile-art-viewer").evaluate(el => Promise.all(el.getAnimations().map(a => a.finished)));
   await checkSlide(12);
+  const photo = page.locator(".mobile-art-viewer .mobile-slide[data-current=true] img");
+  const fit = await photo.boundingBox();
+  const doubleTap = async () => {
+    await page.touchscreen.tap(417, 597);
+    await page.touchscreen.tap(417, 597);
+  };
+  await doubleTap();
+  assert.ok(Math.abs((await photo.boundingBox()).width - 1600) < 1);
+  await down(580, 590);
+  await move(170, 830);
+  await up();
+  await checkSlide(12);
+  const dragged = await photo.boundingBox();
+  assert.ok(dragged.x < -700 && dragged.y < -50, "pan stays within the painted edges of a letterboxed image");
+  await doubleTap();
+  assert.deepEqual(await photo.boundingBox(), fit);
+
+  // The player can capture finger one before finger two reaches the screen.
+  await down(330, 590);
+  await move(280, 590);
+  await frame();
+  const pinch = (type, a, b) => cdp.send("Input.dispatchTouchEvent", {
+    type, touchPoints: [{ id: 1, x: a, y: 590 }, { id: 2, x: b, y: 590 }],
+  });
+  await pinch("touchStart", 280, 554);
+  await pinch("touchMove", 143, 691);
+  await up();
+  await checkSlide(12);
+  assert.ok(Math.abs((await photo.boundingBox()).width - fit.width * 2) < 2);
+  await doubleTap();
+  assert.deepEqual(await photo.boundingBox(), fit);
+  await down(670, 590);
+  await move(450, 590);
+  await move(160, 590);
+  await up();
+  await checkSlide(13);
+  await doubleTap();
   await page.getByRole("button", { name: "关闭图片查看" }).click();
   await page.setViewportSize({width:390,height:844});
   await page.locator(".mobile-player:not([data-tablet])").waitFor();
-  await checkSlide(12);
+  await checkSlide(13);
+  assert.ok((await page.locator(".mobile-slide[data-current=true] img").boundingBox()).width <= 390);
 
   // Releasing a scrub within the current cue must not blur it a second time.
   await page.evaluate(() => window.draw("audio", 0, 10));
@@ -296,8 +383,44 @@ try {
   await up();
   assert.deepEqual(await phases(), ["start", "commit"]);
   assert.equal(await player.evaluate(el => el.getAnimations().length), 0);
+
+  // A hardware keyboard must be able to operate the player after the
+  // touch-only controls have gone idle, including without a focused control.
+  await page.clock.install();
+  await page.setViewportSize({ width: 1024, height: 768 });
+  await page.evaluate(() => { window.events = []; window.draw("keys"); });
+  const stage = page.locator(".mobile-video .now-playing-video-stage");
+  const back = stage.getByRole("button", { name: "返回", exact: true });
+  await back.waitFor();
+  await page.keyboard.press("Tab");
+  await page.clock.fastForward(3500);
+  assert.ok(await back.evaluate(el => el === document.activeElement));
+  await page.getByRole("button", { name: "旋转视频" }).tap();
+  await page.clock.fastForward(3500);
+  assert.equal(await stage.getAttribute("data-controls-visible"), "false", "Touch must still allow auto-hide");
+  await page.waitForFunction(() => document.activeElement === document.body);
+  await page.keyboard.press("Shift+Tab");
+  await back.waitFor();
+  assert.ok(await back.evaluate(el => el === document.activeElement));
+  await page.keyboard.press("Escape");
+  assert.deepEqual(await phases(), ["back"]);
+  await page.getByRole("button", { name: "恢复屏幕方向" }).tap();
+  await page.clock.fastForward(3500);
+  assert.equal(await stage.getAttribute("data-controls-visible"), "false");
+  await page.waitForFunction(() => document.activeElement === document.body);
+  await page.keyboard.press("Escape");
+  assert.deepEqual(await phases(), ["back", "back"]);
+  await page.keyboard.press("Tab");
+  assert.ok(await back.evaluate(el => el === document.activeElement));
+  for (const key of ["Tab", "Shift+Tab"]) {
+    await page.touchscreen.tap(512, 384);
+    await page.clock.fastForward(450);
+    assert.equal(await stage.getAttribute("data-controls-visible"), "false");
+    await page.keyboard.press(key);
+    assert.ok(await back.evaluate(el => el === document.activeElement));
+  }
   assert.deepEqual(errors, []);
-  console.log("Passed: touch scrubbing, rotated video, diagonal and repeated paging, long pull, reversal, cancellation, handoff, video dock, reduced motion.");
+  console.log("Passed: title taps and pulls, touch scrubbing, rotated video, diagonal and repeated paging, long pull, reversal, cancellation, handoff, video dock, reduced motion.");
 } finally {
   await browser.close();
 }

@@ -12,6 +12,44 @@ const work: LibraryWorkSummary = {
 };
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
 
+describe("最近播放来源与媒体类型", () => {
+  it.each([
+    ["https://api.asmr-200.com", "asmr", "ASMR.ONE", "音声/01.WAV", "音声"],
+    ["https://library.test", "kikoeru", "Kikoeru", "视频/02.MP4", "视频"],
+    ["https://library.test", "kikoeru", "Kikoeru", undefined, "音视频"],
+  ])("混合作品按上次播放的文件标记类型，%s %s %s %s", (path, key, name, lastPlayedRelativePath, media) => {
+    const remote = { ...work, id: "kikoeru:root-1:123", sourceType: "kikoeru" as const, rootPaths: [path],
+      filesDeferred: true, audioCount: 1, lastPlayedRelativePath };
+    render(<WorkCard work={remote} recent matchedAudio="01.wav" onSelect={vi.fn()} />);
+    expect(screen.getByRole("article")).toHaveAttribute("data-recent-source", key);
+    expect(screen.getByText(media)).toBeVisible();
+    expect(screen.getByText("音轨 · 01.wav").closest("small")).toHaveTextContent(`${name} · 音轨 · 01.wav`);
+  });
+
+  it("漫画与普通视频区分标记并保留版本和进度，离开最近播放时去掉标记", () => {
+    const comic = { ...work, progress: 0.5, metadataJson: { voiceComicLastPlayedMediaId: "last" } };
+    const { rerender } = render(<WorkCard work={comic} recent showProgress onSelect={vi.fn()} />);
+    expect(screen.getByRole("article")).toHaveAttribute("data-recent-source", "comic");
+    expect(screen.getByText("漫画")).toBeVisible();
+    expect(screen.getByText("音声漫画").closest("small")).toHaveTextContent("音声漫画 · 日文原版");
+    expect(screen.getByRole("button")).toHaveAccessibleDescription("播放进度 50%");
+    rerender(<WorkCard work={comic} showProgress onSelect={vi.fn()} />);
+    expect(screen.getByRole("article")).not.toHaveAttribute("data-recent-source");
+    expect(screen.queryByText("漫画")).toBeNull();
+  });
+
+  it("离线下载和本地作品分开标记，没有播放类型信息时不猜测", () => {
+    const local = { ...work, id: "local:root-1:abc", sourceType: "local" as const, videoCount: 0 };
+    const { rerender } = render(<WorkCard work={local} recent onSelect={vi.fn()} />);
+    expect(screen.getByRole("article")).toHaveAttribute("data-recent-source", "local");
+    expect(screen.queryByText(/^(音声|视频|音视频)$/)).toBeNull();
+    rerender(<WorkCard work={{ ...local, id: "local:offline:abc", audioCount: 1 }} recent onSelect={vi.fn()} />);
+    expect(screen.getByRole("article")).toHaveAttribute("data-recent-source", "offline");
+    expect(screen.getByText("音声")).toBeVisible();
+    expect(screen.getByText("离线").closest("small")).toHaveTextContent("离线 · 未知语言");
+  });
+});
+
 describe("recent voice-comic card labels", () => {
   it.each([
     { edition: "translated", label: "汉化版" },

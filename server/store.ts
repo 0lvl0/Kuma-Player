@@ -65,9 +65,9 @@ export class IndexStore {
       `);
       const insertFile = this.db.prepare(`
         INSERT INTO media_files (
-          id, work_id, type, absolute_path, relative_path, size_bytes, modified_at
+          id, work_id, type, absolute_path, relative_path, size_bytes, modified_at, media_version
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       `);
 
       for (const work of index.works) {
@@ -88,7 +88,7 @@ export class IndexStore {
           comicAddedAt(work, previousComics.get(work.id), lastScan, index.scannedAt),
         );
         for (const file of work.files) {
-          insertFile.run(file.id, work.id, file.type, file.absolutePath, file.relativePath, file.sizeBytes, file.modifiedAt);
+          insertFile.run(file.id, work.id, file.type, file.absolutePath, file.relativePath, file.sizeBytes, file.modifiedAt, file.mediaVersion ?? null);
         }
       }
       this.db.exec("COMMIT");
@@ -130,7 +130,7 @@ export class IndexStore {
 
   getFile(id: string): ServerMediaFile | null {
     const row = this.db
-      .prepare("SELECT id, work_id, type, absolute_path, relative_path, size_bytes, modified_at FROM media_files WHERE id = ?")
+      .prepare("SELECT id, work_id, type, absolute_path, relative_path, size_bytes, modified_at, media_version FROM media_files WHERE id = ?")
       .get(id) as MediaFileRow | undefined;
     return row ? fileFromRow(row) : null;
   }
@@ -173,12 +173,16 @@ export class IndexStore {
         relative_path TEXT NOT NULL,
         size_bytes INTEGER NOT NULL,
         modified_at TEXT NOT NULL,
+        media_version TEXT,
         FOREIGN KEY (work_id) REFERENCES works(id) ON DELETE CASCADE
       );
 
       CREATE INDEX IF NOT EXISTS idx_media_files_work_id ON media_files(work_id);
       CREATE INDEX IF NOT EXISTS idx_media_files_type ON media_files(type);
     `);
+    if (!this.db.prepare("PRAGMA table_info(media_files)").all().some((column) => column.name === "media_version")) {
+      this.db.exec("ALTER TABLE media_files ADD COLUMN media_version TEXT");
+    }
     if (!this.db.prepare("PRAGMA table_info(works)").all().some((column) => column.name === "added_at")) {
       this.db.exec("ALTER TABLE works ADD COLUMN added_at TEXT");
     }
@@ -200,7 +204,7 @@ export class IndexStore {
       .all(...ids) as unknown as WorkRow[];
     if (!workRows.length) return [];
     const fileRows = this.db
-      .prepare(`SELECT id, work_id, type, absolute_path, relative_path, size_bytes, modified_at
+      .prepare(`SELECT id, work_id, type, absolute_path, relative_path, size_bytes, modified_at, media_version
         FROM media_files WHERE work_id IN (${placeholders}) ORDER BY relative_path`)
       .all(...ids) as unknown as MediaFileRow[];
     const filesByWorkId = new Map<string, ServerMediaFile[]>();
@@ -242,6 +246,7 @@ interface MediaFileRow {
   relative_path: string;
   size_bytes: number;
   modified_at: string;
+  media_version: string | null;
 }
 
 function workFromRow(row: WorkRow, files: ServerMediaFile[]): ServerWork {
@@ -272,6 +277,7 @@ function fileFromRow(row: MediaFileRow): ServerMediaFile {
     relativePath: row.relative_path,
     sizeBytes: row.size_bytes,
     modifiedAt: row.modified_at,
+    ...(row.media_version ? { mediaVersion: row.media_version } : {}),
   };
 }
 

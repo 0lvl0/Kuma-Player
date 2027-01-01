@@ -189,6 +189,23 @@ describe("WorkDetail", () => {
     expect(props.onUpdateWork).not.toHaveBeenCalledWith(expect.objectContaining({stableId:b.id}));
   });
 
+  it.each(["win32", "ios"])("%s 同一作品刷新时，未输入就失焦不会写回旧标题和作者", platform => {
+    vi.stubGlobal("dlsitePlayer", { isTauri: true, platform, isMobile: platform === "ios" });
+    const onUpdateWork = vi.fn();
+    const props = { onBack: vi.fn(), onSelectMedia: vi.fn(), onSelectSubtitle: vi.fn(), onUpdateWork };
+    const local = { ...work, sourceType: "local" as const };
+    const { rerender } = render(<WorkDetail {...props} work={local} />);
+    for (const field of ["标题", "作者"]) {
+      fireEvent.click(screen.getByRole("button", { name: "编辑" + field }));
+      const input = screen.getByRole("textbox", { name: "作品" + field });
+      rerender(<WorkDetail {...props} work={{ ...local, title: "新标题", metadataJson: { circle: "社团" + field } }} />);
+      fireEvent.blur(input);
+    }
+    expect(onUpdateWork).not.toHaveBeenCalled();
+    expect(screen.getByRole("heading", { name: "新标题" })).toBeVisible();
+    expect(screen.getByText("社团作者")).toBeVisible();
+  });
+
   it("Tauri 详情保留本地编辑、声优和长标签筛选", () => {
     vi.stubGlobal("dlsitePlayer", { isTauri: true });
     const onUpdateWork = vi.fn();
@@ -665,7 +682,7 @@ describe("WorkDetail", () => {
     const library = container.querySelector<HTMLElement>(".work-detail-library")!;
     const advance = () => {
       const turn = detailTurn(library, 400, -1);
-      if (typeof turn === "string") throw new Error("相邻分类不可用");
+      if (!turn) throw new Error("相邻分类不可用");
       act(() => turn.preview(true));
       return (commit: boolean) => act(() => {
         turn.preview(false);
@@ -763,7 +780,7 @@ describe("WorkDetail", () => {
       work={{ ...work, mediaFiles: [work.mediaFiles[0]], subtitleFiles: subtitles }} />);
     const library = container.querySelector<HTMLElement>(".work-detail-library")!;
     const turn = detailTurn(library, 400, -1);
-    if (typeof turn === "string") throw new Error("字幕预览不可用");
+    if (!turn) throw new Error("字幕预览不可用");
     act(() => turn.preview(true));
     const row = library.querySelector(".work-detail-subtitle-row")!;
     expect(row).toBeVisible();
@@ -857,6 +874,34 @@ describe("WorkDetail", () => {
     fireEvent.blur(creator);
     expect(onUpdateWork).toHaveBeenCalledTimes(2);
     expect(onUpdateWork).toHaveBeenLastCalledWith({ stableId: work.id, creator: "作者甲" });
+  });
+
+  it.each([
+    ["win32", "作者"],
+    ["darwin", "标题"],
+    ["ios", "作者"],
+    ["android", "标题"],
+  ])("%s 编辑%s时输入法不结束编辑，确认后即使同步失焦也只保存一次", (platform, field) => {
+    vi.stubGlobal("dlsitePlayer", { isTauri: true, platform, isMobile: platform === "ios" || platform === "android" });
+    const onUpdateWork = vi.fn();
+    render(<WorkDetail onBack={vi.fn()} onSelectMedia={vi.fn()} onSelectSubtitle={vi.fn()}
+      onUpdateWork={onUpdateWork} work={{ ...work, sourceType: "local" }} />);
+    fireEvent.click(screen.getByRole("button", { name: "编辑" + field }));
+    const input = screen.getByRole("textbox", { name: "作品" + field });
+    fireEvent.change(input, { target: { value: "听海" } });
+    for (const key of ["Enter", "Escape"]) {
+      expect(fireEvent.keyDown(input, { key, isComposing: false, keyCode: 229 })).toBe(true);
+      expect(input).toHaveFocus();
+      expect(input).toHaveValue("听海");
+      expect(onUpdateWork).not.toHaveBeenCalled();
+    }
+    fireEvent.change(input, { target: { value: "听海声" } });
+    onUpdateWork.mockImplementation(() => input.blur());
+    fireEvent.keyDown(input, { key: "Enter", keyCode: 13 });
+    expect(onUpdateWork).toHaveBeenCalledExactlyOnceWith({
+      stableId: work.id, [field === "标题" ? "title" : "creator"]: "听海声",
+    });
+    expect(input).not.toBeInTheDocument();
   });
 
   it.each(["win32", "darwin"])("%s ignores Enter while composing and cancels an edit with Escape", (platform) => {

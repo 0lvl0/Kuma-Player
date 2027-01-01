@@ -60,6 +60,7 @@ const statusSchema = z.object({
 const inventorySchema = z.object({
   workId: z.string().max(32), state: z.enum(["exists", "missing", "unknown"]),
   inLibrary: z.boolean().nullable(), indexed: z.boolean().nullable(),
+  mediaStatus: z.enum(["present", "placeholder", "link", "unreadable"]).optional(),
   destination: shortText.nullable(), job: jobSchema.nullable(), message: shortText.nullable(),
 });
 const relativePathSchema = z.string().min(1).max(4096).refine((value) =>
@@ -197,7 +198,9 @@ export class NasDownloadClient {
     });
     assertCurrent();
     if (normalizeNasWorkId(result.workId) !== workId || (result.job && normalizeNasWorkId(result.job.workId) !== workId)
-      || (result.state === "missing" && (result.inLibrary !== false || result.indexed !== false))
+      || (result.state === "missing" && (result.inLibrary !== false || result.indexed !== false || result.destination !== null))
+      || (result.mediaStatus === "present" && (result.inLibrary !== true || result.state !== "exists"))
+      || (result.mediaStatus && result.mediaStatus !== "present" && (result.inLibrary !== null || result.state === "missing"))
       || (result.state === "exists" && result.inLibrary !== true && result.indexed !== true)) {
       throw new NasDownloadError("NAS 仓检响应不一致，请升级下载服务后重试。");
     }

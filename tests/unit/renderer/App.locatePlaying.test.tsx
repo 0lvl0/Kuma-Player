@@ -1,9 +1,14 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import App from "../../../src/renderer/App";
+import { nativeTransport } from "../../../src/renderer/tauri/transport";
 import { channels } from "../../../src/main/ipc/channels";
-import type { NativeAudio, NativeAudioState } from "../../../src/shared/nativeAudio";
+import type { NativeAudio, NativeAudioState, NativeRequest } from "../../../src/shared/nativeAudio";
 import type { LibraryWorkSummary } from "../../../src/shared/types";
+
+const ipc = vi.hoisted(() => vi.fn());
+vi.mock("@tauri-apps/api/core", () => ({ invoke: ipc }));
+vi.mock("@tauri-apps/api/event", () => ({ listen: async () => () => {} }));
 
 const works: LibraryWorkSummary[] = ["海岸", "星夜"].map((title, i) => ({
   id: "local:" + i, title, sourceType: "local", externalId: null, rjCode: null,
@@ -19,15 +24,17 @@ const button = (name: string) => screen.getByRole("button", { name });
 const click = (name: string) => fireEvent.click(button(name));
 
 function mount(mobile = false, nativeAudio?: NativeAudio, library = works) {
+  const save = vi.fn(async () => {});
   const invoke = vi.fn(async (channel: string) => {
     if (channel === channels.libraryListWorks) return library;
+    if (channel === channels.libraryUpdateWork) return save();
     if (channel === channels.settingsGet || channel === channels.playbackGetState) return null;
     return [];
   });
   vi.stubGlobal("dlsitePlayer", { invoke, nativeAudio, on: () => () => {},
     isTauri: true, isMobile: mobile, platform: mobile ? "ios" : "darwin" });
   const { container } = render(<App />);
-  return { invoke, container };
+  return { invoke, container, save };
 }
 
 beforeEach(() => {
@@ -45,6 +52,7 @@ beforeEach(() => {
 afterEach(async () => {
   cleanup();
   await Promise.resolve();
+  ipc.mockReset();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   localStorage.clear();
@@ -136,6 +144,32 @@ it.each([false, true])("从别的作品定位当前音轨，逐层返回原文�
   expect(audio.paused).toBe(false);
   expect(HTMLMediaElement.prototype.play).not.toHaveBeenCalled();
   expect(HTMLMediaElement.prototype.load).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("改名途中定位当前音轨，写入完成后返回保留新标题和已展开文件夹，移动端 %s", async mobile => {
+  const { save } = mount(mobile);
+  let finish!: () => void;
+  save.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+  fireEvent.click(await screen.findByRole("button", { name: "打开作品 海岸" }));
+  fireEvent.click(await screen.findByRole("button", { name: "播放音轨 开场.wav" }));
+  await screen.findByRole("button", { name: "暂停" });
+  click("返回作品库");
+  fireEvent.click(await screen.findByRole("button", { name: "打开作品 星夜" }));
+  fireEvent.click(await screen.findByRole("tab", { name: /文件/ }));
+  click("展开文件夹 YES");
+  click("展开文件夹 分支");
+  click("编辑标题");
+  const input = screen.getByRole("textbox", { name: "作品标题" });
+  fireEvent.change(input, { target: { value: "夏夜" } });
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(save).toHaveBeenCalledOnce();
+  click("打开正在播放详情");
+  fireEvent.click(await screen.findByRole("button", { name: "定位当前音轨" }));
+  await act(async () => finish());
+  expect(screen.getByRole("heading", { name: "海岸" })).toBeVisible();
+  click("返回上一部作品");
+  expect(screen.getByRole("heading", { name: "夏夜" })).toBeVisible();
+  expect(button("收起文件夹 分支")).toBeVisible();
 });
 
 it.each([false, true])("混合目录定位当前视频，视频节点和播放状态不变，移动端 %s", async mobile => {
@@ -241,4 +275,56 @@ it("重载后锁屏跨作品切歌，定位跟随当前作品且不给原生播�
   expect(detail.getByRole("heading", { name: "星夜" })).toBeVisible();
   expect(detail.getByRole("button", { name: "播放音轨 晚风.wav" })).toHaveAttribute("aria-current", "true");
   expect(command.mock.calls.map(([op]) => op.op)).toEqual(["snapshot", "snapshot"]);
+});
+
+it.each([
+  ["改回原曲", false], ["改回原曲", true], ["快进", false], ["快进", true],
+] as const)("原生播放器切曲后%s，等待回执 %s", async (action, wait) => {
+  const saved: NativeAudioState = {
+    revision: 3, sequence: 1, serial: 1, id: 1, index: 0, queueLength: 2, temporary: true,
+    phase: "playing", autoplay: true, positionMs: 240000, durationMs: 600000, volume: 1,
+    canNext: true, canPrevious: false,
+    catalog: works.map(work => [work.id, work.mediaFiles[1].relativePath, "audio", work.mediaFiles[1].id]),
+  };
+  let acknowledge!: () => void;
+  const gate = new Promise<void>(resolve => { acknowledge = resolve; });
+  const controls: NativeRequest[] = [];
+  ipc.mockImplementation(async (_: string, { channel, payload }: { channel: string; payload: NativeRequest }) => {
+    if (channel !== "audio:command") return null;
+    if (payload.op !== "snapshot") controls.push(payload);
+    if (payload.op === "next" || payload.op === "select") {
+      await gate;
+      saved.id++;
+      saved.index = payload.op === "select" ? payload.index : 1;
+      saved.durationMs = saved.index ? 30000 : 600000;
+      saved.positionMs = saved.index ? 0 : 240000;
+      saved.canNext = !saved.index;
+      saved.canPrevious = !!saved.index;
+    }
+    if (payload.op === "seek") saved.positionMs = Math.min(saved.durationMs!, payload.positionMs);
+    return { ...saved, sequence: ++saved.sequence };
+  });
+  const { container } = mount(true, nativeTransport());
+  fireEvent.click(await screen.findByRole("button", { name: "打开正在播放详情" }));
+  await screen.findByRole("button", { name: "定位当前音轨" });
+  const player = () => within(container.querySelector<HTMLElement>(".mobile-player")!);
+  const choose = async (name: RegExp) => {
+    if (!container.querySelector(".mobile-queue")) fireEvent.click(player().getByRole("button", { name: "播放队列" }));
+    fireEvent.click(await player().findByRole("button", { name }));
+  };
+  if (action === "改回原曲") await choose(/播放队列第 2 项/);
+  else fireEvent.click(player().getByRole("button", { name: "下一项" }));
+  if (wait) await act(async () => acknowledge());
+  if (action === "改回原曲") await choose(/播放队列第 1 项/);
+  else fireEvent.click(player().getByRole("button", { name: "前进15秒" }));
+  await act(async () => acknowledge());
+  if (action === "改回原曲") {
+    expect(controls).toMatchObject([{ op: "select", index: 1 }, { op: "select", index: 0 }]);
+    expect(saved.index).toBe(0);
+    expect(player().getByRole("heading", { name: "海岸" })).toBeVisible();
+  } else {
+    expect(controls).toMatchObject([{ op: "next" }, { op: "seek", positionMs: 15000 }]);
+    expect(saved.positionMs).toBe(15000);
+    expect(player().getByRole("heading", { name: "星夜" })).toBeVisible();
+  }
 });

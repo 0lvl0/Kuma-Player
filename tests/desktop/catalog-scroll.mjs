@@ -15,7 +15,8 @@ const bundle = await build({
     import { KikoeruLibraryView } from "./src/renderer/components/KikoeruLibraryView";
     import { VoiceComicLibraryView } from "./src/renderer/components/VoiceComicLibraryView";
     import { LibraryGrid } from "./src/renderer/components/LibraryGrid";
-    import { CatalogSnapshot } from "./src/renderer/hooks/useCatalogSnapshot";
+    import { CatalogSnapshot, revealRetainedCatalog } from "./src/renderer/hooks/useCatalogSnapshot";
+    import { DesktopPages, MobilePages } from "./src/renderer/mobile/MobilePages";
     import { WorkDetail } from "./src/renderer/components/WorkDetail";
     import cover from "./src/renderer/assets/kuma-library.webp";
     import "./src/renderer/styles.css";
@@ -29,7 +30,6 @@ const bundle = await build({
       circle: "社团", creator: "社团", tags: [], versions: [], coverPath: cover, coverUrl: cover, hasSubtitles: true,
       metadataJson: {genres: i % 2 ? ["长标签第一项", "长标签第二项", "长标签第三项"] : []},
     }));
-    const feed = { resetKey: "test", hasMore: false, loading: false, error: null };
     const root = createRoot(document.querySelector("#root"));
     const mediaFiles = ["海岸.mp4", "晚风.mp4"].map(path => ({ type: "video", path, relativePath: path }));
     const work = { ...works[1], sourceType: "kikoeru", language: "ja", mediaFiles, subtitleFiles: [], videoCount: 2 };
@@ -46,7 +46,8 @@ const bundle = await build({
     }
     window.showDetail = () => root.render(<Detail/>);
     const collections = Array.from({length: 5}, (_, id) => ({ id, name: "列表 " + id, workIds: ["1"] }));
-    function Fixture({mode, size}) {
+    function Fixture({mode, size, resetKey = "test", live}) {
+      const feed = { resetKey, hasMore: false, loading: false, error: null };
       const position = useRef(null);
       const snapshot = useRef(null);
       const [detail, open] = useState(null);
@@ -55,19 +56,24 @@ const bundle = await build({
       window.grow = () => grow(works.length);
       const items = size ? works.slice(1, size + 1).map(work => ({ ...work, metadataJson: {} })) : works.slice(0, count);
       const props = {returnPosition:position, searchQuery:"", onSearchQueryChange:()=>{}};
-      return <AppShell activeView="recent" onNavigate={()=>{}} showLocalLibrary showVoiceComics collections={mode === "online" && size ? [...collections, { id: 9, name: "测试列表", workIds: [] }] : collections}
-        player={<footer className="player-bar" hidden={!!size}/>}>
-        <CatalogSnapshot.Provider value={snapshot}>
-        {detail ? <button id="back" onClick={() => open(null)}>返回</button>
-          : mode === "comic" ? <VoiceComicLibraryView works={items} onOpenDetail={open} returnPosition={position}
+      const catalog = mode === "comic" ? <VoiceComicLibraryView works={items} onOpenDetail={open} returnPosition={position}
               paging={{filters:{query:"",edition:"all",tag:null,sort:"catalog"},official:new Map(),scrollFeed:feed}} />
           : mode === "local" ? <LibraryGrid {...props} works={size ? items : works} onSelectWork={open} mode="recent"/>
           : <KikoeruLibraryView {...props} works={items} totalCount={size ?? works.length} scrollFeed={feed}
-              root={{id:1,path:"https://catalog.invalid",status:"available"}} onContinuePlay={()=>{}} onOpenDetails={open}/>}
-        </CatalogSnapshot.Provider>
+              root={{id:1,path:"https://catalog.invalid",status:"available"}} onContinuePlay={()=>{}} onOpenDetails={open}/>;
+      const pane = detail && <button id="back" onClick={() => {
+        if (live) revealRetainedCatalog(position);
+        open(null);
+      }}>返回</button>;
+      return <AppShell activeView="recent" onNavigate={()=>{}} showLocalLibrary showVoiceComics collections={mode === "online" && size ? [...collections, { id: 9, name: "测试列表", workIds: [] }] : collections}
+        player={<footer className="player-bar" hidden={!!size}/>}>
+        {!live ? <CatalogSnapshot.Provider value={snapshot}>{pane ?? catalog}</CatalogSnapshot.Provider>
+          : window.dlsitePlayer.isMobile ? <MobilePages view="recent" catalog={catalog} detail={pane} />
+          : <DesktopPages catalog={catalog} detail={pane} />}
       </AppShell>;
     }
-    window.show = (mode, size) => root.render(<Fixture key={mode + size} mode={mode} size={size}/>);
+    window.show = (mode, size, resetKey, live) => root.render(
+      <Fixture key={resetKey ? mode : mode + size} mode={mode} size={size} resetKey={resetKey} live={live}/>);
   ` },
 });
 
@@ -75,13 +81,94 @@ const browser = await chromium.launch({
   executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH,
   ignoreDefaultArgs: ["--hide-scrollbars"],
 });
+async function loadCatalog(page) {
+  await page.setContent('<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><div id="root"></div>');
+  await page.addStyleTag({ content: bundle.outputFiles.find(f => f.path.endsWith(".css")).text });
+  await page.addScriptTag({ content: bundle.outputFiles.find(f => f.path.endsWith(".js")).text });
+}
+const visibleInList = card => card.evaluate(el => {
+  const list = el.closest(".fs-library-results, .voice-comic-library, .local-library-body");
+  const viewport = list.getBoundingClientRect(), rect = el.getBoundingClientRect();
+  return rect.top < viewport.bottom && rect.bottom > viewport.top;
+});
 try {
+  // A touch must not light up the cover or move controls under the user's finger.
+  for (const mobile of [false, true]) {
+    const touch = await browser.newPage({ hasTouch: true, isMobile: mobile, viewport: { width: mobile ? 390 : 1180, height: 840 } });
+    await loadCatalog(touch);
+    await touch.addStyleTag({ content: ".fs-work-card * { transition: none !important; }" });
+    await touch.evaluate(mobile => {
+      window.dlsitePlayer.isMobile = mobile;
+      document.documentElement.classList.toggle("mobile-app", mobile);
+      window.show("online", 6);
+    }, mobile);
+    const card = touch.locator(".fs-work-card").first();
+    const paint = () => card.evaluate(el => {
+      const play = el.querySelector(".fs-quick-play");
+      const cc = el.querySelector(".fs-caption-badge");
+      const p = play.getBoundingClientRect(), c = cc.getBoundingClientRect();
+      return {
+        title: getComputedStyle(el.querySelector("strong")).color,
+        zoom: getComputedStyle(el.querySelector(".fs-work-cover")).transform,
+        accessible: getComputedStyle(play).opacity === "1" && getComputedStyle(play).pointerEvents === "auto"
+          && getComputedStyle(cc).opacity === "1" && (c.right <= p.left || c.top >= p.bottom),
+      };
+    });
+    const idle = await paint();
+    assert.ok(idle.accessible);
+    await card.locator(".fs-work-cover").hover();
+    const hover = await paint();
+    assert.notEqual(hover.title, idle.title);
+    assert.notEqual(hover.zoom, idle.zoom);
+    const session = await touch.context().newCDPSession(touch);
+    const { x, y, width, height } = await card.locator(".fs-work-cover").boundingBox();
+    await session.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: x + width / 2, y: y + height / 2 }] });
+    assert.deepEqual(await paint(), idle);
+    await session.send("Input.dispatchTouchEvent", { type: "touchCancel", touchPoints: [] });
+    await card.locator(".fs-quick-play").tap();
+    assert.deepEqual(await paint(), idle);
+    await card.locator("strong").hover();
+    assert.deepEqual(await paint(), hover);
+    await touch.close();
+  }
+  // A covered page keeps scrolling geometry alive, but rotation can put the
+  // third row outside its viewport. A visible selection must not move at all.
+  for (const [mobile, width, height, nextWidth, nextHeight, index] of [
+    [true, 390, 844, 844, 390, 5], [true, 768, 1024, 1024, 768, 8], [false, 1920, 960, 1919, 960, 20],
+  ]) {
+    const touch = await browser.newPage({ hasTouch: true, isMobile: mobile });
+    await loadCatalog(touch);
+    await touch.evaluate(mobile => {
+      Object.assign(window.dlsitePlayer, { isMobile: mobile, platform: mobile ? "ios" : "win32" });
+      document.documentElement.classList.toggle("mobile-app", mobile);
+    }, mobile);
+    for (const mode of ["online", "comic", "local"]) {
+      await touch.setViewportSize({ width, height });
+      await touch.evaluate(mode => window.show(mode, 40, "live", true), mode);
+      const selected = mode === "local"
+        ? mobile ? touch.locator(`[data-work-index="${index}"] .work-card-main`) : touch.locator(".work-card-main").nth(index)
+        : touch.locator(`[data-work-id="${index + 2}"]`);
+      await selected.tap();
+      const back = touch.locator("#back");
+      await back.waitFor();
+      await touch.setViewportSize({ width: nextWidth, height: nextHeight });
+      const surface = touch.locator(".fs-library-results, .voice-comic-library, .local-library-body");
+      const top = await surface.evaluate(async list => {
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        return list.scrollTop;
+      });
+      const visible = await visibleInList(selected);
+      await back.tap();
+      await back.waitFor({ state: "detached" });
+      assert.ok(await visibleInList(selected), mode + " returned offscreen at " + nextWidth);
+      if (visible) assert.equal(await surface.evaluate(list => list.scrollTop), top);
+    }
+    await touch.close();
+  }
   const page = await browser.newPage({ viewport: {width: 1860, height: 1100} });
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
-  await page.setContent('<!doctype html><div id="root"></div>');
-  await page.addStyleTag({ content: bundle.outputFiles.find(f => f.path.endsWith(".css")).text });
-  await page.addScriptTag({ content: bundle.outputFiles.find(f => f.path.endsWith(".js")).text });
+  await loadCatalog(page);
   const list = page.locator(".fs-library-results, .voice-comic-library, .local-library-body");
   const scroll = ratio => list.evaluate((el, fraction) => { el.scrollTop = fraction * (el.scrollHeight - el.clientHeight); }, ratio);
   // Opening the full player from the playback bar has no selected card.
@@ -102,6 +189,76 @@ try {
       await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     });
   };
+  // A narrow window, split view or rotation can repartition even a short
+  // search result. Only an actual end position should follow the last row.
+  for (const mobile of [false, true]) {
+    await page.evaluate(mobile => {
+      window.dlsitePlayer.isMobile = mobile;
+      document.documentElement.classList.toggle("mobile-app", mobile);
+    }, mobile);
+    for (const mode of ["online", "comic"]) {
+      const show = (size, key = "same") => page.evaluate(args => window.show(...args), [mode, size, key]);
+      const gap = () => list.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop);
+      const top = () => list.evaluate(el => el.scrollTop);
+      await show(6);
+      await resize(1366, 1100);
+      assert.equal(await gap(), 0);
+      await resize(700, 800);
+      assert.ok(await gap() > 0 && await top() === 0);
+      for (const size of [24, 25]) {
+        await show(size);
+        await resize(1366, 800);
+        await scroll(1);
+        await page.evaluate(() => new Promise(requestAnimationFrame));
+        assert.ok(await top() > 0);
+        if (!mobile && size === 24) {
+          // Five columns: adding or removing item 25 doesn't add a row.
+          const extra = list.locator('[data-work-id="26"]');
+          await show(25);
+          await extra.waitFor();
+          await show(24);
+          await extra.waitFor({ state: "detached" });
+        }
+        for (const width of mobile ? [920, 700, 390] : [920, 700]) {
+          await resize(width, 800);
+          assert.ok(Math.abs(await gap()) <= 1, mode + " " + size + " at " + width);
+        }
+        // The latest scroll wins on either side of the grid measurement.
+        await list.evaluate((el, late) => {
+          if (!late) return window.addEventListener("resize", () => { el.scrollTop = 0; }, { once: true });
+          const width = el.clientWidth;
+          const observer = new ResizeObserver(() => {
+            if (el.clientWidth === width) return;
+            observer.disconnect();
+            el.scrollTop = 0;
+          });
+          observer.observe(el);
+        }, size === 25);
+        await resize(920, 800);
+        assert.equal(await top(), 0);
+        if (size === 24) {
+          await scroll(.5);
+          const middle = await top();
+          await resize(700, 800);
+          assert.ok(await top() > middle);
+          await resize(920, 800);
+          assert.ok(Math.abs(await top() - middle) <= 1);
+          await scroll(1);
+          const before = await top();
+          const last = await list.locator('[data-work-id="25"]').elementHandle();
+          await show(25);
+          await list.locator('[data-work-id="26"]').waitFor();
+          assert.equal(await top(), before, "appending a new row should not pull the user down");
+          assert.ok(await last.evaluate(node => node.isConnected));
+          await last.dispose();
+        }
+      }
+      await scroll(1);
+      await show(24, "new-filter");
+      await resize(700, 800);
+      assert.equal(await top(), 0);
+    }
+  }
   for (const width of [1180, 390, 1024]) {
     const mobile = width !== 1180;
     await page.evaluate(mobile => {
@@ -158,6 +315,16 @@ try {
       assert.ok(metrics.width >= 290 && metrics.width < 310 && Math.abs(metrics.height - .75 * metrics.width) < 1, mode);
       assert.ok(metrics.gap >= 22 && metrics.title >= 17 && !metrics.overflow, mode);
     }
+  }
+  for (const count of [24, 25]) {
+    await resize(1920, 700);
+    await page.evaluate(count => window.show("comic", count), count);
+    const selected = list.locator('.voice-comic-card[data-work-id="22"]');
+    await selected.click();
+    await resize(920, 700);
+    await page.locator("#back").click();
+    assert.ok(await visibleInList(selected), count + " comics returned offscreen");
+    assert.ok(await selected.evaluate(node => node === document.activeElement));
   }
   await resize(1860, 1100);
   for (const [platform, mode] of [["darwin", "online"], ["darwin", "comic"], ["win32", "online"], ["win32", "comic"]]) {
@@ -284,6 +451,25 @@ try {
   }, undefined, {timeout: 2500});
   await checkPlayerReturn();
   await list.locator(".work-card").nth(199).waitFor();
+  await resize(1920, 960);
+  const focused = list.locator(".work-card-main").nth(145);
+  await focused.evaluate(button => {
+    button.scrollIntoView({ block: "center" });
+    button.focus({ preventScroll: true });
+  });
+  const offset = () => focused.evaluate(button => button.getBoundingClientRect().top -
+    button.closest(".local-library-body").getBoundingClientRect().top);
+  const before = await offset();
+  await resize(1919, 960);
+  assert.ok(Math.abs(await offset() - before) <= 1, "a focused work moved on seven → six columns");
+  await focused.click();
+  await resize(1920, 960);
+  await page.locator("#back").click();
+  assert.ok(Math.abs(await offset() - before) <= 1, "a selected work moved behind details");
+  assert.ok(await focused.evaluate(button => button === document.activeElement));
+  await list.evaluate(box => window.addEventListener("resize", () => { box.scrollTop = 0; }, { once: true }));
+  await resize(1919, 960);
+  assert.equal(await list.evaluate(box => box.scrollTop), 0, "reflow overrode a newer user scroll");
   await scroll(0);
   await first.locator("img[data-artwork=ready]").waitFor();
 

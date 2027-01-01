@@ -3,6 +3,11 @@ use std::sync::{OnceLock, Weak};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+fn keeps_local_title(meta: &Value) -> bool {
+    meta["localTitleOverride"] == true
+        || (meta["localMetadataOverride"] == true && meta.get("localCreatorOverride").is_none())
+}
+
 pub(super) fn edit(db: &Connection, p: &Value) -> Fallible<Value> {
     let stable = required(&p["stableId"], 8192)?;
     let mut meta = decoded(
@@ -15,7 +20,10 @@ pub(super) fn edit(db: &Connection, p: &Value) -> Fallible<Value> {
         .optional()?
         .ok_or("本地作品不存在或来源已变更，请刷新资料库。")?,
     );
-    let title = p["title"].as_str();
+    let title = p["title"].as_str().map(str::trim);
+    if title == Some("") {
+        return Err("作品标题不能为空。".into());
+    }
     let creator = p["creator"].as_str();
     if let Some(tags) = p.get("tags") {
         if !tags
@@ -27,11 +35,12 @@ pub(super) fn edit(db: &Connection, p: &Value) -> Fallible<Value> {
         meta["genres"] = tags.clone();
         meta["localGenresOverride"] = json!(true);
     }
+    // Preserve the old combined override before adding a per-field creator flag.
+    if title.is_some() || (creator.is_some() && keeps_local_title(&meta)) {
+        meta["localTitleOverride"] = json!(true);
+    }
     if let Some(name) = creator {
         meta["localCreatorOverride"] = json!(!name.trim().is_empty());
-    }
-    if title.is_some() {
-        meta["localTitleOverride"] = json!(true);
     }
     if title.is_some() || creator.is_some() {
         meta["localMetadataOverride"] = json!(true);
@@ -282,9 +291,7 @@ fn save_result(
     {
         return Ok(cached);
     }
-    let keep_title = local["localTitleOverride"] == true
-        || (local["localMetadataOverride"] == true && local.get("localCreatorOverride").is_none());
-    let title = if keep_title || metadata["title"].is_null() {
+    let title = if keeps_local_title(&local) || metadata["title"].is_null() {
         title
     } else {
         metadata["title"].clone()
@@ -515,6 +522,58 @@ pub(crate) fn repair_downloaded_covers(db: &Connection, storage: &Path) -> Falli
     }
     tx.commit()?;
     Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn creator_edits_preserve_legacy_titles_without_freezing_synced_titles() {
+    let tmp = tempfile::tempdir().unwrap();
+    let core = Core::open(tmp.path().join("state")).unwrap();
+    let root = tmp.path().join("library");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("test.wav"), b"music").unwrap();
+    allow_scan(&core, &root).unwrap();
+    core.dispatch("library:scan", json!({"rootPath":root}))
+        .await
+        .unwrap();
+    let db = core.db.lock().unwrap();
+    let (key, id): (u64, String) = db
+        .query_row("SELECT id,stable_id FROM works", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    for (initial, creator, expected) in [
+        (json!({"localMetadataOverride":true}), "作者", "旧标题"),
+        (json!({"localMetadataOverride":true}), "", "旧标题"),
+        (
+            json!({"localMetadataOverride":true,"localCreatorOverride":false}),
+            "作者",
+            "同步标题",
+        ),
+        (json!({}), "作者", "同步标题"),
+    ] {
+        db.execute(
+            "UPDATE works SET title='旧标题',metadata_json=?,rj_code='RJ123456' WHERE id=?",
+            params![initial.to_string(), key],
+        )
+        .unwrap();
+        edit(&db, &json!({"stableId":id,"creator":creator})).unwrap();
+        let refreshed = save_result(
+            &core,
+            &db,
+            &id,
+            "RJ123456",
+            key,
+            true,
+            (json!({"title":"同步标题"}), None),
+        )
+        .unwrap();
+        assert_eq!(refreshed["title"], expected);
+        assert_eq!(
+            refreshed["metadata"]["localCreatorOverride"],
+            !creator.is_empty()
+        );
+    }
 }
 
 #[cfg(all(test, unix))]

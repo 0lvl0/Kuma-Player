@@ -24,6 +24,7 @@ const bundle = await build({
       translatedText: i % 3 === 1 ? "A rainy night in the mountains. ".repeat(3) : null,
     }));
     const work = { id: "test", title: "山间", mediaFiles: [] };
+    window.seeks = [];
     const media = { duration: 122, currentTime: 0 };
     const getMedia = () => media;
     const scope = { mediaUrl: "fixture", transport: { current: null } };
@@ -36,6 +37,7 @@ const bundle = await build({
     window.seek = (seconds, size, hideFuture = false) => flushSync(() => root.render(
       <PlaybackScrubContext.Provider value={scope}><Clock /><NowPlayingView
       work={work} mediaType="audio" mediaUrl="fixture" playing currentTimeSeconds={seconds}
+      onSeekTo={seconds => window.seeks.push(seconds)}
       durationSeconds={122} subtitleFontScale={size} cues={cues} availableSubtitles={[]}
       subtitleTiming={{hideFuture, delayMs: 0, saved: true}}
       queue={[]} detailQueue={{visible:false}} /></PlaybackScrubContext.Provider>));
@@ -130,7 +132,33 @@ try {
     // A click on the preview must not suspend following for the next cue.
     if (seconds === 1) await page.locator(".subtitle-preview").click();
   }
-  console.log("Passed desktop subtitle layout, long seeks and spoiler protection.");
+  await page.clock.install();
+  const pane = page.getByRole("region", { name: "同步字幕" });
+  for (const hide of [false, true]) {
+    await page.evaluate(value => { window.seeks = []; window.seek(89, "medium", value); }, hide);
+    await pane.focus();
+    await page.keyboard.press("Tab");
+    const first = pane.locator("button").first();
+    const selected = () => first.evaluate(row => {
+      const box = row.closest(".now-playing-lyrics").getBoundingClientRect();
+      const rect = row.getBoundingClientRect();
+      return document.activeElement === row && rect.bottom > box.top && rect.top < box.bottom;
+    });
+    assert.ok(await selected());
+    await page.evaluate(value => window.seek(90, "medium", value), hide);
+    await page.clock.fastForward(4200);
+    assert.ok(await selected(), "Playback took the focused line out of view");
+    await page.keyboard.press("Enter");
+    assert.ok(await pane.evaluate(el => document.activeElement === el));
+    await page.evaluate(value => window.seek(91, "medium", value), hide);
+    await page.keyboard.press("Enter");
+    assert.deepEqual(await page.evaluate(() => window.seeks), [1], "Enter activated an offscreen cue");
+    await page.keyboard.press("Tab");
+    await page.evaluate(() => { window.spoiler = false; window.scrub().preview(71); });
+    assert.ok(await pane.evaluate(el => el === document.activeElement && el.scrollTop > el.clientHeight));
+    await page.evaluate(() => { window.scrub().seek(71); window.scrub().acceptsTime({ currentTime: 71 }, true); });
+  }
+  console.log("Passed desktop subtitle layout, long seeks, keyboard browsing and spoiler protection.");
 } finally {
   await browser.close();
 }

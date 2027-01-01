@@ -23,8 +23,10 @@ import { allowsKikoeruTransport, isAsmrServerUrl, kikoeruAccountKey, kikoeruTran
 import type { VoiceComicConnectionSettings, VoiceComicSetupInput } from "../../shared/voiceComics";
 import { api } from "../api/client";
 import { AppearancePicker } from "../appearance";
+import { closeToTraySettingKey, pendingTraySave, saveTrayChoice } from "../trayPreference";
 import { useNumberPreference } from "../hooks/useNumberPreference";
 import { MediaCacheSettings } from "./MediaCacheSettings";
+import { SoftwareUpdates } from "./SoftwareUpdates";
 import { PlaybackDiagnostics } from "./PlaybackDiagnostics";
 import { SleepTimerSettings } from "./SleepTimerSettings";
 import type { useSleepTimer } from "../hooks/useSleepTimer";
@@ -44,7 +46,7 @@ import {
 } from "../playbackPreferences";
 
 /** 关闭主窗口时隐藏到系统托盘（仅 Windows 生效），保存在主进程设置表。 */
-export const closeToTraySettingKey = "app.closeToTray";
+export { closeToTraySettingKey };
 
 function accountServerKey(value: string): string | null {
   try {
@@ -64,7 +66,7 @@ interface AsmrSettingsOptions {
   asmrCatalogIssue?: string | null;
   onMeasureAsmr?: () => void;
   onAsmrAutoSelectChange?: (enabled: boolean) => Promise<void>;
-  onSelectAsmrServer?: (serverUrl: string) => Promise<void>;
+  onSelectAsmrServer?: ConnectServer;
   deferNode?: (serverUrl: string | null) => void;
   nextNode?: string | null;
 }
@@ -181,6 +183,7 @@ function ServerSettings({
   const savedUsername = savedAccount?.username ?? "";
   const connectionBusy = isConnecting || isSubmittingConnection;
   const preferenceBusy = asmrPreferencePending || isSavingPreference;
+  const submitBlocked = connectionBusy || preferenceBusy || !!nextNode || !resolved || blockedAddress;
   const hasAsmrPicker = Boolean(onSelectAsmrServer || onMeasureAsmr || onAsmrAutoSelectChange);
   const selectedAsmrServer = asmrServers.find((server) => server.serverUrl === serverKey)?.serverUrl ?? "";
   const fastestAsmrServer = asmrLatencies.filter((latency) => latency.status === "online" && latency.latencyMs !== null)
@@ -262,21 +265,29 @@ function ServerSettings({
     setConnectionError(null);
     setNodeSelectionMessage(null);
     setNodeFailure(null);
-    if (deferNode && !hasCredentialDraft && !immediate) {
-      deferNode(nextServer === current ? null : nextServer);
+    if (hasCredentialDraft) {
+      if (nextNode) deferNode?.(null);
+      preserveDraftOnAddressChange.current = true;
+      usernameEdited.current = true;
+      setServerUrl(nextServer);
+      if (nextServer !== current) {
+        setNodeSelectionMessage("已保留输入的账号信息。点「登录并连接 ASMR.ONE」后尝试切换。" +
+          (deferNode ? "连接成功后将停止原节点的播放。" : ""));
+      }
+      return;
+    }
+    if (nextServer === current) {
+      if (nextNode) deferNode?.(null);
+      setServerUrl(savedServerUrl);
+      return;
+    }
+    if (deferNode && !immediate) {
+      deferNode(nextServer);
       return;
     }
     if (nextNode) deferNode?.(null);
     setIsSubmittingConnection(true);
     try {
-      if (hasCredentialDraft) {
-        if (asmrAutoSelect && onAsmrAutoSelectChange) await onAsmrAutoSelectChange(false);
-        preserveDraftOnAddressChange.current = true;
-        usernameEdited.current = true;
-        setServerUrl(nextServer);
-        setNodeSelectionMessage("已保留输入的账号信息。点击“登录并连接 ASMR.ONE”以连接所选节点。");
-        return;
-      }
       setSwitchingNode(nextServer);
       setServerUrl(nextServer);
       if (onSelectAsmrServer) await onSelectAsmrServer(nextServer);
@@ -311,13 +322,12 @@ function ServerSettings({
         }
       }} onSubmit={async (event) => {
       event.preventDefault();
-      if (editing === null || connectionBusy || !serverUrl.trim()) return;
+      if (editing === null || submitBlocked) return;
       setServerUrl(resolved);
       if (!serverKey || isAsmrServerUrl(serverKey) !== isAsmrAccount) {
         setConnectionError(isAsmrAccount ? "请输入有效的 ASMR.ONE 网站或节点地址。" : "请输入有效的 Kikoeru 服务器地址。");
         return;
       }
-      if (blockedAddress) return;
       if (!isAsmrAccount && serverKey !== accountServerKey(editing) && servers.has(serverKey)) {
         setConnectionError("该地址已保存，请从下拉菜单选择后编辑。");
         return;
@@ -333,7 +343,12 @@ function ServerSettings({
       setConnectionError(null);
       setIsSubmittingConnection(true);
       try {
-        await onConnect(resolved, credentials);
+        // A draft selection (including a retry after a failed switch) takes
+        // effect only when the user actually submits the connection.
+        const manual = isAsmrAccount && serverKey !== accountServerKey(savedServerUrl || defaultServerUrl);
+        const connect = manual && onSelectAsmrServer ? onSelectAsmrServer : onConnect;
+        await connect(resolved, credentials);
+        setNodeSelectionMessage(null);
         setPassword("");
         if (!isAsmrAccount) setEditing(null);
       } catch {
@@ -393,7 +408,7 @@ function ServerSettings({
       {switchingNode && <div className="settings-node-switch" role="status">
         <ArrowsClockwise className="fs-spin" aria-hidden="true" size={17} />
         <span className="settings-field-hint">正在连接 {asmrServers.find(node => node.serverUrl === switchingNode)?.name}…
-          {deferNode && "当前播放会继续。"}</span>
+          {deferNode && "连接成功后将停止原节点的播放。"}</span>
       </div>}
       {nodeFailure && <div className="settings-node-switch">
         <p role="alert" className="settings-field-hint">节点切换失败。
@@ -407,7 +422,7 @@ function ServerSettings({
       {nextNode && deferNode && <div className="settings-node-switch">
         <p role="status" className="settings-field-hint">
           播放结束或切到其他来源后，将切换至 {asmrServers.find(node => node.serverUrl === nextNode)?.name ?? nextNode}。
-          立即切换会中断当前播放，其他来源的队列项会保留。
+          立即切换成功后将停止当前播放，其他来源的队列项会保留。
         </p>
         <button type="button" className="settings-secondary-button" disabled={connectionBusy || preferenceBusy}
           onClick={() => deferNode(null)}>取消切换</button>
@@ -489,7 +504,7 @@ function ServerSettings({
             <span>自动选择延迟最低的 ASMR.ONE 节点</span>
           </label> : null}
           {onAsmrAutoSelectChange ? <p className="settings-field-hint">
-            手动切换成功后关闭自动选择。播放期间可选择稍后切换。
+            手动切换成功后才会关闭自动选择。
           </p> : null}
           {asmrProbeError ? <p role="alert">{asmrProbeError}</p> : null}
           {asmrPreferenceError || preferenceError ? <p role="alert">{asmrPreferenceError || preferenceError}</p> : null}
@@ -530,7 +545,7 @@ function ServerSettings({
       {failedUrl && <button type="button" className="settings-secondary-button" onClick={() => edit(failedUrl)}>编辑未连上的配置</button>}
       {editing !== null &&
       <div className="settings-card-footer">
-        <button className="settings-save-button" type="submit" disabled={connectionBusy || !serverUrl.trim() || blockedAddress}>
+        <button className="settings-save-button" type="submit" disabled={submitBlocked}>
           {connectionBusy ? "正在连接…" : isAsmrAccount
             ? (password || username ? "登录并连接 ASMR.ONE" : "连接 ASMR.ONE")
             : "保存并连接"}
@@ -583,7 +598,8 @@ export function SettingsView({
   const [readingTray, setReadingTray] = useState(isWindows);
   const [trayError, setTrayError] = useState("");
   const trayRequest = useRef(0);
-  const confirmedTray = useRef({ id: 0, value: false });
+  const confirmedTray = useRef(false);
+  const [savingTray, setSavingTray] = useState(false);
   const mounted = useRef(true);
   useLayoutEffect(() => {
     mounted.current = true;
@@ -652,10 +668,12 @@ export function SettingsView({
   useEffect(() => {
     if (!isWindows) return;
     let cancelled = false;
-    void Promise.resolve(api.invoke<boolean | null>(channels.settingsGet, closeToTraySettingKey))
+    const read = () => api.invoke<boolean | null>(channels.settingsGet, closeToTraySettingKey);
+    const saving = pendingTraySave();
+    void (saving ? saving.then(() => cancelled ? null : read()) : Promise.resolve(read()))
       .then((stored) => {
         if (cancelled) return;
-        confirmedTray.current.value = stored === true;
+        confirmedTray.current = stored === true;
         setCloseToTray(stored === true);
       })
       .catch(() => {
@@ -672,13 +690,15 @@ export function SettingsView({
     const id = ++trayRequest.current;
     setCloseToTray(value);
     setTrayError("");
-    try {
-      await api.invoke(channels.settingsUpdate, { key: closeToTraySettingKey, value });
-      if (id > confirmedTray.current.id) confirmedTray.current = { id, value };
-      if (id === trayRequest.current) showSaved();
-    } catch {
-      if (id !== trayRequest.current) return;
-      setCloseToTray(confirmedTray.current.value);
+    setSavedNotice(0);
+    setSavingTray(true);
+    const result = await saveTrayChoice(value, confirmedTray.current);
+    if (id !== trayRequest.current) return;
+    confirmedTray.current = result.value;
+    setSavingTray(false);
+    setCloseToTray(result.value);
+    if (result.saved) showSaved();
+    else {
       const message = "托盘设置保存失败，请重试。";
       setTrayError(message);
       reportAfterLeaving(message);
@@ -825,13 +845,14 @@ export function SettingsView({
                 <WindowsLogo aria-hidden="true" size={20} weight="duotone" />
                 窗口行为
               </h3>
-              <span className="settings-field-hint" id="close-to-tray-hint">双击托盘图标可恢复窗口</span>
+              <span className="settings-field-hint" id="close-to-tray-hint">{savingTray ? "正在保存窗口设置…" : "双击托盘图标可恢复窗口"}</span>
               <label className="settings-toggle-field">
                 <span>关闭窗口时隐藏到系统托盘</span>
                 <input
                   aria-describedby="close-to-tray-hint"
                   className="visually-hidden"
                   name="closeToTray"
+                  aria-busy={savingTray}
                   disabled={readingTray}
                   role="switch"
                   type="checkbox"
@@ -875,7 +896,7 @@ export function SettingsView({
             {pageSizeError && <p className="settings-error settings-field-wide" role="alert">每页作品数保存失败，请重试。</p>}
           </section>
         </section>
-        {versionLabel && <footer className="settings-version" data-context-menu="版本信息" data-context-copy={versionLabel} data-context-copy-label="复制版本信息">{versionLabel}</footer>}
+        <SoftwareUpdates versionLabel={versionLabel} />
       </div>
     </section>
   );
@@ -886,7 +907,7 @@ export function SettingsView({
         <section className="settings-view" aria-label="设置" onChangeCapture={() => setSavedNotice(0)}>
           <div className="settings-page-shell">
             <header className="settings-header">
-              <button type="button" className="mobile-settings-back" onClick={() => dismiss(() => onMobileSectionChange?.())}>
+              <button type="button" className="mobile-settings-back" data-page-back onClick={() => dismiss(() => onMobileSectionChange?.())}>
                 <CaretLeft size={19} weight="bold" />返回设置
               </button>
             </header>

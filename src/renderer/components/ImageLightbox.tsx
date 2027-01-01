@@ -4,6 +4,7 @@ import { createPortal, flushSync } from "react-dom";
 import { ArtworkPreview } from "./ArtworkPreview";
 import { WorkImage } from "./WorkImageTile";
 import { dragVelocity, releaseProgress, releaseSlope } from "../hooks/gestureMotion";
+import { useImageZoom } from "../hooks/useImageZoom";
 
 interface LightboxImage {
   url: string;
@@ -62,6 +63,11 @@ function Preview({ images, initialIndex, onClose }: Omit<ImageLightboxProps, "op
     delete view.dataset.panning;
     setVisible(page);
   }
+
+  useImageZoom(strip, images[visible]?.url, ".lightbox-slide:not([aria-hidden]) .lightbox-image", () => {
+    setIndex(visible);
+    align(strip.current!, visible);
+  }, onClose);
 
   useLayoutEffect(() => {
     const view = strip.current!;
@@ -157,7 +163,7 @@ function Preview({ images, initialIndex, onClose }: Omit<ImageLightboxProps, "op
   return (
     <div className="lightbox-overlay">
       <div ref={strip} className="lightbox-content" data-context-menu="图片查看操作" role="dialog" aria-modal="true" aria-label="图片查看"
-        aria-description="左右滑动或按方向键翻页，轻点任意位置或按 Esc 关闭" tabIndex={-1}
+        aria-description="双击切换原图大小和适应屏幕，双指捏合缩放，放大后拖动查看。左右滑动或按方向键翻页，轻点或按 Esc 关闭" tabIndex={-1}
         onPointerDown={begin} onPointerMove={track} onPointerUp={track} onPointerCancel={track} onLostPointerCapture={track}
         onClick={() => { if (!moved.current) onClose(); }}
         onScroll={({ currentTarget: view }) => {

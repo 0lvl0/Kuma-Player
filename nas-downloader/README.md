@@ -65,7 +65,25 @@ python3.12 -m venv .venv
 
 任务状态为 `failed` 或 `scan_pending` 时，`retryInSeconds` 表示距下一次自动重试的秒数。值为 `0` 表示已到期或正在扫描，`null` 表示需手动重试。旧版服务可能省略该字段，播放器仍可定时查询。
 
-查重接口 `/api/inventory` 返回的 `state` 有三种取值。目录或索引任一命中即为 `exists`，两项都明确不存在时为 `missing`，无法确认时为 `unknown`。`destination` 为作品根下的相对目录。查重和预览不会创建任务或请求媒体内容。
+### 库存查重与兼容性
+
+**请同步更新播放器和 NAS 下载服务。** 使用 Compose 时，更新源码后在原 `deploy/nas-download` 目录运行 `docker compose up -d --build downloader`，保留 `.env`、`private`、`state`、作品和暂存目录。旧服务仅按名称判断本地目录是否存在。若目录命中而 Kikoeru 未确认收录，新播放器会提示「旧版下载服务未核实媒体文件」。
+
+查重接口 `POST /api/inventory` 在本地找到可识别的媒体文件（`inLibrary: true`）或 Kikoeru 已收录（`indexed: true`）时返回 `state: "exists"`。两项都为 `false` 时返回 `missing`，其余情况返回 `unknown`。`destination` 是作品根下的相对路径。查重和预览不会创建任务或请求远端媒体内容。
+
+新服务按下表返回本地检查结果。即使 Kikoeru 已收录，也可单独查看 `mediaStatus` 判断本地路径的情况。
+
+| `mediaStatus` | `inLibrary` | 本地检查结果 |
+| --- | --- | --- |
+| `present` | `true` | 找到可读、非空的普通音视频文件 |
+| `placeholder` | `null` | 同名路径已存在，未找到符合条件的文件，例如空目录、零字节文件或仅含附件的目录 |
+| `link` | `null` | 发现符号链接，未确认有可用媒体 |
+| `unreadable` | `null` | 无法完整检查目录，例如权限不足或运行环境不支持安全遍历 |
+| 省略 | `false` | 没有匹配的路径 |
+
+本地检查按扩展名识别 WAV、MP3、FLAC、M4A、OGG、MP4、WebM 和 MKV，不解码，跳过隐藏项和 `@eaDir`，不跟随符号链接。服务不会覆盖冲突路径。核对目录、链接、挂载和权限后，点击「重新检查库存」。因路径冲突失败的任务可手动重试。
+
+### 预览与文件选择
 
 预览中的 `entries` 包含 `{path,type:"file"|"directory",size:number|null}`，未知大小用 `null` 表示，汇总为 `totalFiles`、已知大小之和 `totalBytes` 与 `unknownSizeFiles`。路径严格区分目录边界，选择 `SE` 包含 `SE/01.wav`，不包含 `SE追加/01.wav`。选择必须至少包含一个文件，空数组、未知路径、绝对路径和 `..` 等无效路径会拒绝。
 

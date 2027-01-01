@@ -1,4 +1,4 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { onlineManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import type { PropsWithChildren } from "react";
 import { afterEach, expect, it, vi } from "vitest";
@@ -44,6 +44,40 @@ async function setup(beforePage?: (cursor: string | null) => Promise<void>, befo
 }
 
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
+
+it("重连只应用最后一组条件，筛选完成前仍可浏览原有深页", async () => {
+  let finish!: () => void;
+  const reading = new Promise<void>(resolve => { finish = resolve; });
+  const { result, calls, feed } = await setup(undefined, () => reading);
+  act(() => feed().loadMore());
+  await waitFor(() => expect(result.current.displayWorks).toHaveLength(24));
+  const previous = result.current.displayWorks;
+  const key = feed().resetKey;
+  try {
+    act(() => onlineManager.setOnline(false));
+    act(() => result.current.paging.change({ tag: "偶数" }));
+    act(() => result.current.paging.change({ tag: "奇数" }));
+    expect(result.current.paging.waitingForNetwork).toBe(true);
+    expect(result.current.displayWorks).toBe(previous);
+    expect(feed().resetKey).toBe(key);
+    act(() => onlineManager.setOnline(true));
+    await waitFor(() => expect(calls.map(r => r.mode)).toEqual(["page", "page", "index", "selection"]));
+    expect(calls.at(-1)?.ids).toEqual(works.filter((_, i) => i % 2).slice(0, 12).map(w => w.id));
+    expect(result.current.paging.waitingForNetwork).toBe(false);
+    expect(result.current.displayWorks).toBe(previous);
+    expect(feed().resetKey).toBe(key);
+    finish();
+    await waitFor(() => expect(result.current.displayWorks[0]?.id).toBe(works[1].id));
+    expect(feed().resetKey).not.toBe(key);
+    act(() => result.current.paging.change({ tag: null }));
+    expect(result.current.displayWorks).toHaveLength(24);
+    expect(feed().resetKey).toBe(key);
+    expect(calls).toHaveLength(4);
+  } finally {
+    finish();
+    act(() => onlineManager.setOnline(true));
+  }
+});
 
 it("迟到的扫描刷新等待用户当前的下一批，刷新半途失败仍保留深层页面，重连从新游标开始", async () => {
   let release!: () => void;

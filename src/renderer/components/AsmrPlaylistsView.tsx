@@ -1,17 +1,18 @@
 import { ArrowLeft, Playlist, SignIn, UserCircle } from "@phosphor-icons/react";
-import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { DismissPane, MobilePage } from "../mobile/MobilePages";
-import { macTrackpad } from "../hooks/reelGesture";
-import { useContext, useEffect, useMemo, useRef, useState } from "react";
+import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
+import { DismissPane, keepDesktopCatalog, MobilePage } from "../mobile/MobilePages";
+import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { channels } from "../../main/ipc/channels";
 import type { AsmrPlaylistsSnapshot } from "../../shared/asmrPlaylists";
 import type { KikoeruWorksPage } from "../../shared/kikoeru";
 import { isAsmrServerUrl } from "../../shared/kikoeruProvider";
 import type { LibraryRootSummary } from "../../shared/types";
 import { api } from "../api/client";
-import connectionArt from "../assets/kuma-dusk.jpg";
+import connectionArt from "../assets/kuma-cloud-library.webp";
 import { useLibraryPageSize } from "../hooks/useLibraryPageSize";
-import type { ScrollFeed } from "../hooks/useScrollFeed";
+import { useLibrarySearch } from "../hooks/useLibrarySearch";
+import type { KikoeruFeed } from "../hooks/useKikoeruFeed";
+import { useDebouncedSearch } from "../hooks/useKikoeruLibrary";
 import { watchPageVisibility } from "../hooks/watchPageVisibility";
 import { LibraryPageHeader, LibrarySearch, useLibraryRefresh } from "./LibraryPageHeader";
 import { asmrPlaylistKey } from "./AsmrPlaylistEditor";
@@ -45,9 +46,18 @@ export function AsmrPlaylistsView(props: AsmrPlaylistsViewProps) {
 }
 
 type Selection = { id: string | null; page: number; filter: "all" | "owned" | "liked" };
-function readSelection(username: string): Selection {
+// Keep search and scroll private to the live queries. Releasing a query also
+// releases its bookmark, including on logout or a change of server.
+type DirectoryVisit = { selection: Selection; query: string; top: number };
+type PlaylistPage = { page: number; position: NonNullable<KikoeruFeed["position"]> };
+type PlaylistFilter = PlaylistPage & { query: string };
+type PlaylistVisit = PlaylistPage & { lastVisit: number; filter?: PlaylistFilter };
+const directories = new WeakMap<object, DirectoryVisit>();
+const bookmarks = new WeakMap<object, PlaylistVisit>();
+
+function readSelection(key: string, username: string): Selection {
   try {
-    const value = JSON.parse(sessionStorage.getItem(`asmr.playlists.selection:${username}`) || "null");
+    const value = JSON.parse(sessionStorage.getItem(key) ?? sessionStorage.getItem(`asmr.playlists.selection:${username}`) ?? "null");
     if (value && (typeof value.id === "string" || value.id === null)
       && Number.isSafeInteger(value.page) && value.page > 0
       && ["all", "owned", "liked"].includes(value.filter)) return value;
@@ -56,7 +66,7 @@ function readSelection(username: string): Selection {
 }
 
 function BackToCatalog({ onBack }: Pick<AsmrPlaylistsViewProps, "onBack">) {
-  return <button type="button" className="library-header-action" onClick={onBack}>
+  return <button type="button" className="library-header-action" data-page-back onClick={onBack}>
     <ArrowLeft aria-hidden="true" size={16} />返回 ASMR.ONE
   </button>;
 }
@@ -66,62 +76,120 @@ function ConnectedPlaylists({ root, username, onLogin, onBack, libraryProps }: A
 }) {
   const queryClient = useQueryClient();
   const cacheKey = asmrPlaylistKey(root, username);
+  const snapshotKey = [...cacheKey, "snapshot"];
+  const selectionKey = `asmr.playlists.selection:${JSON.stringify(cacheKey)}`;
   const size = useLibraryPageSize();
   const continuous = !!window.dlsitePlayer?.isTauri;
   const feedKey = (id?: string | null) => [...cacheKey, "works", id, "scroll", size];
-  const autoSynced = useRef(continuous && !!libraryProps.returnPosition?.current
-    && !!queryClient.getQueryData([...cacheKey, "snapshot"]));
-  // On desktop the catalog unmounts for details. Restore the visible batches
-  // from its live query, but never replay an old session's pages on startup.
-  const [selection, setSelection] = useState(() => {
-    const saved = readSelection(username);
-    if (continuous && !(autoSynced.current && queryClient.getQueryData(feedKey(saved.id)))) saved.page = 1;
-    return saved;
-  });
-  const [query, setQuery] = useState("");
-  const refresh = useLibraryRefresh("同步");
   const payload = { rootId: root.id, username };
   const cached = useQuery({
-    queryKey: [...cacheKey, "snapshot"], retry: false, networkMode: "always",
+    queryKey: snapshotKey, retry: false, networkMode: "always", staleTime: Infinity, gcTime: Infinity,
     queryFn: () => api.invoke<AsmrPlaylistsSnapshot>(channels.asmrPlaylistsGet, payload),
   });
-  const sync = useMutation({
-    networkMode: "always", retry: false,
-    mutationFn: () => api.invoke<AsmrPlaylistsSnapshot>(channels.asmrPlaylistsSync, payload),
-    onSuccess: (snapshot) => {
-      queryClient.setQueryData([...cacheKey, "snapshot"], snapshot);
-      return queryClient.invalidateQueries({ queryKey: [...cacheKey, "works"] });
+  const cache = queryClient.getQueryCache();
+  const [visit] = useState(() => {
+    const owner = cache.find({ queryKey: snapshotKey })!;
+    const saved = directories.get(owner);
+    if (saved) return saved;
+    const initial = { selection: readSelection(selectionKey, username), query: "", top: 0 };
+    directories.set(owner, initial);
+    return initial;
+  });
+  const savedPage = (id: string | null) => {
+    const owner = id && cache.find({ queryKey: feedKey(id) });
+    return owner && owner.state.data ? bookmarks.get(owner)?.page ?? 1 : 1;
+  };
+  const [selection, setSelection] = useState(() => continuous
+    ? { ...visit.selection, page: savedPage(visit.selection.id) } : visit.selection);
+  const [query, setQuery] = useState(visit.query);
+  const directoryRoot = useRef<HTMLDivElement>(null);
+  const requestedPlaylist = useRef<string | null>(null);
+  // Share both a pending sync and a recent result across page transitions.
+  // Only the manual target and lists whose contents changed need new pages.
+  const sync = useQuery({
+    queryKey: [...cacheKey, "sync"], enabled: cached.isFetched, staleTime: 30_000, gcTime: Infinity,
+    networkMode: "always", retry: false, refetchOnWindowFocus: false,
+    queryFn: async context => {
+      const requested = requestedPlaylist.current;
+      const previous = queryClient.getQueryData<AsmrPlaylistsSnapshot>(snapshotKey);
+      const latest = await api.invoke<AsmrPlaylistsSnapshot>(channels.asmrPlaylistsSync, payload);
+      if (context.signal.aborted) throw new DOMException("已取消同步", "AbortError");
+      if (latest.username !== username) throw new Error("账号已变更，请重新登录。");
+      // A membership edit may already have refreshed the directory while
+      // this request was in flight. Don't overwrite the newer user change.
+      if (queryClient.getQueryData(snapshotKey) !== previous) return true;
+      queryClient.setQueryData(snapshotKey, latest);
+      const counts = new Map(previous?.playlists.map(row => [row.id, row.workCount]));
+      const changed = new Set(latest.playlists.filter(row => row.id === requested || counts.get(row.id) !== row.workCount)
+        .map(row => row.id));
+      if (changed.size) await queryClient.invalidateQueries({
+        queryKey: [...cacheKey, "works"],
+        predicate: ({ queryKey }) => changed.has(String(queryKey[cacheKey.length + 1])),
+      }, { cancelRefetch: false });
+      return true;
     },
   });
-  useEffect(() => {
-    if (cached.isFetched && !autoSynced.current) {
-      autoSynced.current = true;
-      sync.mutate();
-    }
-  }, [cached.isFetched]);
-  useEffect(() => {
-    try { sessionStorage.setItem(`asmr.playlists.selection:${username}`, JSON.stringify(selection)); }
-    catch { /* Keeping the selection is optional. */ }
-  }, [selection, username]);
+  useLayoutEffect(() => {
+    visit.selection = selection;
+    try {
+      sessionStorage.setItem(selectionKey, JSON.stringify(selection));
+      sessionStorage.removeItem(`asmr.playlists.selection:${username}`);
+    } catch { /* Keeping the selection is optional. */ }
+  }, [selection, selectionKey, username, visit]);
+  useLayoutEffect(() => { visit.query = query; }, [visit, query]);
   const snapshot = cached.data?.username === username ? cached.data : undefined;
   const playlists = snapshot?.playlists ?? [];
   const selected = playlists.find((playlist) => playlist.id === selection.id) ?? null;
   const listRoot = useRef<HTMLElement>(null);
   const worksKey = continuous ? feedKey(selected?.id) : [...cacheKey, "works", selected?.id, selection.page];
+  const worksScope = JSON.stringify(worksKey);
+  const refresh = useLibraryRefresh("同步", worksScope);
+  useLayoutEffect(() => {
+    if (!selected && directoryRoot.current) directoryRoot.current.scrollTop = visit.top;
+  }, [selected, visit]);
   const workQuery = useInfiniteQuery({
     queryKey: worksKey,
-    enabled: Boolean(selected), retry: false, staleTime: continuous ? Infinity : 30_000, networkMode: "always",
+    gcTime: continuous && selected ? Infinity : undefined,
+    // A directory count cannot detect replacements or reordering. Revalidate
+    // on a later visit without hiding the already loaded pages.
+    enabled: Boolean(selected), retry: false, staleTime: continuous ? 5 * 60_000 : 30_000, networkMode: "always",
     initialPageParam: continuous ? 1 : selection.page,
-    queryFn: async ({ pageParam, signal }) => {
-      const result = await api.invoke<KikoeruWorksPage>(channels.asmrPlaylistsWorks, {
-        ...payload, playlistId: selected!.id, page: pageParam, pageSize: continuous ? size : 48,
-      });
-      if (signal.aborted) throw new DOMException("已取消加载", "AbortError");
-      return result;
-    },
+    // IPC cannot cancel a page that's already in flight. Leave it attached
+    // to its own query so a quick return can join it.
+    queryFn: ({ pageParam }) => api.invoke<KikoeruWorksPage>(channels.asmrPlaylistsWorks, {
+      ...payload, playlistId: selected!.id, page: pageParam, pageSize: continuous ? size : 48,
+    }),
     getNextPageParam: (last, _, requested) => continuous && last.items.length &&
       last.currentPage === requested && requested < last.totalPages ? requested + 1 : undefined,
   });
+  const bookmark = useMemo<PlaylistVisit>(() => {
+    const owner = cache.find({ queryKey: worksKey })!;
+    const existing = bookmarks.get(owner);
+    if (existing) return existing;
+    const initial = { page: 1, position: { current: null }, lastVisit: 0 };
+    bookmarks.set(owner, initial);
+    return initial;
+  }, [cache, worksScope]);
+  // Match the directory cache's device budget. Inactive lists can otherwise
+  // keep thousands of rows alive even after the listener stops revisiting.
+  useEffect(() => {
+    if (!continuous) return;
+    bookmark.lastVisit = performance.now();
+    const limit = window.dlsitePlayer?.isMobile ? 8 : 16;
+    const unused = cache.findAll({ queryKey: [...cacheKey, "works"],
+      predicate: query => query.queryKey[cacheKey.length + 1] != null && !query.getObserversCount() });
+    if (unused.length <= limit) return;
+    const lastVisit = (owner: object) => bookmarks.get(owner)?.lastVisit ?? 0;
+    unused.sort((a, b) => lastVisit(b) - lastVisit(a));
+    for (const old of unused.slice(limit)) cache.remove(old);
+  }, [cache, continuous, bookmark]);
+  const [edit, setEdit] = useState<{ owner: PlaylistVisit; filter: PlaylistFilter }>();
+  const filter = edit?.owner === bookmark ? edit.filter : bookmark.filter;
+  const search = filter?.query.trim() ? filter : undefined;
+  useLayoutEffect(() => {
+    bookmark.page = selection.page;
+    bookmark.filter = filter;
+  }, [bookmark, selection.page, filter]);
   const page = workQuery.data?.pages.at(-1);
   const lastPage = !page ? selection.page : Math.max(1, continuous ? Math.ceil(page.totalCount / size) : page.totalPages);
   useEffect(() => {
@@ -129,9 +197,8 @@ function ConnectedPlaylists({ root, username, onLogin, onBack, libraryProps }: A
   }, [selection.page, lastPage]);
   // The server can enforce a different page size. Show each arrival immediately,
   // keep excess rows in the cache and stop if an upstream page repeats.
-  const limit = size * selection.page;
-  const { works, more, short } = useMemo(() => {
-    if (!continuous || !workQuery.data || !page) return { works: page?.items ?? [], more: false, short: false };
+  const { rows, upstream } = useMemo(() => {
+    if (!continuous || !workQuery.data || !page) return { rows: page?.items ?? [], upstream: false };
     const seen = new Set<string>();
     const rows = [];
     let advanced = false;
@@ -145,21 +212,33 @@ function ConnectedPlaylists({ root, username, onLogin, onBack, libraryProps }: A
       }
     }
     const upstream = advanced && workQuery.hasNextPage && rows.length < page.totalCount;
-    return { works: rows.slice(0, limit), more: upstream || rows.length > limit, short: upstream && rows.length < limit };
-  }, [continuous, workQuery.data, workQuery.hasNextPage, page, limit]);
+    return { rows, upstream };
+  }, [continuous, workQuery.data, workQuery.hasNextPage, page]);
+  // The playlist endpoint has no search parameter. Match the cached summaries
+  // first, fetching more from this same list only until the requested batch fills.
+  const term = search?.query.trim() ?? "";
+  const matches = useLibrarySearch(rows, term, 0).works;
+  // Display cached matches immediately. Wait for stable input before
+  // requesting the rest of a long playlist for a partial keyword.
+  const typing = useDebouncedSearch(term) !== term;
+  const limit = continuous ? size * (search?.page ?? selection.page) : matches.length;
+  const works = useMemo(() => matches.length > limit ? matches.slice(0, limit) : matches, [matches, limit]);
+  const more = upstream || matches.length > limit;
+  const short = upstream && matches.length < limit;
   const { fetchNextPage, isFetching, isError } = workQuery;
   const filling = short && !isFetching && !isError;
   useEffect(() => {
-    if (!filling) return;
+    if (!filling || typing) return;
     const fill = () => {
       if (!visibility.hidden()) void fetchNextPage({ cancelRefetch: false });
     };
     const visibility = watchPageVisibility(listRoot.current, fill);
     fill();
     return visibility.dispose;
-  }, [filling, fetchNextPage, workQuery.data]);
-  const scrollFeed: ScrollFeed | undefined = continuous ? {
-    resetKey: JSON.stringify(worksKey),
+  }, [filling, typing, fetchNextPage, workQuery.data]);
+  const scrollFeed: KikoeruFeed | undefined = continuous ? {
+    resetKey: search ? JSON.stringify([worksScope, search.query]) : worksScope,
+    position: search?.position ?? bookmark.position,
     hasMore: more,
     loading: isFetching || filling,
     error: workQuery.isFetchNextPageError ? errorText(workQuery.error)
@@ -168,14 +247,15 @@ function ConnectedPlaylists({ root, username, onLogin, onBack, libraryProps }: A
       if (isFetching || filling) return;
       if (workQuery.isFetchNextPageError) void fetchNextPage({ cancelRefetch: false });
       else if (workQuery.isRefetchError) void workQuery.refetch({ cancelRefetch: false });
+      else if (search) setEdit({ owner: bookmark, filter: { ...search, page: search.page + 1 } });
       else setSelection(current => ({ ...current, page: current.page + 1 }));
     },
   } : undefined;
   const error = sync.error ?? cached.error;
   const staleWorks = workQuery.isRefetchError && workQuery.error;
   const authError = [error, workQuery.error].some((value) => /auth_required/.test(String(value ?? "")));
-  const syncing = sync.isPending || cached.isPending || refresh.pending;
-  const syncStatus = refresh.feedback ?? (sync.isPending
+  const syncing = sync.isFetching || cached.isPending || refresh.pending;
+  const syncStatus = refresh.feedback ?? (sync.isFetching
     ? <span className="library-refresh-feedback" role="status">正在同步…</span>
     : null);
   const lastSync = snapshot?.syncedAt ? `上次同步 ${formatSyncTime(snapshot.syncedAt)}` : undefined;
@@ -191,8 +271,13 @@ function ConnectedPlaylists({ root, username, onLogin, onBack, libraryProps }: A
     <button type="button" className="library-header-action" disabled={syncing}
       aria-busy={syncing} title={lastSync}
       onClick={() => void refresh.run(async () => {
-        await sync.mutateAsync();
-        return !selected || queryClient.getQueryState(worksKey)?.status !== "error";
+        requestedPlaylist.current = selected?.id ?? null;
+        try {
+          const result = await sync.refetch({ cancelRefetch: false });
+          return result.isSuccess && (!selected || queryClient.getQueryState(worksKey)?.status === "success");
+        } finally {
+          requestedPlaylist.current = null;
+        }
       })}>
       {refresh.icon(syncing)}
       <span className="asmr-playlist-sync-label">
@@ -208,36 +293,42 @@ function ConnectedPlaylists({ root, username, onLogin, onBack, libraryProps }: A
   </> : undefined;
 
   const dismiss = useContext(DismissPane);
+  const seeking = search && upstream && !works.length;
   const list = selected && <section ref={listRoot} className="asmr-playlists-view" aria-label="ASMR.ONE 播放列表">
       <KikoeruLibraryView {...libraryProps} root={root} title={selected.name} hideLibraryFilters
         onOpenAsmrAccount={undefined} onOpenAsmrPlaylists={undefined}
         onConfigureServer={undefined} activeTags={undefined} onTagFilterChange={undefined}
-        headerMeta={<>{syncStatus ?? <span>ASMR.ONE 播放列表</span>}
+        headerMeta={<>{syncStatus ?? (search && upstream && !isError
+          ? <span role="status">{isFetching || filling ? "正在搜索…" : "向下浏览继续搜索"}</span> : <span>ASMR.ONE 播放列表</span>)}
           {selected.description ? <span className="asmr-playlist-description" title={selected.description}>{selected.description}</span> : null}
         </>}
         headerActions={<>
           <button type="button" className="library-header-action"
-            data-playlist-back="" onClick={() => dismiss(() => setSelection((current) => ({ ...current, id: null, page: 1 })))}>
+            data-page-back onClick={() => dismiss(() => setSelection((current) => ({ ...current, id: null, page: 1 })))}>
             <ArrowLeft aria-hidden="true" size={16} />全部播放列表
           </button>
           {actions}
         </>}
         headerNotice={notice}
-        emptyState={{ title: "这个播放列表还是空的", description: selected.owned
+        emptyState={search ? undefined : { title: "这个播放列表还是空的", description: selected.owned
           ? "点作品卡片上的列表加号，或在详情页右上角打开 ASMR.ONE 列表，再勾选这个列表。"
           : "这是你收藏的播放列表，作品由列表创建者管理。" }}
         works={works}
         scrollFeed={scrollFeed}
-        totalCount={page?.totalCount ?? selected.workCount}
+        totalCount={search ? matches.length : page?.totalCount ?? selected.workCount}
         currentPage={page?.currentPage ?? selection.page} totalPages={page?.totalPages ?? 1}
         onPageChange={(page) => setSelection((current) => ({ ...current, page }))}
-        status={workQuery.isPending ? "loading" : workQuery.data ? "ready" : "error"}
-        error={!page && workQuery.error ? errorText(workQuery.error) : null} onRetry={() => void workQuery.refetch()}
-        searchQuery="" onSearchQueryChange={() => {}} />
+        status={workQuery.isPending || (seeking && !isError) ? "loading" : !page || seeking ? "error" : "ready"}
+        error={(!page || seeking) && workQuery.error ? errorText(workQuery.error) : null}
+        onRetry={() => workQuery.isFetchNextPageError ? scrollFeed?.loadMore() : void workQuery.refetch()}
+        searchQuery={filter?.query ?? ""}
+        onSearchQueryChange={continuous ? query => setEdit({
+          owner: bookmark, filter: { query, page: 1, position: { current: null } },
+        }) : undefined} />
     </section>;
 
   const directory = <section className="asmr-playlists-view catalog-page" aria-label="ASMR.ONE 播放列表">
-    <LibraryPageHeader title="ASMR.ONE 播放列表"
+    <LibraryPageHeader title="ASMR.ONE 播放列表" searchList={directoryRoot}
       meta={<>
         {syncStatus ?? <span className="library-account-name" title={username}>{username}</span>}
         {snapshot ? <span className="asmr-playlist-count" aria-live="polite">
@@ -254,10 +345,10 @@ function ConnectedPlaylists({ root, username, onLogin, onBack, libraryProps }: A
       </div>}
       notice={notice}
     />
-    <div className="asmr-playlists-directory">
+    <div className="asmr-playlists-directory" ref={directoryRoot} onScroll={event => { visit.top = event.currentTarget.scrollTop; }}>
       {filteredPlaylists.length ? <div className="asmr-playlist-grid">
         {filteredPlaylists.map((playlist) => <button className="asmr-playlist-card" type="button" key={playlist.id}
-          onClick={() => setSelection((current) => ({ ...current, id: playlist.id, page: 1 }))}>
+          onClick={() => setSelection(current => ({ ...current, id: playlist.id, page: savedPage(playlist.id) }))}>
           <Playlist aria-hidden="true" size={27} />
           <strong>{playlist.name}</strong>
           <span>{playlist.workCount} 部作品 · {[playlist.owned && "我创建的", playlist.liked && "我收藏的"].filter(Boolean).join(" / ")}</span>
@@ -275,7 +366,7 @@ function ConnectedPlaylists({ root, username, onLogin, onBack, libraryProps }: A
       </div>}
     </div>
   </section>;
-  if (!window.dlsitePlayer?.isMobile && !macTrackpad()) return list || directory;
+  if (!window.dlsitePlayer?.isMobile && !keepDesktopCatalog()) return list || directory;
   return <>
     <MobilePage name="index" covered={!!selected}>{directory}</MobilePage>
     {list && <MobilePage name="playlist" covered={false}>{list}</MobilePage>}

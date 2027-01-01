@@ -46,11 +46,13 @@ export function createNasInventory({ roots, download, fetchImpl, timeoutMs = 10_
       ...exists,
       inLibrary: results.some((result) => result.inLibrary === true) ? true : service?.inLibrary ?? null,
       indexed: results.some((result) => result.indexed === true) ? true : service?.indexed ?? null,
+      mediaStatus: service?.mediaStatus,
       destination: service?.destination ?? exists.destination,
       job: service?.job ?? exists.job,
     };
     const uncertain = results.find((result) => result.state === "unknown");
-    if (uncertain) return { ...empty(workId), job: service?.job ?? null, message: uncertain.message };
+    if (uncertain) return { ...empty(workId), mediaStatus: service?.mediaStatus,
+      destination: service?.destination ?? null, job: service?.job ?? null, message: uncertain.message };
     return { ...empty(workId), state: "missing", indexed: false,
       inLibrary: service?.inLibrary ?? null, job: service?.job ?? null, message: null };
   };

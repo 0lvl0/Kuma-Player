@@ -3,7 +3,7 @@ import type { ScrubTransport } from "../hooks/usePlaybackScrub";
 
 // Only the visible timeline and lyrics subscribe. A native clock sample does
 // not need to rerender a large catalog or rebuild the entire queue.
-export function audioClock(seek: (seconds: number) => void) {
+export function audioClock(seek: (seconds: number) => void, onSeekIntent?: () => void) {
   const listeners = new Set<() => void>();
   let position = 0;
   let draft: number | null = null;
@@ -12,9 +12,15 @@ export function audioClock(seek: (seconds: number) => void) {
   };
   const transport: ScrubTransport = {
     get previewing() { return draft !== null; },
-    preview(seconds) { draft = seconds; publish(); },
+    preview(seconds) {
+      // A slow directory lookup must not switch tracks under a held thumb.
+      if (seconds !== null && draft === null) onSeekIntent?.();
+      draft = seconds;
+      publish();
+    },
     seek(seconds) {
       if (!Number.isFinite(seconds)) return;
+      if (draft === null) onSeekIntent?.();
       draft = null;
       position = Math.max(0, seconds);
       publish();

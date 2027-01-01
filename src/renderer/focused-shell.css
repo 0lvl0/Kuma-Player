@@ -2,6 +2,7 @@
 @import "./scroll-edges.css";
 
 :root {
+  -webkit-tap-highlight-color: transparent;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
   --fs-radius-sm: 8px;
   --fs-radius-md: 10px;
@@ -98,7 +99,7 @@ button {
   border-radius: 27%;
   transition: transform 180ms var(--fs-ease);
 }
-.brand-settings:hover img { transform: scale(1.06); }
+:where(html[data-mouse-hover]) .brand-settings:hover img { transform: scale(1.06); }
 .app-shell:not(.player-expanded) .brand-settings img { box-shadow: 0 2px 6px var(--fs-shadow); }
 .brand-settings:focus-visible { outline-offset: -2px; border-radius: var(--fs-radius-md); }
 .sidebar-collapsed .brand-settings { margin: 0; justify-content: center; }
@@ -147,7 +148,9 @@ button {
   white-space: nowrap;
 }
 
-.nav-item:hover, .sidebar-toggle:hover, .collection-nav-header button:hover {
+:where(html[data-mouse-hover]) .nav-item:hover,
+:where(html[data-mouse-hover]) .sidebar-toggle:hover,
+:where(html[data-mouse-hover]) .collection-nav-header button:hover {
   color: var(--fs-text);
   background: var(--fs-accent-soft);
 }
@@ -232,7 +235,7 @@ button {
   background: var(--fs-accent);
 }
 .collection-create-form button:disabled { opacity: .48; }
-.collection-create-form button:hover:not(:disabled) { filter: brightness(1.15); }
+:where(html[data-mouse-hover]) .collection-create-form button:hover:not(:disabled) { filter: brightness(1.15); }
 
 .sidebar-footer { display: flex; align-items: center; gap: 4px; }
 .sidebar-toggle { padding: 8px; justify-content: center; color: var(--fs-text-muted); }
@@ -267,11 +270,9 @@ button {
 .library-connection-art {
   display: block;
   width: clamp(160px, 30vh, 205px);
-  aspect-ratio: 4 / 3;
-  object-fit: cover;
+  aspect-ratio: 3 / 2;
+  object-fit: contain;
   margin-bottom: 6px;
-  border-radius: 18px;
-  box-shadow: 0 12px 32px var(--fs-shadow);
 }
 
 .app-shell :is(.fs-result-state, .voice-comic-empty):has(> .library-connection-art) {
@@ -435,8 +436,8 @@ button {
   background: transparent;
 }
 
-.player-controls button:hover,
-.player-icon-button:hover {
+:where(html[data-mouse-hover]) .player-controls button:hover,
+:where(html[data-mouse-hover]) .player-icon-button:hover {
   color: var(--fs-text);
   background: var(--fs-control-hover);
 }
@@ -530,7 +531,8 @@ button {
   display: none;
 }
 
-.app-shell .player-extra :is(.player-volume-button, .player-volume-trigger, .player-icon-button):is(:hover, :focus-visible) {
+:where(html[data-mouse-hover]) .app-shell .player-extra :is(.player-volume-button, .player-volume-trigger, .player-icon-button):hover,
+.app-shell .player-extra :is(.player-volume-button, .player-volume-trigger, .player-icon-button):focus-visible {
   color: var(--fs-text);
   background: var(--fs-control-hover);
 }
@@ -611,7 +613,7 @@ button {
   text-align: left;
 }
 
-.player-queue-list button:hover {
+:where(html[data-mouse-hover]) .player-queue-list button:hover {
   color: var(--fs-text);
   background: rgba(255, 255, 255, 0.05);
 }
@@ -682,7 +684,7 @@ button {
   background: rgb(203 64 85 / 8%);
 }
 
-.library-page-header .clear-pending-metadata-button:hover:not(:disabled) {
+:where(html[data-mouse-hover]) .library-page-header .clear-pending-metadata-button:hover:not(:disabled) {
   border-color: rgb(233 104 95 / 70%);
   color: var(--fs-danger);
   background: rgb(203 64 85 / 14%);
@@ -723,7 +725,7 @@ button {
   background: var(--fs-control);
 }
 
-.app-shell .source-panel-header button:hover {
+:where(html[data-mouse-hover]) .app-shell .source-panel-header button:hover {
   color: var(--fs-text);
   background: var(--fs-control-hover);
 }
@@ -739,7 +741,7 @@ button {
   background: var(--fs-surface-soft);
 }
 
-.app-shell .source-panel-item:hover {
+:where(html[data-mouse-hover]) .app-shell .source-panel-item:hover {
   background: var(--fs-control-hover);
 }
 
@@ -759,7 +761,7 @@ button {
   background: rgb(241 183 77 / 12%);
 }
 
-.app-shell .offline-source-notice button:hover:not(:disabled) {
+:where(html[data-mouse-hover]) .app-shell .offline-source-notice button:hover:not(:disabled) {
   background: rgb(241 183 77 / 20%);
 }
 
@@ -785,10 +787,10 @@ button {
   background: var(--fs-surface);
 }
 
-.app-shell .path-tree-filter button:hover,
-.app-shell .metadata-facet-chip:hover,
-.app-shell .pagination button:hover:not(:disabled):not(.active),
-.app-shell .text-button:hover {
+:where(html[data-mouse-hover]) .app-shell .path-tree-filter button:hover,
+:where(html[data-mouse-hover]) .app-shell .metadata-facet-chip:hover,
+:where(html[data-mouse-hover]) .app-shell .pagination button:hover:not(:disabled):not(.active),
+:where(html[data-mouse-hover]) .app-shell .text-button:hover {
   border-color: var(--fs-border-strong);
   color: var(--fs-text);
   background: var(--fs-control-hover);
@@ -821,9 +823,9 @@ button {
   background: var(--fs-chip);
 }
 
-.app-shell .work-tag-chip:hover,
-.app-shell .metadata-chip.clickable:hover,
-.app-shell .tree-node.clickable:hover {
+:where(html[data-mouse-hover]) .app-shell .work-tag-chip:hover,
+:where(html[data-mouse-hover]) .app-shell .metadata-chip.clickable:hover,
+:where(html[data-mouse-hover]) .app-shell .tree-node.clickable:hover {
   color: var(--fs-text);
   background: var(--fs-control-hover);
 }
@@ -975,14 +977,14 @@ button {
   right: clamp(10px, 1vw, 18px);
 }
 
-.app-shell .now-playing-gallery-stage:hover .now-playing-gallery-navigation,
+:where(html[data-mouse-hover]) .app-shell .now-playing-gallery-stage:hover .now-playing-gallery-navigation,
 .app-shell .now-playing-gallery:focus-visible .now-playing-gallery-navigation,
 .app-shell .now-playing-gallery-stage:has(:focus-visible) .now-playing-gallery-navigation {
   opacity: 1;
   pointer-events: auto;
 }
 
-.app-shell .now-playing-gallery-navigation:hover {
+:where(html[data-mouse-hover]) .app-shell .now-playing-gallery-navigation:hover {
   background: rgb(15 19 23 / 68%);
 }
 
@@ -1041,7 +1043,7 @@ button {
   object-fit: contain;
 }
 
-.app-shell .now-playing-gallery-thumbnail:hover {
+:where(html[data-mouse-hover]) .app-shell .now-playing-gallery-thumbnail:hover {
   opacity: 1;
   border-color: var(--fs-text-muted);
 }
@@ -1161,7 +1163,7 @@ button {
   cursor: pointer;
 }
 
-.now-playing-cue:hover {
+:where(html[data-mouse-hover]) .now-playing-cue:hover {
   color: var(--fs-text);
 }
 
@@ -1177,7 +1179,7 @@ button {
   color: var(--fs-text-muted);
 }
 
-.app-shell .now-playing-volume-button:hover {
+:where(html[data-mouse-hover]) .app-shell .now-playing-volume-button:hover {
   color: var(--fs-text);
   background: rgb(255 255 255 / 7%);
 }
@@ -1197,7 +1199,7 @@ button {
   color: var(--fs-text-muted);
 }
 
-.app-shell .now-playing-controls button:hover:not(:disabled) {
+:where(html[data-mouse-hover]) .app-shell .now-playing-controls button:hover:not(:disabled) {
   color: var(--fs-text);
   background: rgb(255 255 255 / 7%);
 }
@@ -1217,7 +1219,7 @@ button {
   background: var(--fs-control);
 }
 
-.app-shell .metadata-refresh-btn:hover {
+:where(html[data-mouse-hover]) .app-shell .metadata-refresh-btn:hover {
   background: var(--fs-control-hover);
 }
 
@@ -1226,7 +1228,7 @@ button {
   background: transparent;
 }
 
-.app-shell .player-queue-list button:hover {
+:where(html[data-mouse-hover]) .app-shell .player-queue-list button:hover {
   color: var(--fs-text);
   background: rgb(255 255 255 / 5%);
 }
@@ -1248,7 +1250,7 @@ button {
   color: var(--fs-text);
 }
 
-.dropdown-menu li button:hover {
+:where(html[data-mouse-hover]) .dropdown-menu li button:hover {
   background: var(--fs-control-hover);
 }
 
@@ -1264,8 +1266,8 @@ button {
   from { opacity: .45; transform: translateY(6px) scale(.985); }
 }
 .dialog-actions button { border-radius: var(--fs-radius-sm); min-height: 36px; font-size: 14px; }
-.dialog-actions button:first-child:hover { background: var(--fs-control-hover); }
-.dialog-actions button:last-child:not(.danger-button):hover:enabled { background: var(--fs-accent-hover); }
+:where(html[data-mouse-hover]) .dialog-actions button:first-child:hover { background: var(--fs-control-hover); }
+:where(html[data-mouse-hover]) .dialog-actions button:last-child:not(.danger-button):hover:enabled { background: var(--fs-accent-hover); }
 
 .dialog-box input,
 .dialog-actions button {
@@ -1286,7 +1288,7 @@ button {
   background: #a83e38;
 }
 
-.dialog-actions .danger-button:hover {
+:where(html[data-mouse-hover]) .dialog-actions .danger-button:hover {
   border-color: #ac3447;
   background: #a93144;
 }
@@ -1306,7 +1308,7 @@ button {
   background: var(--fs-control);
 }
 
-.library-depth-options label:hover,
+:where(html[data-mouse-hover]) .library-depth-options label:hover,
 .library-depth-options label.selected {
   border-color: var(--fs-blue);
   background: var(--fs-blue-soft);
@@ -1446,8 +1448,8 @@ button {
   background: transparent;
 }
 
-.app-shell .work-detail-back:hover,
-.app-shell .work-detail-tool-action:hover:not(:disabled) {
+:where(html[data-mouse-hover]) .app-shell .work-detail-back:hover,
+:where(html[data-mouse-hover]) .app-shell .work-detail-tool-action:hover:not(:disabled) {
   border-color: var(--fs-border-strong);
   color: var(--fs-text);
   background: var(--fs-control-hover);
@@ -1521,7 +1523,8 @@ button {
   pointer-events: none;
 }
 
-.work-detail-cover-frame:not(:hover) .work-detail-cover-position { visibility: hidden; }
+.work-detail-cover-frame .work-detail-cover-position { visibility: hidden; }
+:where(html[data-mouse-hover]) .work-detail-cover-frame:hover .work-detail-cover-position { visibility: visible; }
 
 .app-shell .work-detail-hero-copy {
   display: grid;
@@ -1575,12 +1578,12 @@ button {
 .app-shell .work-detail-code-feedback { grid-area: 1 / 1; }
 .app-shell .work-detail-code-copy svg { flex: none; }
 
-.app-shell .work-detail-code-copy:hover {
+:where(html[data-mouse-hover]) .app-shell .work-detail-code-copy:hover {
   text-decoration: underline;
   text-underline-offset: 3px;
 }
 
-.app-shell .work-detail-code-link:hover {
+:where(html[data-mouse-hover]) .app-shell .work-detail-code-link:hover {
   background: var(--fs-control-hover);
 }
 
@@ -1640,7 +1643,7 @@ button {
   opacity: 1;
 }
 
-.app-shell .work-detail-edit-button:hover {
+:where(html[data-mouse-hover]) .app-shell .work-detail-edit-button:hover {
   color: var(--fs-text);
   background: var(--fs-control-hover);
 }
@@ -1699,7 +1702,7 @@ button {
   font-weight: 620;
 }
 
-.app-shell .work-detail-creator-filter:hover {
+:where(html[data-mouse-hover]) .app-shell .work-detail-creator-filter:hover {
   color: var(--fs-accent);
   background: var(--fs-control-hover);
 }
@@ -1772,7 +1775,7 @@ button {
   line-height: 1.35;
 }
 
-.app-shell .work-detail-chip-list button.metadata-chip:hover {
+:where(html[data-mouse-hover]) .app-shell .work-detail-chip-list button.metadata-chip:hover {
   border-color: var(--fs-blue);
   color: var(--fs-blue);
   background: var(--fs-blue-soft);
@@ -1806,7 +1809,7 @@ button {
   font-weight: 720;
 }
 
-.app-shell .work-detail-primary-action:hover:not(:disabled) {
+:where(html[data-mouse-hover]) .app-shell .work-detail-primary-action:hover:not(:disabled) {
   background: var(--fs-play-hover);
 }
 
@@ -1816,7 +1819,7 @@ button {
   background: var(--fs-control);
 }
 
-.app-shell .work-detail-primary-action.secondary:hover:not(:disabled) {
+:where(html[data-mouse-hover]) .app-shell .work-detail-primary-action.secondary:hover:not(:disabled) {
   border-color: var(--fs-blue);
   color: var(--fs-blue);
   background: var(--fs-blue-soft);
@@ -1832,10 +1835,6 @@ button {
 .app-shell .work-detail-library {
   min-width: 0;
   border-top: 1px solid var(--fs-border);
-}
-
-.app-shell .work-detail-viewport {
-  -webkit-tap-highlight-color: transparent;
 }
 
 .app-shell .work-detail-tabs {
@@ -1889,7 +1888,7 @@ button {
   will-change: transform;
 }
 
-.app-shell .work-detail-tabs button:hover {
+:where(html[data-mouse-hover]) .app-shell .work-detail-tabs button:hover {
   color: var(--fs-text);
 }
 
@@ -2051,7 +2050,7 @@ button {
   font-weight: 680;
 }
 
-.app-shell .work-detail-video-error button:hover {
+:where(html[data-mouse-hover]) .app-shell .work-detail-video-error button:hover {
   background: var(--fs-accent-hover);
 }
 
@@ -2074,7 +2073,7 @@ button {
   backdrop-filter: blur(8px);
 }
 
-.app-shell .work-detail-video-fullscreen:hover {
+:where(html[data-mouse-hover]) .app-shell .work-detail-video-fullscreen:hover {
   border-color: rgb(255 255 255 / 30%);
   background: rgb(30 36 42 / 90%);
 }
@@ -2165,7 +2164,7 @@ button {
   text-align: left;
 }
 
-.app-shell :where([data-mouse-hover]) .work-detail-video-row:hover,
+:where(html[data-mouse-hover]) .app-shell .work-detail-video-row:hover,
 .app-shell .work-detail-video-row:focus-visible {
   background: var(--fs-control-hover);
 }
@@ -2295,7 +2294,7 @@ button {
   text-align: left;
 }
 
-.app-shell :where([data-mouse-hover]) .work-detail-track-row:hover,
+:where(html[data-mouse-hover]) .app-shell .work-detail-track-row:hover,
 .app-shell .work-detail-track-row:focus-visible {
   background: var(--fs-control-hover);
 }
@@ -2324,7 +2323,7 @@ button {
   color: var(--fs-blue);
 }
 
-.app-shell :where([data-mouse-hover]) .work-detail-track-row:hover .work-detail-track-play,
+:where(html[data-mouse-hover]) .app-shell .work-detail-track-row:hover .work-detail-track-play,
 .app-shell .work-detail-track-row:focus-visible .work-detail-track-play {
   color: var(--fs-on-play);
   background: var(--fs-play);
@@ -2393,7 +2392,7 @@ button {
   transition: border-color 120ms ease;
 }
 
-.app-shell .work-detail-image-card:hover {
+:where(html[data-mouse-hover]) .app-shell .work-detail-image-card:hover {
   border-color: var(--fs-blue);
 }
 
@@ -2430,7 +2429,7 @@ button {
   transition: opacity 120ms ease;
 }
 
-.app-shell .work-detail-image-card:hover .work-detail-image-overlay,
+:where(html[data-mouse-hover]) .app-shell .work-detail-image-card:hover .work-detail-image-overlay,
 .app-shell .work-detail-image-card:focus-visible .work-detail-image-overlay {
   opacity: 1;
 }
@@ -2460,7 +2459,7 @@ button {
   text-align: left;
 }
 
-.app-shell :where([data-mouse-hover]) .work-detail-subtitle-row:hover,
+:where(html[data-mouse-hover]) .app-shell .work-detail-subtitle-row:hover,
 .app-shell .work-detail-subtitle-row:focus-visible {
   background: var(--fs-control-hover);
 }
@@ -2522,7 +2521,7 @@ button {
   text-align: left;
 }
 
-.app-shell :where([data-mouse-hover]) .work-detail-tree-node:hover,
+:where(html[data-mouse-hover]) .app-shell .work-detail-tree-node:hover,
 .app-shell .work-detail-tree-node:focus-visible {
   color: var(--fs-text);
   background: var(--fs-control-hover);
@@ -2799,8 +2798,8 @@ button {
   pointer-events: auto;
 }
 
-.app-shell .now-playing-video-back:hover,
-.app-shell .now-playing-video-fullscreen:hover {
+:where(html[data-mouse-hover]) .app-shell .now-playing-video-back:hover,
+:where(html[data-mouse-hover]) .app-shell .now-playing-video-fullscreen:hover {
   border-color: rgb(255 255 255 / 28%);
   color: #fff;
   background: rgb(8 10 13 / 68%);
@@ -2905,7 +2904,7 @@ button {
   color: rgb(255 255 255 / 78%);
 }
 
-.app-shell .now-playing-video-controls .now-playing-controls button:hover:not(:disabled) {
+:where(html[data-mouse-hover]) .app-shell .now-playing-video-controls .now-playing-controls button:hover:not(:disabled) {
   color: #fff;
   background: rgb(255 255 255 / 10%);
 }
@@ -2945,7 +2944,7 @@ button {
   color: rgb(255 255 255 / 68%);
 }
 
-.app-shell .now-playing-video-controls .now-playing-volume-button:hover {
+:where(html[data-mouse-hover]) .app-shell .now-playing-video-controls .now-playing-volume-button:hover {
   color: #fff;
   background: rgb(255 255 255 / 10%);
 }
@@ -3069,7 +3068,7 @@ button {
 
 .subtitle-font-options input[value="small"] + span { font-size: 14px; }
 .subtitle-font-options input[value="large"] + span { font-size: 22px; }
-.subtitle-font-options label:hover span { background: var(--fs-control-hover); color: var(--fs-text); }
+:where(html[data-mouse-hover]) .subtitle-font-options label:hover span { background: var(--fs-control-hover); color: var(--fs-text); }
 .subtitle-font-options input:checked + span {
   color: var(--fs-accent-hover);
   background: var(--fs-nav-fill);

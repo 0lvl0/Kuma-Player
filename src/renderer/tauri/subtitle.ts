@@ -19,7 +19,7 @@ window.subtitleOverlayHost = {
     }).catch(() => { if (active) console.warn("字幕窗口暂时无法接收更新。"); });
     return () => { active = false; void ready.then(unsubscribe => unsubscribe()).catch(() => {}); };
   },
-  reportLayout(size) { void request("subtitleOverlay:layout", size).catch(() => {}); },
+  reportLayout(size) { return request<void>("subtitleOverlay:layout", size); },
 };
 document.addEventListener("contextmenu", event => event.preventDefault());
 document.addEventListener("mousedown", event => {

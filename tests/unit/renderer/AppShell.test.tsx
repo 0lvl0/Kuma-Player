@@ -7,6 +7,27 @@ describe("AppShell", () => {
     localStorage.clear();
   });
 
+  it("触摸弹层后，列表从静止鼠标下经过不会恢复悬停，移动鼠标才恢复", () => {
+    const { unmount } = render(<AppShell activeView="recent" onNavigate={vi.fn()} player={null}>
+      <button>作品</button>
+    </AppShell>);
+    const root = document.documentElement;
+    const row = screen.getByText("作品");
+    const pointer = (target: HTMLElement, type: string, pointerType: string) =>
+      fireEvent(target, Object.assign(new MouseEvent(type, { bubbles: true }), { pointerType }));
+    pointer(row, "pointermove", "mouse");
+    expect(root).toHaveAttribute("data-mouse-hover");
+    pointer(document.body, "pointerdown", "touch");
+    fireEvent.mouseOver(row);
+    pointer(row, "pointerover", "mouse");
+    expect(root).not.toHaveAttribute("data-mouse-hover");
+    pointer(row, "pointermove", "mouse");
+    expect(root).toHaveAttribute("data-mouse-hover");
+    unmount();
+    pointer(document.body, "pointermove", "mouse");
+    expect(root).not.toHaveAttribute("data-mouse-hover");
+  });
+
   it("全局拦截右键，空白、固定导航和弹窗背景不弹菜单，仅展示本区域可用的操作", () => {
     vi.stubGlobal("dlsitePlayer", { isTauri: true });
     try {
@@ -173,6 +194,23 @@ describe("AppShell", () => {
     expect(asmr.getByRole("button", { name: "ASMR.ONE" })).toHaveClass("active");
     fireEvent.click(asmr.getByRole("button", { name: "ASMR.ONE" }));
     expect(onNavigate).toHaveBeenLastCalledWith("asmr");
+  });
+
+  it("新建列表时先让输入法取消候选，再按 Esc 才放弃名称", () => {
+    const onCreateCollection = vi.fn();
+    render(<AppShell activeView="recent" onNavigate={vi.fn()} onCreateCollection={onCreateCollection} player={null}>
+      <div />
+    </AppShell>);
+    fireEvent.click(screen.getByRole("button", { name: "新建列表" }));
+    const input = screen.getByLabelText("列表名称");
+    fireEvent.change(input, { target: { value: "通勤听" } });
+    expect(fireEvent.keyDown(input, { key: "Escape", isComposing: true })).toBe(true);
+    expect(fireEvent.keyDown(input, { key: "Escape", keyCode: 229 })).toBe(true);
+    expect(input).toHaveFocus();
+    expect(input).toHaveValue("通勤听");
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(input).not.toBeInTheDocument();
+    expect(onCreateCollection).not.toHaveBeenCalled();
   });
 
   it("renders custom collections and can request a new collection", () => {

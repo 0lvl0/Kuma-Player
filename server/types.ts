@@ -9,6 +9,7 @@ export interface ServerMediaFile {
   relativePath: string;
   sizeBytes: number;
   modifiedAt: string;
+  mediaVersion?: string;
 }
 
 export interface ServerWork {
@@ -37,6 +38,8 @@ export interface LibraryIndex {
 
 export interface RemoteMediaItem {
   id: string;
+  sizeBytes?: number;
+  mediaVersion?: string;
   type: Extract<MediaType, "audio" | "video" | "image">;
   path: string;
   relativePath: string;

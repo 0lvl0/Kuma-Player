@@ -391,6 +391,7 @@ class WorkerTests(Base):
     def test_existing_unindexed_directory_is_not_overwritten(self):
         existing = self.config.library / "作品分类" / "[RJ123456] 已存在"
         existing.mkdir(parents=True)
+        (existing / "track.flac").write_bytes(b"audio")
         (existing / "keep").write_text("original")
         job = self.process()
         self.assertEqual(job["state"], "exists")

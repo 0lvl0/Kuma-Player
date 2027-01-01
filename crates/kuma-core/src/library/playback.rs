@@ -194,6 +194,7 @@ fn remember(core: &Core, db: &Connection, p: &Value) -> Fallible<Value> {
                 },
                 size: number(&item["sizeBytes"])?.unwrap_or_default(),
                 duration: number(&item["durationMs"])?,
+                identity: None,
             });
         }
     }

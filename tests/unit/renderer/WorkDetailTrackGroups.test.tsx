@@ -26,6 +26,24 @@ const tracks = () => screen.getAllByRole("button", { name: /^播放音轨 / });
 const firstFolder = () => screen.getAllByRole("button", { name: /^正篇\/原音/ })[0];
 afterEach(() => vi.unstubAllGlobals());
 
+it("按音轨后缀在标题前标注格式，收起目录后保留去重的格式", () => {
+  const album = makeWork("local:formats", [
+    "原音/01 海风.Mp3", "原音\\02 海风.WAV", "原音/03 海风.flac", "原音/04 夜雨.wave",
+    "MP3/05 车站.mp3", "附录/06 版本.2", "附录/07 无后缀",
+  ]);
+  render(<WorkDetail {...props} work={album} onSelectMedia={vi.fn()} />);
+  const folder = screen.getByRole("button", { name: /^原音/ });
+  const formats = (el: HTMLElement) => Array.from(el.querySelectorAll("[data-track-format]"), tag => tag.textContent);
+  expect(tracks().map(formats)).toEqual([["MP3"], ["WAV"], ["FLAC"], ["WAV"], ["MP3"], [], []]);
+  expect(within(tracks()[0]).getByText("海风").previousElementSibling).toHaveTextContent("MP3");
+  expect(within(tracks()[3]).getByText("夜雨")).toHaveAttribute("title", "04 夜雨.wave");
+  expect(within(tracks()[5]).getByText("版本.2")).toBeVisible();
+  expect(screen.getByRole("button", { name: /^MP3/ }).textContent?.match(/MP3/g)).toHaveLength(1);
+  fireEvent.click(folder);
+  expect(formats(folder)).toEqual(["MP3", "WAV", "FLAC"]);
+  expect(folder).toHaveAttribute("aria-expanded", "false");
+});
+
 it("交错的同路径分组、同名子目录及主目录可独立收起，原序号和首轨不变", () => {
   const select = vi.fn();
   render(<WorkDetail {...props} work={work} onSelectMedia={select} />);
@@ -89,5 +107,5 @@ it("手机端连续点击和切换标签后保留各目录状态，切换作品�
 it("仅含主目录音轨的作品保留原有的直接列表", () => {
   render(<WorkDetail {...props} work={makeWork("local:root", ["01 海风.mp3"])} onSelectMedia={vi.fn()} />);
   expect(screen.queryByRole("button", { name: /主目录/ })).toBeNull();
-  expect(tracks()[0]).toBeVisible();
+  expect(within(tracks()[0]).getByText("MP3")).toBeVisible();
 });

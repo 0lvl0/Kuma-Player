@@ -26,7 +26,8 @@ export function ComicTagPicker({ paging }: { paging: ComicPaging }) {
       {paging.filters.tag && <button type="button" className="library-header-action"
         onClick={() => { paging.change({ tag: null }); close(); }}>清除标签</button>}
     </div>
-    {paging.tagsError ? <div className="fs-tag-error" role="alert">
+    {paging.tagsOffline ? <div className="fs-tag-empty" role="status">网络已断开，联网后自动读取标签。</div>
+      : paging.tagsError ? <div className="fs-tag-error" role="alert">
       标签加载失败。<button type="button" onClick={paging.retryTags}>重试</button>
     </div> : <div className="fs-tag-grid" key={keyword}>
       {visible.map(({ name, label, count }) => {

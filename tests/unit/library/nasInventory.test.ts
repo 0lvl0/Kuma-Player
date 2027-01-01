@@ -132,4 +132,14 @@ describe("independent NAS inventory", () => {
     await expect(inventory({ workId: "../../secret" })).rejects.toThrow("RJ");
     expect(fetchImpl).not.toHaveBeenCalled();
   });
+
+  it("keeps the directory warning even when another NAS check fails", async () => {
+    const { download, fetchImpl, inventory } = setup([root], true);
+    fetchImpl.mockRejectedValue(new Error("offline"));
+    download.inventory.mockResolvedValue({ ...missing, state: "unknown", mediaStatus: "link",
+      inLibrary: null, destination: workId });
+    expect(await inventory({ workId })).toMatchObject({
+      state: "unknown", mediaStatus: "link", inLibrary: null, destination: workId,
+    });
+  });
 });

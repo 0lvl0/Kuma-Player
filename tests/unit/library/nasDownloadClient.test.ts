@@ -311,6 +311,16 @@ describe("NAS inventory and selected downloads", () => {
     await expect(client.inventory({ workId: job.workId })).rejects.toThrow("不一致");
   });
 
+  it("preserves occupied paths and rejects a missing result with a media warning", async () => {
+    const { client, configure, fetchImpl } = setup(); configure();
+    const occupied = { workId: job.workId, state: "unknown", inLibrary: null, indexed: false,
+      destination: job.workId, mediaStatus: "placeholder", job: null, message: "请核对目录后重新检查。" };
+    fetchImpl.mockResolvedValueOnce(Response.json(occupied));
+    expect(await client.inventory({ workId: job.workId })).toEqual(occupied);
+    fetchImpl.mockResolvedValueOnce(Response.json({ ...occupied, state: "missing", inLibrary: false, destination: null }));
+    await expect(client.inventory({ workId: job.workId })).rejects.toThrow("不一致");
+  });
+
   it("previews with a separate 60-second limit and forwards the exact selected file/directory paths", async () => {
     const { client, configure, fetchImpl } = setup(); configure();
     const timeout = vi.spyOn(AbortSignal, "timeout");

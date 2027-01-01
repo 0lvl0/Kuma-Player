@@ -37,7 +37,34 @@ CREATE TABLE IF NOT EXISTS works (
   last_played_at TEXT, last_track TEXT, progress REAL NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS works_by_root ON works(root_id);
+CREATE INDEX IF NOT EXISTS works_by_location ON works(root_id,work_path);
 CREATE INDEX IF NOT EXISTS works_by_cover ON works(cover_path);
+-- Older catalogs acquire these fingerprints on the first verified scan.
+-- Leave path spelling and the public stable ids intact.
+CREATE TABLE IF NOT EXISTS local_root_identity (
+  root_id INTEGER PRIMARY KEY REFERENCES library_roots(id) ON DELETE CASCADE,
+  token TEXT NOT NULL, scope TEXT NOT NULL DEFAULT '', cleared INTEGER NOT NULL DEFAULT 0
+);
+-- An ordinary timeout need not revoke existing playback. An identity
+-- mismatch must also block URLs issued before the mount changed.
+CREATE TABLE IF NOT EXISTS local_source_conflicts (
+  root_id INTEGER PRIMARY KEY REFERENCES library_roots(id) ON DELETE CASCADE
+);
+CREATE VIEW IF NOT EXISTS readable_local_roots AS
+  SELECT id FROM library_roots WHERE type IN ('local','dlsite') AND status!='removed'
+    AND id NOT IN (SELECT root_id FROM local_source_conflicts);
+CREATE TABLE IF NOT EXISTS local_work_identity (
+  work_id INTEGER PRIMARY KEY REFERENCES works(id) ON DELETE CASCADE,
+  token TEXT, tracks TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS local_work_by_token ON local_work_identity(token);
+-- Only renamed works and collisions need an exception to path-derived IDs.
+-- Keep these across index removal just like favorites and collection entries.
+CREATE TABLE IF NOT EXISTS local_work_aliases (
+  root_id INTEGER NOT NULL REFERENCES library_roots(id) ON DELETE CASCADE,
+  location TEXT NOT NULL, stable_id TEXT UNIQUE NOT NULL,
+  PRIMARY KEY(root_id,location)
+);
 CREATE TABLE IF NOT EXISTS media_files (
   work_id INTEGER NOT NULL REFERENCES works(id) ON DELETE CASCADE,
   sort_order INTEGER NOT NULL,

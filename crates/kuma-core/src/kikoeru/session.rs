@@ -643,6 +643,21 @@ fn ranked(preferred: &str, results: &[Value]) -> Vec<String> {
         .collect()
 }
 
+async fn connection_candidates(
+    core: &Arc<Core>,
+    requested: String,
+    automatic: bool,
+    payload: &Value,
+) -> Vec<String> {
+    // A manual selection pins only this attempt. A failed login must not
+    // disable automatic selection or try the credentials on other mirrors.
+    if automatic && payload["manualAsmrNode"] != true {
+        ranked(&requested, &probes(core, false).await)
+    } else {
+        vec![requested]
+    }
+}
+
 async fn prepare(
     core: &Arc<Core>,
     p: &Value,
@@ -735,11 +750,7 @@ pub(super) async fn connect(core: &Arc<Core>, p: &Value) -> Result<Value, String
             Ok((prior, auto, mirror))
         })
         .await?;
-    let candidates = if auto {
-        ranked(&requested, &probes(core, false).await)
-    } else {
-        vec![requested]
-    };
+    let candidates = connection_candidates(core, requested, auto, p).await;
     let mut failure = offline("Kikoeru 服务当前不可达。");
     for base in candidates {
         let attempt = async {
@@ -950,6 +961,31 @@ mod tests {
             .unwrap();
         assert!(renew(&core, &site.base, old).await.is_err());
         assert_eq!(token_for(&core, &site.base).as_deref(), Some("new-manual"));
+    }
+
+    #[tokio::test]
+    async fn manual_node_does_not_fall_back_to_a_faster_mirror() {
+        let temp = tempfile::tempdir().unwrap();
+        let core = Core::open(temp.path().into()).unwrap();
+        let preferred = MIRRORS[0];
+        let fast = MIRRORS[1];
+        *core.kikoeru.probes.lock().await = Some((
+            Instant::now(),
+            vec![json!({"status":"online", "serverUrl":fast, "latencyMs":1})],
+        ));
+        let manual = json!({"manualAsmrNode":true, "username":"listener"});
+        assert_eq!(
+            connection_candidates(&core, preferred.into(), true, &manual).await,
+            [preferred]
+        );
+        assert_eq!(
+            connection_candidates(&core, preferred.into(), true, &json!({})).await,
+            [fast, preferred]
+        );
+        assert_eq!(
+            connection_candidates(&core, preferred.into(), false, &json!({})).await,
+            [preferred]
+        );
     }
 
     #[test]

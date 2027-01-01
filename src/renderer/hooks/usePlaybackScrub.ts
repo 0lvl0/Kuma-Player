@@ -119,7 +119,12 @@ export function useScrubGesture(
       if (e.pointerId === id) finish(update(e));
     };
     const cancelPointer = (e: PointerEvent) => { if (e.pointerId === id) finish(false); };
-    const cancel = () => finish(false);
+    const cancel = () => {
+      finish(false);
+      // Blur doesn't release a held native thumb, and its pointerup may be
+      // lost. Replace only that range so late input can't look like a key seek.
+      if (!track) setInputRevision(revision => revision + 1);
+    };
     const escape = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || !active.current) return;
       e.preventDefault();

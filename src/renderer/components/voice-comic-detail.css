@@ -37,7 +37,7 @@
   font-weight: 550;
 }
 .comic-work-source a { gap: 4px; color: var(--fs-accent); text-decoration: none; min-height: 36px; }
-.comic-work-source a:hover { text-decoration: underline; }
+:where(html[data-mouse-hover]) .comic-work-source a:hover { text-decoration: underline; }
 .comic-work-info h1 { font-size: clamp(21px, 3cqi, 31px); line-height: 1.4; margin: 6px 0 10px; text-wrap: pretty; }
 .comic-work-content p { color: var(--fs-text-muted); font-size: 15px; margin: 0; line-height: 1.5; }
 .comic-work-content h2 { margin: clamp(24px, 4cqi, 40px) 0 12px; font-size: 17px; }
@@ -72,10 +72,8 @@
 .comic-work-file em { color: var(--fs-accent); font-style: normal; margin-inline-start: 10px; white-space: nowrap; }
 .comic-work-tags .voice-comic-tags { gap: 8px; }
 .comic-work-tags .voice-comic-tags .voice-comic-tag-chip { font-size: 13px; padding: 6px 13px; }
-@media (hover: hover) {
-  .comic-work-version:hover { background: var(--fs-control-hover); }
-}
-.comic-work-version:active { background: var(--fs-accent-soft); }
+:where(html[data-mouse-hover]) .comic-work-version:hover { background: var(--fs-control-hover); }
+:where(html[data-mouse-hover]) .comic-work-version:active { background: var(--fs-accent-soft); }
 @container (max-width: 550px) {
   .comic-work-hero { grid-template-columns: minmax(0, 1fr); gap: 12px; }
   .comic-work-art { max-height: 30dvh; max-width: 40dvh; margin-inline: auto; }

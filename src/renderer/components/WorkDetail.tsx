@@ -1,4 +1,4 @@
-import { useCompactMobileLayout } from "../hooks/useCompactMobileLayout";
+import { isMobileApp, useCompactMobileLayout } from "../hooks/useCompactMobileLayout";
 import { kikoeruImageUrl } from "../../shared/kikoeruProvider";
 import {
   ArrowLeft,
@@ -7,6 +7,7 @@ import {
   CalendarBlank,
   CaretDown,
   CaretRight,
+  CheckCircle,
   Clock,
   ClosedCaptioning,
   Copy,
@@ -21,11 +22,13 @@ import {
   PencilSimple,
   Play,
   SpinnerGap,
+  WarningCircle,
   Waveform,
 } from "@phosphor-icons/react";
 import { memo, type ReactNode, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { OpenTrackActions } from "../mobile/MobileTrackActions";
 import { useTrackWindow, type FolderWindow } from "../mobile/useTrackWindow";
+import { audioExtensions } from "../../shared/mediaTypes";
 import type { LibraryMediaItem, LibrarySubtitleItem } from "../../shared/types";
 import fallbackCover from "../../../build/icon-source.png";
 import type { WorkSummary } from "./types";
@@ -33,10 +36,13 @@ import { formatWorkDuration, getDlsiteProductPage, getWorkDisplayCode, getWorkTi
 import { AsmrPlaylistButton } from "./AsmrPlaylistEditor";
 import { NasSaveButton } from "./NasSaveButton";
 import { KikoeruSourceHint, type KikoeruSource } from "./KikoeruSourceHint";
-import { audioTrackName, formatTrackTitle } from "./PlaybackControls";
+import { formatTrackTitle } from "./PlaybackControls";
 import { CachedAudioBadge, cachedAudioDescription } from "./CachedAudioBadge";
 import { loadPlayback, resumeTarget } from "../playbackHistory";
 import { useDetailPager } from "../hooks/useDetailPager";
+import type { EditField, WorkDrafts, WorkEdit } from "../hooks/useWorkEdits";
+import type { DetailSubtitleSelection } from "../hooks/usePlaybackSubtitles";
+import { useDetailImageAnchor } from "../hooks/useDetailImageAnchor";
 import { useCachedAudio } from "../hooks/useCachedAudio";
 import { useWorkGallery } from "../hooks/useWorkGallery";
 import { workImageBatch } from "../hooks/workImages";
@@ -67,6 +73,7 @@ interface WorkDetailProps {
   onSelectMedia: (media: LibraryMediaItem, selection?: MediaSelection) => void;
   onSelectSubtitle: (subtitle: LibrarySubtitleItem) => void;
   subtitleFeedback?: string | null;
+  subtitleSelection?: DetailSubtitleSelection;
   onRefreshMetadata?: () => void;
   isRefreshingMetadata?: boolean;
   onRefreshFiles?: () => void;
@@ -74,7 +81,9 @@ interface WorkDetailProps {
   fileRefreshError?: string | null;
   onMetadataFilter?: (query: string) => void;
   onTagFilter?: (name: string) => void;
-  onUpdateWork?: (data: { stableId: string; title?: string; creator?: string; tags?: string[] }) => void;
+  onUpdateWork?: (data: WorkEdit) => void;
+  drafts?: WorkDrafts;
+  onDiscardEdit?: (field: EditField) => void;
   activeVideo?: LibraryMediaItem | null;
   activeAudio?: LibraryMediaItem | null;
 }
@@ -93,18 +102,13 @@ interface TrackGroup {
   start: number;
   directory: string;
   label: string;
+  formats: string[];
   tracks: LibraryMediaItem[];
 }
 
 type DetailTab = "tracks" | "videos" | "images" | "subtitles" | "files";
 
 const VISIBLE_TAG_COUNT = 8;
-
-// A touchscreen can synthesize :hover even when a mouse is connected.
-// Switch once per input change, without re-rendering rows or delaying clicks.
-function syncLibraryHover(event: React.PointerEvent<HTMLElement>) {
-  event.currentTarget.toggleAttribute("data-mouse-hover", event.pointerType === "mouse");
-}
 
 function buildTree(
   mediaFiles: LibraryMediaItem[],
@@ -186,6 +190,15 @@ function treeImages(nodes: TreeNode[], images: LibraryMediaItem[] = []): Library
   return images;
 }
 
+const trackSuffix = new RegExp(`\\.(${audioExtensions.join("|")}|wave)$`, "i");
+
+function trackFileInfo(fileName: string) {
+  const suffix = trackSuffix.exec(fileName);
+  if (!suffix?.index) return { title: fileName };
+  const format = suffix[1].toUpperCase();
+  return { title: fileName.slice(0, suffix.index), format: format === "WAVE" ? "WAV" : format };
+}
+
 function groupAudioTracks(tracks: LibraryMediaItem[]): TrackGroup[] {
   // Match the queue and the first-track button, even if a server interleaves folders.
   const groups: TrackGroup[] = [];
@@ -193,34 +206,68 @@ function groupAudioTracks(tracks: LibraryMediaItem[]): TrackGroup[] {
 
   for (const [start, track] of tracks.entries()) {
     const segments = track.relativePath.split(/[/\\]/).filter(Boolean);
-    const directory = segments.length > 1 ? segments.slice(0, -1).join("/") : "";
-    const previous = groups[groups.length - 1];
-    if (previous?.directory === directory) {
-      previous.tracks.push(track);
-      continue;
+    const { format } = trackFileInfo(segments.pop() ?? "");
+    const directory = segments.join("/");
+    let group = groups[groups.length - 1];
+    if (group?.directory !== directory) {
+      // A directory can occur in several separate runs in the playback queue.
+      const occurrence = occurrences.get(directory) ?? 0;
+      occurrences.set(directory, occurrence + 1);
+      group = { key: `${occurrence}:${directory}`, start, directory, label: directory || "主目录", formats: [], tracks: [] };
+      groups.push(group);
     }
-    // A directory can occur in several separate runs in the playback queue.
-    const occurrence = occurrences.get(directory) ?? 0;
-    occurrences.set(directory, occurrence + 1);
-    groups.push({ key: `${occurrence}:${directory}`, start, directory, label: directory || "主目录", tracks: [track] });
+    group.tracks.push(track);
+    if (format && !group.formats.includes(format)) group.formats.push(format);
   }
 
   return groups;
 }
 
-function handleEditKey(event: React.KeyboardEvent<HTMLInputElement>, save: (value: string) => void, cancel: () => void) {
-  if (event.nativeEvent.isComposing) return;
-  if (event.key === "Enter") {
-    event.preventDefault();
-    event.stopPropagation();
-    // An inactive WebView2 can drop focusout. Enter commits the current text
-    // directly, even when the last input event has not rendered yet.
-    save(event.currentTarget.value);
-  } else if (event.key === "Escape") {
-    event.preventDefault();
-    event.stopPropagation();
-    cancel();
+function DetailEditInput({ label, initialValue, onSave, onCancel }: {
+  label: string;
+  initialValue: string;
+  onSave: (value: string) => void;
+  onCancel: () => void;
+}) {
+  // Compare against the value the user actually opened. A save or metadata
+  // refresh can replace the props while the input still contains older text.
+  const [original] = useState(initialValue);
+  const finished = useRef(false);
+  function finish(value?: string) {
+    // Saving can move focus before React unmounts this input.
+    if (finished.current) return;
+    finished.current = true;
+    if (value === undefined || value.trim() === original.trim()) onCancel();
+    else onSave(value.trim());
   }
+
+  return <input
+    aria-label={label}
+    autoFocus
+    defaultValue={original}
+    onBlur={event => finish(event.currentTarget.value)}
+    onKeyDown={event => {
+      if (event.key !== "Enter" && event.key !== "Escape") return;
+      event.stopPropagation();
+      if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+      event.preventDefault();
+      // WebView2 can drop focusout. Commit the current text directly on Enter.
+      finish(event.key === "Enter" ? event.currentTarget.value : undefined);
+    }}
+  />;
+}
+
+function EditFailure({ label, error, onRetry, onDiscard }: {
+  label: string;
+  error: string;
+  onRetry: () => void;
+  onDiscard: () => void;
+}) {
+  return <div className="work-edit-feedback" role="alert">
+    <span>{label}未保存，草稿已保留。{error}</span>
+    <button type="button" onClick={onRetry}>重试保存{label}</button>
+    <button type="button" onClick={onDiscard}>放弃{label}草稿</button>
+  </div>;
 }
 
 function getFileName(relativePath: string): string {
@@ -276,8 +323,23 @@ function getFileActionLabel(node: TreeNode): string | undefined {
       case "image": return `预览图片 ${node.name}`;
     }
   }
-  if (node.subtitleItem) return `加载字幕 ${node.name}`;
   return undefined;
+}
+
+// The file tree hides its metadata on narrow screens. Keep the state visible
+// in the icon as well as the action text, without shifting the filename.
+function subtitleRow(file: LibrarySubtitleItem, selection?: DetailSubtitleSelection) {
+  const selected = file.path === selection?.path;
+  const pending = file.path === selection?.pendingPath;
+  const failed = file.path === selection?.failed?.path ? selection.failed.reason : undefined;
+  const name = getFileName(file.relativePath);
+  const action = pending ? "读取中" : failed ? "重试" : selected ? "已选用" : undefined;
+  const label = pending ? `字幕 ${name}，读取中` : failed ? `字幕 ${name} ${failed}，重试`
+    : selected ? `当前字幕 ${name}` : `加载字幕 ${name}`;
+  const icon = pending ? <SpinnerGap className="work-detail-spin" aria-hidden="true" size={19} />
+    : failed ? <WarningCircle aria-hidden="true" size={19} />
+    : selected ? <CheckCircle aria-hidden="true" size={19} weight="fill" /> : null;
+  return { action, icon, failed, name, props: { "aria-label": label, "aria-pressed": selected, "aria-busy": pending } };
 }
 
 function TreeNodeIcon({ isExpanded, node }: { isExpanded: boolean; node: TreeNode }) {
@@ -298,6 +360,7 @@ interface TreeViewProps {
   onToggle: (path: string) => void;
   revealPath?: string;
   current?: LibraryMediaItem | null;
+  subtitleSelection?: DetailSubtitleSelection;
   level?: number;
   cachedAudio: ReadonlySet<LibraryMediaItem>;
   onSelectMedia: WorkDetailProps["onSelectMedia"];
@@ -305,7 +368,7 @@ interface TreeViewProps {
 }
 
 const TreeView = memo(function TreeView({
-  nodes, level = 0, cachedAudio, onSelectMedia, onSelectSubtitle, revealPath, current, toggled, onToggle,
+  nodes, level = 0, cachedAudio, onSelectMedia, onSelectSubtitle, subtitleSelection, revealPath, current, toggled, onToggle,
 }: TreeViewProps) {
   const handleClick = (node: TreeNode) => {
     if (node.type === "directory") {
@@ -330,6 +393,7 @@ const TreeView = memo(function TreeView({
         const duration = formatDuration(node.mediaItem?.durationMs);
         const size = formatFileSize(node.mediaItem?.sizeBytes);
         const cached = node.mediaItem && cachedAudio.has(node.mediaItem);
+        const subtitle = node.subtitleItem && subtitleRow(node.subtitleItem, subtitleSelection);
 
         return (
           <li className="tree-item work-detail-tree-item" key={node.path}>
@@ -341,6 +405,7 @@ const TreeView = memo(function TreeView({
               aria-label={isDirectory
                 ? `${isExpanded ? "收起" : "展开"}文件夹 ${node.name}`
                 : getFileActionLabel(node)}
+              {...subtitle?.props}
               data-context-menu={isDirectory ? undefined : "文件操作"} data-context-copy={isDirectory ? undefined : node.name}
               data-context-action={node.subtitleItem ? "subtitle" : node.mediaItem?.type === "image" ? "preview"
                 : node.mediaItem ? "play" : undefined}
@@ -351,17 +416,20 @@ const TreeView = memo(function TreeView({
               type="button"
             >
               <span className="tree-icon work-detail-tree-icon">
-                <TreeNodeIcon isExpanded={isExpanded} node={node} />
+                {subtitle?.icon ?? <TreeNodeIcon isExpanded={isExpanded} node={node} />}
               </span>
               <span className="cached-audio-label">
-                <span className="tree-name work-detail-tree-name">{node.name}</span>
+                <span className="tree-name work-detail-tree-name">
+                  {node.name}
+                  {subtitle?.failed && <small className="work-detail-tree-error">{subtitle.failed}，点按重试</small>}
+                </span>
                 {cached ? <CachedAudioBadge /> : null}
               </span>
               {isDirectory ? (
                 <span className="tree-count work-detail-tree-meta">{node.children?.length ?? 0} 项</span>
               ) : (
                 <span className="tree-type-label work-detail-tree-meta">
-                  {[getFileTypeLabel(node), duration, size].filter(Boolean).join(" · ")}
+                  {subtitle?.action ?? [getFileTypeLabel(node), duration, size].filter(Boolean).join(" · ")}
                 </span>
               )}
               {isDirectory ? (
@@ -377,6 +445,7 @@ const TreeView = memo(function TreeView({
                 onToggle={onToggle}
                 level={level + 1}
                 current={current}
+                subtitleSelection={subtitleSelection}
                 revealPath={revealPath}
                 nodes={node.children}
                 onSelectMedia={onSelectMedia}
@@ -389,6 +458,18 @@ const TreeView = memo(function TreeView({
     </ul>
   );
 });
+
+function DetailHeaderContent({ children, actions, code, compact }: {
+  children: ReactNode; actions: ReactNode; code: ReactNode; compact: boolean;
+}) {
+  const copy = <div className="work-detail-hero-copy">{children}</div>;
+  if (!isMobileApp()) return <>{copy}{code}{actions}</>;
+  // Keep the same parent for action dialogs across rotation and split view.
+  return <>
+    <div className="work-detail-column" data-compact={compact || undefined}>{copy}{actions}</div>
+    {code}
+  </>;
+}
 
 function DetailTitle({ title }: { title: string }) {
   const id = useId();
@@ -455,6 +536,7 @@ function WorkDetailContent({
   onSelectMedia,
   onSelectSubtitle,
   subtitleFeedback,
+  subtitleSelection,
   onRefreshMetadata,
   isRefreshingMetadata = false,
   onRefreshFiles,
@@ -463,6 +545,8 @@ function WorkDetailContent({
   onMetadataFilter,
   onTagFilter,
   onUpdateWork,
+  drafts,
+  onDiscardEdit,
   activeVideo,
   activeAudio,
   lastPlayedRelativePath,
@@ -472,7 +556,11 @@ function WorkDetailContent({
   const tauri = window.dlsitePlayer?.isTauri === true;
   const compact = useCompactMobileLayout();
   const displayCode = getWorkDisplayCode(work);
-  const title = work.title ?? displayCode ?? "未命名作品";
+  const titleDraft = drafts?.title;
+  const creatorDraft = drafts?.creator;
+  const savingTitle = titleDraft && !titleDraft.error;
+  const savingCreator = creatorDraft && !creatorDraft.error;
+  const title = (savingTitle ? titleDraft.value : work.title?.trim()) || displayCode || "未命名作品";
   const metadata = normalizeWorkMetadata(work);
   const { durationMs, releaseDate } = getWorkTiming(work);
   const circle = metadata.circle ?? work.creator;
@@ -538,9 +626,8 @@ function WorkDetailContent({
   }, [chosenTab, target]);
   const [internalActiveVideo, setInternalActiveVideo] = useState<LibraryMediaItem | null>(null);
   const [editingTitle, setEditingTitle] = useState(false);
-  const [titleValue, setTitleValue] = useState(work.title ?? "");
+  const [emptyTitle, setEmptyTitle] = useState(false);
   const [editingCreator, setEditingCreator] = useState(false);
-  const [creatorValue, setCreatorValue] = useState(circle ?? "");
   const [showAllTags, setShowAllTags] = useState(false);
   const tagLimit = compact ? 3 : VISIBLE_TAG_COUNT;
   const visibleGenres = showAllTags
@@ -549,19 +636,16 @@ function WorkDetailContent({
   const hiddenTagCount = metadata.genres.length - tagLimit;
   const selectedVideo = activeVideo !== undefined ? activeVideo : internalActiveVideo;
 
-  const handleSaveTitle = useCallback((value: string) => {
-    if (onUpdateWork && value !== (work.title ?? "")) {
-      onUpdateWork({ stableId: work.id, title: value });
-    }
+  function handleSaveTitle(value: string) {
+    setEmptyTitle(!value);
+    if (value) onUpdateWork?.({ stableId: work.id, title: value });
     setEditingTitle(false);
-  }, [onUpdateWork, work.id, work.title]);
+  }
 
-  const handleSaveCreator = useCallback((value: string) => {
-    if (onUpdateWork && value.trim() !== (circle ?? "")) {
-      onUpdateWork({ stableId: work.id, creator: value.trim() });
-    }
+  function handleSaveCreator(value: string) {
+    onUpdateWork?.({ stableId: work.id, creator: value });
     setEditingCreator(false);
-  }, [circle, onUpdateWork, work.id]);
+  }
 
   const categories: Array<{ id: DetailTab; label: string; count: number }> = [
     { id: "tracks", label: "音轨", count: audioFiles.length },
@@ -583,7 +667,9 @@ function WorkDetailContent({
     }
     return tab.count <= (tab.id === "images" ? workImageBatch : 96);
   }).map(tab => tab.id) : [];
-  const { preview, prepared, switchTab } = useDetailPager(libraryRef, tabs, activeTab, setActiveTab, retain);
+  const imageOffset = useDetailImageAnchor(libraryRef, imageFiles, activeTab === "images");
+  const { preview, prepared, switchTab } = useDetailPager(libraryRef, tabs, activeTab, setActiveTab, retain,
+    id => id === "images" ? imageOffset() : undefined);
 
   // App playback updates can replace both callbacks. Keep prepared panes
   // subscribed to the current actions without redrawing all their rows.
@@ -756,7 +842,7 @@ function WorkDetailContent({
           <ImageGallery workId={work.id} images={imageFiles} onSelectMedia={handleSelectMedia} title={title} />
         ) : null}
         {tab === "subtitles" ? (
-          <SubtitleList subtitles={work.subtitleFiles} onSelectSubtitle={handleSelectSubtitle} />
+          <SubtitleList subtitles={work.subtitleFiles} onSelectSubtitle={handleSelectSubtitle} selection={subtitleSelection} />
         ) : null}
         {tab === "files" ? (
           <div className="file-tree-container work-detail-file-tree">
@@ -765,6 +851,7 @@ function WorkDetailContent({
               onToggle={toggleFolder}
               revealPath={target?.relativePath.replaceAll("\\", "/")}
               current={activeAudio ?? selectedVideo}
+              subtitleSelection={subtitleSelection}
               cachedAudio={cachedAudio}
               nodes={getTree()}
               onSelectMedia={handleTreeMedia}
@@ -779,7 +866,7 @@ function WorkDetailContent({
   return (
     <section className="detail-panel work-detail" aria-label="作品详情">
       <div className="work-detail-toolbar">
-        <button className="work-detail-back" onClick={onBack} type="button">
+        <button className="work-detail-back" data-page-back onClick={onBack} type="button">
           <ArrowLeft aria-hidden="true" size={18} weight="bold" />
           {compact ? "返回" : backToWork ? "返回上一部作品" : "返回作品库"}
         </button>
@@ -829,17 +916,11 @@ function WorkDetailContent({
         <header className="work-detail-hero" data-tauri-stage={tauri || undefined}>
           <WorkDetailCover key={work.id} work={work} title={title} />
 
-          <div className="work-detail-hero-copy">
+          <DetailHeaderContent compact={compact} actions={tauri && actions} code={tauri && codeActions}>
             {editingTitle ? (
               <div className="edit-field work-detail-edit-field">
-                <input
-                  aria-label="作品标题"
-                  autoFocus
-                  onBlur={(event) => handleSaveTitle(event.currentTarget.value)}
-                  onChange={(event) => setTitleValue(event.target.value)}
-                  onKeyDown={(event) => handleEditKey(event, handleSaveTitle, () => setEditingTitle(false))}
-                  value={titleValue}
-                />
+                <DetailEditInput label="作品标题" initialValue={titleDraft?.value ?? work.title ?? ""}
+                  onSave={handleSaveTitle} onCancel={() => setEditingTitle(false)} />
               </div>
             ) : (
               <div className="work-detail-title-row">
@@ -848,29 +929,24 @@ function WorkDetailContent({
                   <button
                     aria-label="编辑标题"
                     className="edit-btn work-detail-edit-button"
-                    onClick={() => {
-                      setTitleValue(work.title ?? "");
-                      setEditingTitle(true);
-                    }}
+                    onClick={() => { setEmptyTitle(false); setEditingTitle(true); }}
+                    aria-busy={savingTitle}
                     type="button"
                   >
-                    <PencilSimple aria-hidden="true" size={17} />
+                    {savingTitle ? <SpinnerGap className="work-detail-spin" aria-hidden="true" size={17} /> : <PencilSimple aria-hidden="true" size={17} />}
                   </button>
                 ) : null}
               </div>
             )}
 
+            {emptyTitle && <div className="work-edit-feedback" role="alert">标题不能为空，已保留原名。</div>}
+            {!editingTitle && titleDraft?.error && <EditFailure label="标题" error={titleDraft.error}
+              onRetry={() => handleSaveTitle(titleDraft.value)} onDiscard={() => onDiscardEdit?.("title")} />}
             <div className="work-detail-byline">
               {editingCreator ? (
                 <span className="edit-field-inline work-detail-edit-inline">
-                  <input
-                    aria-label="作品作者"
-                    autoFocus
-                    onBlur={(event) => handleSaveCreator(event.currentTarget.value)}
-                    onChange={(event) => setCreatorValue(event.target.value)}
-                    onKeyDown={(event) => handleEditKey(event, handleSaveCreator, () => setEditingCreator(false))}
-                    value={creatorValue}
-                  />
+                  <DetailEditInput label="作品作者" initialValue={creatorDraft?.value ?? circle ?? ""}
+                    onSave={handleSaveCreator} onCancel={() => setEditingCreator(false)} />
                 </span>
               ) : circle || canEdit ? (
                 <span className="work-detail-creator">
@@ -890,13 +966,11 @@ function WorkDetailContent({
                     <button
                       aria-label="编辑作者"
                       className="edit-btn work-detail-edit-button"
-                      onClick={() => {
-                        setCreatorValue(circle ?? "");
-                        setEditingCreator(true);
-                      }}
+                      onClick={() => setEditingCreator(true)}
+                      aria-busy={savingCreator}
                       type="button"
                     >
-                      <PencilSimple aria-hidden="true" size={15} />
+                      {savingCreator ? <SpinnerGap className="work-detail-spin" aria-hidden="true" size={15} /> : <PencilSimple aria-hidden="true" size={15} />}
                     </button>
                   ) : null}
                 </span>
@@ -913,7 +987,8 @@ function WorkDetailContent({
               ) : null}
             </div>
 
-            {compact && actions}
+            {!editingCreator && creatorDraft?.error && <EditFailure label="作者" error={creatorDraft.error}
+              onRetry={() => handleSaveCreator(creatorDraft.value)} onDiscard={() => onDiscardEdit?.("creator")} />}
             {metadata.voiceActors.length > 0 || metadata.genres.length > 0 ? (
               <div className="work-detail-metadata">
                 {metadata.voiceActors.length > 0 ? (
@@ -959,15 +1034,11 @@ function WorkDetailContent({
               </div>
             ) : null}
 
-            {!tauri && !compact && actions}
-          </div>
-          {tauri && codeActions}
-          {tauri && !compact && actions}
+            {!tauri && actions}
+          </DetailHeaderContent>
         </header>
 
-        <section className="work-detail-library" aria-label="作品内容" ref={libraryRef}
-          onPointerOverCapture={syncLibraryHover} onPointerDownCapture={syncLibraryHover}
-          onPointerMoveCapture={syncLibraryHover}>
+        <section className="work-detail-library" aria-label="作品内容" ref={libraryRef}>
           {activeTab && <div className="work-detail-tabs" role="tablist" aria-label="作品内容分类">
             {tabs.map((tab, index) => (
               <button
@@ -1090,13 +1161,22 @@ const TrackFolder = memo(function TrackFolder({
   const activeKey = activeAudio && mediaItemKey(activeAudio);
   const currentTrack = folded && activeAudio && group.tracks.find(track => mediaItemKey(track) === activeKey);
   const FolderIcon = folded ? Folder : FolderOpen;
+  const formatLabel = group.formats.length === 1 && group.formats[0] === group.label.toUpperCase();
   return (
     <section className="work-detail-track-group">
       {showHeading && (!section || section.heading) && (
         <button type="button" className="work-detail-group-heading" aria-expanded={!folded} aria-controls={listId}
+          aria-description={!formatLabel && group.formats.length ? group.formats.join("、") : undefined}
           ref={section?.measure} data-index={section?.heading?.index} style={section?.heading && { top: section.heading.top }}
           onClick={() => onToggle(group.key)}>
-          <span title={group.label}><FolderIcon aria-hidden="true" size={19} weight="duotone" /><bdi>{group.label}</bdi></span>
+          <span title={group.label}>
+            <FolderIcon aria-hidden="true" size={19} weight="duotone" />
+            <span className="work-detail-folder-label">
+              {!formatLabel && group.formats.map(format =>
+                <span key={format} aria-hidden="true" data-track-format={format}>{format}</span>)}
+              <bdi data-track-format={formatLabel ? group.formats[0] : undefined}>{group.label}</bdi>
+            </span>
+          </span>
           {currentTrack && <span className="work-detail-group-current" title={getFileName(currentTrack.relativePath)}>
             <Waveform aria-hidden="true" size={18} weight="bold" />
             <span className="visually-hidden">当前音轨 {getFileName(currentTrack.relativePath)}</span>
@@ -1142,6 +1222,7 @@ const TrackRow = memo(function TrackRow({
   const duration = formatDuration(track.durationMs);
   const size = formatFileSize(track.sizeBytes);
   const fileName = getFileName(track.relativePath);
+  const { title, format } = trackFileInfo(fileName);
   return (
     <li ref={measure} data-index={rowIndex}
       style={measure && { top }} value={measure && trackNumber}
@@ -1169,7 +1250,8 @@ const TrackRow = memo(function TrackRow({
         </span>
         <span className="work-detail-track-copy">
           <span className="cached-audio-label">
-            <strong title={fileName}>{formatTrackTitle(audioTrackName(fileName), trackNumber - 1)}</strong>
+            {format && <span aria-hidden="true" data-track-format={format}>{format}</span>}
+            <strong title={fileName}>{formatTrackTitle(title, trackNumber - 1)}</strong>
             {cached ? <CachedAudioBadge /> : null}
           </span>
           {group.directory ? <small>{getParentPath(track.relativePath)}</small> : null}
@@ -1304,9 +1386,11 @@ const ImageGallery = memo(function ImageGallery({
 const SubtitleList = memo(function SubtitleList({
   subtitles,
   onSelectSubtitle,
+  selection,
 }: {
   subtitles: LibrarySubtitleItem[];
   onSelectSubtitle: (subtitle: LibrarySubtitleItem) => void;
+  selection?: DetailSubtitleSelection;
 }) {
   if (subtitles.length === 0) {
     return <EmptyContent icon={<ClosedCaptioning aria-hidden="true" size={28} />} message="这部作品没有可加载字幕。" />;
@@ -1315,23 +1399,23 @@ const SubtitleList = memo(function SubtitleList({
   return (
     <ul className="work-detail-subtitle-list">
       {subtitles.map((subtitle) => {
-        const fileName = getFileName(subtitle.relativePath);
+        const row = subtitleRow(subtitle, selection);
         return (
           <li key={subtitle.id ?? subtitle.path}>
             <button
-              aria-label={`加载字幕 ${fileName}`}
+              {...row.props}
               className="work-detail-subtitle-row"
-              data-context-menu="字幕文件操作" data-context-action="subtitle" data-context-copy={fileName}
+              data-context-menu="字幕文件操作" data-context-action="subtitle" data-context-copy={row.name}
               onClick={() => onSelectSubtitle(subtitle)}
               title={subtitle.relativePath}
               type="button"
             >
-              <span className="work-detail-subtitle-icon"><ClosedCaptioning aria-hidden="true" size={21} /></span>
+              <span className="work-detail-subtitle-icon">{row.icon ?? <ClosedCaptioning aria-hidden="true" size={21} />}</span>
               <span>
-                <strong>{fileName}</strong>
-                <small>{getParentPath(subtitle.relativePath)}</small>
+                <strong>{row.name}</strong>
+                <small>{row.failed && `${row.failed} · `}{getParentPath(subtitle.relativePath)}</small>
               </span>
-              <span className="work-detail-subtitle-action">加载字幕</span>
+              <span className="work-detail-subtitle-action">{row.action ?? "加载字幕"}</span>
             </button>
           </li>
         );

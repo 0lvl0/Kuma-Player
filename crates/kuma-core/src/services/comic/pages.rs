@@ -209,6 +209,9 @@ async fn page(
             } else {
                 saved.feed.accept(batch)?
             };
+            // The page cursor has advanced. A read-only history database must
+            // not prevent browsing this page or fetching the next one.
+            let _ = history::refresh_snapshots(core, p, fresh.iter());
             for work in fresh {
                 saved
                     .works
@@ -331,6 +334,7 @@ async fn full(core: &Arc<Core>, p: &Profile, index: bool) -> Result<Value, Strin
                     if saved.index_revision != revision {
                         return Err(CHANGED.into());
                     }
+                    let _ = history::refresh_snapshots(core, p, updates.values());
                     let Catalog {
                         works,
                         feed: browsing,

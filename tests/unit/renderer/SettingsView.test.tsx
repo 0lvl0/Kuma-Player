@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SettingsView } from "../../../src/renderer/components/SettingsView";
+import { WindowsTitleBar } from "../../../src/renderer/components/WindowsTitleBar";
 import { asmrServers } from "../../../src/shared/asmrServers";
 
 vi.mock("../../../src/renderer/components/MediaCacheSettings", () => ({ MediaCacheSettings: () => null }));
@@ -278,6 +279,10 @@ describe("SettingsView", () => {
     await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("节点切换失败"));
     expect(screen.getByText(`当前已保存：${original}`)).toBeTruthy();
     expect(screen.getByLabelText("ASMR.ONE 服务器地址")).toHaveValue(target);
+    fireEvent.change(screen.getByLabelText("ASMR.ONE 节点"), { target: { value: original } });
+    expect(screen.getByLabelText("ASMR.ONE 服务器地址")).toHaveValue(original);
+    expect(screen.queryByText(/节点切换失败/)).toBeNull();
+    expect(onSelectAsmrServer).toHaveBeenCalledTimes(1);
   });
 
   it("keeps showing the active ASMR account when changing the address to a mirror", async () => {
@@ -309,13 +314,45 @@ describe("SettingsView", () => {
     fireEvent.change(screen.getByRole("combobox", { name: "ASMR.ONE 节点" }), { target: { value: asmrServers[1].serverUrl } });
     await waitFor(() => expect(screen.getByLabelText("ASMR.ONE 服务器地址")).toHaveValue(asmrServers[1].serverUrl));
     expect(onSelectAsmrServer).not.toHaveBeenCalled();
-    expect(onAsmrAutoSelectChange).toHaveBeenCalledWith(false);
+    expect(onAsmrAutoSelectChange).not.toHaveBeenCalled();
     expect(screen.getByLabelText("ASMR.ONE 用户名")).toHaveValue("asmr-listener");
     expect(screen.getByLabelText("ASMR.ONE 密码")).toHaveValue("unsaved-password");
     expect(screen.getByRole("status")).toHaveTextContent("已保留输入的账号信息");
     fireEvent.click(screen.getByRole("button", { name: "登录并连接 ASMR.ONE" }));
-    expect(onConnectKikoeru).toHaveBeenCalledWith(asmrServers[1].serverUrl, { username: "asmr-listener", password: "unsaved-password" });
+    expect(onSelectAsmrServer).toHaveBeenCalledWith(asmrServers[1].serverUrl, { username: "asmr-listener", password: "unsaved-password" });
+    expect(onConnectKikoeru).not.toHaveBeenCalled();
     await waitFor(() => expect(screen.getByLabelText("ASMR.ONE 密码")).toHaveValue(""));
+  });
+
+  it("预选节点后取消、校验失败或选回原节点都不改变自动选择", async () => {
+    const onConnect = vi.fn().mockResolvedValue(undefined);
+    const onSelect = vi.fn();
+    const onChange = vi.fn();
+    const [current, other] = asmrServers;
+    render(<SettingsView asmrServerUrl={current.serverUrl} onConnectKikoeru={onConnect}
+      asmrAutoSelect onAsmrAutoSelectChange={onChange} onSelectAsmrServer={onSelect} />);
+    const open = () => fireEvent.click(screen.getByRole("button", { name: "账号与节点" }));
+    const select = (value: string) => fireEvent.change(screen.getByLabelText("ASMR.ONE 节点"), {target: {value}});
+    const enterName = () => fireEvent.change(screen.getByLabelText("ASMR.ONE 用户名"), {target:{value:"listener"}});
+    const login = () => fireEvent.click(screen.getByRole("button", { name: "登录并连接 ASMR.ONE" }));
+    open();
+    enterName();
+    select(other.serverUrl);
+    login();
+    expect(await screen.findByText(/请输入完整的用户名和密码/)).toBeVisible();
+    expect(onChange).not.toHaveBeenCalled();
+    expect(onSelect).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", {name:"取消"}));
+    open();
+    expect(screen.getByLabelText("ASMR.ONE 节点")).toHaveValue(current.serverUrl);
+    enterName();
+    fireEvent.change(screen.getByLabelText("ASMR.ONE 密码"), {target:{value:"test-password"}});
+    select(other.serverUrl);
+    select(current.serverUrl);
+    login();
+    await waitFor(() => expect(onConnect).toHaveBeenCalledWith(current.serverUrl, {username:"listener",password:"test-password"}));
+    expect(onSelect).not.toHaveBeenCalled();
+    expect(onChange).not.toHaveBeenCalled();
   });
 
   it("lets the ASMR node picker operate independently of unsaved NAS credentials", async () => {
@@ -458,6 +495,8 @@ describe("SettingsView", () => {
       target: { value: "21" },
     });
     fireEvent.blur(screen.getByLabelText("后退秒数"));
+    fireEvent.keyDown(screen.getByLabelText("前进秒数"), { key: "Enter", keyCode: 229 });
+    expect(onPlaybackSeekIntervalsChange).toHaveBeenCalledTimes(1);
     fireEvent.keyDown(screen.getByLabelText("前进秒数"), { key: "Enter" });
 
     expect(localStorage.getItem("playback.seekBackwardSeconds")).toBe("9");
@@ -620,5 +659,96 @@ describe("SettingsView", () => {
     expect(tray).not.toBeChecked();
     expect(screen.queryByRole("alert")).toBeNull();
     expect(update).toHaveBeenCalledTimes(2);
+  });
+
+  function delayedTray() {
+    let stored = false;
+    const writes: { value: boolean; commit: () => void; fail: () => void }[] = [];
+    const invoke = vi.fn(async (channel: string, data?: { value: boolean }) => {
+      if (channel === "settings:get") return stored;
+      if (channel !== "settings:update") return null;
+      const value = data!.value;
+      return new Promise<void>((resolve, reject) => writes.push({
+        value,
+        commit() { stored = value; resolve(); },
+        fail() { reject(new Error("tray unavailable")); },
+      }));
+    });
+    let nativeClose!: () => void;
+    window.dlsitePlayer = {
+      platform: "win32",
+      invoke: invoke as Window["dlsitePlayer"]["invoke"],
+      on(channel, listener) {
+        if (channel === "window:closeWhileSaving") nativeClose = () => listener(null);
+        return vi.fn();
+      },
+    };
+    const view = render(<><WindowsTitleBar desktop={window.dlsitePlayer} /><SettingsView /></>);
+    return { writes, invoke, view, stored: () => stored, nativeClose };
+  }
+
+  it("托盘串行保存最后一次选择，离开再回来不会读到中间状态", async () => {
+    const { writes, view, stored } = delayedTray();
+    const tray = screen.getByRole("switch");
+    await waitFor(() => expect(tray).toBeEnabled());
+    for (let i = 0; i < 4; i++) fireEvent.click(tray);
+    expect(writes.map(w => w.value)).toEqual([true]);
+    expect(tray).not.toBeChecked();
+    expect(tray).toHaveAttribute("aria-busy", "true");
+    view.unmount();
+    render(<SettingsView />);
+    const reopened = screen.getByRole("switch");
+    await act(async () => writes[0].commit());
+    expect(reopened).toBeDisabled();
+    expect(writes.map(w => w.value)).toEqual([true, false]);
+    await act(async () => writes[1].commit());
+    expect(reopened).toBeEnabled();
+    expect(reopened).not.toBeChecked();
+    expect(stored()).toBe(false);
+  });
+
+  it("托盘最后一次保存失败退回已生效值，并取消等待中的关闭", async () => {
+    const { writes, invoke, stored } = delayedTray();
+    const tray = screen.getByRole("switch");
+    await waitFor(() => expect(tray).toBeEnabled());
+    fireEvent.click(tray);
+    fireEvent.click(tray);
+    fireEvent.click(screen.getByTitle("关闭"));
+    await act(async () => writes[0].commit());
+    expect(invoke).not.toHaveBeenCalledWith("window:close");
+    await act(async () => writes[1].fail());
+    expect(invoke).not.toHaveBeenCalledWith("window:close");
+    expect(screen.getByRole("alert")).toHaveTextContent("托盘设置保存失败");
+    expect(tray).toBeChecked();
+    expect(stored()).toBe(true);
+  });
+
+  it.each(["unchanged", "changed", "minimize", "escape", "continue"])("点关闭后等待托盘偏好，以新操作为准 %s", async action => {
+    const { writes, invoke } = delayedTray();
+    const tray = screen.getByRole("switch");
+    await waitFor(() => expect(tray).toBeEnabled());
+    fireEvent.click(tray);
+    fireEvent.click(screen.getByTitle("关闭"));
+    expect(invoke).not.toHaveBeenCalledWith("window:close");
+    if (action === "changed") fireEvent.click(tray);
+    if (action === "minimize") fireEvent.click(screen.getByTitle("最小化"));
+    if (action === "escape") fireEvent.keyDown(document, { key: "Escape" });
+    if (action === "continue") fireEvent.pointerDown(document.body);
+    await act(async () => writes[0].commit());
+    if (action === "changed") await act(async () => writes[1].commit());
+    expect(invoke.mock.calls.filter(([name]) => name === "window:close")).toHaveLength(action === "unchanged" ? 1 : 0);
+  });
+
+  it.each(["success", "failure", "escape", "late"])("系统关闭也等待托盘保存，失败或被取消时不退出 %s", async action => {
+    const { writes, invoke, nativeClose } = delayedTray();
+    const tray = screen.getByRole("switch");
+    await waitFor(() => expect(tray).toBeEnabled());
+    fireEvent.click(tray);
+    if (action !== "late") nativeClose();
+    expect(invoke).not.toHaveBeenCalledWith("window:close");
+    if (action === "escape") fireEvent.keyDown(document, { key: "Escape" });
+    await act(async () => action === "failure" ? writes[0].fail() : writes[0].commit());
+    if (action === "late") nativeClose();
+    expect(invoke.mock.calls.filter(([name]) => name === "window:close")).toHaveLength(action === "success" ? 1 : 0);
   });
 });

@@ -42,7 +42,7 @@
 }
 .asmr-playlist-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 230px), 1fr)); gap: 14px; }
 .asmr-playlist-card { display: flex; flex-direction: column; align-items: flex-start; text-align: left; cursor: pointer; gap: 10px; padding: 20px; min-height: 156px; min-width: 0; border: 1px solid var(--fs-border); border-radius: 10px; background: var(--fs-surface); color: var(--fs-text); }
-.asmr-playlist-card:hover { border-color: var(--fs-accent); }
+:where(html[data-mouse-hover]) .asmr-playlist-card:hover { border-color: var(--fs-accent); }
 .asmr-playlist-card svg { color: var(--fs-accent); }
 .asmr-playlist-card strong { font-size: 16px; overflow-wrap: anywhere; }
 .asmr-playlist-card span { color: var(--fs-text-muted); font-size: 12px; }
@@ -94,10 +94,7 @@
     border-width: 1.5px 1.5px 0 0;
     transform: rotate(45deg);
   }
-  .mobile-app .asmr-playlist-card:active { background: var(--fs-accent-soft); }
-}
-@media (hover: none) {
-  .mobile-app .asmr-playlist-card:hover:not(:active) { border-color: var(--fs-border); }
+  :where(html[data-mouse-hover]).mobile-app .asmr-playlist-card:active { background: var(--fs-accent-soft); }
 }
 .asmr-playlists-empty { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; min-height: 240px; padding: 44px 24px; color: var(--fs-text-muted); text-align: center; }
 .asmr-playlists-empty p { margin: 0; font-size: 14px; }
@@ -120,7 +117,8 @@
   background: transparent;
   cursor: pointer;
 }
-.asmr-card-add:is(:hover, :focus-visible) { color: var(--fs-blue); background: var(--fs-blue-soft); }
+:where(html[data-mouse-hover]) .asmr-card-add:hover,
+.asmr-card-add:focus-visible { color: var(--fs-blue); background: var(--fs-blue-soft); }
 .fs-grid .fs-work-card:has(.asmr-card-add) .fs-work-card-copy { padding-right: 40px; }
 
 .dialog-box.asmr-editor {
@@ -149,9 +147,9 @@
   cursor: pointer;
   font-size: 15px;
 }
-.asmr-editor-choices label:hover { background: var(--fs-control-hover); }
+:where(html[data-mouse-hover]) .asmr-editor-choices label:hover { background: var(--fs-control-hover); }
 .asmr-editor-choices label[data-included="true"] { background: var(--fs-blue-soft); }
-.asmr-editor-choices label:focus-within { box-shadow: inset 0 0 0 2px var(--fs-blue); }
+.asmr-editor-choices label:has(input:focus-visible) { box-shadow: inset 0 0 0 2px var(--fs-blue); }
 .dialog-box .asmr-editor-choices input {
   flex: none;
   width: 18px;

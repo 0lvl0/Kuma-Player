@@ -16,6 +16,8 @@ npm --prefix web/guide run build
 | 文件 | 负责的内容 |
 | --- | --- |
 | [articles/start.md](articles/start.md)、[articles/install.md](articles/install.md) | 首次使用、平台条件与包的实际可用状态 |
+| [articles/local.md](articles/local.md)、[articles/kikoeru.md](articles/kikoeru.md)、[articles/asmr.md](articles/asmr.md)、[articles/comics.md](articles/comics.md) | 导入本地文件、连接音声库与漫画服务 |
+| [articles/playback.md](articles/playback.md)、[articles/lists.md](articles/lists.md)、[articles/cache.md](articles/cache.md) | 播放手势、字幕、列表与离线文件 |
 | [articles/nas.md](articles/nas.md)、[articles/deploy.md](articles/deploy.md) | 听众连接下载器、管理员部署服务 |
 | [articles/faq.md](articles/faq.md)、[articles/diagnostics.md](articles/diagnostics.md) | 常见问题和诊断 |
 | [layout.mjs](layout.mjs) | 文档导航、文章顺序和页面模板 |
@@ -43,5 +45,5 @@ npm --prefix web/guide run build
 
 ## 素材
 
-- 应用图标来自当前工程的 `src-tauri/icons/icon.png`。播放器画面的示例封面使用 `src/renderer/assets/kuma-dusk.jpg`。
+- 应用图标来自当前工程的 `src-tauri/icons/icon.png`。播放器截图中的示例封面使用 `build/Icon.icon/Assets/cream.png`。
 - Nunito 使用 OFL 1.1，Phosphor Icons 使用 MIT 授权，随构建保留各自许可。站点运行时无需第三方字体或脚本服务。
