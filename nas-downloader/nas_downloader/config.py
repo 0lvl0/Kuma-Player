@@ -6,9 +6,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+IPV6_ULA = ipaddress.ip_network("fc00::/7")
 PRIVATE_HTTP_NETWORKS = tuple(map(ipaddress.ip_network, (
     "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "127.0.0.0/8", "::1/128",
-)))
+))) + (IPV6_ULA,)
 
 API_HOSTS = frozenset(("api.asmr.one", "api.asmr-100.com", "api.asmr-200.com", "api.asmr-300.com"))
 DEFAULT_MEDIA_HOSTS = API_HOSTS | {
@@ -81,7 +82,7 @@ class Config:
             raise DownloadError("NAS_DOWNLOAD_TOKEN 至少需要 32 个无空白 ASCII 字符。")
         if self.trusted_proxy_ip:
             try:
-                # ThreadingHTTPServer listens on an IPv4 socket.
+                # Trusted proxies are configured independently of service URLs.
                 ipaddress.IPv4Address(self.trusted_proxy_ip)
             except ValueError:
                 raise DownloadError("NAS_TRUSTED_PROXY_IP 只接受一个直连代理的 IPv4 地址。") from None
@@ -118,7 +119,7 @@ class Config:
                     ip = ipaddress.ip_address(k.hostname)
                 except ValueError:
                     raise DownloadError("KIKOERU_URL 使用域名时必须使用 HTTPS。") from None
-                if not any(ip in network for network in PRIVATE_HTTP_NETWORKS):
+                if not any(ip in network for network in PRIVATE_HTTP_NETWORKS) or (ip in IPV6_ULA and ip.scope_id):
                     raise DownloadError("公网 KIKOERU_URL 必须使用 HTTPS，HTTP 仅接受局域网、回环或 Tailscale 私网 IP。")
         for hostname in self.media_hosts:
             if not hostname or hostname != hostname.lower() or "/" in hostname or ":" in hostname or "*" in hostname:

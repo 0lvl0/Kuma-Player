@@ -27,13 +27,13 @@ python3.12 -m venv .venv
 | `NAS_DOWNLOAD_TOKEN` | 不使用密钥文件时的替代变量；兼容 `NAS_API_TOKEN[_FILE]` |
 | `NAS_DOWNLOAD_PROXY_URL` | 专用 HTTP/HTTPS 代理，必须显式包含端口，使用下载容器能访问的地址；支持 `_FILE` |
 | `NAS_DOWNLOAD_ALLOW_DIRECT` | 设为 `1` 时允许在无显式代理的情况下直连 ASMR.ONE |
-| `KIKOERU_URL` | Kikoeru 根地址。域名和公网地址必须用 HTTPS。HTTP 仅接受局域网 IPv4、回环 IP 或 `100.64.0.0/10` 内的 IP。原先用 Docker 服务名直连 HTTP 的部署须在升级前更改 |
+| `KIKOERU_URL` | Kikoeru 根地址。域名和公网地址必须用 HTTPS。HTTP 仅接受局域网 IPv4、IPv6 ULA（`fc00::/7`）、回环 IP 或 `100.64.0.0/10` 内的 IP，例如 `http://[fd00::20]:12345`。原先用 Docker 服务名直连 HTTP 的部署须在升级前更改 |
 | `KIKOERU_USERNAME` | 扫描账号；Number178 当前版本要求 `admin`，不能用普通账号发起扫描 |
 | `KIKOERU_PASSWORD_FILE` | Kikoeru 密码文件；也支持 `KIKOERU_PASSWORD` |
 | `ASMR_TOKEN_FILE` | 可选，访问受登录限制内容的 ASMR token；不发送给独立媒体域名 |
 | `ASMR_API_URL` | 后台连通性探测使用的节点，默认 `https://api.asmr-200.com` |
 | `ASMR_MEDIA_HOSTS` | 按需追加精确域名，用逗号分隔。默认包含 API 主机以及 `raw.kiko-play-niptan.one`、`fast.kiko-play-niptan.one`、`large.kiko-play-niptan.one`，不接受通配符 |
-| `HOST` / `PORT` | 监听地址和端口，默认 `0.0.0.0:8092` |
+| `HOST` / `PORT` | 监听地址和端口，默认 `0.0.0.0:8092`。直接运行 Python 服务时，可将 `HOST` 设为本机 IPv6 ULA（如 `fd00::20`）或 `::1`，不加方括号。Compose 模板用 `NAS_BIND_IP` 指定宿主机地址 |
 | `KIKOERU_SCAN_TIMEOUT` | 每次扫描确认等待秒数，默认 180，部署示例为 600。前两次超时各等 5 分钟重试，连续三次超时后等待手动重试 |
 
 单个任务使用提交的 `sourceUrl` 读取作品和文件树，且仅接受内置的四个 ASMR API 节点。`ASMR_API_URL` 不会覆盖用户为该任务选中的节点。

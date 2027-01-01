@@ -58,28 +58,31 @@ it("备用线路不接受不完整的 IP 和端口组合", async () => {
   expect(await screen.findByRole("alert")).toHaveTextContent("地址");
 });
 
-it("补全 NAS 主地址和备用线路的域名与反代路径，补全时保留同一地址的令牌", async () => {
+it.each([
+  ["backup.example.net:8443/remote", "https://backup.example.net:8443/remote", "new.example.net/download", "https://new.example.net/download"],
+  ["[fd00::8]:41810/remote", "http://[fd00::8]:41810/remote", "[fc00::9]", "http://[fc00::9]:8092"],
+])("补全 NAS 主地址和备用线路 %s 时保留同一地址的令牌", async (backup, resolvedBackup, input, resolved) => {
   const { routes } = bridge(initial);
   const onSetup = vi.fn();
   render(<ServiceConnectionForm service="NAS" settings={{serviceUrl:primary}} heading="NAS" onSetup={onSetup} />);
   fireEvent.click(await screen.findByText("添加备用线路"));
   const alternate = screen.getByLabelText("备用地址");
-  fireEvent.change(alternate, { target: { value: "backup.example.net:8443/remote" } });
+  fireEvent.change(alternate, { target: { value: backup } });
   fireEvent.blur(alternate);
-  expect(alternate).toHaveValue("https://backup.example.net:8443/remote");
+  expect(alternate).toHaveValue(resolvedBackup);
   fireEvent.change(screen.getByLabelText("备用地址访问密钥"), { target: { value: "other" } });
   fireEvent.click(screen.getByText("保存线路"));
   await waitFor(() => expect(routes.save).toHaveBeenCalledWith(expect.objectContaining({
-    service: "nas", alternate: "https://backup.example.net:8443/remote", token: "other",
+    service: "nas", alternate: resolvedBackup, token: "other",
   })));
   fireEvent.click(await screen.findByRole("button", {name:"编辑NAS 下载服务"}));
   const field = screen.getByLabelText("NAS 下载服务地址");
-  fireEvent.change(field, {target:{value:"new.example.net/download"}});
+  fireEvent.change(field, {target:{value:input}});
   fireEvent.change(screen.getByLabelText("下载服务 API 令牌"), {target:{value:"entered"}});
   fireEvent.blur(field);
-  expect(field).toHaveValue("https://new.example.net/download");
+  expect(field).toHaveValue(resolved);
   fireEvent.click(screen.getByText("保存 NAS 设置"));
-  await waitFor(() => expect(onSetup).toHaveBeenCalledWith({ serviceUrl:"https://new.example.net/download", token:"entered" }));
+  await waitFor(() => expect(onSetup).toHaveBeenCalledWith({ serviceUrl:resolved, token:"entered" }));
 });
 
 it("为桌面 Kikoeru 添加独立验证的备用线路，实际选线更新不切换账号或来源", async () => {

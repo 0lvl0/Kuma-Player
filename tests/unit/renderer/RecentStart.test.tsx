@@ -117,16 +117,16 @@ it("漫画验证失败后保持关闭，成功后直接打开资料库且不替�
   expect(invoke).not.toHaveBeenCalledWith(channels.voiceComicStartScan);
 });
 
-it("只复用已选 Kikoeru 的局域网 IP，下载服务验证后才启用并提示目录权限", async () => {
+it.each(["192.168.10.8", "[fd00::8]"])("只复用已选 Kikoeru 的局域网 IP %s，下载服务验证后才启用并提示目录权限", async host => {
   localStorage.setItem("nasDownload.enabled", "false");
-  const url = "http://192.168.10.8:8092";
+  const url = `http://${host}:8092`;
   const invoke = start({
-    [channels.libraryListRoots]: () => [root],
+    [channels.libraryListRoots]: () => [{ ...root, path: `http://${host}:12345` }],
     [channels.nasDownloadConfigure]: () => ({ serviceUrl: url, hasToken: true,
       status: { libraryWritable: false, freeBytes: 1024, sourceOnline: true, kikoeruOnline: true } }),
   });
   fireEvent.click(await button("设置 NAS 下载"));
-  fireEvent.click(await button("使用同一台 NAS · 192.168.10.8:8092"));
+  fireEvent.click(await button(`使用同一台 NAS · ${host}:8092`));
   expect(screen.getByLabelText("NAS 下载服务地址")).toHaveValue(url);
   expect(screen.getByLabelText("下载服务 API 令牌")).toHaveValue("");
   expect(localStorage.getItem("nasDownload.enabled")).toBe("false");
@@ -136,6 +136,20 @@ it("只复用已选 Kikoeru 的局域网 IP，下载服务验证后才启用并�
   expect(localStorage.getItem("nasDownload.enabled")).toBe("true");
   expect(invoke).toHaveBeenCalledWith(channels.nasDownloadConfigure, { serviceUrl: url, token: "test-only" });
   expect(invoke).not.toHaveBeenCalledWith(channels.nasDownloadStatus);
+});
+
+it("IPv6 ULA 使用与局域网 IPv4 相同的补全规则，只给漫画和下载服务补默认端口", () => {
+  expect(serviceAddress("[fc00::1]", "Kikoeru")).toBe("http://[fc00::1]");
+  expect(serviceAddress("[fd00::2]:41695/k", "Kikoeru")).toBe("http://[fd00::2]:41695/k");
+  expect(serviceAddress("[FDFF:0:0:0:0:0:0:1]/", "NAS")).toBe("http://[fdff::1]:8092");
+  expect(serviceAddress("[fc00::1]", "音声漫画")).toBe("http://[fc00::1]:8080");
+  expect(serviceAddress("[fd00::1]:443/api", "NAS")).toBe("https://[fd00::1]:443/api");
+  expect(serviceAddress("[fd00::1]/proxy", "音声漫画")).toBe("http://[fd00::1]/proxy");
+  expect(serviceAddress("https://[fd00::1]:8443", "NAS")).toBe("https://[fd00::1]:8443");
+  expect(serviceAddress("[fd00::1]", "ASMR.ONE")).toBe("https://[fd00::1]");
+  for (const host of ["[fbff::1]", "[fe00::1]", "[fe80::1]", "[fd::1]", "[::ffff:192.168.1.2]", "fc00.example.org"]) {
+    expect(serviceAddress(host, "NAS")).toBe("https://" + host);
+  }
 });
 
 it("按主机补全协议，保留端口、代理路径和手动填写的协议", () => {

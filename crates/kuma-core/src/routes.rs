@@ -43,7 +43,7 @@ pub(crate) fn private_http_ip(url: &Url) -> bool {
         Some(Host::Ipv4(ip)) => {
             ip.is_private() || ip.is_loopback() || matches!(ip.octets(), [100, 64..=127, ..])
         }
-        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback() || ip.is_unique_local(),
         _ => false,
     }
 }

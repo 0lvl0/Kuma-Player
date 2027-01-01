@@ -173,6 +173,9 @@ fn service_policy_and_encrypted_import() {
         "http://192.168.0.77:8090",
         "http://100.64.0.7/path",
         "http://[::1]",
+        "http://[fc00::1]:8092",
+        "http://[fd00::1]",
+        "http://[fdff:1234::5]:8443/proxy",
         "https://example.com/prefix",
     ] {
         for kind in [Service::Nas, Service::Comic] {
@@ -184,6 +187,10 @@ fn service_policy_and_encrypted_import() {
         "http://100.128.1.1",
         "http://example.com",
         "http://172.32.0.1",
+        "http://[fbff::1]",
+        "http://[fe00::1]",
+        "http://[fd::1]",
+        "http://[2001:db8::1]",
         "https://user:pw@host.example",
         "https://server/path?token=123",
         "https://host/#",
@@ -195,7 +202,7 @@ fn service_policy_and_encrypted_import() {
     for url in [
         "http://localhost",
         "http://nas.local:8080/comic",
-        "http://[fd00::1]",
+        "http://[fe80::1]",
     ] {
         assert!(Service::Nas.normalize(url).is_err());
         assert_eq!(Service::Comic.normalize(url).unwrap(), url);

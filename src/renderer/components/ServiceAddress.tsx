@@ -26,7 +26,7 @@ export function serviceAddress(input: string, service: Service | "Kikoeru" | "AS
   try { host = new URL(`https://${raw}`).hostname; } catch { return raw; }
   // URL accepts abbreviated and octal IPv4. Never guess an incomplete address.
   if (/^[\d.]+$/.test(host) && host !== match[1]) return raw;
-  if ((service === "NAS" || service === "音声漫画") && lanIp(host) && raw.replace(/\/+$/, "") === host) {
+  if ((service === "NAS" || service === "音声漫画") && lanIp(host) && !match[2] && raw.replace(/\/+$/, "") === authority) {
     return `http://${host}:${ports[service]}`;
   }
   const secure = service === "ASMR.ONE" || !isPrivateHttpHost(host) || Number(match[2]) === 443;

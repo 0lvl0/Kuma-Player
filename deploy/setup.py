@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 
 
 ROOT = Path(__file__).resolve().parent
-LAN = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10")))
+LAN = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7")))
 
 
 def ask(label, default=""):
@@ -21,11 +21,19 @@ def ask(label, default=""):
     return answer
 
 
+def is_lan(ip):
+    return not getattr(ip, "scope_id", None) and any(ip in net for net in LAN)
+
+
 def address(value):
-    ip = ipaddress.IPv4Address(value)
-    if not any(ip in net for net in LAN):
-        raise ValueError("请填写 NAS 实际使用的局域网 IPv4 地址。")
-    return str(ip)
+    if value.startswith("[") and value.endswith("]"):
+        ip = ipaddress.IPv6Address(value[1:-1])
+    else:
+        ip = ipaddress.ip_address(value)
+    if not is_lan(ip):
+        raise ValueError("请填写局域网 IPv4、IPv6 ULA 或 Tailscale 私网 IP。")
+    # Both Compose's host:port mapping and the player URL need IPv6 brackets.
+    return f"[{ip}]" if ip.version == 6 else str(ip)
 
 
 def server_url(value):
@@ -48,7 +56,7 @@ def server_url(value):
             if all(c in "0123456789." for c in u.hostname):
                 raise ValueError("请填写完整的 IP 地址。") from None
         else:
-            if u.port != 443 and any(ip in net for net in LAN):
+            if u.port != 443 and is_lan(ip):
                 raw = "http://" + value
     return raw.rstrip("/")
 
@@ -113,7 +121,7 @@ def main():
     download = choice == "2"
     project = ROOT / ("nas-download" if download else "voice-comic")
     check_fresh(project, download)
-    ip = address(ask("NAS 的局域网 IPv4 地址"))
+    ip = address(ask("NAS 的局域网 IPv4 或 IPv6 ULA 地址"))
     port = int(ask("服务对外端口", "8092" if download else "8080"))
     if not 1 <= port <= 65535:
         raise ValueError("端口范围为 1 至 65535。")
@@ -122,7 +130,7 @@ def main():
     if download:
         if os.geteuid() == 0:
             raise ValueError("下载容器沿用执行用户的权限，请用能写入作品目录的普通用户运行。")
-        url = server_url(ask("Kikoeru 地址，局域网 IP 默认使用 HTTP，域名默认使用 HTTPS"))
+        url = server_url(ask("Kikoeru 地址，IPv6 请加方括号。局域网 IP 默认使用 HTTP，域名默认使用 HTTPS"))
         account = ask("有扫描权限的 Kikoeru 用户名", "admin")
         values = dict(NAS_UID=os.getuid(), NAS_GID=os.getgid(), NAS_BIND_IP=ip, NAS_DOWNLOAD_PORT=port,
                       NAS_STORAGE_PARENT=path.parent, NAS_LIBRARY_SUBDIR=path.name, NAS_DOWNLOAD_ALLOW_DIRECT=1,

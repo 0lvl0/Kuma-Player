@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import shutil
+import socket
 import sqlite3
 import stat
 import tempfile
@@ -972,9 +973,10 @@ class StateAndTransportTests(Base):
 
     def test_kikoeru_mapped_base_path_validation(self):
         replace(self.config, kikoeru_url="https://library.example.com/kikoeru").validate()
-        for host in ["192.168.1.20", "100.64.0.1", "127.0.0.1", "[::1]"]:
+        for host in ["192.168.1.20", "100.64.0.1", "127.0.0.1", "[::1]", "[fc00::1]", "[FDFF::2]"]:
             replace(self.config, kikoeru_url=f"http://{host}:8888").validate()
-        for host in ["library.example.com", "192.0.2.24", "100.128.0.1", "[2001:db8::1]"]:
+        for host in ["library.example.com", "192.0.2.24", "100.128.0.1", "[2001:db8::1]",
+                     "[fbff::1]", "[fe00::1]", "[fe80::1]", "[fd::1]", "[fd00::1%25eth0]"]:
             with self.assertRaisesRegex(DownloadError, "HTTPS"):
                 replace(self.config, kikoeru_url=f"http://{host}:8888").validate()
         for suffix in ["/../admin", "/%2e%2e", "/prefix%5cother", "/path?key=fixture"]:
@@ -1070,6 +1072,32 @@ class LoopbackServer(Server):
             except OSError:
                 pass
         super().shutdown_request(request)
+
+
+class IPv6ListenerTests(Base):
+    def test_explicit_ula_selects_ipv6_without_changing_the_default_listener(self):
+        with patch("nas_downloader.server.ThreadingHTTPServer.__init__", return_value=None):
+            for host in ("fc00::1", "fdff::2", "::1"):
+                self.assertEqual(Server((host, 0), self.config, self.store, self.worker).address_family, socket.AF_INET6)
+            self.assertEqual(Server(("0.0.0.0", 0), self.config, self.store, self.worker).address_family, socket.AF_INET)
+            for host in ("::", "fe80::1", "2001:db8::1"):
+                with self.subTest(host=host), self.assertRaises(DownloadError):
+                    Server((host, 0), self.config, self.store, self.worker)
+
+    @unittest.skipUnless(socket.has_ipv6, "IPv6 unavailable")
+    def test_ipv6_loopback_http(self):
+        with LoopbackServer(("::1", 0), self.config, self.store, self.worker) as server, requests.Session() as client:
+            client.trust_env = False
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                url = f"http://[::1]:{server.server_port}/api/jobs"
+                response = client.get(url, headers={"Authorization": "Bearer " + self.config.token}, timeout=5)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json(), [])
+            finally:
+                server.shutdown()
+                thread.join()
 
 
 class HttpTests(Base):

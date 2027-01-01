@@ -5,13 +5,14 @@ import ipaddress
 import json
 import math
 import re
+import socket
 import threading
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socketserver import TCPServer
 from time import monotonic
 
-from .config import Config, DownloadError
+from .config import IPV6_ULA, Config, DownloadError
 from .manifest import MAX_REQUEST_BYTES, validate_selection
 from .safety import ManifestLimitError, source_url, work_id
 from .store import ScopeConflict, Store, ensure_matching_scope, public_job
@@ -24,6 +25,11 @@ class Server(ThreadingHTTPServer):
     allow_reuse_address = True
 
     def __init__(self, address, config: Config, store: Store, worker: Worker):
+        if ":" in address[0]:
+            ip = ipaddress.IPv6Address(address[0])
+            if ip.scope_id or not (ip.is_loopback or ip in IPV6_ULA):
+                raise DownloadError("IPv6 监听地址仅支持 ULA 或 ::1。")
+            self.address_family = socket.AF_INET6
         self.config = config
         self.store = store
         self.worker = worker

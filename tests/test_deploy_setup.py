@@ -57,10 +57,29 @@ class SetupTest(unittest.TestCase):
             setup.prepare(project, {}, "new")
         self.assertEqual((files / "api-token").read_text().strip(), token)
 
+    def test_ula_bind_address_for_compose_and_player(self):
+        self.assertEqual(setup.address("192.168.1.4"), "192.168.1.4")
+        self.assertEqual(setup.address("[fc00::1]"), "[fc00::1]")
+        for value in ("::", "::1", "fe80::1", "2001:db8::1", "fd::1", "fd00::1%eth0", "[fd00::1]:8092", "[10.0.0.1]"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                setup.address(value)
+        inputs = ["1", "FD00:0:0:0:0:0:0:2", "41810", self.media.as_posix(), "y"]
+        with patch("builtins.input", side_effect=inputs), patch("builtins.print") as output, patch("subprocess.run"):
+            setup.main()
+        config = (self.deploy / "voice-comic/.env").read_text(encoding="utf-8")
+        self.assertIn("VOICE_COMIC_BIND_IP='[fd00::2]'", config)
+        self.assertIn("http://[fd00::2]:41810", str(output.call_args_list))
+
     def test_kikoeru_address_completion(self):
         for value, expected in (
             ("192.168.1.4:8888", "http://192.168.1.4:8888"),
             ("192.168.1.4:41695", "http://192.168.1.4:41695"),
+            ("[fc00::1]:41695/k", "http://[fc00::1]:41695/k"),
+            ("[FDFF::2]", "http://[FDFF::2]"),
+            ("[fd00::1]:443/k", "https://[fd00::1]:443/k"),
+            ("http://[fd00::1]:8888", "http://[fd00::1]:8888"),
+            ("https://[fd00::1]/k", "https://[fd00::1]/k"),
+            ("[2001:db8::1]:8080", "https://[2001:db8::1]:8080"),
             ("100.65.1.2:443/k", "https://100.65.1.2:443/k"),
             ("music.example.org:8443/kikoeru/", "https://music.example.org:8443/kikoeru"),
             ("music.example.org:8443/音乐 库", "https://music.example.org:8443/音乐%20库"),
@@ -70,6 +89,7 @@ class SetupTest(unittest.TestCase):
         ):
             self.assertEqual(setup.server_url(value), expected)
         for value in ("http://music.example.org", "http://203.0.113.40", "user:password@nas.example",
+                      "http://[fe80::1]", "http://[fd::1]", "http://[2001:db8::1]", "http://[fd00::1%25eth0]",
                       "localhost:8888", "10.1:443", "10.1:8888", "nas.example.org:", "https:/nas.example.org"):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 setup.server_url(value)

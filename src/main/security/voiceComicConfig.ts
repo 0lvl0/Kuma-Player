@@ -1,16 +1,12 @@
 import { isIP } from "node:net";
+import { isPrivateHttpHost } from "../../shared/serviceAddress.js";
 
 /** Unencrypted HTTP is intended for user-selected LAN, loopback and private VPN services. */
 function isLocalHost(hostname: string): boolean {
-  const host = hostname.replace(/^\[|\]$/g, "");
-  if (isIP(host) === 6) return host === "::1" || /^(?:f[cd]|fe[89ab])/i.test(host);
-  if (isIP(host) === 4) {
-    const [first, second] = host.split(".").map(Number);
-    return first === 127 || first === 10 || (first === 172 && second >= 16 && second <= 31)
-      || (first === 192 && second === 168) || (first === 100 && second >= 64 && second <= 127)
-      || (first === 169 && second === 254);
-  }
-  return /^[a-z0-9-]+$/i.test(host) || /\.(?:localhost|local|lan|home\.arpa)$/i.test(host);
+  if (isPrivateHttpHost(hostname)) return true;
+  if (hostname.startsWith("[")) return /^\[fe[89ab][\da-f]:/i.test(hostname);
+  if (isIP(hostname) === 4) return hostname.startsWith("169.254.");
+  return /^[a-z0-9-]+$/i.test(hostname) || /\.(?:localhost|local|lan|home\.arpa)$/i.test(hostname);
 }
 
 export function normalizeVoiceComicServiceUrl(input: string): string {

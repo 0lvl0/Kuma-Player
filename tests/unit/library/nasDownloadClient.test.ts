@@ -36,6 +36,7 @@ function setup() {
 describe("NAS download URL boundaries", () => {
   it.each([
     "http://127.0.0.1:8787", "http://127.10.0.1:8787", "http://[::1]:8787", "http://10.1.2.3",
+    "http://[fc00::1]:8092", "http://[fdff:1234::1]:41810/download", "https://[fd00::2]",
     "http://172.16.0.1", "http://172.31.255.254", "http://192.168.1.2", "http://100.64.0.1", "http://100.127.255.254",
     "https://nas.example.com/download",
   ])("allows an explicit trusted service endpoint: %s", (url) => {
@@ -45,6 +46,7 @@ describe("NAS download URL boundaries", () => {
   it.each([
     "http://8.8.8.8", "http://100.63.255.255", "http://100.128.0.1", "http://172.15.0.1", "http://172.32.0.1",
     "http://nas.example.com", "http://nas.local", "http://localhost", "http://169.254.169.254", "http://[2001:db8::1]",
+    "http://[fbff::1]", "http://[fe00::1]", "http://[fe80::1]", "http://[fc0::1]", "http://fd00.example.org",
     "https://user:secret@nas.example.com", "https://nas.example.com?token=secret", "https://nas.example.com/#secret", "file:///tmp/service",
   ])("rejects a potentially exposed or credential-bearing endpoint: %s", (url) => {
     expect(() => normalizeNasDownloadServiceUrl(url)).toThrow();

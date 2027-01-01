@@ -147,6 +147,7 @@ describe("SettingsView", () => {
   it.each([
     ["nas.example.test:8443/k", "https://nas.example.test:8443/k"],
     ["192.168.1.40:8888", "http://192.168.1.40:8888"],
+    ["[fd00::20]:41695/k", "http://[fd00::20]:41695/k"],
   ])("previews and completes %s without changing the credential target", async (input, expected) => {
     const onConnectKikoeru = vi.fn();
     render(<SettingsView onConnectKikoeru={onConnectKikoeru} focusServer="kikoeru" />);

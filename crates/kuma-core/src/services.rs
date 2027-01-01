@@ -171,7 +171,7 @@ impl Service {
         }
         match url.host() {
             Some(Host::Ipv4(ip)) => ip.is_link_local(),
-            Some(Host::Ipv6(ip)) => ip.is_unique_local() || ip.is_unicast_link_local(),
+            Some(Host::Ipv6(ip)) => ip.is_unicast_link_local(),
             Some(Host::Domain(host)) => {
                 host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
                     || [".localhost", ".local", ".lan", ".home.arpa"]

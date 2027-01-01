@@ -6,7 +6,8 @@ const cdn = "https://raw.kiko-play-niptan.one/track.mp3";
 
 describe("Kikoeru transport", () => {
   it.each(["http://library.example.test", "library.example.test:8888", "http://nas.local:8888",
-    "http://192.0.2.24", "http://[2001:db8::1]", "http://100.128.1.2", "http://172.32.0.1"])(
+    "http://192.0.2.24", "http://[2001:db8::1]", "http://100.128.1.2", "http://172.32.0.1",
+    "http://[fbff::1]", "http://[fe00::1]", "http://[fe80::1]", "http://[fd::1]", "http://fd00.example.org"])(
     "requires HTTPS outside the private IP ranges for %s", address => {
       expect(() => normalizeKikoeruBaseUrl(address)).toThrow("HTTPS");
     },
@@ -14,6 +15,8 @@ describe("Kikoeru transport", () => {
   it.each([
     ["192.168.1.5:8888/works", "http://192.168.1.5:8888"],
     ["[::1]:8888", "http://[::1]:8888"],
+    ["[FC00:0:0:0:0:0:0:1]:41695/k/works", "http://[fc00::1]:41695/k"],
+    ["http://[fdff::2]/kikoeru", "http://[fdff::2]/kikoeru"],
     ["http://100.127.1.2/kikoeru/", "http://100.127.1.2/kikoeru"],
     ["https://library.example.test/kikoeru", "https://library.example.test/kikoeru"],
     ["http://www.asmr.one/works", api],
