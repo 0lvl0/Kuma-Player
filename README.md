@@ -31,7 +31,9 @@ Kuma Player 是一款跨平台音声播放器，支持 macOS、Windows、iOS、i
 
 在「设置 → Kikoeru」中点「添加」，填写服务首页地址，按需填写账号和密码，再点「保存并连接」。可直接输入 `nas.example.com/kikoeru` 或 `192.168.1.20:8888`，播放器会分别补上 `https://` 和 `http://`。
 
-已有服务器可参考[连接与线路设置](web/guide/articles/kikoeru.md)。首次搭建可查看 [Kikoeru 服务端](https://number17.online/docs/kikoeru-server/) 或 [Docker 镜像说明](https://hub.docker.com/r/number17/kikoeru)。
+**Windows 电脑也能做服务器，无需 NAS 或 Docker。** 从 [Kikoeru Releases](https://github.com/Number178/kikoeru-express/releases) 下载 Windows x64 压缩包并完整解压。用 `点此运行kikoeru.bat` 启动时，同机填 `127.0.0.1:8889`。直接运行 `kikoeru-express.exe` 时，默认填 `127.0.0.1:8888`。首次使用请先在 Kikoeru 网页中设置访问权限并扫描作品。
+
+[Windows 建库指南](https://0lvl0.github.io/Kuma-Player/wiki/kikoeru.html#windows) · [连接与线路设置](web/guide/articles/kikoeru.md) · [Kikoeru 服务端](https://number17.online/docs/kikoeru-server/) · [Docker 镜像说明](https://hub.docker.com/r/number17/kikoeru)
 
 使用 NAS 时，还可以配置[下载服务](docs/nas-download.md)，将选中的文件保存到 NAS 并交给 Kikoeru 扫描。
 

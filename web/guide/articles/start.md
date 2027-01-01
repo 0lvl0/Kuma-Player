@@ -43,7 +43,7 @@
 
 ## 什么时候需要 NAS {#when-nas}
 
-连接 [Kikoeru](kikoeru.md) 就能播放家里的音声。想让 NAS 在播放器关闭后继续下载 ASMR.ONE 作品，需要单独配置下载服务。
+想在手机上听电脑里的音声，可以[在 Windows 上运行 Kikoeru](kikoeru.md#windows)，无需 NAS 或 Docker。想让 NAS 在播放器关闭后继续下载 ASMR.ONE 作品，需要单独配置下载服务。
 
 - 已经拿到下载服务地址和 API 令牌，直接看[保存作品到 NAS](nas.md)。
 - 打算自己搭建，先看[部署下载服务](deploy.md)，确认目录、扫描账号和容器网络。

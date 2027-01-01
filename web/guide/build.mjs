@@ -1,5 +1,5 @@
 import { readFileSync, writeFileSync, mkdirSync, copyFileSync, rmSync, existsSync } from 'node:fs'
-import { dirname, join, normalize } from 'node:path'
+import { dirname, join, normalize } from 'node:path/posix'
 import { Marked } from 'marked'
 import { article, escape, groups, icon, titles } from './layout.mjs'
 
