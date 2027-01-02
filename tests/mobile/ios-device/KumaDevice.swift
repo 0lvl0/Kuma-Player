@@ -13,10 +13,16 @@ final class KumaDevice: XCTestCase {
         let app = XCUIApplication(bundleIdentifier: id)
         app.activate()
         XCTAssertTrue(app.wait(for: .runningForeground, timeout: 15), "Kuma 未进入前台。")
-        let tab = app.buttons.matching(NSPredicate(format: "label == %@", "Kikoeru")).firstMatch
-        XCTAssertTrue(tab.waitForExistence(timeout: 15), "请确认已显示 Kikoeru 入口。")
-        XCTAssertTrue(tab.isHittable, "请关闭遮挡底栏的弹窗或播放页。")
-        tab.tap()
+        // Previously installed releases may still have a direct Kikoeru tab.
+        let online = app.buttons["在线库"].firstMatch
+        if online.waitForExistence(timeout: 5) {
+            XCTAssertTrue(online.isHittable, "请关闭遮挡底栏的弹窗或播放页。")
+            online.tap()
+        }
+        let source = app.buttons["Kikoeru"].firstMatch
+        XCTAssertTrue(source.waitForExistence(timeout: 15), "请确认已显示 Kikoeru 入口。")
+        XCTAssertTrue(source.isHittable, "请关闭遮挡 Kikoeru 的弹窗或播放页。")
+        source.tap()
 
         let connected = app.descendants(matching: .any)
             .matching(NSPredicate(format: "label BEGINSWITH %@", "已连接")).firstMatch

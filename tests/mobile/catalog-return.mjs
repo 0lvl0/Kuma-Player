@@ -30,6 +30,7 @@ try {
   await page.evaluate(() => {
     const root = { path: "https://catalog.invalid", id: 1, type: "kikoeru", name: "测试",
       workDirectoryDepth: 1, workCount: 260, status: "available" };
+    const asmr = { ...root, id: 2, name: "ASMR.ONE", path: "https://api.asmr-200.com", workCount: 123456 };
     const works = Array.from({ length: root.workCount }, (_, i) => ({
       id: "kikoeru:root-1:" + (100260 - i), title: "作品 " + (260 - i), sourceType: "kikoeru",
       language: "zh", creator: "晴空社", workKind: "folder", rootPaths: [root.path],
@@ -39,8 +40,13 @@ try {
       offline: { list: async () => ({ albums: [], availableBytes: 1e9 }), progress: async () => null },
       async invoke(channel, payload) {
         if (channel === "settings:get") return null;
-        if (channel === "library:listRoots") return [root];
+        if (channel === "library:listRoots") return [root, asmr];
+        if (channel === "kikoeru:accounts") return [{ serverUrl: asmr.path, username: "listener-with-a-long-name", hasSavedPassword: true }];
         if (channel === "kikoeru:getTracks" || channel === "kikoeru:getWork") return works[100260 - Number(payload.workId)];
+        if (channel === "kikoeru:listWorks" && payload.rootId === asmr.id) return {
+          items: [{ ...works[0], id: "kikoeru:root-2:100260", rootPaths: [asmr.path] }],
+          totalCount: asmr.workCount, currentPage: 1, totalPages: Math.ceil(asmr.workCount / payload.pageSize), pageSize: payload.pageSize,
+        };
         if (channel === "kikoeru:listWorks") return {
           items: works, totalCount: works.length, currentPage: 1, totalPages: 1, pageSize: works.length,
         };
@@ -52,8 +58,11 @@ try {
   await page.addScriptTag({ content: bundle.outputFiles.find(f => f.path.endsWith(".js")).text });
   // Keep Recent mounted behind Kikoeru. Both react to the cover-badge breakpoint.
   await page.locator('.mobile-page[data-page="recent"] .local-library-body').waitFor();
-  await page.locator(".mobile-tabs").getByRole("button", { name: "在线库", exact: true }).tap();
-  await page.getByRole("group", { name: "在线库来源" }).getByRole("button", { name: "Kikoeru" }).tap();
+  const tabs = page.locator(".mobile-tabs");
+  const online = tabs.getByRole("button", { name: "在线库", exact: true });
+  const sources = page.getByRole("group", { name: "在线库来源" });
+  await online.tap();
+  await sources.getByRole("button", { name: "Kikoeru" }).tap();
   const list = page.locator(".fs-library-results");
   const back = page.locator(".work-detail-back");
   const settle = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
@@ -89,12 +98,13 @@ try {
   }
   // An empty device library has no header actions. Its divider and switcher
   // must still stay in place when switching from the cache and back.
-  const tabs = page.locator(".mobile-tabs");
   const heading = page.locator(".mobile-page:not([inert]) .library-header-heading");
   const divider = () => heading.evaluate(el => el.getBoundingClientRect().bottom);
   const local = page.getByRole("group", { name: "本地内容" });
-  for (const viewport of [portrait, { width: 820, height: 1180 }, { width: 1180, height: 820 }]) {
+  for (const viewport of [portrait, { width: 744, height: 1133 }, { width: 820, height: 1180 }, { width: 1180, height: 820 }]) {
     await page.setViewportSize(viewport);
+    await sources.getByRole("button", { name: "Kikoeru", pressed: true }).waitFor();
+    assert.deepEqual(await tabs.getByRole("button").allTextContents(), ["播放列表", "本地", "在线库", "设置"]);
     await tabs.getByRole("button", { name: "播放列表" }).tap();
     await page.getByRole("button", { name: "自建列表", exact: true }).tap();
     const reference = await divider();
@@ -108,6 +118,18 @@ try {
       assert.equal(await divider(), reference, name + " divider moved at " + viewport.width);
       assert.deepEqual(await local.boundingBox(), position, name + " switcher moved at " + viewport.width);
       assert.equal(await heading.locator("[data-page-back]").count(), 0);
+    }
+    await online.tap();
+    await sources.getByRole("button", { name: "Kikoeru", pressed: true }).waitFor();
+    const sourcePosition = await sources.boundingBox();
+    for (const name of ["ASMR.ONE", "Kikoeru"]) {
+      await sources.getByRole("button", { name }).tap();
+      await sources.getByRole("button", { name, pressed: true }).waitFor();
+      await list.locator(".fs-work-card-button").first().waitFor();
+      await settle();
+      assert.equal(await online.getAttribute("aria-current"), "page");
+      assert.equal(await divider(), reference, name + " divider moved at " + viewport.width);
+      assert.deepEqual(await sources.boundingBox(), sourcePosition, name + " switcher moved at " + viewport.width);
     }
   }
   assert.deepEqual(errors, []);

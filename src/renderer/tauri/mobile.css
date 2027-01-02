@@ -73,9 +73,29 @@
     justify-content: center;
   }
 }
-/* Split tablet tabs replace the switcher with a title. Reserve its 3px padding on both sides. */
-.mobile-app :is([data-page="offline"], [data-page="library"]) .library-header-identity:first-child {
+/* Keep a single-source title as tall as the padded switcher. */
+.mobile-app :is([data-page="offline"], [data-page="library"], [data-page="asmr"]) .library-header-identity:first-child {
   min-height: calc(var(--library-control-height) + 6px);
+}
+@media (min-width: 741px) {
+  /* Let the connection status use the space left by the switcher and actions. */
+  .mobile-app .fs-library-view[data-asmr-catalog] .library-header-identity {
+    flex-basis: 0;
+    flex-wrap: nowrap;
+  }
+  .mobile-app .fs-library-view[data-asmr-catalog] .library-header-meta {
+    flex-basis: auto;
+    flex-wrap: wrap;
+  }
+}
+@media (min-width: 741px) and (max-width: 959px) {
+  /* Leave room for both the connection state and a six-digit work count. */
+  .mobile-app .library-page-header .asmr-user-action {
+    width: 44px;
+    padding: 0;
+    gap: 0;
+    font-size: 0;
+  }
 }
 .mobile-lists .mobile-list-new, .mobile-list-create button, .mobile-list-row button {
   display: flex;

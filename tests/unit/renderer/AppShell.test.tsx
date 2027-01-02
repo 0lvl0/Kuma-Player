@@ -7,7 +7,7 @@ describe("AppShell", () => {
     localStorage.clear();
   });
 
-  it.each([true, false])("移动端本地和在线入口按布局分组并高亮当前页，紧凑布局 %s", compact => {
+  it.each([true, false])("移动端始终合并本地和在线入口并高亮当前页，紧凑布局 %s", compact => {
     vi.stubGlobal("dlsitePlayer", { isTauri: true, isMobile: true });
     vi.stubGlobal("matchMedia", (query: string) => ({
       matches: compact && query.includes("max-width"), addEventListener() {}, removeEventListener() {},
@@ -21,24 +21,23 @@ describe("AppShell", () => {
       const app = render(shell("offline"));
       const nav = within(screen.getByRole("navigation", { name: "资料库导航" }));
       const current = () => nav.getByRole("button", { current: "page" });
-      expect(nav.getAllByRole("button").map(button => button.textContent)).toEqual(compact
-        ? ["播放列表", "本地", "在线库", "漫画", "设置"]
-        : ["播放列表", "本地", "ASMR.ONE", "Kikoeru", "漫画", "设置"]);
+      expect(nav.getAllByRole("button").map(button => button.textContent))
+        .toEqual(["播放列表", "本地", "在线库", "漫画", "设置"]);
       expect(current()).toHaveTextContent("本地");
       app.rerender(shell("library"));
       expect(current()).toHaveTextContent("本地");
       fireEvent.click(current());
       expect(openLocal).toHaveBeenCalledOnce();
       app.rerender(shell("kikoeru"));
-      expect(current()).toHaveTextContent(compact ? "在线库" : "Kikoeru");
+      expect(current()).toHaveTextContent("在线库");
       app.rerender(shell("asmr-playlists"));
-      expect(current()).toHaveTextContent(compact ? "在线库" : "ASMR.ONE");
+      expect(current()).toHaveTextContent("在线库");
       app.rerender(shell("favorites"));
       expect(current()).toHaveTextContent("播放列表");
     } finally { vi.unstubAllGlobals(); }
   });
 
-  it("手机在线库默认进 ASMR.ONE，重启保留 Kikoeru，隐藏 Kikoeru 后恢复 ASMR.ONE", () => {
+  it("移动端在线库默认进 ASMR.ONE，重启保留 Kikoeru，隐藏 Kikoeru 后恢复 ASMR.ONE", () => {
     vi.stubGlobal("dlsitePlayer", { isTauri: true, isMobile: true });
     vi.stubGlobal("matchMedia", (query: string) => ({
       matches: query.includes("max-width"), addEventListener() {}, removeEventListener() {},

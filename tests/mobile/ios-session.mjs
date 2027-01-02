@@ -68,7 +68,7 @@ async function exercise(server, report, playerRounds) {
     if (sessionStorage.stage === 'connected') {
       const connection = await api.invoke('voiceComic:getConnection', { firstSetup: true })
       ensure(connection.configured, 'Simulator connection not available after reload')
-      if ([...document.querySelectorAll('.mobile-tabs button')].some(el => el.textContent.trim() === '在线库')) await tap('在线库')
+      await tap('在线库')
       await tap('Kikoeru')
       for (const selector of ['.fs-work-card-button', '.work-detail-track-row']) {
         const row = await until(selector, () => document.querySelector(selector))

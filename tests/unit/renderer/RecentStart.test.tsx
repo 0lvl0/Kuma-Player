@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@t
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { channels } from "../../../src/main/ipc/channels";
 import App from "../../../src/renderer/App";
+import { openOnlineLibrary } from "./openOnlineLibrary";
 import { serviceAddress } from "../../../src/renderer/components/ServiceAddress";
 import { useRecentPlayback } from "../../../src/renderer/hooks/useRecentPlayback";
 
@@ -151,7 +152,7 @@ it.each([false, true])("播放记录读取失败可原地重试，成功后不�
   await act(async () => complete([card]));
   expect(await button("打开作品 夜雨")).toBeVisible();
   expect(screen.queryByText(/读取最近播放失败|记录暂不可用/)).toBeNull();
-  fireEvent.click(await button("Kikoeru"));
+  openOnlineLibrary("Kikoeru");
   expect(screen.queryByText(/读取最近播放失败|记录暂不可用/)).toBeNull();
 });
 

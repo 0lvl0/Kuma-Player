@@ -177,7 +177,10 @@ export function LibrarySwitcher({ group, current, onNavigate }: {
   return <div className="library-switcher" data-group={group} role="group" aria-label={label}>
     {libraries[group].map(([id, name]) =>
       <button key={id} type="button" aria-pressed={current === id}
-        onClick={() => { if (current !== id) onNavigate(id); }}>{name}</button>)}
+        onClick={() => { if (current !== id) onNavigate(id); }}>
+        {current === id && <span className="library-switcher-marker" aria-hidden="true" />}
+        {name}
+      </button>)}
   </div>;
 }
 

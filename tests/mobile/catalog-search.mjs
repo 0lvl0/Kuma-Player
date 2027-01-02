@@ -297,9 +297,8 @@ async function exercise(browser, platform, width, height, reduced = false) {
   await list.evaluate(el => el.scrollTop = 0);
   for (const [name, term] of [["ASMR.ONE", "海风与夏夜"], ["Kikoeru", "雨中的电车"],
     [mobile ? "漫画" : "音声漫画", "星河探险"], [mobile ? "本地" : "本地文件夹", "海边的日落"]]) {
-    const online = nav.getByRole("button", { name: "在线库", exact: true });
-    if ((name === "ASMR.ONE" || name === "Kikoeru") && await online.isVisible()) {
-      if (name === "ASMR.ONE") await online.click();
+    if (mobile && (name === "ASMR.ONE" || name === "Kikoeru")) {
+      if (name === "ASMR.ONE") await nav.getByRole("button", { name: "在线库", exact: true }).click();
       await page.getByRole("group", { name: "在线库来源" }).getByRole("button", { name, exact: true }).click();
     } else await nav.getByRole("button", { name, exact: true }).click();
     await list.getByText(term + " · 1", { exact: true }).first().waitFor();

@@ -5,12 +5,13 @@ import { consumePanWheel, macTrackpad, trackpadBlocked, workspacePan, type Works
 import { watchWorkspaceWheel } from "../hooks/workspaceWheel";
 import { detailCurve, releaseEasing, releaseProgress, releaseSlope } from "../hooks/gestureMotion";
 import { watchDetailPress } from "./detailPress";
+import { librarySwipe } from "./librarySwitchMotion";
 
 type Phase = "start" | "cancel" | "commit";
 type Dismiss = (close?: () => void) => void;
 type Direction = 1 | -1;
 type Turn = TabTurn | (Omit<TabTurn, "marker" | "markerStyle" | "destination"> & { marker?: never });
-type Action = "back" | Turn | Pick<Turn, "select" | "valid">;
+type Action = "back" | Turn | Pick<Turn, "select" | "valid"> | NonNullable<ReturnType<typeof librarySwipe>>;
 
 interface Layer {
   owner: HTMLElement;
@@ -74,14 +75,14 @@ function topOverlay() {
   return active('[aria-modal="true"]') ?? document.querySelector<HTMLElement>(playerSelector) ?? active(popoverSelector);
 }
 
-function topPanel() {
+function topPanel(includeHome = false) {
   const overlay = topOverlay();
   if (overlay) return overlay;
   const player = document.querySelector<HTMLElement>(".workspace > .now-playing-view");
   if (player) return player;
   const panel = Array.from(document.querySelectorAll<HTMLElement>(".mobile-page"))
     .filter(node => !node.closest("[inert]") && node.dataset.page !== "index").at(-1);
-  if (panel) return panel.dataset.page === "recent" ? undefined : panel;
+  if (panel) return !includeHome && panel.dataset.page === "recent" ? undefined : panel;
   return document.querySelector<HTMLElement>(".workspace > .detail-stack:not([inert])") ?? undefined;
 }
 
@@ -194,8 +195,17 @@ function startSwipe(panel: HTMLElement, target: Element, id: Swipe["id"], x: num
 
 // Lock one action for the entire stroke. A right swipe only falls back
 // to the page's Back action when no local control can go further.
-function horizontalAction({ origin, panel, direction, y, scrollLeft, scrollRight }: Swipe): Action | undefined {
+function horizontalAction({ origin, panel, direction, y, scrollLeft, scrollRight }: Swipe, mobile: boolean, reduced: boolean): Action | undefined {
   if (direction === 1 ? scrollLeft : scrollRight) return;
+  if (mobile && panel.matches(".mobile-page")) {
+    const group = panel.querySelector<HTMLElement>(".library-switcher");
+    if (group) {
+      const turn = librarySwipe(group, origin, direction, panel.clientWidth, reduced);
+      if (turn || group.contains(origin)) return turn;
+    }
+    // Recent has no underlying page to reveal.
+    if (panel.dataset.page === "recent") return;
+  }
   const library = panel.querySelector<HTMLElement>(".work-detail-library");
   if (library) {
     const turn = detailTurn(library, y, direction);
@@ -386,6 +396,8 @@ export function useMobileBack(mobile: boolean, onBack: () => boolean, preview?: 
     };
     const cancel = () => {
       stopTracking();
+      const action = swipe?.action;
+      if (action && action !== "back" && "finish" in action) action.finish(false, 0);
       const layer = settling ?? swipe?.layer;
       settling = swipe = undefined;
       if (layer?.player) reveal("cancel");
@@ -461,7 +473,7 @@ export function useMobileBack(mobile: boolean, onBack: () => boolean, preview?: 
     const ios = window.dlsitePlayer?.platform === "ios";
     const begin = (contact: Swipe, delta: number) => {
       contact.direction = delta > 0 ? 1 : -1;
-      const action = horizontalAction(contact);
+      const action = horizontalAction(contact, mobile, !!reduced?.matches);
       if (!action) return false;
       contact.action = action;
       if (action === "back") contact.layer = prepare(contact.panel, contact.direction);
@@ -489,7 +501,7 @@ export function useMobileBack(mobile: boolean, onBack: () => boolean, preview?: 
       if (swipe) cancel();
       const origin = e.target;
       if (e.defaultPrevented || e.touches.length !== 1 || !(origin instanceof Element)) return;
-      const panel = topPanel();
+      const panel = topPanel(mobile);
       if (!panel || panel.matches(busyDialog) || (!mobile && trackpadBlocked())) return;
       const touch = e.touches[0];
       if (!mobile && window.dlsitePlayer?.isTauri) {
@@ -532,7 +544,7 @@ export function useMobileBack(mobile: boolean, onBack: () => boolean, preview?: 
         if (Math.max(distance, swipe.maxY) < 10) return;
         // WKWebView may mark the entire drag non-cancelable. The page
         // reserves horizontal movement via pan-y, with or without tabs.
-        if (distance <= swipe.maxY * 1.55 || swipe.panel !== topPanel() || swipe.panel.matches("[data-pulling]")) return cancel();
+        if (distance <= swipe.maxY * 1.55 || swipe.panel !== topPanel(mobile) || swipe.panel.matches("[data-pulling]")) return cancel();
         if (!e.cancelable && swipe.panel.matches('[aria-modal="true"]')) return cancel();
         if (!begin(swipe, delta)) return cancel();
       }
@@ -546,6 +558,8 @@ export function useMobileBack(mobile: boolean, onBack: () => boolean, preview?: 
         contact.lastTime = time;
       }
       const dx = (x - contact.x) * contact.direction;
+      const action = contact.action;
+      if (action && action !== "back" && "move" in action) action.move(dx);
       if (contact.layer) {
         const direct = contact.id === "trackpad" || (mobile && contact.layer.tab?.marker);
         paint(contact.layer, direct ? dx : dragOffset(contact.layer, dx));
@@ -558,14 +572,16 @@ export function useMobileBack(mobile: boolean, onBack: () => boolean, preview?: 
       if (!contact?.action) return;
       const replaced = !contact.origin.isConnected && (contact.action !== "back" ||
         !contact.backButton || contact.backButton !== pageBackButton(contact.panel));
-      const abort = cancelled || replaced || contact.panel !== topPanel() || contact.panel.matches("[data-pulling]") ||
+      const abort = cancelled || replaced || contact.panel !== topPanel(mobile) || contact.panel.matches("[data-pulling]") ||
         contact.panel.matches(busyDialog) ||
         (!mobile && trackpadBlocked()) || (contact.action !== "back" && !contact.action.valid());
       const dx = contact.direction * (x - contact.x);
-      const width = contact.layer?.width ?? window.innerWidth;
+      const width = contact.action !== "back" && "width" in contact.action ? contact.action.width
+        : contact.layer?.width ?? window.innerWidth;
       const velocity = time - contact.lastTime > 90 ? 0 : contact.velocity;
       const commit = !abort && dx > Math.max(contact.maxY, Math.abs(y - contact.y)) * 1.4 &&
         ((dx >= Math.min(132, width * .31) && velocity > -.4) || (dx > 42 && velocity > .53));
+      if (contact.action !== "back" && "finish" in contact.action) return contact.action.finish(commit, velocity);
       const action = contact.action === "back" ? back : contact.action.select;
       if (!contact.layer) {
         if (commit) action();

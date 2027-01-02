@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "../../../src/renderer/App";
+import { openOnlineLibrary } from "./openOnlineLibrary";
 import { channels } from "../../../src/main/ipc/channels";
 import type { KikoeruTrackResult } from "../../../src/shared/kikoeru";
 import type { NativeAudio, NativeAudioState } from "../../../src/shared/nativeAudio";
@@ -171,7 +172,8 @@ function installStatefulMediaMocks() {
 
 function renderLibrary(name: "本地文件夹" | "Kikoeru" | "ASMR.ONE") {
   const app = render(<App />);
-  fireEvent.click(within(screen.getByLabelText("资料库导航")).getByRole("button", { name }));
+  if (name === "本地文件夹") fireEvent.click(within(screen.getByLabelText("资料库导航")).getByRole("button", { name }));
+  else openOnlineLibrary(name);
   return app;
 }
 

@@ -251,7 +251,7 @@ export function KikoeruLibraryView({
             </button>
           )}
           {showAccount && (
-            <button className="library-header-action" type="button" onClick={onOpenAsmrAccount}>
+            <button className="library-header-action asmr-user-action" type="button" onClick={onOpenAsmrAccount}>
               <User aria-hidden="true" size={16} />
               <span className="library-account-name" title={asmrUsername ?? undefined}>
                 {asmrUsername ? `账号：${asmrUsername}` : "登录 ASMR.ONE"}
@@ -259,7 +259,7 @@ export function KikoeruLibraryView({
             </button>
           )}
           {showPlaylists && (
-            <button className="library-header-action" type="button" onClick={onOpenAsmrPlaylists}>
+            <button className="library-header-action asmr-user-action" type="button" onClick={onOpenAsmrPlaylists}>
               <Playlist aria-hidden="true" size={16} />ASMR.ONE 列表
             </button>
           )}

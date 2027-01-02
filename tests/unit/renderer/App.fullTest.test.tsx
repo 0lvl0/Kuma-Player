@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "../../../src/renderer/App";
+import { openOnlineLibrary } from "./openOnlineLibrary";
 import { resolveFavorites } from "../../../src/renderer/components/WorkFavorites";
 import { channels } from "../../../src/main/ipc/channels";
 import { asmrAutoSelectSettingKey } from "../../../src/shared/asmrServers";
@@ -90,7 +91,7 @@ function openAsmrPlaylists() {
   fireEvent.click(button);
   const nav = within(screen.getByLabelText("资料库导航"));
   expect(nav.queryByRole("button", { name: "ASMR.ONE 列表" })).toBeNull();
-  expect(nav.getByRole("button", { name: "ASMR.ONE" })).toHaveAttribute("aria-current", "page");
+  expect(nav.getByRole("button", { name: window.dlsitePlayer.isMobile ? "在线库" : "ASMR.ONE" })).toHaveAttribute("aria-current", "page");
   return within(screen.getByRole("region", { name: "ASMR.ONE 播放列表" }));
 }
 
@@ -410,8 +411,7 @@ describe("在线作品库排序", () => {
     Object.assign(window.dlsitePlayer, { isTauri: true, isMobile: platform !== "darwin", platform });
     const app = render(<App />);
     const open = async (name: "Kikoeru" | "ASMR.ONE") => {
-      const nav = within(screen.getByLabelText("资料库导航"));
-      fireEvent.click(nav.getByRole("button", { name }));
+      openOnlineLibrary(name);
       const catalog = within(await screen.findByRole("region", { name: `${name} 作品库` }));
       return catalog.findByRole("combobox", { name: "排序" });
     };
@@ -457,6 +457,18 @@ describe("移动端资料库导航", () => {
   const tabs = () => within(screen.getByRole("navigation", { name: "资料库导航" }));
   const localTab = () => tabs().getByRole("button", { name: "本地" });
   const openSettings = () => fireEvent.click(tabs().getByRole("button", { name: "设置" }));
+
+  it("隐藏 Kikoeru 后在线库忽略上次来源，直接打开 ASMR.ONE 且不显示切换按钮", async () => {
+    installMobileBridge();
+    localStorage.setItem("mobile.lastOnlineLibrary", "kikoeru");
+    localStorage.setItem("sidebar.showKikoeru", "false");
+    render(<App />);
+    const online = tabs().getByRole("button", { name: "在线库" });
+    fireEvent.click(online);
+    expect(await screen.findByRole("button", { name: "选择作品 ASMR 作品" })).toBeVisible();
+    expect(online).toHaveAttribute("aria-current", "page");
+    expect(screen.queryByRole("group", { name: "在线库来源" })).toBeNull();
+  });
 
   it("没有缓存服务时直接打开本机文件，进入本机时才读取完整索引", async () => {
     const invoke = installMobileBridge();
@@ -567,7 +579,7 @@ describe("移动端资料库导航", () => {
     installMobileBridge();
     render(<App />);
     await screen.findByText("ASMR 作品");
-    fireEvent.click(tabs().getByRole("button", { name: "ASMR.ONE" }));
+    openOnlineLibrary("ASMR.ONE");
     await screen.findByRole("button", { name: "选择作品 ASMR 作品" });
     const entries = () => tabs().getAllByRole("button").map(button => button.textContent);
     const catalogTabs = entries();
@@ -592,7 +604,7 @@ describe("移动端资料库导航", () => {
     const nativeAudio: NativeAudio = { command, onState(fn) { publish = fn; return () => {}; } };
     Object.assign(window.dlsitePlayer, { platform: "android", isMobile: true, isTauri: true, nativeAudio });
     render(<App />);
-    fireEvent.click(tabs().getByRole("button", { name: "Kikoeru" }));
+    openOnlineLibrary("Kikoeru");
     fireEvent.click(await screen.findByRole("button", { name: "播放作品 NAS 作品" }));
     fireEvent.click(await screen.findByRole("button", { name: "打开正在播放详情" }));
     expect(await screen.findByRole("button", { name: "播放队列" })).toHaveAttribute("aria-expanded", "true");
@@ -635,7 +647,7 @@ describe("移动端资料库导航", () => {
     const nativeAudio: NativeAudio = { command, onState(fn) { publish = fn; return () => {}; } };
     Object.assign(window.dlsitePlayer, { platform, isMobile: true, isTauri: true, supportsMediaCache: true, nativeAudio });
     const { container, unmount } = render(<App />);
-    fireEvent.click(tabs().getByRole("button", { name: "Kikoeru" }));
+    openOnlineLibrary("Kikoeru");
     fireEvent.click(await screen.findByRole("button", { name: "播放作品 NAS 作品" }));
     await waitFor(() => expect(loads()).toHaveLength(1));
     const initial = loads()[0];
@@ -932,7 +944,7 @@ it.each([
   ["管理离线文件 离线副本", "管理离线文件", "页头返回"],
   ["打开作品 离线副本", "作品详情", "右滑"],
   ["管理离线文件 离线副本", "管理离线文件", "右滑"],
-])("手机从「%s」的%s通过%s先回本地缓存再回最近播放", async (action, section, method) => {
+])("手机从「%s」的%s通过%s回到本地缓存，右滑优先切换标签再返回", async (action, section, method) => {
   const back = (button: HTMLElement, region: HTMLElement) => {
     if (method === "页头返回") return fireEvent.click(button);
     const touch = (clientX: number) => ({ identifier: 12, clientX, clientY: 264 });
@@ -954,8 +966,13 @@ it.each([
   expect(await offline.findByRole("button", { name: action })).toBeVisible();
   expect(screen.queryByRole("region", { name: section })).toBeNull();
   expect(screen.queryByRole("region", { name: "最近播放" })).toBeNull();
-  back(within(screen.getByLabelText("资料库导航")).getByRole("button", { name: "播放列表" }),
-    offline.getByRole("heading", { level: 1 }));
+  const playlists = within(screen.getByLabelText("资料库导航")).getByRole("button", { name: "播放列表" });
+  back(playlists, offline.getByRole("heading", { level: 1 }));
+  if (method === "右滑") {
+    const local = await screen.findByRole("button", { name: "本机文件", pressed: true });
+    expect(screen.queryByRole("region", { name: "最近播放" })).toBeNull();
+    back(playlists, local.closest("header")!);
+  }
   expect(await screen.findByRole("region", { name: "最近播放" })).toBeVisible();
   expect(screen.queryByRole("region", { name: "本地缓存" })).toBeNull();
   expect(store.remove).not.toHaveBeenCalled();
@@ -1292,7 +1309,7 @@ describe("离开后完成的操作", () => {
   it.each([true, false])("旧登录回执不抢新表单或覆盖地址 · 移动端 %s", async mobile => {
     const {invoke, done} = defer(channels.kikoeruConnect, mobile, false);
     await screen.findByText("ASMR 作品");
-    fireEvent.click(nav().getByRole("button", {name:"ASMR.ONE"}));
+    openOnlineLibrary("ASMR.ONE");
     await click("登录 ASMR.ONE");
     change("ASMR.ONE 用户名", "listener");
     change("ASMR.ONE 密码", "test-only");

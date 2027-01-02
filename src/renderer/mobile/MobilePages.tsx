@@ -1,6 +1,7 @@
 import { createContext, memo, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { DetailToolbarHost } from "../components/DetailToolbar";
 import { macTrackpad } from "../hooks/reelGesture";
+import { useLibrarySwitchMotion } from "./librarySwitchMotion";
 import "./pages.css";
 
 export const DismissPane = createContext<(close: () => void) => void>(close => close());
@@ -106,7 +107,8 @@ export function MobilePages({ view, catalog, settings, asmr, lists, detail, stac
 }) {
   const home = view === "recent";
   const covered = !!detail || playerOpen || !!settings;
-  return <div className="mobile-pages-stack" data-preview={preview || undefined}>
+  const switchMotion = useLibrarySwitchMotion();
+  return <div className="mobile-pages-stack" data-preview={preview || undefined} {...switchMotion}>
     <MobilePage name="recent" covered={!home || covered}>{home && catalog}</MobilePage>
     {(view === "asmr" || view === "asmr-playlists") &&
       <MobilePage name="asmr" covered={view === "asmr-playlists" || covered}>{asmr}</MobilePage>}

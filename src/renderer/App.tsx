@@ -21,7 +21,6 @@ import { readPreference, rememberPreference } from "./uiPreferences";
 import { PlaybackScrubContext, type PlaybackScrubScope } from "./hooks/usePlaybackScrub";
 import { useNowPlayingQueue } from "./hooks/useNowPlayingQueue";
 import { usePlayerTransition } from "./hooks/usePlayerTransition";
-import { useCompactMobileLayout } from "./hooks/useCompactMobileLayout";
 import { LibrarySwitcher } from "./components/LibraryPageHeader";
 import { AppShell } from "./components/AppShell";
 import { OfflineDownloadPicker, OfflineEmpty, OfflineFileManager, useOfflineDownloads } from "./components/OfflineLibrary";
@@ -465,7 +464,6 @@ function AppContent() {
   }, [storedCollections, indexedIds, voiceComicEnabled, historyOnly]);
   const offline = window.dlsitePlayer?.offline;
   const showingOffline = !!offline && activeView === "offline";
-  const compact = useCompactMobileLayout();
   const [location, setLocation] = useState<{
     workId: string; fromFiles: boolean; sequence: number;
     origin?: { work: WorkSummary; media: LibraryMediaItem | null; loadingFiles: boolean };
@@ -2588,7 +2586,7 @@ function AppContent() {
   const remoteLibrary = (
     <KikoeruLibraryView
       key={remoteView}
-      switcher={compact && showKikoeru && <LibrarySwitcher group="online" current={remoteView} onNavigate={handleNavigate} />}
+      switcher={mobile && showKikoeru && <LibrarySwitcher group="online" current={remoteView} onNavigate={handleNavigate} />}
       authRequired={remote.authRequired}
       scrollFeed={remote.scrollFeed}
       asmrUsername={asmrUsername}

@@ -391,6 +391,7 @@
    even on an empty or disconnected library, independently of search. */
 .library-switcher {
   display: flex;
+  isolation: isolate;
   align-items: stretch;
   gap: 3px;
   background: var(--fs-surface-soft);
@@ -399,6 +400,8 @@
   min-width: 0;
 }
 .library-switcher button {
+  position: relative;
+  overflow: visible;
   flex: 1 1 0;
   min-height: 44px;
   border: 0;
@@ -413,6 +416,14 @@
 }
 .library-switcher button[aria-pressed="true"] {
   color: var(--fs-accent);
+}
+.library-switcher-marker {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  transform-origin: left center;
+  border-radius: inherit;
   background: var(--fs-surface-raised);
   box-shadow: 0 1px 4px var(--fs-shadow);
 }

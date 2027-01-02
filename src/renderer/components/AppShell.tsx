@@ -22,7 +22,6 @@ import { flushSync } from "react-dom";
 import { catalogScrollRoot } from "../hooks/useNearComicViewport";
 import { AppUpdateContext, useAppUpdates } from "../hooks/useAppUpdates";
 import { usePointerInput } from "../hooks/usePointerInput";
-import { useCompactMobileLayout } from "../hooks/useCompactMobileLayout";
 import type { CollectionSummary } from "./types";
 import { useDarkAppearance } from "../appearance";
 import { ContextMenu, menuPoint, type MenuPoint } from "./ContextMenu";
@@ -199,12 +198,11 @@ export function AppShell({
     setIsCreatingCollection(false);
   }, [collectionName, onCreateCollection]);
 
-  const compact = useCompactMobileLayout();
   const currentTab = activeView === "asmr-playlists" ? "asmr"
     : activeView === "favorites" || activeView === "collections" || activeView.startsWith("collection:") ? "recent" : activeView;
   const online = currentTab === "asmr" || currentTab === "kikoeru";
   const local = currentTab === "offline" || currentTab === "library";
-  // A switch in the page header or a wide iPad tab also sets the next phone destination.
+  // Remember the source even when navigation came from outside the online tab.
   const lastOnline = useRef<string | null>(null);
   useEffect(() => {
     if (!mobile || (showKikoeru && !online)) return;
@@ -237,8 +235,7 @@ export function AppShell({
         <nav inert={playerExpanded} aria-hidden={playerExpanded || undefined} className="mobile-tabs" aria-label="资料库导航">
           {tab({ id: "recent", label: "播放列表", icon: Playlist })}
           {tab({ id: "library", label: "本地", icon: Folder }, local, onOpenLocal)}
-          {compact ? tab({ id: "online", label: "在线库", icon: Waveform }, online, openOnline)
-            : <>{tab(asmr)}{showKikoeru && tab(kikoeru)}</>}
+          {tab({ id: "online", label: "在线库", icon: Waveform }, online, openOnline)}
           {showVoiceComics && tab({ id: "voice-comic", label: "漫画", icon: FilmStrip })}
           {tab({ id: "settings", label: "设置", icon: Gear })}
         </nav>

@@ -71,13 +71,18 @@ export function ComicSourceChooser({ local, onOpenSettings }: SourcesProps) {
 export function ComicSourceSwitcher({ local, onOpenSettings, mobile }: SourcesProps & { mobile?: boolean }) {
   const { roots, active, pending } = local;
   // Adding a source selects it only once the picker or connection succeeds.
-  return <div className={mobile ? "library-switcher" : "comic-source-switch"} role="group" aria-label="音声漫画来源">
+  return <div className={mobile ? "library-switcher" : "comic-source-switch"} data-group={mobile ? "comics" : undefined}
+    role="group" aria-label="音声漫画来源">
     <button type="button" aria-pressed={active} disabled={pending}
+      data-requires-setup={mobile && !roots.length || undefined}
       onClick={() => !active && (roots.length ? local.select(true) : local.add())}>
+      {mobile && active && <span className="library-switcher-marker" aria-hidden="true" />}
       {!mobile && <FolderOpen size={18} aria-hidden="true" />}本地音声漫画
     </button>
     <button type="button" aria-pressed={!active} disabled={pending || (!local.hasServer && !onOpenSettings)}
+      data-requires-setup={mobile && !local.hasServer || undefined}
       onClick={() => active && (local.hasServer ? local.select(false) : onOpenSettings?.())}>
+      {mobile && !active && <span className="library-switcher-marker" aria-hidden="true" />}
       {!mobile && <HardDrives size={18} aria-hidden="true" />}远程音声漫画
     </button>
   </div>;

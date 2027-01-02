@@ -203,12 +203,10 @@ async function exercise(browser, platform, width, height, wheel = false) {
   assert.match(await page.title(), /Kuma Player/);
   assert.equal(await page.locator("vite-error-overlay").count(), 0);
   if (platform === "ios") {
-    const compact = width <= 740 || (height <= 520 && width <= 960);
     await recentVideoToAudio(page);
     const tabs = page.locator(".mobile-tabs");
-    assert.deepEqual(await tabs.getByRole("button").allTextContents(), compact
-      ? ["播放列表", "本地", "在线库", "漫画", "设置"]
-      : ["播放列表", "本地", "ASMR.ONE", "Kikoeru", "漫画", "设置"]);
+    assert.deepEqual(await tabs.getByRole("button").allTextContents(),
+      ["播放列表", "本地", "在线库", "漫画", "设置"]);
   }
   await page.getByRole("button", { name: mobile ? "漫画" : "音声漫画", exact: true }).click();
   const list = page.locator(".voice-comic-library");
