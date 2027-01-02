@@ -176,7 +176,7 @@ impl Track {
 
     fn media(&self) -> Value {
         json!({"url":self.url,"workId":self.work.work_id,"type":self.kind(),
-            "relativePath":self.relative_path,"sizeBytes":self.size_bytes})
+            "relativePath":self.relative_path,"mediaId":self.media_id,"sizeBytes":self.size_bytes})
     }
 }
 
@@ -527,9 +527,16 @@ impl Queue {
             let path = Value::String(path);
             let (position, duration) =
                 library::playback::native_position(core, &db, &path).unwrap_or_default();
+            // Keep the queue and checkpoint keyed by the authorized remote
+            // URL. Only this decoder's bytes may come from a downloaded copy.
+            let info = audio.then(|| track.media());
+            let copy = scope.zip(info.as_ref()).and_then(|(scope, info)| {
+                library::offline::playback_file(&db, scope, &track.work.work_id, info)
+            });
             // Keep this one blocking job, but never hold the catalog lock for
             // filesystem checks (especially on NAS) or route registration.
             drop(db);
+            let copy = copy.filter(crate::media::offline::usable);
             let path = path.as_str()?;
             if scope.is_none() {
                 if !library::is_bound_path(Path::new(path)) {
@@ -541,15 +548,22 @@ impl Queue {
             // Video handoff still checks grants and restores the saved clock.
             let mut routes =
                 Vec::with_capacity(usize::from(audio) + usize::from(artwork.is_some()));
-            let mut handle = |durable: &str, audio: bool| {
-                let info = if audio { track.media() } else { Value::Null };
-                let (url, route) = core.native_route(durable, scope, audio, &info);
+            let mut handle = |durable: &str, scope: Option<&str>, info: Option<&Value>| {
+                let (url, route) =
+                    core.native_route(durable, scope, info.is_some(), info.unwrap_or(&Value::Null));
                 routes.push(route);
                 url
             };
             Some(Prepared {
-                url: audio.then(|| handle(path, true)),
-                artwork: artwork.as_ref().map(|path| handle(path, false)),
+                url: info.as_ref().map(|info| match &copy {
+                    Some(file) => handle(&file.path, None, Some(info)),
+                    None => handle(path, scope, Some(info)),
+                }),
+                offline: copy.is_some()
+                    || (audio
+                        && scope.is_none()
+                        && track.work.work_id.starts_with("local:offline:")),
+                artwork: artwork.as_ref().map(|path| handle(path, scope, None)),
                 position,
                 duration: duration.filter(|t| *t > 0),
                 routes,
@@ -589,6 +603,7 @@ pub(super) enum Checkpoint {
 
 pub(super) struct Prepared {
     pub url: Option<String>,
+    pub offline: bool,
     pub artwork: Option<String>,
     pub position: u64,
     pub duration: Option<u64>,

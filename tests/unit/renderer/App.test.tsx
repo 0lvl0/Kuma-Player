@@ -1645,7 +1645,7 @@ describe("App library scanning", () => {
     } else expect(container.querySelector("audio")?.src).toContain("owner=first");
   });
 
-  it("WebView 换签不重启当前媒体，下一首和返回前一首都用新地址", async () => {
+  it("WebView 换签不重启当前媒体，更名后按新顺序前后切歌都用新地址", async () => {
     const work = createKikoeruWork("换签续播");
     const tracks = (version: number) => createKikoeruTracks({
       audioCount: 2, subtitleFiles: [], hasSubtitles: false,
@@ -1677,11 +1677,12 @@ describe("App library scanning", () => {
     await waitFor(() => expect(detail.getByRole("button",{name:"刷新数据"})).toBeEnabled());
     expect(audio.src).toBe(initial);
     expect(pause).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button",{name:"下一项"}));
+    expect(screen.getByRole("button",{name:"下一项"})).toBeDisabled();
+    fireEvent.click(screen.getByRole("button",{name:"上一项"}));
     await waitFor(() => expect(audio.src).toBe(server.mediaFiles[1].url));
     expect(invoke).toHaveBeenCalledWith(channels.playbackSaveState,
       expect.objectContaining({workId:work.id,relativePath:"renamed.mp3",positionMs:42000}));
-    fireEvent.click(screen.getByRole("button",{name:"上一项"}));
+    fireEvent.click(screen.getByRole("button",{name:"下一项"}));
     await waitFor(() => expect(audio.src).toBe(server.mediaFiles[0].url));
     expect(calls()).toEqual([initial,server.mediaFiles[1].url,server.mediaFiles[0].url]);
   });
@@ -1855,7 +1856,7 @@ describe("App library scanning", () => {
     const work = createKikoeruWork("续播多轨");
     const first = createKikoeruTracks().mediaFiles[0];
     const second = { ...first, id: "second", path: "/fresh/second", url: "http://kikoeru.local:8888/second", relativePath: "folder/second.mp3" };
-    const tracks = createKikoeruTracks({ mediaFiles: [first, second], audioCount: 2 });
+    const tracks = createKikoeruTracks({ mediaFiles: [second, first], audioCount: 2 });
     const { invoke } = installKikoeruBridge({
       work, tracks,
       extra: (channel) => channel === channels.libraryListWorks ? [{
@@ -1907,7 +1908,7 @@ describe("App library scanning", () => {
     expect(invoke).not.toHaveBeenCalledWith(channels.playbackGetState, expect.anything());
     expect(button("上一项")).toBeDisabled();
     expect(button("下一项")).toBeDisabled();
-    fireEvent.click(button(/从第 4 轨继续/));
+    fireEvent.click(button(/从第 1 轨继续/));
     fireEvent.ended(audio);
     expect(audio.src).toBe(mediaFiles[3].url);
     expect(button("下一项")).toBeDisabled();

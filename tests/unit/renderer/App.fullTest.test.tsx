@@ -458,7 +458,7 @@ describe("移动端资料库导航", () => {
   const localTab = () => tabs().queryByRole("button", { name: "本机" });
   const localSwitch = () => {
     fireEvent.click(tabs().getByRole("button", { name: "设置" }));
-    return screen.getByRole("switch", { name: "在底栏显示「本机」" });
+    return screen.getByRole("switch", { name: "宽屏底栏单独显示「本机」" });
   };
 
   it("本机默认隐藏，切换后立即更新底栏，进入本机时才读取完整索引", async () => {
@@ -504,6 +504,7 @@ describe("移动端资料库导航", () => {
     render(<App />);
     await screen.findByText("NAS 作品");
     const recent = within(screen.getByRole("region", { name: "最近播放" }));
+    expect(tabs().queryByRole("button", { name: "已缓存" })).toBeNull();
     fireEvent.click(recent.getByRole("button", { name: "Kuma 播放列表" }));
     const lists = within(screen.getByRole("dialog", { name: "Kuma 播放列表" }));
     fireEvent.click(lists.getByRole("button", { name: new RegExp("^" + name) }));
@@ -599,9 +600,10 @@ describe("移动端资料库导航", () => {
   it.each(["ios", "android"])("%s 只有收到明确交接才由网页通过网关续播，下一首沿用原队列回到系统播放器", async platform => {
     const { invoke, nasWork } = installBridge();
     const first = nasWork.mediaFiles[0];
-    const next = { ...first, id: "second", path: first.path + "2", url: first.url + "2", relativePath: "第二首.wav" };
+    const next = { ...first, id: "second", path: first.path + "2", url: first.url + "2", relativePath: "附录/第二首.wav" };
     const video = { ...first, id: "third", path: first.path + "3", url: first.url + "3", relativePath: "视频.mp4", type: "video" as const };
-    nasWork.mediaFiles.push(next, video);
+    nasWork.mediaFiles.unshift(next);
+    nasWork.mediaFiles.push(video);
     nasWork.audioCount = 2;
     nasWork.videoCount = 1;
     const command = vi.fn<NativeAudio["command"]>(async () => null);
@@ -840,7 +842,10 @@ function renderOfflineApp(mobile: boolean, withSavedAlbums = false, initialIndex
     if (index >= 0 && paths.includes(file.relativePath)) albums.splice(index, 1);
   });
   const store = {
-    list: vi.fn(async () => ({ albums: [...albums], availableBytes: 2 ** 30 })),
+    list: vi.fn(async (key?: string) => ({
+      albums: key ? albums.filter(a => a.work.id === (key === nasWork.id ? id : key)) : [...albums],
+      availableBytes: 2 ** 30,
+    })),
     download, remove, progress: vi.fn(async () => null), cancel: vi.fn(),
   };
   const bridge = vi.fn(async (channel: string, payload?: unknown) => {
@@ -863,33 +868,42 @@ function renderOfflineApp(mobile: boolean, withSavedAlbums = false, initialIndex
 
 async function openOfflinePage(mobile: boolean) {
   const nav = within(screen.getByLabelText("资料库导航"));
-  if (mobile) {
-    expect(nav.queryByRole("button", { name: "本机" })).toBeNull();
-    expect(nav.queryByRole("button", { name: "离线下载" })).toBeNull();
-    fireEvent.click(await screen.findByRole("button", { name: "Kuma 播放列表" }));
-    const lists = within(screen.getByRole("dialog", { name: "Kuma 播放列表" }));
-    fireEvent.click(lists.getByRole("button", { name: "离线下载" }));
-    expect(screen.queryByRole("dialog", { name: "Kuma 播放列表" })).toBeNull();
-  } else {
-    const entry = nav.getByRole("button", { name: "离线下载" });
-    expect(entry).not.toHaveAttribute("aria-haspopup", "dialog");
-    fireEvent.click(entry);
-    expect(nav.getByRole("button", { name: "离线下载", current: "page" })).toBeVisible();
-  }
-  const page = within(await screen.findByRole("region", { name: "离线下载" }));
-  expect(page.getByRole("heading", { level: 1, name: "离线下载" })).toBeVisible();
+  if (mobile) expect(nav.queryByRole("button", { name: "本机" })).toBeNull();
+  const name = mobile ? "本地" : "本地缓存";
+  const entry = nav.getByRole("button", { name });
+  expect(entry).not.toHaveAttribute("aria-haspopup", "dialog");
+  expect(entry).toHaveTextContent(name);
+  fireEvent.click(entry);
+  expect(nav.getByRole("button", { current: "page" })).toHaveTextContent(name);
+  const page = within(await screen.findByRole("region", { name: "本地缓存" }));
+  expect(page.getByRole("heading", { level: 1, name: "本地缓存" })).toBeVisible();
   if (mobile) expect(page.getByRole("button", { name: "返回最近播放" })).toHaveTextContent("返回");
   else expect(page.queryByRole("button", { name: "返回最近播放" })).toBeNull();
   expect(screen.queryByRole("dialog")).toBeNull();
   return page;
 }
 
+it("手机仍可从 Kuma 播放列表打开本地缓存，底栏选中本地，返回后选中最近播放", async () => {
+  renderOfflineApp(true, true);
+  fireEvent.click(await screen.findByRole("button", { name: "Kuma 播放列表" }));
+  const lists = within(screen.getByRole("dialog", { name: "Kuma 播放列表" }));
+  fireEvent.click(lists.getByRole("button", { name: "本地缓存" }));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  const page = within(await screen.findByRole("region", { name: "本地缓存" }));
+  const nav = within(screen.getByLabelText("资料库导航"));
+  expect(nav.getByRole("button", { current: "page" })).toHaveTextContent("本地");
+  expect(await page.findByRole("button", { name: "打开作品 离线副本" })).toBeVisible();
+  fireEvent.click(page.getByRole("button", { name: "返回最近播放" }));
+  expect(await screen.findByRole("region", { name: "最近播放" })).toBeVisible();
+  expect(nav.getByRole("button", { current: "page" })).toHaveTextContent("最近播放");
+});
+
 it.each([
   ["打开作品 离线副本", "作品详情", "页头返回"],
   ["管理离线文件 离线副本", "管理离线文件", "页头返回"],
   ["打开作品 离线副本", "作品详情", "右滑"],
   ["管理离线文件 离线副本", "管理离线文件", "右滑"],
-])("手机从「%s」的%s通过%s先回离线下载再回最近播放", async (action, section, method) => {
+])("手机从「%s」的%s通过%s先回本地缓存再回最近播放", async (action, section, method) => {
   const back = (button: HTMLElement, region: HTMLElement) => {
     if (method === "页头返回") return fireEvent.click(button);
     const touch = (clientX: number) => ({ identifier: 12, clientX, clientY: 264 });
@@ -905,19 +919,19 @@ it.each([
   const nested = within(detail);
   if (section === "管理离线文件") fireEvent.click(nested.getByRole("checkbox", { name: /NAS 作品/ }));
   else await nested.findByRole("button", { name: /播放音轨 NAS 作品/ });
-  back(nested.getByRole("button", { name: section === "管理离线文件" ? "返回离线下载" : "返回作品库" }),
+  back(nested.getByRole("button", { name: section === "管理离线文件" ? "返回本地缓存" : "返回作品库" }),
     detail.querySelector<HTMLElement>(".offline-files label span") ?? detail);
-  const offline = within(await screen.findByRole("region", { name: "离线下载" }));
+  const offline = within(await screen.findByRole("region", { name: "本地缓存" }));
   expect(await offline.findByRole("button", { name: action })).toBeVisible();
   expect(screen.queryByRole("region", { name: section })).toBeNull();
   expect(screen.queryByRole("region", { name: "最近播放" })).toBeNull();
   back(offline.getByRole("button", { name: "返回最近播放" }), offline.getByRole("heading", { level: 1 }));
   expect(await screen.findByRole("region", { name: "最近播放" })).toBeVisible();
-  expect(screen.queryByRole("region", { name: "离线下载" })).toBeNull();
+  expect(screen.queryByRole("region", { name: "本地缓存" })).toBeNull();
   expect(store.remove).not.toHaveBeenCalled();
 });
 
-it.each([false, true])("离线下载空态可直接切换回最近播放，移动端 %s", async mobile => {
+it.each([false, true])("本地缓存空态可直接切换回最近播放，移动端 %s", async mobile => {
   const { store } = renderOfflineApp(mobile);
   await screen.findByText("NAS 作品");
   const page = await openOfflinePage(mobile);
@@ -927,12 +941,12 @@ it.each([false, true])("离线下载空态可直接切换回最近播放，移�
   fireEvent.click(mobile ? page.getByRole("button", { name: "返回最近播放" })
     : nav.getByRole("button", { name: "最近播放" }));
   expect(await screen.findByRole("button", { name: "打开作品 NAS 作品" })).toBeVisible();
-  expect(screen.queryByRole("region", { name: "离线下载" })).toBeNull();
+  expect(screen.queryByRole("region", { name: "本地缓存" })).toBeNull();
   expect(store.download).not.toHaveBeenCalled();
   expect(store.remove).not.toHaveBeenCalled();
 });
 
-it.each([false, true])("离线下载从详情、文件管理返回保留搜索词和作品范围，移动端 %s", async mobile => {
+it.each([false, true])("本地缓存从详情、文件管理返回保留搜索词和作品范围，移动端 %s", async mobile => {
   const { store } = renderOfflineApp(mobile, true);
   await screen.findByText("NAS 作品");
   const page = await openOfflinePage(mobile);
@@ -941,7 +955,7 @@ it.each([false, true])("离线下载从详情、文件管理返回保留搜索�
   expect(page.getByRole("button", { name: "打开作品 雨夜" })).toBeVisible();
   expect(page.queryByRole("button", { name: "打开作品 NAS 作品" })).toBeNull();
   const filtered = async () => {
-    const results = within(await screen.findByRole("region", { name: "离线下载" }));
+    const results = within(await screen.findByRole("region", { name: "本地缓存" }));
     expect(await results.findByRole("searchbox", { name: "搜索作品" })).toHaveValue("副本");
     expect(await results.findByRole("button", { name: "打开作品 离线副本" })).toBeVisible();
     expect(results.queryByRole("button", { name: "打开作品 雨夜" })).toBeNull();
@@ -955,15 +969,70 @@ it.each([false, true])("离线下载从详情、文件管理返回保留搜索�
   const manager = within(await screen.findByRole("region", { name: "管理离线文件" }));
   expect(screen.queryByRole("dialog")).toBeNull();
   fireEvent.click(manager.getByRole("checkbox", { name: /NAS 作品/ }));
-  fireEvent.click(manager.getByRole("button", { name: "返回离线下载" }));
+  fireEvent.click(manager.getByRole("button", { name: "返回本地缓存" }));
   const returned = await filtered();
   expect(store.remove).not.toHaveBeenCalled();
   fireEvent.click(returned.getByRole("button", { name: "清空搜索" }));
   expect(await returned.findByRole("button", { name: "打开作品 雨夜" })).toBeVisible();
 });
 
+it.each([false, true])("从原在线作品分批缓存，完成后变为勾选状态且不再重复显示缓存入口，移动端 %s", async mobile => {
+  const { store, nasWork, id, file } = renderOfflineApp(mobile, true);
+  const click = async (name: string | RegExp) => fireEvent.click(await screen.findByRole("button", { name }));
+  await click("打开作品 NAS 作品");
+  const detail = within(screen.getByRole("region", { name: "作品详情" }));
+  const first = detail.getByRole("button", { name: "播放音轨 NAS 作品.mp3" });
+  expect(await detail.findByText("已缓存 1 项，还可补充 1 项")).toBeVisible();
+  expect(first).toHaveAccessibleDescription("已缓存到本地");
+  expect(detail.getByRole("button", { name: /播放音轨 另一/ })).not.toHaveAccessibleDescription("已缓存到本地");
+  await click("继续缓存");
+  const picker = within(await screen.findByRole("dialog", { name: "缓存到本地" }));
+  const next = await picker.findByRole("checkbox", { name: "选择 另一音轨.wav" });
+  expect(picker.getAllByRole("checkbox")).toHaveLength(1);
+  fireEvent.click(next);
+  fireEvent.click(picker.getByRole("button", { name: "显示已缓存" }));
+  expect(picker.getByRole("checkbox", { name: "选择 NAS 作品.mp3" })).toBeDisabled();
+  expect(picker.getByRole("checkbox", { name: "选择 另一音轨.wav" })).toBeChecked();
+  const current = await store.list(nasWork.id);
+  const saved = current.albums[0];
+  store.list.mockResolvedValueOnce({ ...current, albums: [{ ...saved, files: [file, { ...file, relativePath: "另一音轨.wav" }] }] });
+  store.download.mockResolvedValueOnce({ id, added: 1, cancelled: false });
+  await click("下载所选文件");
+  expect(await picker.findByText("已全部缓存，共 2 项。")).toBeVisible();
+  expect(picker.queryByRole("button", { name: "下载所选文件" })).toBeNull();
+  await click("关闭本地缓存");
+  const done = await detail.findByRole("button", { name: "已全部缓存" });
+  expect(done).toBeDisabled();
+  expect(done.querySelector("svg")).not.toBeNull();
+  fireEvent.click(done);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(within(detail.getByRole("tabpanel")).getAllByTitle("已缓存到本地")).toHaveLength(2);
+  expect(detail.queryByRole("button", { name: /打开本地缓存|打开已下载/ })).toBeNull();
+});
+
+it("断网时原在线库可直接点播该来源的缓存，另一库的同一番号不借用它", async () => {
+  const { bridge, store, nasWork } = renderOfflineApp(false, true);
+  const nav = within(screen.getByLabelText("资料库导航"));
+  const click = async (name: string) => fireEvent.click(await screen.findByRole("button", { name }));
+  await screen.findByText("NAS 作品");
+  fireEvent.click(nav.getByRole("button", { name: "Kikoeru" }));
+  await screen.findByRole("button", { name: "播放作品 NAS 作品" });
+  try {
+    fireEvent(window, new Event("offline"));
+    await click("播放作品 NAS 作品");
+    await waitFor(() => expect(document.querySelector("audio")?.src).toContain("offline.mp3"));
+    expect(store.list).toHaveBeenCalledWith(nasWork.id);
+    expect(bridge.mock.calls.some(([op]) => op === channels.kikoeruGetTracks)).toBe(false);
+    fireEvent.click(nav.getByRole("button", { name: "ASMR.ONE" }));
+    await click("播放作品 ASMR 作品");
+    expect(await screen.findByText(/网络已断开.*重新点播/)).toBeVisible();
+    expect(document.querySelector("audio")?.src).toContain("offline.mp3");
+  } finally { await act(async () => { window.dispatchEvent(new Event("online")); }); }
+});
+
 it("同名音轨从 NAS 切到离线副本时只去掉缓冲区间，切回在线后恢复", async () => {
-  const { sourceFile } = renderOfflineApp(false, true);
+  const { sourceFile, nasWork } = renderOfflineApp(false, true);
+  nasWork.lastPlayedRelativePath = sourceFile.relativePath;
   // 在线流和离线文件都可能经本机网关播放。
   const stream = "http://127.0.0.1:4554/kuma/stream.mp3";
   sourceFile.streamUrl = stream;
@@ -1066,7 +1135,7 @@ it.each([
   fireEvent.click(await screen.findByRole("checkbox", { name: "选择 " + sourceFile.relativePath }));
   await click("下载所选文件");
   await waitFor(() => expect(store.download).toHaveBeenCalled());
-  await click("关闭离线下载");
+  await click("关闭本地缓存");
   await click("返回作品库");
   await act(async () => finish());
   const message = failed ? "下载中断" : "已离线保存 1 个文件";
@@ -1090,12 +1159,13 @@ it.each([false, true])("按需离线只提交所选，从离线作品详情返�
   fireEvent.click(checkbox);
   expect(chooser.getByRole("checkbox", { name: "选择 另一音轨.wav" })).not.toBeChecked();
   await click("下载所选文件");
-  await screen.findByRole("button", { name: /打开已下载/ });
+  await chooser.findByText("已离线保存 1 个文件");
+  expect(chooser.queryByRole("button", { name: /打开已下载/ })).toBeNull();
   expect(download).toHaveBeenCalledWith(expect.objectContaining({
     workId: nasWork.id, upstreamId: "100001",
     selected: [{ id: sourceFile.id, relativePath: sourceFile.relativePath }],
   }));
-  await click("关闭离线下载");
+  await click("关闭本地缓存");
   await click("返回作品库");
   const page = await openOfflinePage(mobile);
   bridge.mockClear();
@@ -1106,7 +1176,7 @@ it.each([false, true])("按需离线只提交所选，从离线作品详情返�
   expect(bridge.mock.calls.some(([channel]) => channel === channels.kikoeruGetTracks)).toBe(false);
   expect(screen.queryByRole("button", { name: "缓存到本地" })).toBeNull();
   await click("返回作品库");
-  const returned = within(await screen.findByRole("region", { name: "离线下载" }));
+  const returned = within(await screen.findByRole("region", { name: "本地缓存" }));
   expect(await returned.findByRole("button", { name: "打开作品 离线副本" })).toBeVisible();
   fireEvent.click(returned.getByRole("button", { name: "管理离线文件 离线副本" }));
   fireEvent.click(await screen.findByRole("checkbox", { name: /NAS 作品/ }));
@@ -1115,7 +1185,7 @@ it.each([false, true])("按需离线只提交所选，从离线作品详情返�
   expect(remove).not.toHaveBeenCalled();
   await click(/确认移除/);
   await waitFor(() => expect(remove).toHaveBeenCalledWith(id, [file.relativePath]));
-  const empty = within(await screen.findByRole("region", { name: "离线下载" }));
+  const empty = within(await screen.findByRole("region", { name: "本地缓存" }));
   expect(await empty.findByText("暂无离线作品")).toBeVisible();
   expect(empty.queryByRole("button", { name: "打开作品 离线副本" })).toBeNull();
   expect(screen.queryByRole("dialog")).toBeNull();

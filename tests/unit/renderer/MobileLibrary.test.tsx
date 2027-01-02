@@ -95,12 +95,12 @@ it("Android 仍在现有详情页内部滚动，返回目录时移除详情", ()
   expect(view.container.querySelector(".detail-stack")).toBeNull();
 });
 
-it("手机底栏默认保留最近播放、两个在线来源和设置，点击设置直接进入", () => {
+it("手机底栏将在线来源合并为在线库，点击设置直接进入", () => {
   const navigate = vi.fn();
   render(<AppShell activeView="recent" player={null} onNavigate={navigate}>{null}</AppShell>);
   const tabs = within(screen.getByRole("navigation", { name: "资料库导航" }));
   expect(tabs.getAllByRole("button").map(button => button.textContent))
-    .toEqual(["最近播放", "ASMR.ONE", "Kikoeru", "设置"]);
+    .toEqual(["最近播放", "在线库", "设置"]);
   fireEvent.click(tabs.getByRole("button", { name: "设置" }));
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(navigate).toHaveBeenCalledWith("settings");
@@ -112,9 +112,9 @@ it("本机和漫画可同时显示，隐藏 Kikoeru 不影响其他入口和播�
     showLocalLibrary showVoiceComics onNavigate={navigate}>{null}</AppShell>);
   const tabs = within(screen.getByRole("navigation", { name: "资料库导航" }));
   expect(tabs.getAllByRole("button").map(button => button.textContent))
-    .toEqual(["最近播放", "ASMR.ONE", "漫画", "本机", "设置"]);
-  expect(tabs.getByRole("button", { name: "ASMR.ONE" })).toHaveAttribute("aria-current", "page");
-  fireEvent.click(tabs.getByRole("button", { name: "本机" }));
+    .toEqual(["最近播放", "本地", "在线库", "漫画", "设置"]);
+  expect(tabs.getByRole("button", { name: "在线库" })).toHaveAttribute("aria-current", "page");
+  fireEvent.click(tabs.getByRole("button", { name: "本地" }));
   fireEvent.click(tabs.getByRole("button", { name: "漫画" }));
   expect(navigate.mock.calls).toEqual([["library"], ["voice-comic"]]);
 });

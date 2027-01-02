@@ -46,6 +46,18 @@ def historical_work_id(value: str) -> str:
 
 def public_job(job: dict) -> dict:
     result = {key: job[key] for key in PUBLIC_FIELDS}
+    # The private total is a lower bound until every selected size is known.
+    # Keep the downloaded byte count, but don't advertise a partial denominator.
+    if job["completedFiles"] < job["totalFiles"] and any(item.get("size") is None for item in job.get("files") or ()):
+        result["totalBytes"] = 0
+    if job["totalFiles"] and job["state"] != "exists":
+        # completedFiles counts verified transfers. Older failures did not
+        # record whether a file was in flight, so leave their failure count out.
+        result["succeededFiles"] = job["completedFiles"]
+        if job["state"] != "failed":
+            result["failedFiles"] = 0
+        elif "failedFiles" in job:
+            result["failedFiles"] = job["failedFiles"]
     if job["state"] in ("failed", "scan_pending"):
         # Send a relative delay so clients need not share the NAS clock. Null
         # means only an explicit retry can resume this job.

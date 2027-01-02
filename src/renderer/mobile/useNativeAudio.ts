@@ -14,7 +14,7 @@ function decoderIdentity(session: PlaybackSession, index = session.queueIndex) {
 }
 
 type Status = Pick<NativeAudioState, "phase" | "autoplay" | "canPrevious" | "canNext" | "durationMs" | "volume" | "code">
-  & { pendingVideo?: string; pausedRow?: { id: number; key: string } };
+  & { offlineKey?: string; pendingVideo?: string; pausedRow?: { id: number; key: string } };
 interface PendingSelection {
   index?: number;
   latest?: NativeAudioState;
@@ -160,7 +160,7 @@ export function useNativeAudio(playback: Playback, options: {
       setFallback({ key: decoderIdentity(link.session, state.index), positionMs: state.positionMs, autoplay: state.autoplay });
       return;
     }
-    const bufferEnd = state.phase !== "error" && state.phase !== "ended" &&
+    const bufferEnd = !state.offline && state.phase !== "error" && state.phase !== "ended" &&
       state.bufferedMs !== undefined && Number.isFinite(state.bufferedMs)
       ? Math.min(state.bufferedMs, state.durationMs ?? Infinity) / 1000 : undefined;
     if (link.seeking) {
@@ -169,16 +169,19 @@ export function useNativeAudio(playback: Playback, options: {
     } else clock.update(state.positionMs / 1000, bufferEnd);
     // The host advances the cursor before checking the next video's grant.
     // Keep its controls on failure until a retry explicitly yields "web".
-    const pendingVideo = link.session.queue[state.index].type === "video" ? decoderIdentity(link.session, state.index) : undefined;
-    if (state.phase === "playing") setStartedKey(decoderIdentity(link.session, state.index));
+    const rowKey = decoderIdentity(link.session, state.index);
+    const pendingVideo = link.session.queue[state.index].type === "video" ? rowKey : undefined;
+    const offlineKey = state.offline ? rowKey : undefined;
+    if (state.phase === "playing") setStartedKey(rowKey);
     else if (changedTrack) setStartedKey("");
     // A paused snapshot can identify the live row without announcing a new
     // play. Keep that hint across same-decoder edits, never across a skip.
     const lastPause = previous.current?.pausedRow;
     const pausedRow = state.phase !== "paused" || state.code ? undefined
-      : state.pausedAfterStart ? { id: state.id, key: decoderIdentity(link.session, state.index) }
+      : state.pausedAfterStart ? { id: state.id, key: rowKey }
       : !changedTrack && lastPause?.id === state.id ? lastPause : undefined;
     if (!changedTrack && matches(previous.current, state) && previous.current?.pendingVideo === pendingVideo &&
+        previous.current?.offlineKey === offlineKey &&
         lastPause?.id === pausedRow?.id && lastPause?.key === pausedRow?.key) return;
     if (state.phase === "playing") {
       if (link.session.waitingForPlay) playback.markPlaying();
@@ -186,7 +189,7 @@ export function useNativeAudio(playback: Playback, options: {
     } else if (state.phase === "error") options.onError(errorText(state.code));
     previous.current = {
       phase: state.phase, autoplay: state.autoplay, durationMs: state.durationMs, volume: state.volume,
-      canPrevious: state.canPrevious, canNext: state.canNext, code: state.code, pendingVideo, pausedRow,
+      canPrevious: state.canPrevious, canNext: state.canNext, code: state.code, offlineKey, pendingVideo, pausedRow,
     };
     setStatus(previous.current);
   }, [bridge, clearStatus, clock]);
@@ -406,11 +409,12 @@ export function useNativeAudio(playback: Playback, options: {
   }, [send]);
   issueRef.current = issue;
 
-  const playAt = useCallback((index = latest.current.playback.session?.queueIndex) => {
+  const playAt = useCallback((index = latest.current.playback.session?.queueIndex, preferOffline = false) => {
     const link = binding.current;
     if (!link || index === undefined) return;
     const destination = link.selection ? link.selection.index : link.index;
-    issue(destination === index ? { op: "play" } : { op: "select", index });
+    if (destination !== index) issue({ op: "select", index });
+    else issue(preferOffline ? { op: "play", preferOffline: true } : { op: "play" });
   }, [issue]);
 
   useLayoutEffect(() => {
@@ -543,6 +547,7 @@ export function useNativeAudio(playback: Playback, options: {
     else seek(clock.position() + offsetSeconds);
   }, [clock, seek]);
   return {
+    offline: active && status?.offlineKey === key,
     active, key, clock, issue, playAt, toggle, seek, seekBy, playing, ended: active && status?.phase === "ended", started: active && startedKey === key, busy: busy && delayed, failed: active && status?.phase === "error",
     // The queue needs the actual phase even before the delayed spinner appears.
     phase: active && !session?.waitingForPlay ? status?.phase ?? "loading" : undefined,

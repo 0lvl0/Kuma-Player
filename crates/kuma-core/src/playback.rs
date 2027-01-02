@@ -59,6 +59,8 @@ pub struct PlaybackSample {
     can_next: bool,
     can_previous: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    offline: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     buffered_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     sequence: Option<u64>,
@@ -88,6 +90,7 @@ struct Clock {
     // checkpoint through retries, distinct from an explicit seek to zero.
     pending_saved_position: bool,
     duration: Option<u64>,
+    offline: bool,
     buffered: Option<u64>,
     stable_from: u64,
     last_saved: u64,
@@ -227,7 +230,10 @@ impl Engine {
             volume: self.volume.unwrap_or(1.),
             can_next: plan.next.is_some(),
             can_previous: plan.previous.is_some(),
-            buffered_ms: self.clock.buffered,
+            // Keep decoder read-ahead for scheduling the next track, but
+            // never display a network buffer for a complete local file.
+            offline: self.clock.offline.then_some(true),
+            buffered_ms: self.clock.buffered.filter(|_| !self.clock.offline),
             sequence: None,
         }
     }
@@ -520,6 +526,7 @@ impl Engine {
             self.active = false;
         }
         self.interrupted = false;
+        self.clock.offline = false;
         self.clock.buffered = None;
     }
 
@@ -582,6 +589,18 @@ impl Engine {
 
     async fn load(&mut self, core: &Arc<Core>, out: &mut Transition, start: Start, autoplay: bool) {
         self.cancel_warm(core);
+        let resource = self.queue.prepare(core).await;
+        self.load_prepared(core, out, start, autoplay, resource);
+    }
+
+    fn load_prepared(
+        &mut self,
+        core: &Core,
+        out: &mut Transition,
+        start: Start,
+        autoplay: bool,
+        resource: Option<queue::Prepared>,
+    ) {
         self.refresh_on_resume = false;
         self.interrupted = false;
         self.autoplay = autoplay;
@@ -594,7 +613,7 @@ impl Engine {
                 ..Default::default()
             };
         }
-        let Some(resource) = self.queue.prepare(core).await else {
+        let Some(resource) = resource else {
             self.fail(core, out, "permission");
             return;
         };
@@ -609,6 +628,7 @@ impl Engine {
         self.clock = Clock {
             position,
             duration,
+            offline: resource.offline,
             stable_from: position,
             last_saved: position,
             saved_duration: duration,
@@ -736,16 +756,34 @@ impl Engine {
                 }
             }
             "play" if self.phase != Phase::Web => {
+                let start = if self.phase == Phase::Ended {
+                    Start::Beginning
+                } else {
+                    Start::Resume
+                };
+                // A listener can reselect the current track immediately after
+                // downloading it. Recheck the grant and copy without replacing
+                // a working stream if the file has already disappeared.
+                if self.active && !self.clock.offline && input["preferOffline"] == true {
+                    let resource = self.queue.prepare(core).await;
+                    if resource.as_ref().is_none_or(|item| item.offline) {
+                        // A pause or skip may precede the first local tick.
+                        // Persist the old decoder's unsaved position first.
+                        if resource.is_some() && !self.save(core).await {
+                            self.fail(core, out, "permission");
+                            return Ok(());
+                        }
+                        self.cancel_warm(core);
+                        self.retried = false;
+                        self.load_prepared(core, out, start, true, resource);
+                        return Ok(());
+                    }
+                }
                 if !self.active {
                     self.retried = false;
                     self.recover(core, out).await;
                 } else if !self.autoplay {
                     if self.refresh_on_resume {
-                        let start = if self.phase == Phase::Ended {
-                            Start::Beginning
-                        } else {
-                            Start::Resume
-                        };
                         self.retried = false;
                         self.load(core, out, start, true).await;
                     } else if !self.queue.authorized(core).await {

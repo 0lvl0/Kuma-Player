@@ -27,6 +27,8 @@ mod tray;
 mod updates;
 #[cfg(all(not(feature = "smoke"), not(target_os = "android")))]
 mod vault;
+#[cfg(any(windows, test))]
+mod windows_touchpad;
 #[cfg(all(target_os = "android", not(feature = "smoke")))]
 use android as vault;
 
@@ -291,6 +293,15 @@ async fn player(
         "window:isMaximized" => window.is_maximized().map(Value::Bool).map_err(message),
         #[cfg(target_os = "macos")]
         "window:gallerySwipes" => Ok(json!(app.try_state::<gallery_swipe::Available>().is_some())),
+        #[cfg(windows)]
+        "window:imageTouchpad" => {
+            let main = window.clone();
+            let enabled = p.as_bool().unwrap_or_default();
+            window
+                .run_on_main_thread(move || windows_touchpad::observe(&main, enabled))
+                .map_err(message)?;
+            Ok(Value::Null)
+        }
         #[cfg(desktop)]
         "library:scan" => {
             if p["rootPath"].is_null() {

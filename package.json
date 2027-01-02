@@ -1,7 +1,7 @@
 {
   "name": "kuma-player",
   "productName": "Kuma Player",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "private": true,
   "engines": {
     "node": ">=24.0.0"

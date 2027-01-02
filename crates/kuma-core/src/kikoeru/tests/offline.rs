@@ -1,5 +1,328 @@
 use super::*;
 
+// The download endpoint serves different bytes from the playback endpoint.
+// Any upstream stream request, even from prefetch, will fail these tests.
+struct PlaybackAlbum {
+    core: Arc<Core>,
+    site: Site,
+    tracks: Vec<Value>,
+    lyrics: Value,
+    _dir: tempfile::TempDir,
+}
+
+impl PlaybackAlbum {
+    async fn new() -> Self {
+        let site = Site::new(|req| match req.path.as_str() {
+            "/api/health" => "OK".into_response(),
+            "/api/tracks/42" => Json(json!([
+                {"type":"audio","title":"01.mp3","hash":"a","size":8,"mediaStreamUrl":"/api/media/stream/a","mediaDownloadUrl":"/api/media/original/a"},
+                {"type":"audio","title":"02.mp3","hash":"b","size":8,"mediaStreamUrl":"/api/media/stream/b"},
+                {"type":"video","title":"03.mp4","hash":"c","size":8,"mediaStreamUrl":"/api/media/stream/c","mediaDownloadUrl":"/api/media/original/c"},
+                {"type":"text","title":"01.lrc","hash":"d","mediaDownloadUrl":"/api/media/original/d"}
+            ])).into_response(),
+            "/api/media/original/a" => "localMP3".into_response(),
+            "/api/media/original/c" => "localMP4".into_response(),
+            "/api/media/original/d" => "[00:01.00]雨声".into_response(),
+            _ => StatusCode::NOT_FOUND.into_response(),
+        }).await;
+        let dir = tempdir().unwrap();
+        let core = Core::open(dir.path().into()).unwrap();
+        core.start_media().await.unwrap();
+        let root =
+            library::upsert_remote(&database(&core).unwrap(), &site.base, "NAS", false).unwrap();
+        let files = core
+            .dispatch(
+                "kikoeru:getTracks",
+                json!({"rootId":root["id"],"workId":42}),
+            )
+            .await
+            .unwrap();
+        let tracks = files["mediaFiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|file| {
+                json!({"workId":format!("kikoeru:root-{}:42",root["id"]),"url":file["url"],
+                "type":file["type"],"relativePath":file["relativePath"],
+                "mediaId":file["id"],"sizeBytes":file["sizeBytes"]})
+            })
+            .collect();
+        Self {
+            core,
+            site,
+            tracks,
+            lyrics: files["subtitleFiles"][0].clone(),
+            _dir: dir,
+        }
+    }
+
+    async fn download(&self) {
+        let selected: Vec<_> = [0, 2]
+            .into_iter()
+            .map(|i| {
+                let track = &self.tracks[i];
+                json!({"id":track["mediaId"],"relativePath":track["relativePath"]})
+            })
+            .collect();
+        let result = self.core.dispatch("library:offline", json!({"op":"download",
+            "workId":self.tracks[0]["workId"],"upstreamId":"42","title":"雨夜","selected":selected})).await.unwrap();
+        assert_eq!(result["added"], 2);
+    }
+
+    async fn resolve(&self, mut track: Value) -> Value {
+        track["preferOffline"] = json!(true);
+        self.core
+            .dispatch("mediaCache:resolve", track)
+            .await
+            .unwrap()
+    }
+
+    async fn read(&self, url: &Value) -> Bytes {
+        self.core
+            .http
+            .get(url.as_str().unwrap())
+            .header(header::RANGE, "bytes=2-7")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap()
+    }
+
+    fn assert_no_streams(&self) {
+        assert!(!self
+            .site
+            .calls()
+            .iter()
+            .any(|c| c.path.starts_with("/api/media/stream/")));
+    }
+}
+
+#[tokio::test]
+async fn offline_playback_reads_matching_subtitles_locally() {
+    let album = PlaybackAlbum::new().await;
+    let track = &album.tracks[0];
+    let lyrics = &album.lyrics;
+    let result = album
+        .core
+        .dispatch(
+            "library:offline",
+            json!({
+                "op":"download","workId":track["workId"],"upstreamId":"42","title":"雨夜",
+                "selected":[{"id":track["mediaId"],"relativePath":track["relativePath"]},
+                    {"id":lyrics["id"],"relativePath":lyrics["relativePath"]}]
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["added"], 2);
+    let subtitle = album
+        .core
+        .dispatch(
+            "subtitle:parse",
+            json!({
+                "workId":track["workId"], "relativePath":lyrics["relativePath"],
+                "mediaId":lyrics["id"],"path":lyrics["url"]
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(subtitle[0]["sourceText"], "雨声");
+    assert_eq!(
+        album
+            .site
+            .calls()
+            .iter()
+            .filter(|r| r.path.ends_with("/original/d"))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn offline_playback_web_prefers_valid_copies_only_and_skips_prefetch() {
+    let album = PlaybackAlbum::new().await;
+    album.download().await;
+    let core = &album.core;
+    let audio = &album.tracks[0];
+    let local = album.resolve(audio.clone()).await;
+    assert_eq!(local["offline"], true);
+    assert_eq!(album.read(&local["url"]).await, "calMP3");
+    let video = album.resolve(album.tracks[2].clone()).await;
+    assert_eq!(video["offline"], true);
+    assert_eq!(album.read(&video["url"]).await, "calMP4");
+    assert!(album.resolve(album.tracks[1].clone()).await.is_string());
+    let mut wrapped = audio.clone();
+    wrapped["url"] = core
+        .dispatch("mediaCache:resolve", audio.clone())
+        .await
+        .unwrap();
+    assert!(wrapped["url"].is_string());
+    assert_eq!(album.resolve(wrapped.clone()).await, local);
+    for track in [audio.clone(), wrapped] {
+        assert_eq!(
+            core.dispatch("mediaCache:prefetchAudio", track)
+                .await
+                .unwrap()["status"],
+            "skipped"
+        );
+    }
+    for (field, value) in [
+        ("sizeBytes", json!(9)),
+        ("mediaId", json!("other")),
+        ("type", json!("video")),
+    ] {
+        let mut stale = audio.clone();
+        stale[field] = value;
+        assert!(album.resolve(stale).await.is_string());
+    }
+    let path = core.durable_url(local["url"].as_str().unwrap()).unwrap();
+    std::fs::write(&path, b"x").unwrap();
+    assert!(album.resolve(audio.clone()).await.is_string());
+    std::fs::remove_file(path).unwrap();
+    assert!(album.resolve(audio.clone()).await.is_string());
+    album.assert_no_streams();
+}
+
+#[tokio::test]
+async fn offline_playback_native_reselection_retains_queue_timer_and_online_position() {
+    let album = PlaybackAlbum::new().await;
+    let core = &album.core;
+    let mut engine = crate::playback::Engine::default();
+    let start = json!({"op":"set","revision":1,"tracks":album.tracks[..2],"index":0,
+        "repeatMode":"off","autoplay":true,"volume":1.0});
+    let remote = engine.apply(core, start, false).await.unwrap();
+    let tick = |load: &Value, position: u64| {
+        json!({"op":"event","payload":{"event":"time",
+        "id":load["id"],"serial":load["serial"],"positionMs":position,"durationMs":10000,"bufferedMs":8000}})
+    };
+    let initial = engine
+        .apply(core, tick(&remote.commands[0], 2300), false)
+        .await
+        .unwrap();
+    assert_eq!(initial.state.unwrap()["bufferedMs"], 8000);
+    let play = json!({"op":"play","revision":1,"preferOffline":true});
+    assert!(engine
+        .apply(core, play.clone(), false)
+        .await
+        .unwrap()
+        .commands
+        .is_empty());
+    engine.set_track_timer(Some(17)).unwrap();
+    album.download().await;
+    let selected = engine.apply(core, play.clone(), false).await.unwrap();
+    assert_eq!(engine.track_timer(), Some(17));
+    assert_eq!(selected.state.unwrap()["offline"], true);
+    let load = &selected.commands[0];
+    assert_eq!(load["op"], "load");
+    assert_eq!(load["positionMs"], 2300);
+    assert_eq!(album.read(&load["url"]).await, "calMP3");
+    let before_tick = core
+        .dispatch("playback:getState", album.tracks[0]["url"].clone())
+        .await
+        .unwrap();
+    assert_eq!(before_tick["positionMs"], 2300);
+    assert!(engine
+        .apply(core, play, false)
+        .await
+        .unwrap()
+        .commands
+        .is_empty());
+    let progress = engine
+        .apply(core, tick(load, 4100), false)
+        .await
+        .unwrap()
+        .state
+        .unwrap();
+    assert_eq!(progress["offline"], true);
+    assert!(progress.get("bufferedMs").is_none());
+    let next = engine
+        .apply(core, json!({"op":"next","revision":1}), false)
+        .await
+        .unwrap();
+    assert!(next.state.unwrap().get("offline").is_none());
+    let saved = core
+        .dispatch("playback:getState", album.tracks[0]["url"].clone())
+        .await
+        .unwrap();
+    assert_eq!(saved["positionMs"], 4100);
+    let back = engine
+        .apply(core, json!({"op":"previous","revision":1}), false)
+        .await
+        .unwrap();
+    assert_eq!(back.state.unwrap()["offline"], true);
+    assert_eq!(back.commands[0]["positionMs"], 4100);
+    assert_eq!(album.read(&back.commands[0]["url"]).await, "calMP3");
+    album.assert_no_streams();
+}
+
+#[tokio::test]
+async fn offline_playback_never_crosses_a_source_account_or_revoked_grant() {
+    let album = PlaybackAlbum::new().await;
+    album.download().await;
+    let core = &album.core;
+    let track = &album.tracks[0];
+    let grant = |root: &Root| {
+        let url = format!("{}/api/media/stream/a", root.base);
+        let work = root.work_key("42");
+        database(core)
+            .unwrap()
+            .execute(
+                "INSERT INTO kikoeru_resources(scope,digest,work_id) VALUES (?1,?2,?3)",
+                rusqlite::params![root.scope(), &root.resource_digest(&url)[..], work],
+            )
+            .unwrap();
+        let mut same = track.clone();
+        same["workId"] = json!(work);
+        same["mediaId"] = json!(format!("kikoeru:root-{}:media:a", root.id));
+        same["url"] = json!(url);
+        same
+    };
+    let asmr = {
+        let db = database(core).unwrap();
+        let other = library::upsert_remote(&db, MIRRORS[0], "ASMR", true).unwrap();
+        Root::from_db(&db, other["id"].as_u64().unwrap()).unwrap()
+    };
+    let other = grant(&asmr);
+    assert!(album.resolve(other).await.is_string());
+    assert_eq!(album.resolve(track.clone()).await["offline"], true);
+    let changed = {
+        let db = database(core).unwrap();
+        db.execute(
+            "INSERT INTO kikoeru_accounts VALUES (?1,'other',x'01')",
+            [&album.site.base],
+        )
+        .unwrap();
+        let id = db
+            .query_row(
+                "SELECT id FROM library_roots WHERE path=?",
+                [&album.site.base],
+                |r| r.get(0),
+            )
+            .unwrap();
+        Root::from_db(&db, id).unwrap()
+    };
+    let mut stale = track.clone();
+    stale["preferOffline"] = json!(true);
+    assert!(core.dispatch("mediaCache:resolve", stale).await.is_err());
+    let mut engine = crate::playback::Engine::default();
+    let mut start = json!({"op":"set","revision":1,"tracks":[track],"index":0,
+        "repeatMode":"off","autoplay":true,"volume":1.0});
+    let denied = engine.apply(core, start.clone(), false).await.unwrap();
+    assert_eq!(denied.state.unwrap()["code"], "permission");
+    let same = grant(&changed);
+    assert_eq!(&same, track);
+    assert!(album.resolve(same).await.is_string());
+    start["revision"] = json!(2);
+    let replay = engine.apply(core, start, false).await.unwrap();
+    assert_eq!(replay.commands[0]["op"], "load");
+    assert!(replay.state.unwrap().get("offline").is_none());
+    album.assert_no_streams();
+}
+
 #[tokio::test]
 async fn offline_size_uses_a_single_byte_range_when_head_is_unavailable() {
     let site = Site::new(|req| match req.path.as_str() {
@@ -460,6 +783,7 @@ async fn offline_cancel_keeps_complete_files_and_retries_in_manifest_order() {
         }
         "/api/cover/7" => ([(header::CONTENT_TYPE, "image/png")], "broken").into_response(),
         "/api/tracks/7" => Json(json!([
+            {"type":"image","title":"cover.jpg","hash":"i","size":37,"mediaDownloadUrl":"/api/media/image"},
             {"type":"audio","title":"01.mp3","hash":"a","mediaStreamUrl":"/api/media/one"},
             {"type":"audio","title":"02.mp3","hash":"b","mediaStreamUrl":"/api/media/two"},
             {"type":"audio","title":"03.mp3","hash":"c","mediaStreamUrl":"/api/media/slow"}
@@ -489,7 +813,8 @@ async fn offline_cancel_keeps_complete_files_and_retries_in_manifest_order() {
     let file = |order: u8, hash: &str| json!({"relativePath":format!("0{order}.mp3"),"id":format!("kikoeru:root-{root}:media:{hash}")});
     let download = |selected: Value| json!({"op":"download","workId":work,"upstreamId":"7","title":"雨夜","selected":selected});
     let action = "library:offline";
-    let start = download(json!([file(2, "b"), file(3, "c")]));
+    let image = json!({"relativePath":"cover.jpg","id":format!("kikoeru:root-{root}:media:i")});
+    let start = download(json!([image, file(3, "c"), file(2, "b")]));
     let handle = tokio::spawn({
         let core = core.clone();
         async move { core.dispatch(action, start).await }
@@ -501,6 +826,34 @@ async fn offline_cancel_keeps_complete_files_and_retries_in_manifest_order() {
                 .await
                 .unwrap();
             if status["completed"] == 1 && status["bytes"] == 11 {
+                assert_eq!(status["fileBytes"], 7);
+                assert_eq!(status["relativePath"], "03.mp3");
+                assert_eq!(status["total"], 3);
+                assert!(status["fileSize"].is_null());
+                // The fresh plan only includes public progress fields, in
+                // actual transfer order. The first size was initially unknown.
+                assert_eq!(
+                    status["files"],
+                    json!([
+                        {"relativePath":"02.mp3","sizeBytes":4},
+                        {"relativePath":"03.mp3","sizeBytes":null},
+                        {"relativePath":"cover.jpg","sizeBytes":37}
+                    ])
+                );
+                let poll = |id: Value, n: usize| {
+                    core.dispatch(
+                        action,
+                        json!({"op":"progress","knownJobId":id,"knownCompleted":n}),
+                    )
+                };
+                let id = &status["jobId"];
+                assert!(id.is_string());
+                let delta = poll(id.clone(), 0).await.unwrap();
+                assert_eq!(delta["completedSizes"], json!([4]));
+                assert!(delta.get("files").is_none());
+                let same = poll(id.clone(), 1).await.unwrap();
+                assert!(same.get("files").is_none() && same.get("completedSizes").is_none());
+                assert_eq!(poll(json!("previous"), 1).await.unwrap(), status);
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -518,6 +871,11 @@ async fn offline_cancel_keeps_complete_files_and_retries_in_manifest_order() {
     let result = handle.await.unwrap().unwrap();
     assert_eq!(result["cancelled"], true);
     assert_eq!(result["added"], 1);
+    assert!(core
+        .dispatch(action, json!({"op":"progress"}))
+        .await
+        .unwrap()
+        .is_null());
     let id = &result["id"];
     let album_dir = dir.path().join("imports/KumaOffline");
     assert_eq!(std::fs::read_dir(&album_dir).unwrap().count(), 1);

@@ -1075,12 +1075,25 @@ h1 {
   position: fixed;
   inset: 0;
   z-index: 1000;
-  background: #000;
+  overflow: hidden;
   color: #fff;
   cursor: zoom-out;
   -webkit-user-select: none;
   user-select: none;
   -webkit-touch-callout: none;
+}
+
+.image-shade {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background: #000;
+  pointer-events: none;
+}
+
+[data-dismissing] :is(.lightbox-indicator, .mobile-art-viewer button, .mobile-art-viewer output, .work-detail-cover-position) {
+  opacity: 0;
+  transition: opacity 100ms ease-out;
 }
 
 .lightbox-content {

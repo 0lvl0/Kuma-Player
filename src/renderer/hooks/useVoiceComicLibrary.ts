@@ -15,6 +15,22 @@ const catalogKey = ["voice-comic", "desktop-catalog"];
 const recentKey = ["voice-comic", "desktop-recent"];
 const connectionKey = ["voice-comic", "connection"];
 const noWorks: LibraryWorkSummary[] = [];
+const unreadableProfile = "VOICE_COMIC_PROFILE_UNREADABLE";
+
+function connectionFailure(error: unknown) {
+  const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  if (message === unreadableProfile) return "unreadable";
+  if (message.startsWith("系统安全存储不可用")) return "locked";
+  return "unknown";
+}
+
+function recentFailureMessage(error: unknown) {
+  switch (connectionFailure(error)) {
+    case "unreadable": return "无法读取已保存的漫画连接，请打开「远程音声漫画」重试。";
+    case "locked": return "暂时无法读取漫画连接，请解锁设备后重试。";
+    default: return "音声漫画最近播放暂时无法读取，请重试。";
+  }
+}
 
 export function useVoiceComicLibrary({ enabled, showCatalog, showRecent, showConnection, collectionIds = [], batchSize, detail }: {
   batchSize?: number;
@@ -120,6 +136,16 @@ export function useVoiceComicLibrary({ enabled, showCatalog, showRecent, showCon
     queryFn: () => enabled ? api.invoke<VoiceComicConnectionSettings>(channels.voiceComicGetConnection)
       : api.invoke<VoiceComicConnectionSettings>(channels.voiceComicGetConnection, { firstSetup: true }),
   });
+  const failure = connectionFailure(connection.error);
+  const canRecoverConnection = enabled && connection.isError && failure === "unreadable";
+  const retryConnection = async () => {
+    const result = await connection.refetch({ cancelRefetch: false });
+    if (!result.isSuccess || !enabled) return;
+    // A temporary vault failure can also leave the catalog and history in error.
+    if (batchSize) remote.reset();
+    else void queryClient.invalidateQueries({ queryKey: catalogKey, exact: true });
+    void queryClient.invalidateQueries({ queryKey: recentKey });
+  };
   const setup = useCallback(async (input: VoiceComicSetupInput) => {
     const payload = enabled ? input : { ...input, firstSetup: true };
     const result = await api.invoke<VoiceComicSetupResult>(channels.voiceComicSetup, payload).catch(() => null);
@@ -288,12 +314,16 @@ export function useVoiceComicLibrary({ enabled, showCatalog, showRecent, showCon
     isUnconfigured: unconfigured,
     error: !failed ? null : mapped.displayWorks.length ? "作品列表暂时未能更新，已保留上次读取的作品。"
       : "音声漫画资料库暂时无法连接，请检查服务后重试。",
-    recentError: recent.isError && dismissedRecentError !== recent.errorUpdatedAt
-      ? "音声漫画最近播放暂时无法读取，请重试。" : null,
+    recentError: recent.isError && dismissedRecentError !== recent.errorUpdatedAt ? recentFailureMessage(recent.error) : null,
     dismissRecentError: () => setDismissedRecentError(recent.errorUpdatedAt),
     connection: connection.data,
-    retryConnection: () => void connection.refetch(),
-    connectionError: showConnection && connection.isError ? "远程音声漫画连接设置读取失败。" : null,
+    retryConnection,
+    canRecoverConnection,
+    connectionError: !showConnection || !connection.isError ? null
+      : canRecoverConnection ? "无法读取本机保存的远程漫画连接。原设置仍保留。"
+      : failure === "locked"
+        ? "暂时无法访问系统安全存储，请解锁设备后重试。"
+        : "远程音声漫画连接设置读取失败。",
     scan,
     setup,
     loadDlsiteTags,

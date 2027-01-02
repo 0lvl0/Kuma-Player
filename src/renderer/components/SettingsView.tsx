@@ -84,6 +84,7 @@ export type MobileSettingsSection = "asmr" | SetupService | "nas" | "cache" | "d
 interface SettingsViewProps extends AsmrSettingsOptions, KikoeruVisibility {
   sleepTimer?: ReturnType<typeof useSleepTimer>;
   mobileSection?: MobileSettingsSection;
+  downloadJob?: string;
   onMobileSectionChange?: (section?: MobileSettingsSection) => void;
   showLocalLibrary?: boolean;
   onLocalLibraryVisibilityChange?: (visible: boolean) => void;
@@ -633,6 +634,7 @@ export function SettingsView({
   asmrConnectionError = null,
   focusServer,
   mobileSection: section = focusServer,
+  downloadJob,
   onMobileSectionChange,
   onConnectKikoeru,
   onRemoveKikoeru,
@@ -821,7 +823,7 @@ export function SettingsView({
           </section>
         )}
 
-        {showSection("nas") && window.dlsitePlayer?.supportsNasDownload ? <NasDownloadSettings
+        {showSection("nas") && window.dlsitePlayer?.supportsNasDownload ? <NasDownloadSettings focusJob={downloadJob}
           kikoeru={showKikoeru ? kikoeruServerUrl : undefined} kikoeruRootId={showKikoeru ? kikoeruRootId : undefined} /> : null}
 
         {showSection("cache") && window.dlsitePlayer?.supportsMediaCache ? <MediaCacheSettings onSaveError={reportAfterLeaving} onSaved={showSaved} /> : null}
@@ -840,8 +842,8 @@ export function SettingsView({
           <label className="settings-toggle-field">
             <Folder size={23} weight="duotone" aria-hidden="true" />
             <span>
-              <span id="local-tab-label">在底栏显示「本机」</span>
-              <span id="local-tab-hint" className="settings-field-hint">导入或浏览本地音声时开启。</span>
+              <span id="local-tab-label">宽屏底栏单独显示「本机」</span>
+              <span id="local-tab-hint" className="settings-field-hint">手机从「本地 → 本机文件」导入或浏览，宽屏可将「本机」单独放到底栏。</span>
             </span>
             <input className="visually-hidden" role="switch" type="checkbox" checked={showLocalLibrary}
               aria-labelledby="local-tab-label" aria-describedby="local-tab-hint"

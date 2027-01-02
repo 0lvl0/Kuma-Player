@@ -27,12 +27,14 @@ const bundle = await build({
     import { WorkDetail } from "./src/renderer/components/WorkDetail";
     import "./src/renderer/styles.css";
     import "./src/renderer/focused-shell.css";
+    import "./src/renderer/transport.css";
     import "./src/renderer/tauri/mobile.css";
     const rows = Array.from({ length: 80 }, (_, i) => ({ id: i + 1, name: "列表 " + i, included: false }));
     const root = { id: 1, path: "https://player.invalid/" };
     const work = { id: "kikoeru:root-1:100001", sourceType: "kikoeru", rootPaths: ["https://api.asmr-200.com"],
       title: "示例音声", rjCode: "RJ100001", language: "ja", subtitleFiles: [],
-      mediaFiles: [{ type: "audio", path: "1.wav", relativePath: "1.wav", url: "1.wav" }] };
+      mediaFiles: [{ type: "audio", path: "1.wav", relativePath: "1.wav", url: "1.wav" },
+        { type: "video", path: "2.mp4", relativePath: "2.mp4", url: "2.mp4" }] };
     const preview = { title: work.title, workId: work.rjCode, totalFiles: rows.length,
       entries: rows.map(row => ({ path: row.name + ".wav", type: "file", size: 100 })) };
     window.dlsitePlayer = { isTauri: true, isMobile: document.documentElement.classList.contains("mobile-app"),
@@ -41,6 +43,10 @@ const bundle = await build({
         if (channel === channels.nasDownloadConfig) return window.downloadConfig;
         if (channel === channels.nasDownloadJobs) return [];
         if (channel === channels.nasDownloadPreview) return preview;
+        if (channel === channels.nasDownloadEnqueue) return {
+          id: "job-1", workId: work.rjCode, state: "downloading", serverAccepted: true,
+          completedFiles: 15, totalFiles: rows.length, currentFilePercent: 50, downloadedBytes: 1550, totalBytes: 8000,
+        };
         return rows.map(row => String(row.id) === payload.playlistId ? { ...row, included: payload.included } : row);
       } };
     function Fixture({ mode }) {
@@ -49,12 +55,12 @@ const bundle = await build({
         : { state: "exists", mediaStatus: "present", indexed: false,
             job: mode === "files" ? null : { state: mode, workId: work.rjCode, id: "job-1" } };
       return <AppShell activeView="asmr" player={null} onNavigate={() => {}}>
-        <div className="detail-stack">
+        <AsmrPlaylistEditor root={root} username="tester"><div className="detail-stack">
           <WorkDetail work={work} onDownload={() => {}} onRefreshFiles={() => {}} onBack={() => {}} onSelectMedia={() => {}}
             nativeDownloadRoot={{ id: 42, path: "http://127.0.0.1:8888" }}
             selfHostedSource={{ key: mode, inventory, check: async () => inventory }}
             collectionAction={<DetailCollectionButton work={work} collections={[]} onAdd={() => {}} />} />
-        </div>
+        </div></AsmrPlaylistEditor>
       </AppShell>;
     }
     function Picker({ mode }) {
@@ -79,12 +85,37 @@ const paint = row => row.evaluate(el => {
 
 async function checkSaveActions(page, mobile, config) {
   await page.evaluate(config => window.setDownloadConfig(config), config);
-  const widths = mobile ? [320, 375, 393] : [1280];
-  for (const width of widths) {
-    await page.setViewportSize({ width, height: width === 320 ? 568 : 852 });
-    for (const [mode, label] of [["files", "已有文件"], ["scan_pending", "重试入库"], ["nas", "保存到自建库"]]) {
+  const sizes = mobile ? [[320, 568], [375, 852], [820, 1180], [1180, 820], [393, 852]] : [[1280, 852]];
+  const playback = page.locator(".work-detail-actions");
+  const trigger = playback.getByRole("button", { name: "下载", exact: true });
+  const menu = page.getByRole("menu", { name: "下载", exact: true });
+  const refresh = page.locator(".work-detail-toolbar-actions").getByRole("button", { name: "刷新数据", exact: true });
+  for (const [width, height] of sizes) {
+    await page.setViewportSize({ width, height });
+    for (const [mode, label] of [["files", "已有文件"], ["scan_pending", "重试入库"], ["nas", "保存到资源库"]]) {
       await page.evaluate(mode => window.show(mode), mode);
-      const actions = page.locator(".nas-save-actions");
+      await trigger.waitFor();
+      assert.ok(await playback.getByRole("button").evaluateAll(buttons => {
+        const boxes = buttons.map(button => button.getBoundingClientRect());
+        return boxes.length === 3 && boxes.every((box, i) => box.top === boxes[0].top && box.height === boxes[0].height
+          && box.left >= (boxes[i - 1]?.right ?? 0) && box.right <= innerWidth && buttons[i].scrollWidth <= buttons[i].clientWidth);
+      }), "The three actions must fit in one row at " + width + "px");
+      if (mode === "files") {
+        const play = await playback.locator('[data-context-action="play"]').boundingBox();
+        assert.ok(await refresh.evaluate((el, y) => {
+          const box = el.getBoundingClientRect();
+          return box.bottom <= y && box.right > innerWidth / 2 && box.right <= innerWidth && el.scrollWidth <= el.clientWidth;
+        }, play.y), "Refresh must fit in the top right at " + width + "px");
+        await playback.getByRole("button", { name: "添加到播放列表", exact: true }).tap();
+        const lists = page.getByRole("menu", { name: "添加到播放列表" });
+        await lists.getByRole("menuitem", { name: "Kuma 播放列表" }).waitFor();
+        await lists.getByRole("menuitem", { name: "ASMR.ONE 在线列表" }).waitFor();
+        await page.keyboard.press("Escape");
+        await lists.waitFor({ state: "hidden" });
+      }
+      await trigger.tap();
+      await menu.getByRole("menuitem", { name: "缓存到本地" }).waitFor();
+      const actions = menu.locator(".nas-save-actions");
       await actions.getByText(label, { exact: true }).waitFor();
       assert.equal(await actions.locator(".nas-recheck").count(), mode === "nas" ? 0 : 1);
       const fits = await actions.evaluate(group => {
@@ -98,27 +129,13 @@ async function checkSaveActions(page, mobile, config) {
         });
       });
       assert.ok(fits, label + " and recheck must fit at " + width + "px");
+      if (mode !== "nas") {
+        await page.keyboard.press("Escape");
+        await menu.waitFor({ state: "hidden" });
+      }
     }
-    const playback = page.locator(".work-detail-actions");
-    const [cache, refresh] = await Promise.all(["缓存到本地", "刷新数据"].map(async name => {
-      const button = playback.getByRole("button", { name, exact: true });
-      await button.waitFor();
-      assert.ok(await button.evaluate(el => {
-        const box = el.getBoundingClientRect();
-        return box.left >= 0 && box.right <= innerWidth && el.scrollWidth <= el.clientWidth;
-      }), name + " must fit at " + width + "px");
-      return button.boundingBox();
-    }));
-    const play = await playback.locator('[data-context-action="play"]').boundingBox();
-    assert.equal(cache.y, refresh.y);
-    assert.equal(cache.height, play.height);
-    assert.equal(refresh.height, play.height);
-    if (mobile) {
-      assert.equal(cache.x, play.x);
-      assert.equal(cache.width, play.width);
-      assert.ok(cache.y >= play.y + play.height);
-    } else assert.equal(cache.y, play.y);
-    await page.getByRole("button", { name: "保存到自建库" }).tap();
+    await menu.getByRole("menuitem", { name: "保存到资源库" }).tap();
+    await menu.waitFor({ state: "hidden" });
     const dialog = page.getByRole("dialog", { name: "选择下载内容" });
     const description = dialog.locator("#nas-selection-description");
     await description.getByText(config.serviceUrl).waitFor();
@@ -126,7 +143,8 @@ async function checkSaveActions(page, mobile, config) {
       await description.getByText(config.rootFolderName).waitFor();
       const text = await description.innerText();
       assert.match(text, /Kikoeru 原生下载/);
-      assert.match(text, /关闭播放器后，Kikoeru 会继续下载/);
+      assert.match(text, /提交后请等待服务端确认/);
+      assert.doesNotMatch(text, /可关闭此页|可退出/);
       assert.match(text, config.watcherEnabled ? /目录监控已开启/ : /目录监控未开启/);
       assert.ok(!text.includes(independent.serviceUrl));
     } else {
@@ -134,9 +152,22 @@ async function checkSaveActions(page, mobile, config) {
     }
     await dialog.getByRole("button", { name: "保存所选内容" }).waitFor();
     assert.ok(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth), config.serviceUrl + " at " + width + "px");
-    if (width !== widths.at(-1) || config.mode === "native") {
-      await dialog.getByRole("button", { name: "关闭下载内容选择" }).tap();
+    assert.ok(await dialog.evaluate(el => el.querySelector(".nas-selection-tree").getBoundingClientRect().bottom
+      <= el.querySelector(".nas-selection-footer").getBoundingClientRect().top), "download picker must not cover its footer");
+    if (width !== sizes.at(-1)[0] || config.mode === "native") {
+      await dialog.getByRole("button", { name: "保存所选内容" }).tap();
       await dialog.waitFor({ state: "hidden" });
+      const meter = playback.getByRole("progressbar");
+      await meter.waitFor();
+      assert.equal(await meter.getAttribute("aria-valuenow"), config.mode === "native" ? "15.5" : "1550");
+      const status = playback.locator(".nas-job-progress");
+      assert.match(await status.innerText(), /可关闭此页或退出播放器/);
+      assert.ok(await status.evaluate(el => {
+        const box = el.getBoundingClientRect();
+        return box.left >= 0 && box.right <= innerWidth && el.scrollWidth <= el.clientWidth;
+      }), "download progress must fit at " + width + "px");
+      await page.evaluate(config => window.setDownloadConfig(config), config);
+      await meter.waitFor({ state: "hidden" });
     }
   }
 }

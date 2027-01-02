@@ -49,6 +49,8 @@ export interface VoiceComicRememberWorkResult {
 export interface VoiceComicSetupInput {
   serviceUrl: string;
   token?: string;
+  /** Only for a confirmed unreadable profile, with a newly entered credential. */
+  recoverUnreadable?: true;
 }
 
 export type VoiceComicSetupResult = { connection: VoiceComicConnectionSettings } | { error: string };

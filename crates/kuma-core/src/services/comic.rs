@@ -1,7 +1,8 @@
-use super::{read_bytes, tags, Profile, Service, MAX_JSON, MAX_SAFE_INTEGER};
-use crate::Core;
+use super::{read_bytes, tags, Profile, Profiles, Service, MAX_JSON, MAX_SAFE_INTEGER};
+use crate::{Core, UnsealError};
 use chrono::{DateTime, SecondsFormat};
 use regex::Regex;
+use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::{collections::HashSet, sync::LazyLock, time::Duration};
@@ -17,6 +18,10 @@ const OFFLINE: &str = "无法连接音声漫画服务，请检查网络和配置
 const SCAN_CLOSED: &str = "当前音声漫画服务没有开放扫描。";
 const CHANGED: &str = "漫画来源已变更，请刷新资料库后重试。";
 const DISABLED: &str = "音声漫画功能已关闭。";
+const STORAGE: &str = "暂时无法读写漫画连接设置，请稍后重试。";
+const RELOAD: &str = "漫画连接设置已变化，请重新读取后再试。";
+const LOCKED: &str = "系统安全存储不可用，请解锁钥匙串或凭据管理器后重试。";
+const UNREADABLE: &str = "VOICE_COMIC_PROFILE_UNREADABLE";
 
 static WORK: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^voice-comic:(?:(?:RJ|BJ|VJ)[0-9]{6,9}|local-[a-f0-9]{64})$").unwrap()
@@ -55,7 +60,7 @@ fn current(core: &Core, p: &Profile) -> Result<(), String> {
 fn recent_works(core: &Core) -> Result<Value, String> {
     enabled(core)?;
     let mut works = super::history::local_recent(core)?;
-    let profiles = match Service::Comic.read(core) {
+    let profiles = match connection_profiles(core) {
         Ok(profiles) => profiles,
         Err(_) if !works.is_empty() => return Ok(Value::Array(works)),
         Err(error) => return Err(error),
@@ -134,10 +139,16 @@ pub(super) async fn dispatch(
             json!([])
         });
     }
+    let reading_connection =
+        matches!(action, "getConfig" | "getConnection") && payload["firstSetup"] != true;
     let profiles = core
-        .blocking(|core| {
+        .blocking(move |core| {
             enabled(core)?;
-            Service::Comic.read(core)
+            if reading_connection {
+                connection_profiles(core)
+            } else {
+                Service::Comic.read(core)
+            }
         })
         .await?;
     let active = profiles.current();
@@ -187,6 +198,94 @@ pub(super) async fn dispatch(
     }
 }
 
+fn stored_record(db: &Connection) -> Result<Option<Vec<u8>>, String> {
+    db.query_row(
+        "SELECT value FROM vault WHERE name=?1 AND EXISTS (
+            SELECT 1 FROM preferences WHERE name='voiceComic.enabled' AND value='true')",
+        [Service::Comic.key()],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|_| STORAGE.into())
+}
+
+// Only corrupt ciphertext or an invalid decoded profile can authorize recovery.
+// Neither a storage failure nor a locked keychain is evidence of corruption.
+fn decode_record(core: &Core, bytes: &[u8]) -> Result<Option<Profiles>, String> {
+    match core.try_unseal(Service::Comic.key(), bytes) {
+        Ok(saved) => Ok(Service::Comic.parse_profiles(&saved).ok()),
+        Err(UnsealError::Invalid(_)) => Ok(None),
+        Err(UnsealError::Unavailable(_)) => Err(LOCKED.into()),
+    }
+}
+
+fn connection_profiles(core: &Core) -> Result<Profiles, String> {
+    let saved = {
+        let store = core.store.lock().map_err(|_| STORAGE)?;
+        stored_record(&store)?
+    };
+    let Some(bytes) = saved else {
+        return Ok(Profiles::default());
+    };
+    if let Some(profiles) = decode_record(core, &bytes)? {
+        return Ok(profiles);
+    }
+    check_recovery_key(core)?;
+    Err(UNREADABLE.into())
+}
+
+fn check_recovery_key(core: &Core) -> Result<(), String> {
+    // A truncated record can fail before unsealing even touches the system vault.
+    core.cipher().map_err(|_| LOCKED)?;
+    if !core.vault_key_is_current() {
+        return Err(LOCKED.into());
+    }
+    Ok(())
+}
+
+fn unreadable_record(core: &Core, db: &Connection) -> Result<Vec<u8>, String> {
+    let bytes = stored_record(db)?.ok_or(RELOAD)?;
+    if decode_record(core, &bytes)?.is_some() {
+        return Err(RELOAD.into());
+    }
+    Ok(bytes)
+}
+
+fn save_recovered(core: &Core, previous: &[u8], profiles: &Profiles) -> Result<(), String> {
+    check_recovery_key(core)?;
+    let key = Service::Comic.key();
+    let sealed = core
+        .seal(key, &serde_json::to_string(profiles).map_err(|_| STORAGE)?)
+        .map_err(|_| STORAGE)?;
+    let mut store = core.store.lock().map_err(|_| STORAGE)?;
+    let tx = store.transaction().map_err(|_| STORAGE)?;
+    if unreadable_record(core, &tx)? != previous {
+        return Err(RELOAD.into());
+    }
+    // Preserve the exact ciphertext. To restore it, put it back under its
+    // original name, which is also the authenticated context of the record.
+    let backup = format!("{key}.backup.{}", uuid::Uuid::new_v4());
+    let archived = tx
+        .execute(
+            "INSERT INTO vault(name,value) VALUES(?1,?2)",
+            params![backup, previous],
+        )
+        .map_err(|_| STORAGE)?;
+    let updated = tx
+        .execute(
+            "UPDATE vault SET value=?1 WHERE name=?2 AND value=?3",
+            params![sealed, key, previous],
+        )
+        .map_err(|_| STORAGE)?;
+    if archived != 1 || updated != 1 {
+        return Err(STORAGE.into());
+    }
+    tx.commit().map_err(|_| STORAGE)?;
+    drop(store);
+    core.services.invalidate_media(key);
+    Ok(())
+}
+
 async fn setup(core: &Arc<Core>, payload: &Value) -> Result<Value, String> {
     let _setup = core
         .services
@@ -194,9 +293,20 @@ async fn setup(core: &Arc<Core>, payload: &Value) -> Result<Value, String> {
         .try_lock()
         .map_err(|_| "正在验证音声漫画服务，请稍候。")?;
     let first = payload["firstSetup"] == true;
-    let (initial, mut profiles) = core
+    let recover = payload["recoverUnreadable"] == true;
+    let (initial, mut profiles, previous) = core
         .blocking(move |core| {
             let initial = core.setting("voiceComic.enabled");
+            if recover {
+                if first || initial != true {
+                    return Err(DISABLED.into());
+                }
+                check_recovery_key(core)?;
+                let store = core.store.lock().map_err(|_| STORAGE)?;
+                let previous = unreadable_record(core, &store)?;
+                // No prior token, route, source ID or history may be inherited.
+                return Ok((initial, Profiles::default(), Some(previous)));
+            }
             let first_setup = first && initial != true;
             if !first_setup {
                 enabled(core)?;
@@ -205,7 +315,7 @@ async fn setup(core: &Arc<Core>, payload: &Value) -> Result<Value, String> {
             if first_setup && !profiles.entries.is_empty() {
                 return Err("已有漫画连接，请先开启音声漫画。".into());
             }
-            Ok((initial, profiles))
+            Ok((initial, profiles, None))
         })
         .await?;
     profiles.select(Service::Comic, payload)?;
@@ -216,7 +326,11 @@ async fn setup(core: &Arc<Core>, payload: &Value) -> Result<Value, String> {
         if core.setting("voiceComic.enabled") != initial {
             return Err(CHANGED.into());
         }
-        profiles.save(Service::Comic, core)?;
+        if let Some(previous) = previous {
+            save_recovered(core, &previous, &profiles)?;
+        } else {
+            profiles.save(Service::Comic, core)?;
+        }
         catalog.clear();
         Ok(profiles.public(Service::Comic))
     })

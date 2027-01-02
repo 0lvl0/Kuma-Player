@@ -82,11 +82,11 @@ export function ServiceHelp({ service }: { service: Service | "Kikoeru" }) {
 }
 
 export function nasNextStep(status: NasDownloadStatus) {
-  if (status.native) return "现在可以打开 ASMR.ONE 作品详情，选择「保存到自建库」。";
+  if (status.native) return "现在可以打开 ASMR.ONE 作品详情，选择「下载 → 保存到资源库」。";
   if (!status.libraryWritable) return "请检查下载服务对作品目录的写入权限。";
   if (status.freeBytes === 0) return "请检查作品目录所在磁盘的剩余空间。";
   if (status.proxyConfigured && !status.proxyOnline) return "请检查下载服务的代理地址和网络。";
   if (!status.sourceOnline) return "请检查下载服务能否访问 ASMR.ONE。";
   if (!status.kikoeruOnline) return "请检查下载服务中的 Kikoeru 地址和扫描账号。";
-  return "现在可以打开 ASMR.ONE 作品详情，选择「保存到自建库」。";
+  return "现在可以打开 ASMR.ONE 作品详情，选择「下载 → 保存到资源库」。";
 }

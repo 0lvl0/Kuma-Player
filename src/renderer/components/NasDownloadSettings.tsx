@@ -11,7 +11,8 @@ import { nasNextStep } from "./ServiceAddress";
 import { SettingsHelp } from "./SettingsHelp";
 import "./nas-download.css";
 
-export function NasDownloadSettings({ kikoeru, kikoeruRootId }: {
+export function NasDownloadSettings({ kikoeru, kikoeruRootId, focusJob }: {
+  focusJob?: string;
   kikoeru?: string;
   kikoeruRootId?: number;
 }) {
@@ -29,8 +30,16 @@ export function NasDownloadSettings({ kikoeru, kikoeruRootId }: {
   const targetKey = nasDownloadTargetKey(config);
   const [revision, setRevision] = useState(0);
   const [restoredRevision, setRestoredRevision] = useState(-1);
-  const jobs = useNasDownloadJobs(showJobs, `${targetKey}:${revision}`);
+  const jobs = useNasDownloadJobs(showJobs, `${targetKey}:${revision}`, config);
   const locked = busy !== null || jobs.busyIds.length > 0;
+  const revealed = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (!focusJob || !showJobs || !jobs.jobs || revealed.current === focusJob) return;
+    const row = Array.from(document.querySelectorAll<HTMLElement>("[data-nas-job-id]"))
+      .find(el => el.dataset.nasJobId === focusJob);
+    (row ?? document.getElementById("nas-download-jobs-heading"))?.scrollIntoView?.({ block: "center" });
+    revealed.current = focusJob;
+  }, [focusJob, showJobs, jobs.jobs]);
 
   useEffect(() => {
     mounted.current = true;
@@ -101,7 +110,7 @@ export function NasDownloadSettings({ kikoeru, kikoeruRootId }: {
       <Database aria-hidden="true" size={20} weight="duotone" />独立下载服务
     </h2>
     <SettingsHelp label="了解独立下载服务">
-      默认使用 Kikoeru 原生下载。在 ASMR.ONE 作品详情点「保存到自建库」即可选择目录。
+      默认使用 Kikoeru 原生下载。在 ASMR.ONE 作品详情点「下载 → 保存到资源库」即可选择目录。
       添加独立服务后，保存位置由该服务决定。恢复原生下载会保留独立服务的地址和令牌。
     </SettingsHelp>
   </div>;

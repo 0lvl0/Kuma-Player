@@ -1,6 +1,7 @@
 import { ArrowsClockwise, ListChecks, MinusCircle, Pause, Play } from "@phosphor-icons/react";
 import { useRef, useState } from "react";
-import type { NasDownloadConfig, NasDownloadJob, NasDownloadNativeConfig, NasDownloadState } from "../../shared/nasDownload";
+import type { NasDownloadJob, NasDownloadNativeConfig, NasDownloadState } from "../../shared/nasDownload";
+import { nasJobSummary, serverAccepted } from "../hooks/nasJobStatus";
 import type { useNasDownloadJobs } from "../hooks/useNasDownloadJobs";
 import "./nas-download.css";
 
@@ -18,6 +19,7 @@ export function canPauseNasJob(job: NasDownloadJob): boolean {
   return ["queued", "preparing", "downloading", "verifying"].includes(job.state);
 }
 export function canRetryNasJob(job: NasDownloadJob, native = false): boolean {
+  if (native && job.resubmitRequired) return false;
   if (native && job.state === "scan_pending" && job.retryInSeconds != null) return false;
   return ["paused", "failed", "scan_pending"].includes(job.state);
 }
@@ -29,6 +31,62 @@ export function isFinishedNasJob(job: NasDownloadJob): boolean {
   return job.state === "completed" || job.state === "exists";
 }
 
+export function nasJobLabel(job: NasDownloadJob, native: boolean) {
+  if (canPauseNasJob(job) && !serverAccepted(job, native)) return "等待服务端确认";
+  if (native && job.state === "scan_pending") return "正在核对入库";
+  if (native && job.state === "preparing") return "等待下载";
+  return nasDownloadStateLabels[job.state];
+}
+
+function jobHint(job: NasDownloadJob, native?: NasDownloadNativeConfig, detail?: boolean) {
+  if (native && job.resubmitRequired) return detail ? "请重新选择要下载的文件。" : "请回到原作品页重新选择文件。";
+  if (job.state === "paused") return "下载已暂停，点“继续下载”恢复任务。";
+  if (job.state === "failed") return job.retryInSeconds != null
+    ? "服务端会自动重试，也可以点“重试下载”。"
+    : "排除故障后，点“重试下载”继续原任务。";
+  if (job.state === "scan_pending") {
+    if (canRetryNasJob(job, !!native)) return "入库尚未确认。点“重试入库”不会重复下载文件。";
+    return native?.watcherEnabled ? "正在等待 Kikoeru 自动扫描入库。" : "正在确认入库。如已退出，请重新打开播放器以完成检查。";
+  }
+  if (isFinishedNasJob(job)) return "";
+  if (!serverAccepted(job, !!native)) return "等待确认期间请勿退出或重复提交。";
+  if (job.error) return "";
+  return `${native ? "Kikoeru 已接收任务" : "下载服务已接收任务"}。可关闭此页或退出播放器，服务端会继续下载。`
+    + (native && !native.watcherEnabled ? "目录监控未开启，请稍后重新打开播放器以扫描入库。" : "");
+}
+
+export function NasJobProgress({ job, native, stale, detail }: {
+  job: NasDownloadJob; native?: NasDownloadNativeConfig; stale?: boolean; detail?: boolean;
+}) {
+  if (job.state === "exists") return null;
+  const active = canPauseNasJob(job);
+  const showMeter = active || job.state === "paused" || job.state === "failed";
+  const count = job.totalFiles > 0 ? `已处理 ${job.completedFiles} / ${job.totalFiles} 个文件` : "文件数量待确认";
+  const summary = active || job.state === "paused" ? count : nasJobSummary(job, !!native);
+  // Native progress describes a position in the file list, never the byte
+  // fraction of the whole download. Only the independent service reports bytes.
+  const percent = native && job.state === "downloading" ? job.currentFilePercent : undefined;
+  const byBytes = !native && job.totalBytes > 0 && job.downloadedBytes <= job.totalBytes;
+  const max = byBytes ? job.totalBytes : job.totalFiles;
+  const value = byBytes ? job.downloadedBytes : job.completedFiles + (percent ?? 0) / 100;
+  const extra = native ? percent != null && `当前文件约 ${percent}%`
+    : byBytes ? `${formatNasBytes(job.downloadedBytes)} / ${formatNasBytes(job.totalBytes)}`
+    : job.downloadedBytes > 0 && `已下载 ${formatNasBytes(job.downloadedBytes)}`;
+  const hint = stale ? (detail ? "显示上次读取的进度，可稍后刷新任务。" : "") : jobHint(job, native, detail);
+  return <div className="nas-job-progress" data-state={job.state}>
+    <div className="nas-job-stats"><span>{summary}</span>{extra && <span>{extra}</span>}</div>
+    {showMeter && (max > 0 || active) && <span role="progressbar" className="nas-job-meter"
+      aria-label={`${job.workId} ${native ? "文件" : "下载"}进度`} aria-valuemin={0}
+      aria-valuemax={max || undefined} aria-valuenow={max ? Math.min(value, max) : undefined}
+      aria-valuetext={extra ? `${summary}，${extra}` : summary}
+      data-pending={!stale && active && !value || undefined}>
+      <span style={{ transform: `scaleX(${max ? Math.min(value / max, 1) : 0})` }} />
+    </span>}
+    {job.error && !stale && <p className="nas-download-error">{job.error}</p>}
+    {hint && <p className="nas-download-muted" role={detail ? "status" : undefined}>{hint}</p>}
+  </div>;
+}
+
 function loadRemovedIds(storageKey: string): Set<string> {
   try {
     const ids: unknown = JSON.parse(localStorage.getItem(storageKey) ?? "[]");
@@ -38,13 +96,7 @@ function loadRemovedIds(storageKey: string): Set<string> {
   }
 }
 
-// Preserve the existing independent service's hidden rows, but never carry them
-// over to a native library or another root folder on the same server.
-export function nasDownloadTargetKey(config?: NasDownloadConfig | null) {
-  return config?.mode === "native"
-    ? JSON.stringify([config.mode, config.serviceUrl, config.kikoeruRootId, config.rootFolderName])
-    : config?.serviceUrl ?? "";
-}
+export { nasDownloadTargetKey } from "../hooks/nasJobStatus";
 
 export function NativeDownloadTarget({ config }: { config: NasDownloadNativeConfig }) {
   return <>
@@ -93,38 +145,30 @@ export function NasDownloadJobs({ controller, targetKey, native, switching }: {
       </header>
       {native && <p className="nas-download-muted">
         <NativeDownloadTarget config={native} /><br />
-        切换下载目标或关闭播放器后，Kikoeru 会继续下载。切回原目标或重新打开播放器后，播放器会继续跟踪任务并确认入库。
-        {!native.watcherEnabled && "如需扫描，播放器会在恢复跟踪后通知 Kikoeru。"}
+        切换下载目标后，切回原目标可继续跟踪任务并确认入库。
       </p>}
       {error ? <p className="nas-download-error" role="alert">{error}</p> : null}
-      {error && <p className="nas-download-muted">{jobs ? "显示上次读取的任务。" : ""}已暂停自动刷新，恢复连接后请点击“刷新任务”。</p>}
+      {error && <p className="nas-download-muted">{jobs ? "显示上次读取的任务。" : ""}请稍后点击“刷新任务”核对最新状态。</p>}
       {removeError ? <p className="nas-download-error" role="alert">无法保存任务列表设置，请重试。</p> : null}
       {removedWorkId ? <p className="nas-download-feedback" role="status">已从本机列表移出 {removedWorkId}。</p> : null}
       {visibleJobs === undefined ? !error && <p className="nas-download-muted">正在读取任务…</p>
-        : visibleJobs.length === 0 ? <p className="nas-download-muted">{jobs?.length ? "任务列表为空。" : "还没有下载任务。在 ASMR.ONE 作品详情点击“保存到自建库”。"}</p>
+        : visibleJobs.length === 0 ? <p className="nas-download-muted">{jobs?.length ? "任务列表为空。" : "还没有下载任务。在 ASMR.ONE 作品详情点「下载 → 保存到资源库」。"}</p>
         : <ul className="nas-download-job-list">{visibleJobs.map((job) => (
-          <li className="nas-download-job" key={job.id}>
+          <li className="nas-download-job" key={job.id} data-nas-job-id={job.id}>
             <div className="nas-download-job-top">
               <div className="nas-download-job-title"><strong>{job.title || job.workId}</strong><span>{job.workId}</span></div>
-              <span className="nas-download-job-state" data-state={job.state}>{nasDownloadStateLabels[job.state]}</span>
+              <span className="nas-download-job-state" data-state={job.state}>{nasJobLabel(job, !!native)}</span>
             </div>
-            {native
-              ? canPauseNasJob(job) && job.totalFiles > 0 && <progress aria-label={`${job.workId} 文件进度`}
-                max={job.totalFiles} value={job.completedFiles} aria-valuetext={`已处理 ${job.completedFiles} / ${job.totalFiles} 个文件`} />
-              : job.totalBytes > 0 && !isFinishedNasJob(job) && <progress aria-label={`${job.workId} 下载进度`} max={job.totalBytes} value={Math.min(job.downloadedBytes, job.totalBytes)} />}
+            <NasJobProgress job={job} native={native} stale={!!error} />
             <div className="nas-download-job-bottom">
-              {native
-                ? <span>已处理 {job.completedFiles} / {job.totalFiles} 个文件</span>
-                : <span>{job.completedFiles} / {job.totalFiles} 个文件 · {formatNasBytes(job.downloadedBytes)}{job.totalBytes > 0 ? ` / ${formatNasBytes(job.totalBytes)}` : ""}</span>}
-              {canPauseNasJob(job) ? <button type="button" className="nas-download-secondary" disabled={switching || busyIds.includes(job.id)}
+              {!native && job.currentFile ? <p className="nas-download-path" title={job.currentFile}>{job.currentFile}</p> : null}
+              {canPauseNasJob(job) && serverAccepted(job, !!native) ? <button type="button" className="nas-download-secondary" disabled={!!error || switching || busyIds.includes(job.id)}
                 aria-label={`暂停 ${job.workId}`} onClick={() => void perform("pause", { jobId: job.id })}><Pause aria-hidden="true" size={15} />暂停</button> : null}
-              {canRetryNasJob(job, Boolean(native)) ? <button type="button" className="nas-download-secondary" disabled={switching || busyIds.includes(job.id)}
+              {canRetryNasJob(job, Boolean(native)) ? <button type="button" className="nas-download-secondary" disabled={!!error || switching || busyIds.includes(job.id)}
                 aria-label={`${nasRetryLabel(job)} ${job.workId}`} onClick={() => void perform("retry", { jobId: job.id })}><Play aria-hidden="true" size={15} />{nasRetryLabel(job)}</button> : null}
               {isFinishedNasJob(job) ? <button type="button" className="nas-download-secondary" title="仅从本机任务列表移出"
                 aria-label={`移出列表 ${job.workId}`} onClick={() => removeFromList(job)}><MinusCircle aria-hidden="true" size={15} />移出列表</button> : null}
             </div>
-            {job.currentFile ? <p className="nas-download-path" title={job.currentFile}>{job.currentFile}</p> : null}
-            {job.error ? <p className="nas-download-error">{job.error}</p> : null}
           </li>
         ))}</ul>}
     </section>

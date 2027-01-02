@@ -4,6 +4,7 @@ import { createPortal, flushSync } from "react-dom";
 import { ArtworkPreview } from "./ArtworkPreview";
 import { WorkImage } from "./WorkImageTile";
 import { dragVelocity, releaseProgress, releaseSlope } from "../hooks/gestureMotion";
+import { reelAxis } from "../hooks/reelGesture";
 import { useImageZoom } from "../hooks/useImageZoom";
 
 interface LightboxImage {
@@ -18,7 +19,10 @@ interface ImageLightboxProps {
   onClose: () => void;
 }
 
-type Drag = { id: number; x: number; y: number; left: number; time: number; velocity: ReturnType<typeof dragVelocity> };
+type Drag = {
+  id: number; x: number; y: number; left: number; time: number; velocity: ReturnType<typeof dragVelocity>;
+  axis?: ReturnType<typeof reelAxis>; continuing: boolean;
+};
 
 export function ImageLightbox({ images, initialIndex, open, onClose }: ImageLightboxProps) {
   if (!open || !images.length) return null;
@@ -127,6 +131,7 @@ function Preview({ images, initialIndex, onClose }: Omit<ImageLightboxProps, "op
     if (!event.isPrimary || event.button !== 0 || event.ctrlKey) return;
     const view = event.currentTarget;
     view.setPointerCapture(event.pointerId);
+    const continuing = !!frame.current;
     cancelAnimationFrame(frame.current);
     frame.current = 0;
     if (view.clientWidth) {
@@ -136,7 +141,8 @@ function Preview({ images, initialIndex, onClose }: Omit<ImageLightboxProps, "op
     }
     moved.current = false;
     drag.current = { id: event.pointerId, x: event.clientX, y: event.clientY, left: view.scrollLeft,
-      time: event.timeStamp, velocity: dragVelocity(event.timeStamp) };
+      time: event.timeStamp, velocity: dragVelocity(event.timeStamp), continuing,
+      axis: event.pointerType === "touch" ? "pending" : undefined };
     view.dataset.panning = "true";
   }
 
@@ -148,22 +154,25 @@ function Preview({ images, initialIndex, onClose }: Omit<ImageLightboxProps, "op
     const distance = Math.abs(dx);
     const vertical = Math.abs(held.y - event.clientY);
     if (Math.max(distance, vertical) > 6) moved.current = true;
+    if (held.axis === "pending") held.axis = reelAxis(dx, vertical, held.continuing);
+    const horizontal = held.axis ? held.axis === "page" : distance > vertical;
     if (event.type === "pointermove") {
-      if (distance > vertical) {
+      if (horizontal) {
         held.velocity.sample(dx, event.timeStamp);
         view.scrollLeft = held.left + dx;
       }
       return;
     }
     const flick = distance >= 32 && distance > (event.timeStamp - held.time) * .45;
-    const turn = event.type === "pointerup" && distance > vertical && (flick || distance > view.clientWidth * .3);
+    const turn = event.type === "pointerup" && horizontal && (flick || distance > view.clientWidth * .3);
     turnTo(index + (turn ? Math.sign(dx) : 0), event.type === "pointerup" ? held.velocity.at(event.timeStamp) : 0);
   }
 
   return (
     <div className="lightbox-overlay">
+      <div className="image-shade" aria-hidden="true" />
       <div ref={strip} className="lightbox-content" data-context-menu="图片查看操作" role="dialog" aria-modal="true" aria-label="图片查看"
-        aria-description="双击切换原图大小和适应屏幕，双指捏合缩放，放大后拖动查看。左右滑动或按方向键翻页，轻点或按 Esc 关闭" tabIndex={-1}
+        aria-description="左右滑动或按方向键翻页，上下滑动、轻点或按 Esc 关闭。双击切换原图大小和适应屏幕，双指捏合缩放，放大后拖动查看" tabIndex={-1}
         onPointerDown={begin} onPointerMove={track} onPointerUp={track} onPointerCancel={track} onLostPointerCapture={track}
         onClick={() => { if (!moved.current) onClose(); }}
         onScroll={({ currentTarget: view }) => {

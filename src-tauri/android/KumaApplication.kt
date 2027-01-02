@@ -16,11 +16,14 @@ import android.os.Looper
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.AtomicFile
 import androidx.annotation.Keep
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import androidx.core.content.pm.PackageInfoCompat
 import java.io.File
 import java.security.KeyStore
 import java.security.SecureRandom
@@ -40,6 +43,56 @@ class KumaApplication : Application() {
     private var permissionRequest: CompletableFuture<Boolean>? = null
 
     private val main = Handler(Looper.getMainLooper())
+
+    override fun onCreate() {
+        super.onCreate()
+        // A successful upgrade or process kill can bypass Rust's TempPath cleanup.
+        File(cacheDir, "apk-updates").listFiles()?.forEach {
+            if (it.name.startsWith("kuma-") && it.extension == "apk") it.delete()
+        }
+    }
+
+    // Only Rust passes a verified private file. Inspect it off the main thread,
+    // then require a foreground activity and a user-confirmed system install.
+    @Suppress("DEPRECATION")
+    fun installUpdate(path: String, version: String): String {
+        val apk = File(path).canonicalFile
+        require(apk.parentFile == File(cacheDir, "apk-updates").canonicalFile && apk.extension == "apk")
+        val flags = if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES
+            else PackageManager.GET_SIGNATURES
+        val candidate = packageManager.getPackageArchiveInfo(apk.path, flags) ?: return "invalid"
+        val current = packageManager.getPackageInfo(packageName, flags)
+        if (candidate.packageName != packageName || candidate.versionName != version) return "invalid"
+        if (PackageInfoCompat.getLongVersionCode(candidate) <= PackageInfoCompat.getLongVersionCode(current))
+            return "old"
+        fun android.content.pm.PackageInfo.signers() = if (Build.VERSION.SDK_INT >= 28)
+            signingInfo?.apkContentsSigners?.toSet() else signatures?.toSet()
+        val signers = candidate.signers()
+        if (signers.isNullOrEmpty() || signers != current.signers()) return "signature"
+
+        val result = CompletableFuture<String>()
+        check(main.post {
+            try {
+                val activity = checkNotNull(foreground)
+                check(!activity.isFinishing && !activity.isDestroyed)
+                if (Build.VERSION.SDK_INT >= 26 && !packageManager.canRequestPackageInstalls()) {
+                    activity.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.fromParts("package", packageName, null)))
+                    result.complete("permission")
+                } else {
+                    val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", apk)
+                    activity.startActivity(Intent(Intent.ACTION_VIEW)
+                        .setDataAndType(uri, "application/vnd.android.package-archive")
+                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+                    result.complete("opened")
+                }
+            } catch (error: RuntimeException) {
+                result.completeExceptionally(error)
+            }
+        })
+        return result.get()
+    }
+
     internal val audio = KumaAudio(this, ::audioEvent)
     private external fun audioEvent(payload: String)
 

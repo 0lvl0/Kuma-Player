@@ -162,6 +162,19 @@ describe("NAS download requests", () => {
     expect(fetchImpl.mock.calls[2][0]).toBe("http://192.168.1.2:8787/api/jobs/job-42/retry");
   });
 
+  it("preserves confirmed file counts while accepting legacy jobs and excluding private details", async () => {
+    const { client, configure, fetchImpl } = setup();
+    configure();
+    const failed = { ...job, state: "failed", totalFiles: 3, completedFiles: 1, succeededFiles: 1, failedFiles: 1 };
+    fetchImpl.mockResolvedValueOnce(Response.json([job, { ...failed, files: [{ path: "private" }] }]));
+    expect(await client.jobs()).toEqual([job, failed]);
+    for (const counts of [{ succeededFiles: -1 }, { failedFiles: 1.5 }, { failedFiles: "1" },
+      { succeededFiles: null }, { succeededFiles: 3, failedFiles: 1 }]) {
+      fetchImpl.mockResolvedValueOnce(Response.json([{ ...failed, ...counts }]));
+      await expect(client.jobs()).rejects.toThrow("格式不兼容");
+    }
+  });
+
   it("rejects redirects without forwarding credentials or replaying writes", async () => {
     const { client, configure, fetchImpl } = setup();
     configure();

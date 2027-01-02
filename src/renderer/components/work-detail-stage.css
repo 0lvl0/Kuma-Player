@@ -103,6 +103,15 @@
   gap: 10px;
 }
 
+.work-detail-tag-sample {
+  position: absolute;
+  inset: 0 auto auto 0;
+  height: 0;
+  visibility: hidden;
+  overflow: hidden;
+  align-content: start;
+}
+
 .app-shell [data-tauri-stage] > .work-detail-code-actions {
   grid-area: 2 / 1;
   place-self: start center;
@@ -117,7 +126,8 @@
   min-width: 0;
   margin-top: 0;
   gap: 10px;
-  /* Keep playback aligned with the code and wrap extra actions below it. */
+  container: detail-actions / inline-size;
+  /* Download status and errors can still take a full row below the controls. */
   flex-wrap: wrap;
 }
 
@@ -156,37 +166,86 @@
   max-width: 100%;
 }
 
-/* Size against the space beside the cover, including in split view. */
-.app-shell [data-tauri-stage] .work-detail-actions:has(.work-detail-data-actions > button + button) {
-  container: detail-actions / inline-size;
-  align-items: stretch;
+.work-detail-resume-short { display: none; }
+
+.app-shell [data-tauri-stage] .work-detail-actions .work-detail-menu-trigger {
+  gap: 7px;
+  padding-inline: 14px 11px;
 }
 
-@container detail-actions (max-width: 560px) {
-  .work-detail-data-actions { flex-basis: 100%; }
-  .app-shell [data-tauri-stage] .work-detail-actions :is(.work-detail-primary-action:not(.secondary), .work-detail-tool-action) {
-    flex: 1 1 0;
-    padding-inline: 5px;
+.work-detail-menu-trigger svg:last-of-type {
+  color: var(--fs-text-muted);
+}
+
+.app-shell .work-detail-actions .work-detail-menu-trigger[aria-expanded="true"] {
+  color: var(--fs-accent);
+  border-color: var(--fs-accent);
+  background: var(--fs-accent-soft);
+}
+
+.app-shell .work-detail-actions .context-menu {
+  min-width: 186px;
+}
+
+.app-shell [data-tauri-stage] .work-detail-actions .context-menu button {
+  justify-content: flex-start;
+  min-width: 0;
+  min-height: var(--detail-button-height);
+  padding-inline: 12px;
+  gap: 9px;
+  font-weight: 560;
+  white-space: nowrap;
+}
+
+.app-shell .work-detail-actions .context-menu button:enabled { cursor: pointer; }
+
+.app-shell .work-detail-actions .context-menu .nas-save-actions {
+  display: flex;
+}
+
+.app-shell [data-tauri-stage] .work-detail-actions .context-menu .nas-recheck {
+  justify-content: center;
+  padding: 0;
+}
+
+@container detail-actions (max-width: 555px) {
+  .work-detail-collection-scope { display: none; }
+  .app-shell [data-tauri-stage] .work-detail-actions:has(.work-detail-resume-label) > button {
+    padding-inline: 8px;
+    gap: 5px;
+  }
+}
+
+/* Size the three controls against their column, including in split view. */
+@container detail-actions (max-width: 470px) {
+  .app-shell [data-tauri-stage] .work-detail-actions > button:is(.work-detail-primary-action, .work-detail-tool-action) {
+    flex: 1 1 auto;
+    min-width: 0;
     gap: 4px;
+    padding-inline: 5px;
+    font-size: 13px;
+    white-space: nowrap;
   }
-  .app-shell [data-tauri-stage] .work-detail-actions :is(.work-detail-collection-button, .work-detail-data-actions button + button) {
-    min-width: min(13.25em, 60%);
-  }
+  .work-detail-resume-label { display: none; }
+  .work-detail-resume-short { display: inline; }
 }
 
-@container detail-actions (max-width: 320px) {
-  .app-shell [data-tauri-stage] .work-detail-actions .work-detail-tool-action { font-size: 12px; }
-  .app-shell [data-tauri-stage] .work-detail-actions button.work-detail-primary-action:not(.secondary) {
-    font-size: 13px;
+@container detail-actions (max-width: 346px) {
+  .work-detail-actions > .work-detail-tool-action > svg:first-child { display: none; }
+}
+
+@container detail-actions (max-width: 310px) {
+  .app-shell [data-tauri-stage] .work-detail-actions > button:is(.work-detail-primary-action, .work-detail-tool-action) {
+    font-size: 12px;
     padding-inline: 4px;
   }
 }
 
-.work-detail-data-actions button > span {
+.work-detail-refresh > span {
   display: flex;
 }
 
-.app-shell .work-detail-data-actions .work-detail-spin {
+.app-shell :is(.work-detail-refresh, .work-detail-actions [data-caching]) .work-detail-spin {
   animation-duration: 680ms;
   animation-timing-function: cubic-bezier(.32, 0, .22, 1);
 }
@@ -245,4 +304,37 @@
     animation: none;
     transition: opacity 160ms ease-out;
   }
+}
+
+.app-shell .work-detail-actions button[data-fully-cached]:disabled {
+  color: var(--fs-online);
+  background: color-mix(in srgb, var(--fs-online) 11%, transparent);
+  border-color: color-mix(in srgb, var(--fs-online) 35%, transparent);
+  opacity: 1;
+  cursor: default;
+}
+
+.work-detail-offline {
+  flex-basis: 100%;
+  color: var(--fs-text-muted);
+  font-size: 13px;
+}
+.app-shell .work-detail-actions [data-caching] {
+  position: relative;
+  overflow: hidden;
+  color: var(--fs-accent);
+}
+.work-detail-actions [data-caching] .offline-meter {
+  position: absolute;
+  inset: auto 8px 3px;
+  height: 3px;
+}
+.app-shell .cached-audio-badge.offline-file-badge {
+  align-items: center;
+  gap: 3px;
+  color: var(--fs-online);
+  font-weight: 600;
+  font-size: 12px;
+  line-height: 1.35;
+  white-space: nowrap;
 }

@@ -429,6 +429,7 @@ fn short_tokens_hide_affected_diagnostics_without_mangling_links() {
 
 fn validate_job(job: &mut Value, token: &str) -> Result<(), String> {
     let retry_delay = job.get("retryInSeconds").cloned();
+    let counts = ["succeededFiles", "failedFiles"].map(|key| (key, job.get(key).cloned()));
     fields(
         job,
         &[
@@ -492,6 +493,14 @@ fn validate_job(job: &mut Value, token: &str) -> Result<(), String> {
             return Err(INVALID.into());
         }
         job["retryInSeconds"] = delay;
+    }
+    let mut remaining = job["totalFiles"].as_u64().ok_or(INVALID)?;
+    for (key, count) in counts {
+        if let Some(count) = count {
+            let count = count.as_u64().filter(|n| *n <= remaining).ok_or(INVALID)?;
+            remaining -= count;
+            job[key] = json!(count);
+        }
     }
     diagnostic(&mut job["error"], token)
 }

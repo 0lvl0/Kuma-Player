@@ -8,6 +8,7 @@ import type { WorkSummary } from "./types";
 import type { CollectionSummary } from "./types";
 import { isWorkMetadataPending, normalizeWorkMetadata } from "./workMetadata";
 import { WorkCoverBadges } from "./WorkCoverBadges";
+import { OfflineCardBadge, useOfflineCard } from "./OfflineCardBadge";
 import { isVoiceComicWork } from "../voiceComicAppCatalog";
 import { isLocalComicId } from "../../shared/voiceComics";
 import { isOfflineWorkId } from "../../shared/offline";
@@ -93,7 +94,9 @@ export const WorkCard = memo(function WorkCard({
   const title = work.title?.trim() || displayId;
   const progress = showProgress ? normalizeProgress(work.progress) : 0;
   const progressLabel = progress > 0 ? `播放进度 ${Math.round(progress)}%` : undefined;
-  const description = matchedAudio ? [`音轨 · ${matchedAudio}`, progressLabel].filter(Boolean).join("，") : progressLabel;
+  const cached = useOfflineCard(work.id);
+  const description = [matchedAudio && `音轨 · ${matchedAudio}`, progressLabel, cached && "有缓存"]
+    .filter(Boolean).join("，") || undefined;
   const progressLine = progress > 0 ? (
     <span aria-hidden="true" className="recent-cover-progress" style={{ width: `${progress}%` }} />
   ) : null;
@@ -151,6 +154,9 @@ export const WorkCard = memo(function WorkCard({
 
   return (
     <article
+      // Keep compact search results in place between input blur and the
+      // click on a title or cache badge outside the cover button.
+      tabIndex={window.dlsitePlayer?.isMobile ? -1 : undefined}
       data-recent-source={recent ? sourceKey : undefined}
       style={mac ? { contain: "layout style" } : undefined}
       className="work-card" data-context-menu="作品操作" data-context-copy={title} data-context-copy-label="复制标题"
@@ -186,7 +192,7 @@ export const WorkCard = memo(function WorkCard({
       {!selecting && <FavoriteButton work={work} label={actionTitle} />}
       <div className="work-card-body">
         <div className="work-card-title-row">
-          <strong title={title}>{title}</strong>
+          <strong title={title}>{cached && <OfflineCardBadge />}{title}</strong>
           {hasCollections && (
             <button type="button" className="work-collection-trigger" data-context-action="lists"
               aria-controls={anchor ? popupId : undefined} aria-expanded={!!anchor} aria-haspopup="dialog"

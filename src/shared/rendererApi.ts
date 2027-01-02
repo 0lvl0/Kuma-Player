@@ -19,10 +19,11 @@ export interface AppUpdates {
   hasBetaCode(): Promise<boolean>;
   check(channel: UpdateChannel, code?: string): Promise<UpdateRelease | null>;
   open(channel: UpdateChannel, target: UpdateTarget): Promise<null>;
-  desktop?: {
+  installer: {
+    kind: "desktop" | "android";
     download(channel: UpdateChannel, target: UpdateTarget): Promise<{ retained: boolean } | null>;
     cancel(channel: UpdateChannel): Promise<null>;
-    install(channel: UpdateChannel, target: UpdateTarget): Promise<null>;
+    install(channel: UpdateChannel, target: UpdateTarget): Promise<"permission" | "opened" | null>;
     onProgress(listener: (value: UpdateProgress) => void): () => void;
   };
 }
@@ -35,6 +36,7 @@ export interface RendererApi {
   platform?: string;
   isTauri?: boolean;
   appUpdates?: AppUpdates;
+  openReleases?: () => Promise<null>;
   setWindowAppearance?: (appearance: import("./appearance.js").Appearance) => Promise<void>;
   setVideoStatusBarHidden?: (hidden: boolean) => void;
   onAppearanceChange?: (listener: (value: unknown) => void) => () => void;
@@ -62,6 +64,7 @@ export interface RendererApi {
     onTrackCleared?: (listener: (id: number) => void) => () => void;
   };
   nativeGallerySwipes?: boolean;
+  onImagePan?: (listener: (phase: "start" | "move" | "end" | "cancel", distance: number) => void) => () => void;
   addCollectionWorks?: (collectionId: number, workIds: string[]) =>
     Promise<{ added: number; existing: number; failed: number }>;
   supportsMediaCache?: boolean;

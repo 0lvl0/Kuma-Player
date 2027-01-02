@@ -25,6 +25,17 @@
 .updates-title { justify-content: start; gap: 3px 14px; }
 .updates-title .settings-card-title { font-size: 15px; }
 .software-updates .updates-title .settings-version { text-align: start; }
+.updates-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 44px;
+  color: var(--settings-accent);
+  font-size: 14px;
+  font-weight: 600;
+  text-underline-offset: 3px;
+}
+.software-updates .settings-error { overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
 .settings-view .software-updates .settings-inline-field { grid-template-columns: auto minmax(96px, auto); }
 .updates-code .updates-row { justify-content: flex-start; align-items: flex-end; }
 .updates-code label { flex: 1 1 200px; max-width: 340px; }
@@ -43,6 +54,7 @@
 .updates-actions .settings-secondary-button:first-child { margin-inline-end: auto; }
 .mobile-app .software-updates :is(.settings-save-button, select) { min-height: 44px; }
 @container (max-width: 430px) {
+  .software-updates .updates-title:has(+ .updates-link) { flex-basis: 100%; }
   .updates-title { flex: 1; }
   .settings-view .software-updates :is(.settings-inline-field, .settings-toggle-field) {
     width: 100%;

@@ -35,7 +35,7 @@ export function MobileLists({ creating = false, favoriteCount, collections, onNa
         <Heart size={22} weight="fill" aria-hidden="true" />我喜欢的<small>{favoriteCount}</small>
       </button></div>
       {showOffline && <div><button type="button" onClick={() => navigate("offline")}>
-        <DownloadSimple size={22} aria-hidden="true" />离线下载
+        <DownloadSimple size={22} aria-hidden="true" />本地缓存
       </button></div>}
       <form onSubmit={event => {
         event.preventDefault();

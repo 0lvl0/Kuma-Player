@@ -43,11 +43,13 @@ function host(platform = "darwin", allowAutomaticCheck = true) {
     onProgress(listener: typeof progress) { progress = listener; return () => {}; },
   };
   const isMobile = platform === "ios" || platform === "android";
-  const { check, open, hasBetaCode, currentVersion, cancelCheck, ...desktop } = updates;
+  const { check, open, hasBetaCode, currentVersion, cancelCheck, ...installer } = updates;
   const appUpdates: AppUpdates = { check, open, hasBetaCode, currentVersion, cancelCheck,
-    allowAutomaticCheck, desktop: isMobile ? undefined : desktop };
-  vi.stubGlobal("dlsitePlayer", { isTauri: true, platform, isMobile, appUpdates });
-  return { ...updates, resume, progress: (value: UpdateProgress) => progress(value) };
+    allowAutomaticCheck, installer: { ...installer, kind: isMobile ? "android" : "desktop" } };
+  const openReleases = vi.fn().mockResolvedValue(null);
+  vi.stubGlobal("dlsitePlayer", { isTauri: true, platform, isMobile, openReleases,
+    appUpdates: platform === "ios" || platform === "linux" ? undefined : appUpdates });
+  return { ...updates, openReleases, resume, progress: (value: UpdateProgress) => progress(value) };
 }
 
 afterEach(() => {
@@ -58,8 +60,81 @@ afterEach(() => {
 });
 
 describe("软件更新", () => {
-  it.each(["ios", "android"])("%s 在确认后前往下载，避免走桌面安装流程", async platform => {
-    const updates = host(platform);
+  it.each(["ios", "linux"])("%s 直接打开发布页，不检查更新、读取访问码或显示旧红点", async platform => {
+    vi.useFakeTimers();
+    localStorage.setItem("updates.channel", "beta");
+    const api = host(platform);
+    const view = render(shell(false));
+    await advance(30_000);
+    view.rerender(shell());
+    expect(screen.getByText("版本 0.3.0 · Build 8")).toBeVisible();
+    expect(screen.queryByText("检查更新")).toBeNull();
+    expect(screen.queryByText("更新渠道")).toBeNull();
+    expect(screen.queryByText("自动检查更新")).toBeNull();
+    expect(screen.queryByTitle("设置，有可用更新")).toBeNull();
+    expect(api.hasBetaCode).not.toHaveBeenCalled();
+    expect(api.check).not.toHaveBeenCalled();
+    const link = screen.getByRole("link", { name: "GitHub Releases" });
+    expect(link).toHaveAttribute("href", "https://github.com/0lvl0/Kuma-Player/releases");
+    if (platform === "ios") expect(screen.getByText(/自签名后侧载安装/)).toHaveTextContent("IPA");
+    else expect(screen.queryByText(/Apple 账户/)).toBeNull();
+    api.openReleases.mockRejectedValueOnce(new Error("failed"));
+    await act(async () => { expect(fireEvent.click(link)).toBe(false); });
+    expect(screen.getByRole("alert")).toHaveTextContent(link.getAttribute("href")!);
+    await act(async () => { fireEvent.click(link); });
+    expect(api.openReleases.mock.calls).toEqual([[], []]);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("Android 下载校验后请求安装授权，返回后无需重新下载即可打开系统安装器", async () => {
+    const api = host("android");
+    const download = pending<null>();
+    api.download.mockReturnValueOnce(download.promise);
+    api.install.mockResolvedValueOnce("permission").mockResolvedValue("opened");
+    render(shell());
+    await click("检查更新");
+    await click("下载并安装");
+    act(() => api.progress({ downloaded: 1, total: 4 }));
+    expect(screen.getByText("25%")).toBeVisible();
+    expect(api.install).not.toHaveBeenCalled();
+    await act(async () => download.resolve(null));
+    expect(api.install.mock.calls).toEqual([["stable", release]]);
+    expect(screen.getByRole("status")).toHaveTextContent("允许 Kuma Player 安装应用");
+    await click("继续安装");
+    expect(api.install).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole("status")).toHaveTextContent("系统安装器中确认更新");
+    expect(button("继续安装")).toBeEnabled();
+    expect(api.download).toHaveBeenCalledOnce();
+    expect(api.open).not.toHaveBeenCalled();
+    expect(prepare).not.toHaveBeenCalled();
+    api.check.mockResolvedValueOnce({ ...release, build: 2 });
+    await click("检查更新");
+    expect(screen.queryByText("继续安装")).toBeNull();
+    expect(button("下载并安装")).toBeEnabled();
+    expect(screen.getByText("正式版 0.3.1 · Build 2")).toBeVisible();
+  });
+
+  it("Android 取消下载和校验失败都不会触发安装，清除失效 APK 后可以重新下载", async () => {
+    const api = host("android");
+    const download = pending<null>();
+    api.download.mockReturnValueOnce(download.promise).mockRejectedValueOnce(new Error("文件损坏"));
+    render(shell());
+    await click("检查更新");
+    await click("下载并安装");
+    await click("取消下载");
+    await act(async () => download.resolve(null));
+    expect(api.cancel).toHaveBeenCalledWith("stable");
+    await click("下载并安装");
+    expect(screen.getByRole("alert")).toHaveTextContent("文件损坏");
+    expect(api.install).not.toHaveBeenCalled();
+    api.install.mockRejectedValueOnce(new Error("更新包校验失败，已停止安装。请重新下载。"));
+    await click("下载并安装");
+    expect(button("下载并安装")).toBeEnabled();
+    expect(screen.getByRole("alert")).toHaveTextContent("请重新下载");
+  });
+
+  it("Android 可手动打开下载页，不走桌面重启流程", async () => {
+    const updates = host("android");
     render(shell());
     await click("检查更新");
     expect(screen.getByText(release.notes)).toBeInTheDocument();
@@ -67,7 +142,7 @@ describe("软件更新", () => {
     expect(screen.queryByRole("button", { name: "仅下载" })).toBeNull();
     expect(screen.queryByRole("button", { name: "更新并重启" })).toBeNull();
     expect(updates.open).not.toHaveBeenCalled();
-    await click("前往下载");
+    await click("手动下载");
     expect(updates.open.mock.calls).toEqual([["stable", release]]);
     expect(updates.download).not.toHaveBeenCalled();
     expect(prepare).not.toHaveBeenCalled();
@@ -211,7 +286,7 @@ describe("软件更新", () => {
   it("重启时从本机读取保存状态，关闭自动检查也显示，错误的新码可以取消", async () => {
     localStorage.setItem("updates.channel", "beta");
     localStorage.setItem("updates.automatic", "false");
-    const updates = host("ios");
+    const updates = host("android");
     render(shell());
     expect(await screen.findByText("测试版访问码已保存到本机")).toBeVisible();
     expect(updates.check).not.toHaveBeenCalled();
@@ -266,7 +341,7 @@ describe("软件更新", () => {
   });
 
   it("切换渠道并离线检查时，迟到的本机版本仍能恢复当前渠道的上次说明", async () => {
-    const api = host("ios");
+    const api = host("android");
     localStorage.setItem("updates.automatic", "false");
     const view = render(shell());
     await click("检查更新");
@@ -292,7 +367,7 @@ describe("软件更新", () => {
   });
 
   it("本机版本返回前切换渠道，各自保留最新检查结果，包含暂无更新", async () => {
-    const api = host("ios");
+    const api = host("android");
     localStorage.setItem("updates.automatic", "false");
     const first = render(shell());
     await click("检查更新");
@@ -351,7 +426,7 @@ describe("软件更新", () => {
   });
 
   it("原生凭据已移除后，新保存的访问码不继承旧码的失效状态", async () => {
-    const api = host("ios");
+    const api = host("android");
     localStorage.setItem("updates.automatic", "false");
     api.check.mockRejectedValueOnce(new Error("请输入测试版访问码。"));
     render(shell());
@@ -505,7 +580,7 @@ describe("软件更新", () => {
 });
 
 describe("更新检查让位给用户操作", () => {
-  it.each(["win32", "darwin", "ios", "android"])("%s 可用同一请求手动接管慢检查，也能立即切换渠道", async platform => {
+  it.each(["win32", "darwin", "android"])("%s 可用同一请求手动接管慢检查，也能立即切换渠道", async platform => {
     vi.useFakeTimers();
     const api = host(platform);
     const slow = pending<typeof release>();
@@ -542,7 +617,7 @@ describe("更新检查让位给用户操作", () => {
 
   it("后台失败恢复联网可再查，刷新失败保留上次说明，第二天保持应用打开也能检查", async () => {
     vi.useFakeTimers();
-    const api = host("ios");
+    const api = host("android");
     api.check.mockRejectedValueOnce(new Error("网络不可用"));
     const view = render(shell());
     await advance(15000);
@@ -575,7 +650,7 @@ describe("更新检查让位给用户操作", () => {
     await advance(15000);
     expect(screen.getByText(release.notes)).toBeVisible();
     api.check.mockResolvedValueOnce({ ...release, build: 2, notes: "已替换版本" });
-    await click("前往下载");
+    await click("手动下载");
     expect(api.open).not.toHaveBeenCalled();
     expect(screen.getByText("已替换版本")).toBeVisible();
     second.unmount();

@@ -40,7 +40,7 @@ function install(overrides: Record<string, () => unknown> = {}) {
     if (channel === channels.nasDownloadJobs) return [];
     if (channel === channels.nasDownloadInventory) return missing;
     if (channel === channels.nasDownloadPreview) return preview;
-    if (channel === channels.nasDownloadEnqueue) return { ...pending, state: "queued" };
+    if (channel === channels.nasDownloadEnqueue) return { ...pending, state: "queued", serverAccepted: true };
     throw new Error(channel);
   });
   window.dlsitePlayer = { supportsNasDownload: true, invoke: invoke as Window["dlsitePlayer"]["invoke"], on: vi.fn(() => vi.fn()) };
@@ -101,15 +101,83 @@ it.each([true, false])("原生模式使用 Kikoeru 目标，不需要独立服�
   expect(dialog).toHaveTextContent(target.rootFolderName);
   expect(dialog).toHaveTextContent(target.serviceUrl);
   expect(dialog).not.toHaveTextContent(target.independentServiceUrl);
-  expect(dialog).toHaveAccessibleDescription(/关闭播放器后，Kikoeru 会继续下载/);
+  expect(dialog).toHaveAccessibleDescription(/请等待服务端确认/);
+  expect(dialog).not.toHaveTextContent(/可关闭此页|可退出/);
   expect(dialog).toHaveAccessibleDescription(watcherEnabled ? /目录监控已开启/ : /目录监控未开启/);
   fireEvent.click(await within(dialog).findByRole("checkbox", { name: "选择 02.wav" }));
   fireEvent.click(within(dialog).getByRole("button", { name: "保存所选内容" }));
   await screen.findByRole("button", { name: "排队中" });
+  const hint = screen.getByRole("status");
+  expect(hint).toHaveTextContent(/Kikoeru 已接收任务。可关闭此页或退出播放器，服务端会继续下载/);
+  if (!watcherEnabled) expect(hint).toHaveTextContent(/目录监控未开启.*重新打开播放器.*扫描入库/);
   expect(invoke).toHaveBeenCalledWith(channels.nasDownloadPreview, source);
   expect(invoke).toHaveBeenCalledWith(channels.nasDownloadEnqueue, {
     ...source, manifestId: preview.manifestId, selectedPaths: ["01.wav"],
   });
+});
+
+it("提交中和未确认回执都不承诺可退出，刷新确认后才显示后台下载提示和当前文件进度", async () => {
+  let resolve!: (value: NasDownloadJob) => void;
+  const waiting: NasDownloadJob = { ...pending, state: "preparing", serverAccepted: false, completedFiles: 0 };
+  const invoke = install({
+    [channels.nasDownloadEnqueue]: () => new Promise(done => { resolve = done; }),
+    [channels.nasDownloadJobs]: vi.fn().mockResolvedValueOnce([]).mockResolvedValue([
+      { ...pending, state: "downloading", serverAccepted: true, totalFiles: 4, completedFiles: 1, currentFilePercent: 50 },
+    ]),
+  });
+  render(<NasSaveButton work={work} root={activeRoot} />);
+  fireEvent.click(await screen.findByRole("button", { name: "保存到自建库" }));
+  fireEvent.click(await screen.findByRole("button", { name: "保存所选内容" }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith(channels.nasDownloadEnqueue, expect.anything()));
+  expect(screen.getByRole("dialog")).toHaveTextContent(/暂时不要退出/);
+  expect(screen.getByRole("button", { name: "关闭下载内容选择" })).toBeDisabled();
+  await act(async () => resolve(waiting));
+  expect(screen.getByRole("button", { name: "等待服务端确认" })).toBeDisabled();
+  expect(screen.queryByText(/可关闭此页|可退出/)).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "刷新任务" }));
+  expect(await screen.findByText(/可关闭此页或退出播放器/)).toBeVisible();
+  expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "1.5");
+  expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuemax", "4");
+  expect(screen.getByText("当前文件约 50%")).toBeVisible();
+  expect(invoke.mock.calls.filter(([channel]) => channel === channels.nasDownloadEnqueue)).toHaveLength(1);
+});
+
+it("丢失的原生任务明确要求重新选择，不自动续传或扩大下载范围", async () => {
+  const lost = { ...pending, state: "failed", resubmitRequired: true, error: "Kikoeru 已无此任务。" };
+  const invoke = install({
+    [channels.nasDownloadJobs]: () => [lost],
+    [channels.nasDownloadInventory]: () => ({ ...missing, job: lost }),
+  });
+  render(<><Jobs config={target} /><NasSaveButton work={work} root={activeRoot} /></>);
+  expect(await screen.findByText(/请回到原作品页重新选择文件/)).toBeVisible();
+  expect(screen.queryByRole("button", { name: /重试下载/ })).toBeNull();
+  fireEvent.click(await screen.findByRole("button", { name: "重新选择文件" }));
+  const confirm = await screen.findByRole("button", { name: "保存所选内容" });
+  expect(confirm).toBeDisabled();
+  fireEvent.click(screen.getByRole("checkbox", { name: "选择 02.wav" }));
+  fireEvent.click(confirm);
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith(channels.nasDownloadEnqueue, {
+    ...source, manifestId: preview.manifestId, selectedPaths: ["02.wav"],
+  }));
+  expect(invoke).not.toHaveBeenCalledWith(channels.nasDownloadRetry, expect.anything());
+});
+
+it.each(["unknown", "exists", "changed"])("重新提交丢失任务时再次检查库存和任务，阻止 %s", async result => {
+  const lost = { ...pending, state: "failed", resubmitRequired: true };
+  const before = { ...missing, job: lost };
+  const changed = result === "changed" ? { ...before, job: { ...lost, id: "other" } } : { ...before, state: result };
+  const invoke = install({
+    [channels.nasDownloadJobs]: () => [lost],
+    [channels.nasDownloadInventory]: vi.fn().mockResolvedValueOnce(before).mockResolvedValueOnce(before).mockResolvedValue(changed),
+  });
+  render(<NasSaveButton work={work} root={activeRoot} />);
+  fireEvent.click(await screen.findByRole("button", { name: "重新选择文件" }));
+  fireEvent.click(await screen.findByRole("checkbox", { name: "选择 01.wav" }));
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "保存所选内容" })); });
+  if (result === "unknown") expect(screen.getByRole("alert")).toHaveTextContent(/暂时无法确认/);
+  if (result === "exists") expect(screen.getByRole("button", { name: "已入库" })).toBeDisabled();
+  expect(invoke).not.toHaveBeenCalledWith(channels.nasDownloadEnqueue, expect.anything());
+  expect(invoke).not.toHaveBeenCalledWith(channels.nasDownloadRetry, expect.anything());
 });
 
 it("外部删除后，旧的已完成任务不阻止手动重新选择和保存，未知状态仍须先检查", async () => {
@@ -190,7 +258,7 @@ it("等待自动入库期间只轮询，超时后可重试入库，不重复下�
   const list = vi.fn().mockResolvedValueOnce([pending]).mockResolvedValue([{ ...pending, retryInSeconds: null, error: "超时" }]);
   const invoke = install({ [channels.nasDownloadJobs]: list, [channels.nasDownloadRetry]: () => ({ ...pending, state: "completed" }) });
   await act(async () => { render(<Jobs config={target} />); });
-  expect(screen.getByText("文件已保存，等待入库")).toBeVisible();
+  expect(screen.getByText("正在核对入库")).toBeVisible();
   expect(screen.queryByRole("button", { name: /重试入库/ })).toBeNull();
   await act(async () => vi.advanceTimersByTimeAsync(3000));
   await act(async () => { fireEvent.click(screen.getByRole("button", { name: /重试入库/ })); });
@@ -221,12 +289,15 @@ it.each([0, 2])("原生任务与详情都按文件数显示已处理进度 %i / 
   install({ [channels.nasDownloadJobs]: () => [{ ...pending, state: "downloading", totalFiles: 5, completedFiles,
     totalBytes: 100000, downloadedBytes: 0 }] });
   render(<><Jobs config={target} /><NasSaveButton work={work} root={activeRoot} /></>);
-  const progress = await screen.findByRole("progressbar", { name: `${pending.workId} 文件进度` });
-  expect(progress).toHaveAttribute("max", "5");
-  expect(progress).toHaveAttribute("value", String(completedFiles));
-  expect(screen.getByText(`已处理 ${completedFiles} / 5 个文件`)).toBeVisible();
+  expect(await screen.findByRole("button", { name: "下载中" })).toBeDisabled();
+  const bars = screen.getAllByRole("progressbar", { name: `${pending.workId} 文件进度` });
+  expect(bars).toHaveLength(2);
+  for (const bar of bars) {
+    expect(bar).toHaveAttribute("aria-valuemax", "5");
+    expect(bar).toHaveAttribute("aria-valuenow", String(completedFiles));
+  }
+  expect(screen.getAllByText(`已处理 ${completedFiles} / 5 个文件`)).toHaveLength(2);
   expect(screen.getByRole("listitem")).not.toHaveTextContent(/\d (B|KB|MB|GB)/);
-  expect(await screen.findByRole("button", { name: "下载中" })).toHaveAttribute("data-progress", `${completedFiles}/5`);
 });
 
 it("移出列表的记录按原生根目录隔离，旧独立服务继续按地址隔离", async () => {

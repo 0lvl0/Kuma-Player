@@ -10,10 +10,27 @@ use tokio_util::sync::CancellationToken;
 
 mod artwork;
 mod catalog;
+mod lookup;
 mod sizes;
 #[cfg(test)]
 mod tests;
 pub(crate) use catalog::recover;
+pub(crate) use lookup::playback_file;
+
+pub(crate) struct OfflinePlaybackFile {
+    pub(crate) work: u64,
+    pub(crate) slot: u64,
+    pub(crate) path: String,
+    pub(crate) size: u64,
+}
+
+// Keep stream URLs, grants and local storage paths out of progress snapshots.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProgressFile {
+    relative_path: String,
+    size_bytes: Option<u64>,
+}
 
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -24,8 +41,62 @@ struct Job {
     completed: usize,
     total: usize,
     bytes: u64,
+    file_bytes: u64,
+    file_size: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    job_id: Option<String>,
+    #[serde(skip)]
+    files: Vec<ProgressFile>,
     #[serde(skip)]
     cancel: CancellationToken,
+}
+
+impl Job {
+    // Publish the id with the final transfer order, never during preparation.
+    fn start(&mut self, files: Vec<ProgressFile>) {
+        self.job_id = Some(uuid::Uuid::new_v4().to_string());
+        self.total = files.len();
+        self.files = files;
+        self.select_current();
+    }
+
+    fn select_current(&mut self) {
+        self.file_bytes = 0;
+        if let Some(next) = self.files.get(self.completed) {
+            self.relative_path.clone_from(&next.relative_path);
+            self.file_size = next.size_bytes;
+        } else {
+            self.relative_path.clear();
+            self.file_size = None;
+        }
+    }
+
+    // Readers must never see the next index paired with the previous file.
+    fn committed(&mut self, size: u64, total_bytes: u64) {
+        self.files[self.completed].size_bytes = Some(size);
+        self.completed += 1;
+        self.bytes = total_bytes;
+        self.select_current();
+    }
+
+    fn progress(&self, request: &Value) -> Value {
+        let mut result = json!(self);
+        let Some(id) = self.job_id.as_deref() else {
+            return result;
+        };
+        let known = request["knownCompleted"]
+            .as_u64()
+            .filter(|&n| n <= self.completed as u64 && request["knownJobId"].as_str() == Some(id));
+        if let Some(known) = known {
+            let added = &self.files[known as usize..self.completed];
+            if !added.is_empty() {
+                result["completedSizes"] = added.iter().map(|f| json!(f.size_bytes)).collect();
+            }
+        } else {
+            result["files"] = json!(self.files);
+        }
+        result
+    }
 }
 
 #[derive(Default)]
@@ -66,7 +137,7 @@ pub(super) fn directory(core: &Core) -> Fallible<PathBuf> {
         .join("KumaOffline"))
 }
 
-pub(super) fn present(path: &str, size: u64) -> bool {
+pub(crate) fn present(path: &str, size: u64) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == size)
 }
 
@@ -78,6 +149,9 @@ fn local_id(scope: &str, remote: &str) -> String {
 pub(super) async fn dispatch(core: &Arc<Core>, p: Value) -> Fallible<Value> {
     let state = &core.offline;
     match p["op"].as_str() {
+        Some("matches") => {
+            with_catalog(core, move |_, db| lookup::matches(db, &p["workIds"])).await
+        }
         Some("summary") if p["verify"] != true => with_catalog(core, catalog::summary).await,
         Some("list" | "summary") => {
             let summary = p["op"] == "summary";
@@ -95,7 +169,9 @@ pub(super) async fn dispatch(core: &Arc<Core>, p: Value) -> Fallible<Value> {
             tokio::task::spawn_blocking(move || catalog::list(&core, filter, summary)).await?
         }
         Some("sizes" | "cancelSizes") => sizes::dispatch(core, &p).await,
-        Some("progress") => Ok(json!(*lock(&state.job)?)),
+        Some("progress") => Ok(lock(&state.job)?
+            .as_ref()
+            .map_or(Value::Null, |job| job.progress(&p))),
         Some("cancel") => {
             if let Some(job) = lock(&state.job)?.as_ref() {
                 if job.work_id == p["workId"] {
@@ -173,7 +249,7 @@ fn plan(
 ) -> Fallible<Plan> {
     let mut plan = vec![];
     let mut order = HashMap::new();
-    let indexed: HashSet<_> = saved.iter().map(|f| f.relative.as_str()).collect();
+    let indexed: HashMap<_, _> = saved.iter().map(|f| (f.relative.as_str(), f)).collect();
     let mut seen = HashSet::new();
     let mut expected = 0u64;
     for key in ["mediaFiles", "subtitleFiles"] {
@@ -184,7 +260,7 @@ fn plan(
             .drain(..)
         {
             let relative = required(&item["relativePath"], 32768)?;
-            if wanted.contains_key(relative) || indexed.contains(relative) {
+            if wanted.contains_key(relative) || indexed.contains_key(relative) {
                 order.insert(relative.to_owned(), order.len());
             }
             let Some(id) = wanted.get(relative) else {
@@ -201,7 +277,15 @@ fn plan(
             {
                 return Err("文件目录已变化或存在同名文件，请重新选择。".into());
             }
-            if indexed.contains(relative) && !missing.contains(relative) {
+            if let Some(old) = indexed
+                .get(relative)
+                .filter(|_| !missing.contains(relative))
+            {
+                if !lookup::compatible(&old.kind, old.size, old.remote_id.as_deref(), kind, &item) {
+                    return Err(
+                        "同一路径已有不同版本，请先在「本地缓存」中移除旧文件再重新缓存。".into(),
+                    );
+                }
                 continue;
             }
             expected = expected.saturating_add(item["sizeBytes"].as_u64().unwrap_or_default());
@@ -278,6 +362,18 @@ async fn download(core: &Arc<Core>, p: Value) -> Fallible<Value> {
     }
     transfer::check_space(&dir, expected)?;
     plan.sort_by_key(|f| f["type"] != "audio" && f["type"] != "video");
+    let files = plan
+        .iter()
+        .map(|item| {
+            Ok(ProgressFile {
+                relative_path: required(&item["relativePath"], 8192)?.to_owned(),
+                size_bytes: item["sizeBytes"].as_u64().filter(|n| *n > 0),
+            })
+        })
+        .collect::<Fallible<Vec<_>>>()?;
+    if let Some(job) = lock(&core.offline.job)?.as_mut() {
+        job.start(files);
+    }
     let order = Arc::new(order);
     let mut added = 0;
     let files = async {
@@ -286,15 +382,15 @@ async fn download(core: &Arc<Core>, p: Value) -> Fallible<Value> {
         let mut total = 0u64;
         for track in &plan {
             let relative = required(&track["relativePath"], 8192)?.to_owned();
-            if let Some(job) = lock(&core.offline.job)?.as_mut() {
-                job.relative_path.clone_from(&relative);
-                job.completed = added;
-                job.total = plan.len();
-            }
-            let progress = |n| {
+            let progress = |n, expected| {
                 if let Ok(mut job) = core.offline.job.lock() {
                     if let Some(job) = job.as_mut() {
                         job.bytes = total + n;
+                        job.file_bytes = n;
+                        if job.file_size != expected {
+                            job.file_size = expected;
+                            job.files[job.completed].size_bytes = expected;
+                        }
                     }
                 }
             };
@@ -306,6 +402,7 @@ async fn download(core: &Arc<Core>, p: Value) -> Fallible<Value> {
             let file = IndexedFile {
                 relative,
                 kind: required(&track["type"], 16)?.to_owned(),
+                remote_id: Some(required(&track["id"], 8192)?.to_owned()),
                 duration: track["durationMs"].as_u64(),
                 size,
                 ..Default::default()
@@ -333,6 +430,9 @@ async fn download(core: &Arc<Core>, p: Value) -> Fallible<Value> {
             .await?;
             total += size;
             added += 1;
+            if let Some(job) = lock(&core.offline.job)?.as_mut() {
+                job.committed(size, total);
+            }
         }
         Fallible::Ok(())
     };

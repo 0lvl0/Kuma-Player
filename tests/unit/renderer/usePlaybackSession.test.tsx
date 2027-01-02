@@ -192,12 +192,43 @@ describe("usePlaybackSession", () => {
     expect(result.current.queueActions.workFor?.(video.mediaFiles[0])?.label).toBe("RJ123456");
   });
 
+  it("默认队列先按目录再按文件名自然排序，切歌、刷新和续播共用同一顺序", () => {
+    const first = media("CD2/2.wav"), second = media("CD2\\10.wav");
+    const child = media("CD2/Bonus/1.wav"), last = media("CD10/1.wav");
+    const album = work([last, second, child, first]);
+    const { result } = renderHook(() => usePlaybackSession());
+    act(() => result.current.start({ work: album, track: first }));
+    expect(result.current.session?.queue).toEqual([first, second, child, last]);
+    expect(result.current.canPrevious).toBe(false);
+    act(() => result.current.next());
+    expect(result.current.session?.track).toBe(second);
+    expect(album.mediaFiles).toEqual([last, second, child, first]);
+
+    const added = media("CD2/3.wav");
+    const renewed = { ...second, url: second.url + "?new" };
+    const updated = work([child, added, last, renewed, first]);
+    const expected = [first, added, renewed, child, last];
+    act(() => result.current.reconcileWorks([updated]));
+    expect(result.current.session?.queue).toEqual(expected);
+    expect(result.current.session?.track).toBe(renewed);
+    expect(result.current.session?.queueIndex).toBe(2);
+    act(() => result.current.queueActions.cycleRepeat!());
+    rememberPlayback(result.current.session!);
+    act(() => result.current.stop());
+    const target = resumeTarget(updated)!;
+    expect(target).toEqual({ label: "从第 3 轨继续", track: renewed });
+    act(() => result.current.start({ work: updated, track: target.track }));
+    expect(result.current.session).toMatchObject({ queue: expected, queueIndex: 2, repeatMode: "all" });
+    act(() => result.current.next());
+    expect(result.current.session?.track).toBe(child);
+  });
+
   it("文件点播替换已有临时队列，刷新和还原不引入子目录，也不覆盖作品的手动顺序", () => {
     const [a, b, child] = ["A/1.wav", "A/2.wav", "A/YES/3.wav"].map(name => media(name));
     const album = work([a, child, b]);
     const { result } = renderHook(() => usePlaybackSession());
     act(() => result.current.start({ work: album, track: child }));
-    act(() => result.current.queueActions.move(1, 0));
+    act(() => result.current.queueActions.move(2, 0));
     // The player commits legacy history only after a successful start.
     rememberPlayback(result.current.session!);
     act(() => result.current.enqueue({ ...album, id: "other" }, media("other.wav"), "next"));
@@ -488,7 +519,7 @@ describe("usePlaybackSession", () => {
     const fresh = files.map((file, i) => ({ ...file, id: "new-" + i, path: "/fresh/" + i, url: "https://fresh/" + i }));
     const updated = work(fresh);
     const target = resumeTarget(updated);
-    expect(target).toEqual({ label: "从第 2 轨继续", track: fresh[1] });
+    expect(target).toEqual({ label: "从第 3 轨继续", track: fresh[1] });
     const { result } = renderHook(() => usePlaybackSession());
     act(() => result.current.start({ work: updated, track: target!.track }));
     expect(result.current.session?.queue.map(track => track.relativePath)).toEqual(order);
@@ -498,12 +529,13 @@ describe("usePlaybackSession", () => {
     act(() => result.current.next());
     expect(result.current.session?.track.relativePath).toBe(order[3]);
     act(() => result.current.queueActions.restore!());
-    expect(result.current.session?.queue).toEqual([fresh[4], ...fresh.slice(0, 4)]);
+    const manual = [fresh[4], fresh[3], fresh[0], fresh[1], fresh[2]];
+    expect(result.current.session?.queue).toEqual(manual);
     rememberPlayback(result.current.session!);
     act(() => result.current.stop());
     act(() => result.current.start({ work: updated, track: fresh[0] }));
     expect(result.current.queueActions.restore).toBeUndefined();
-    expect(result.current.session?.queue).toEqual([fresh[4], ...fresh.slice(0, 4)]);
+    expect(result.current.session?.queue).toEqual(manual);
     expect(result.current.session?.track).toBe(fresh[0]);
   });
 
@@ -541,8 +573,8 @@ describe("usePlaybackSession", () => {
     expect(result.current.session?.queue).toHaveLength(3);
     expect(result.current.session?.track).toBe(second);
     act(() => result.current.queueActions.restore!());
-    expect(result.current.session?.queue).toEqual(updated.mediaFiles);
-    expect(result.current.session?.queueIndex).toBe(1);
+    expect(result.current.session?.queue).toEqual([files[2], updated.mediaFiles[3], first, second]);
+    expect(result.current.session?.queueIndex).toBe(3);
   });
 
   it("列表循环沿用去重和手动调整后的顺序，切换循环模式不改变队列", () => {
@@ -615,7 +647,7 @@ describe("usePlaybackSession", () => {
     } finally {
       random.mockRestore();
     }
-    expect(result.current.session?.queue).toEqual([current, second, extra, first]);
+    expect(result.current.session?.queue).toEqual([current, second, first, extra]);
     expect(result.current.session?.track).toBe(current);
     expect(result.current.canPrevious).toBe(false);
     act(() => result.current.next());
@@ -623,10 +655,10 @@ describe("usePlaybackSession", () => {
     act(() => result.current.previous());
     expect(result.current.session?.track).toBe(current);
     act(() => result.current.start({ work: album, track: first }));
-    expect(result.current.session?.queue).toEqual([current, second, extra, first]);
-    expect(result.current.session?.queueIndex).toBe(3);
+    expect(result.current.session?.queue).toEqual([current, second, first, extra]);
+    expect(result.current.session?.queueIndex).toBe(2);
     act(() => result.current.queueActions.restore!());
-    expect(result.current.session?.queue).toEqual(files.slice(0, -1));
+    expect(result.current.session?.queue).toEqual([files[0], extra, files[1], second, first, current, files[2], files[7]]);
     expect(result.current.session?.track).toBe(first);
     expect(album.mediaFiles).toEqual(files);
   });
@@ -637,6 +669,7 @@ describe("usePlaybackSession", () => {
     }));
     const { result } = renderHook(() => usePlaybackSession());
     act(() => result.current.start({ work: work(tracks), track: tracks[3] }));
+    act(() => result.current.queueActions.move(3, 0));
     act(() => result.current.queueActions.move(4, 0));
     expect(result.current.session?.queueIndex).toBe(4);
     act(() => result.current.queueActions.shuffle!());
@@ -651,7 +684,7 @@ describe("usePlaybackSession", () => {
     expect(result.current.session?.queueIndex).toBe(1);
     expect(result.current.session?.track).toBe(refreshed[3]);
     act(() => result.current.queueActions.restore!());
-    expect(result.current.session?.queue).toEqual([refreshed[4], ...refreshed.slice(0, 4)]);
+    expect(result.current.session?.queue).toEqual([refreshed[4], refreshed[1], refreshed[2], refreshed[0], refreshed[3]]);
     expect(result.current.session?.queueIndex).toBe(4);
     expect(result.current.session?.track).toBe(refreshed[3]);
     expect(result.current.canNext).toBe(false);

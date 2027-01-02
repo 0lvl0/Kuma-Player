@@ -239,7 +239,12 @@ class Worker:
                         message = message.rstrip("。") + "，将在 5 分钟后自动重试。"
                     elif job["committed"]:
                         message = message.rstrip("。") + "，请检查后手动重试。"
+                    # Transfers are serial. Count only an unfinished active file,
+                    # never later entries or failures during preparation/publication.
+                    failed_file = job["state"] == "downloading" and any(
+                        item["path"] == job["currentFile"] and not item["done"] for item in job["files"])
                     self.store.update(job_id, state="scan_pending" if job["committed"] else "failed",
+                                      failedFiles=int(failed_file),
                                       error=message, currentFile=None, nextAttempt=time.time() + 300, autoRetry=temporary,
                                       scanRequiresAction=job["committed"] and not temporary, scanTimeouts=0)
 
@@ -388,7 +393,7 @@ class Worker:
             raise DownloadError("剩余空间不足以完整保存此作品。")
         job_root = secure_directory(self.config.staging / job_id)
         payload = secure_directory(job_root / "payload")
-        self.update(job_id, state="downloading")
+        self.update(job_id, state="downloading", currentFile=None)
         with SafeTree(job_root) as tree:
             for relative in job.get("directories", []):
                 # parent() creates every directory component; sentinel itself is never created.

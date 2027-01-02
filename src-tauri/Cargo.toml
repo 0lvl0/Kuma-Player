@@ -1,6 +1,6 @@
 [package]
 name = "kuma-tauri"
-version = "0.3.2"
+version = "0.3.3"
 edition = "2021"
 license = "AGPL-3.0-only"
 publish = false
@@ -45,6 +45,7 @@ custom-protocol = ["tauri/custom-protocol"]
 [dev-dependencies]
 tauri = { version = "2", features = ["test"] }
 tempfile = "3"
+sha2 = "0.10"
 
 [[test]]
 name = "windows-audio"
@@ -59,7 +60,11 @@ block2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSEvent", "NSWindow", "block2", "objc2-core-foundation"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { version = "0.62", features = ["Data_Xml_Dom", "UI_Notifications"] }
+windows = { version = "0.62", features = [
+    "Data_Xml_Dom", "UI_Notifications",
+    "Win32_Devices_HumanInterfaceDevice", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [target.'cfg(target_os = "windows")'.dev-dependencies]
 windows = { version = "0.62", features = ["Foundation", "Media_Playback", "Media_Core", "Win32_System_WinRT"] }
@@ -67,3 +72,5 @@ windows = { version = "0.62", features = ["Foundation", "Media_Playback", "Media
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
 ndk-context = "0.1"
+sha2 = "0.10"
+tempfile = "3"

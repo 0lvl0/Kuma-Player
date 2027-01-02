@@ -74,7 +74,7 @@ if (build !== nextBuild) writeFileSync(gradle, nextBuild)
 const xml = readFileSync(manifest, 'utf8')
 let withPermissions = xml
 for (const permission of ['ACCESS_LOCAL_NETWORK', 'ACCESS_NETWORK_STATE', 'FOREGROUND_SERVICE',
-  'FOREGROUND_SERVICE_MEDIA_PLAYBACK', 'WAKE_LOCK']) {
+  'FOREGROUND_SERVICE_MEDIA_PLAYBACK', 'WAKE_LOCK', 'REQUEST_INSTALL_PACKAGES']) {
   const name = 'android.permission.' + permission
   if (!withPermissions.includes('android:name="' + name + '"')) {
     withPermissions = withPermissions.replace('<application', `<uses-permission android:name="${name}" />\n\n    <application`)

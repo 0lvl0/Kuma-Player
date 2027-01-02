@@ -6,6 +6,7 @@ import { queueRowKey } from "../queueRowKey";
 import { noteQueueEdit } from "../queueEdit";
 import { queueWorkLookup } from "../queueWork";
 import { shuffleAudioQueue } from "../shuffleAudioQueue";
+import { naturalPlayback } from "../trackOrder";
 
 export type PlayableMediaItem = LibraryMediaItem & { type: "audio" | "video" };
 export type RepeatMode = "off" | "all" | "one";
@@ -66,7 +67,7 @@ function refreshSession(current: PlaybackSession, work: LibraryWorkSummary, sele
   webTrack?: LibraryMediaItem | null): PlaybackSession | null {
   const active = current.work.id === work.id;
   if (!active && !current.owners) return null;
-  const available = work.mediaFiles.filter(isPlayableMediaItem);
+  const available = naturalPlayback(work.mediaFiles);
   // Remote playback updates recent works on every track change. Refresh URLs
   // without replacing either the visible order or the one saved for restore.
   const uniqueIndex = (key: (item: PlayableMediaItem) => string) => {
@@ -262,7 +263,7 @@ export function usePlaybackSession() {
   const start = useCallback(({ work, track, queue, saved, fromFileTree, webSource, retainedEntry }: StartPlaybackOptions) => {
     if (!isPlayableMediaItem(track)) return;
 
-    const playableQueue = (queue ?? work.mediaFiles).filter(isPlayableMediaItem);
+    const playableQueue = queue ? queue.filter(isPlayableMediaItem) : naturalPlayback(work.mediaFiles);
     let queueIndex = playableQueue.indexOf(track);
     // Cloned rows lose object identity. Prefer the actual file over a
     // media identifier that can be shared by multiple directory entries.

@@ -56,7 +56,9 @@ it("合并快速勾选的未知项，补齐音轨、匹配字幕大小和空间�
   expect(submit()).toBeDisabled();
   rerender(<OfflineSelection {...props} availableBytes={138 * mib} />);
   fireEvent.click(submit());
-  expect(props.onDownload).toHaveBeenCalledExactlyOnceWith([song, { id: "known", relativePath: "02.wav" }, caption]);
+  expect(props.onDownload).toHaveBeenCalledExactlyOnceWith([
+    { ...song, sizeBytes: 36 * mib }, { id: "known", relativePath: "02.wav", sizeBytes: mib }, { ...caption, sizeBytes: 2048 },
+  ]);
 });
 
 it("查询失败时保留已选项，可单独重查缺失大小并重新判断空间", async () => {
@@ -145,7 +147,7 @@ it("默认全不选，按含 SE / 无 SE 版本和单轨勾选，字幕可独立
   fireEvent.click(select(sub.relativePath));
   fireEvent.click(submit());
   expect(props.onDownload).toHaveBeenCalledExactlyOnceWith([
-    { relativePath: "含 SE/MP3/01.mp3", id: "a1" }, { relativePath: sub.relativePath, id: "s1" },
+    { relativePath: "含 SE/MP3/01.mp3", id: "a1", sizeBytes: 2 * mib }, { relativePath: sub.relativePath, id: "s1", sizeBytes: 1024 },
   ]);
   fireEvent.click(screen.getByRole("button", { name: "清空选择" }));
   expect(submit()).toBeDisabled();
@@ -184,6 +186,9 @@ it("补充下载跳过已有、同名冲突、格式不支持和无编号的文�
     { relativePath: "含 SE/MP3/01.mp3", type: "audio", sizeBytes: 2 * mib },
   ]} />);
   fireEvent.click(screen.getByRole("button", { name: "展开 含 SE/MP3" }));
+  expect(screen.queryByRole("checkbox", { name: "选择 含 SE/MP3/01.mp3" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "显示已缓存" }));
+  fireEvent.click(screen.getByRole("button", { name: "展开 含 SE/MP3" }));
   for (const name of ["01.mp3", "03.aac", "04.mp3", "05.mp3"]) expect(select("含 SE/MP3/" + name)).toBeDisabled();
   expect(screen.getByText("已下载")).toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: /勾选匹配字幕/ }));
@@ -191,7 +196,7 @@ it("补充下载跳过已有、同名冲突、格式不支持和无编号的文�
   fireEvent.click(select("含 SE"));
   fireEvent.click(submit());
   expect(props.onDownload).toHaveBeenCalledExactlyOnceWith([
-    { relativePath: "含 SE/MP3/02.mp3", id: "a2" }, { relativePath: sub.relativePath, id: "s1" },
+    { relativePath: "含 SE/MP3/02.mp3", id: "a2", sizeBytes: mib }, { relativePath: sub.relativePath, id: "s1", sizeBytes: 1024 },
   ]);
 });
 

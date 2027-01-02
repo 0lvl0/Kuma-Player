@@ -11,7 +11,7 @@ import type { LibraryWorkSummary } from "../../../src/shared/types";
 
 const first: PlayableMediaItem = { type: "audio", path: "a", relativePath: "a.wav", url: "file:///a" };
 const next: PlayableMediaItem = {
-  type: "audio", path: "b", relativePath: "CD2/b.m4a", sizeBytes: 3100000,
+  type: "audio", id: "kikoeru:root-2:media:b", path: "b", relativePath: "CD2/b.m4a", sizeBytes: 3100000,
   url: "https://audio.test/download", streamUrl: "https://audio.test/stream",
 };
 const work: LibraryWorkSummary = {
@@ -24,7 +24,7 @@ const session: PlaybackSession = {
   work, track: first, queueIndex: 0, queue: [first, next], repeatMode: "off", owners: new Map([[next, remote]]),
 };
 const candidate = {
-  workId: remote.id, url: next.streamUrl!, relativePath: next.relativePath, sizeBytes: next.sizeBytes, type: "audio" as const,
+  workId: remote.id, mediaId: next.id, url: next.streamUrl!, relativePath: next.relativePath, sizeBytes: next.sizeBytes, type: "audio" as const,
 };
 const plan = (generation: number): PlaybackPlan => ({
   generation, previousIndex: null, nextIndex: 1, advanceIndex: 1, loopCurrent: false, restartOnAdvance: false,

@@ -33,6 +33,7 @@ fn selection() -> Selection {
 enum Transfer {
     Running,
     Stopped,
+    Failed,
     #[default]
     Finished,
 }
@@ -46,11 +47,14 @@ struct Server {
     manual_scan: bool,
     scans: usize,
     lost: bool,
+    lost_reply: bool,
     hidden_polls: usize,
     transfer: Transfer,
     preexisting: bool,
     tracks_read: usize,
     complete_tracks: bool,
+    attachments: Vec<Value>,
+    progress: String,
     unexpected: Vec<String>,
 }
 
@@ -62,7 +66,8 @@ impl Server {
             "id":id,"code":submission["code"],
             "rootFolderName":submission["rootFolderName"],"host":submission["host"],
             "treeTracks":submission["treeTracks"],"finished":self.transfer != Transfer::Running,
-            "stop":self.transfer == Transfer::Stopped,"error":false,"status":PRIVATE
+            "stop":self.transfer == Transfer::Stopped,"error":self.transfer == Transfer::Failed,
+            "status":format!("{PRIVATE}{}", self.progress)
         }))
     }
 
@@ -121,6 +126,9 @@ impl Server {
                     uuid::Uuid::new_v4().to_string()
                 });
                 self.posts.push(serde_json::from_slice(&body).unwrap());
+                if self.lost_reply {
+                    return StatusCode::BAD_GATEWAY.into_response();
+                }
                 // The server accepts a task without returning its id.
                 json!({"success":true})
             }
@@ -149,6 +157,10 @@ impl Server {
                 if !self.complete_tracks {
                     tracks[0]["children"].as_array_mut().unwrap().pop();
                 }
+                tracks
+                    .as_array_mut()
+                    .unwrap()
+                    .extend(self.attachments.clone());
                 tracks
             }
             _ => {
@@ -265,6 +277,9 @@ async fn watcher_confirms_all_audio_paths_and_keeps_only_our_task() {
     let mut fixture = Fixture::new().await;
     assert_eq!(fixture.jobs().await, json!([]));
     let submitted = fixture.submit().await.unwrap();
+    assert_eq!(submitted["serverAccepted"], true);
+    assert!(submitted.get("succeededFiles").is_none());
+    assert!(submitted.get("failedFiles").is_none());
     assert!(!submitted.to_string().contains(PRIVATE));
     timeout(Duration::from_secs(8), async {
         while fixture.state.lock().unwrap().tracks_read == 0 {
@@ -286,6 +301,9 @@ async fn watcher_confirms_all_audio_paths_and_keeps_only_our_task() {
     assert_eq!(saved[0]["id"], submitted["id"]);
     assert_eq!(saved[0]["state"], "completed");
     assert_eq!(saved[0]["completedFiles"], 2);
+    assert_eq!(saved[0]["succeededFiles"], 2);
+    assert_eq!(saved[0]["failedFiles"], 0);
+    assert_eq!(saved[0]["serverAccepted"], true);
     assert!(!saved.to_string().contains(PRIVATE));
     let server = fixture.state.lock().unwrap();
     assert_eq!(server.posts.len(), 1);
@@ -293,6 +311,116 @@ async fn watcher_confirms_all_audio_paths_and_keeps_only_our_task() {
     assert_eq!(server.posts[0]["rootFolderName"], FOLDER);
     assert_eq!(server.posts[0]["treeTracks"], selection().tree);
     assert!(server.unexpected.is_empty(), "{:?}", server.unexpected);
+}
+
+#[tokio::test]
+async fn unlisted_attachments_are_unverified_even_after_media_is_indexed() {
+    let fixture = Fixture::new().await;
+    let mut files = selection();
+    for (name, kind) in [("cover.jpg", "image"), ("notes.txt", "text")] {
+        files.paths.push(name.into());
+        files.tree.as_array_mut().unwrap().push(json!({
+            "type":kind, "title":name, "mediaDownloadUrl":format!("{HOST}/{name}?sig={PRIVATE}")
+        }));
+    }
+    {
+        let mut server = fixture.state.lock().unwrap();
+        server.complete_tracks = true;
+        // Duplicate entries, an unrelated file and a same-name file at the
+        // wrong depth cannot take the place of the missing attachment.
+        server.attachments = vec![
+            json!({"type":"image","title":"cover.jpg"}),
+            json!({"type":"image","title":"cover.jpg"}),
+            json!({"type":"text","title":"other.txt"}),
+            json!({"type":"folder","title":"extra","children":[{"type":"text","title":"notes.txt"}]}),
+        ];
+    }
+    let source = json!({"workId":CODE,"sourceUrl":HOST});
+    super::submit(&fixture.core, &fixture.target, &source, files)
+        .await
+        .unwrap();
+    fixture.wait_for("completed").await;
+    let jobs = fixture.jobs().await;
+    assert_eq!(jobs[0]["totalFiles"], 4);
+    assert_eq!(jobs[0]["succeededFiles"], 3);
+    assert!(jobs[0].get("failedFiles").is_none());
+    assert_eq!(jobs[0]["downloadedBytes"], 0);
+    assert!(!jobs.to_string().contains(PRIVATE));
+    assert!(!jobs.to_string().contains("cover.jpg"));
+}
+
+#[tokio::test]
+async fn lost_submit_response_requires_matching_queue_entry_before_acceptance() {
+    let fixture = Fixture::new().await;
+    {
+        let mut server = fixture.state.lock().unwrap();
+        server.transfer = Transfer::Running;
+        server.lost_reply = true;
+        server.lost = true;
+    }
+    let submitted = fixture.submit().await.unwrap();
+    assert_eq!(submitted["serverAccepted"], false);
+    assert_eq!(submitted["state"], "preparing");
+    assert_eq!(fixture.jobs().await[0]["serverAccepted"], false);
+    fixture.state.lock().unwrap().lost = false;
+    fixture.wait_for("downloading").await;
+    let jobs = fixture.jobs().await;
+    assert_eq!(jobs[0]["serverAccepted"], true);
+    assert!(jobs[0]["error"].is_null());
+    assert_eq!(fixture.state.lock().unwrap().posts.len(), 1);
+}
+
+#[tokio::test]
+async fn progress_persists_between_files_and_retry_clears_old_result() {
+    let fixture = Fixture::new().await;
+    {
+        let mut server = fixture.state.lock().unwrap();
+        server.transfer = Transfer::Running;
+        server.progress = " [3/3files] [1 MB/4 MB]".into();
+    }
+    let submitted = fixture.submit().await.unwrap();
+    fixture.wait_for("downloading").await;
+    let jobs = fixture.jobs().await;
+    assert_eq!(jobs[0]["completedFiles"], 1);
+    assert_eq!(jobs[0]["currentFilePercent"], 25);
+    fixture.state.lock().unwrap().progress = " [3/3files] [3 MB/4 MB]".into();
+    timeout(Duration::from_secs(8), async {
+        while fixture.jobs().await[0]["currentFilePercent"] != 75 {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    {
+        let mut server = fixture.state.lock().unwrap();
+        server.transfer = Transfer::Failed;
+        server.preexisting = true;
+    }
+    fixture.wait_for("failed").await;
+    let jobs = fixture.jobs().await;
+    assert_eq!(jobs[0]["succeededFiles"], 1);
+    assert!(jobs[0].get("failedFiles").is_none());
+    assert!(jobs[0].get("currentFilePercent").is_none());
+    assert!(jobs[0].get("resubmitRequired").is_none());
+    fixture.state.lock().unwrap().complete_tracks = true;
+    let resumed = super::dispatch(
+        &fixture.core,
+        &fixture.target,
+        "retry",
+        &json!({"jobId":submitted["id"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resumed["completedFiles"], 0);
+    assert!(resumed.get("currentFilePercent").is_none());
+    assert!(resumed.get("succeededFiles").is_none());
+    fixture.wait_for("completed").await;
+    let server = fixture.state.lock().unwrap();
+    assert_eq!(server.posts.len(), 1);
+    assert_eq!(
+        server.controls,
+        [format!("/api/syncer/task/restart?id={REMOTE_ID}")]
+    );
 }
 
 #[tokio::test]
@@ -633,6 +761,8 @@ async fn live_watcher_change_sends_one_scoped_scan_and_rechecks_without_download
     .unwrap();
     let pending = fixture.jobs().await;
     assert_eq!(pending[0]["state"], "scan_pending");
+    assert_eq!(pending[0]["succeededFiles"], 1);
+    assert!(pending[0].get("failedFiles").is_none());
     assert!(pending[0]["error"].is_string());
     fixture.state.lock().unwrap().complete_tracks = true;
     super::dispatch(
@@ -659,6 +789,7 @@ async fn lost_task_is_not_reposted_after_server_restart() {
     fixture.wait_for("downloading").await;
     fixture.state.lock().unwrap().lost = true;
     fixture.wait_for("failed").await;
+    assert_eq!(fixture.jobs().await[0]["resubmitRequired"], true);
     assert!(super::dispatch(
         &fixture.core,
         &fixture.target,
@@ -670,6 +801,28 @@ async fn lost_task_is_not_reposted_after_server_restart() {
     let server = fixture.state.lock().unwrap();
     assert_eq!(server.posts.len(), 1);
     assert!(server.controls.is_empty());
+}
+
+#[tokio::test]
+async fn explicit_resubmission_checks_for_a_reappearing_task_before_posting() {
+    let fixture = Fixture::new().await;
+    fixture.state.lock().unwrap().transfer = Transfer::Running;
+    let submitted = fixture.submit().await.unwrap();
+    fixture.wait_for("downloading").await;
+    fixture.state.lock().unwrap().lost = true;
+    fixture.wait_for("failed").await;
+    fixture.state.lock().unwrap().lost = false;
+    let recovered = fixture.submit().await.unwrap();
+    assert_eq!(recovered["id"], submitted["id"]);
+    assert_eq!(recovered["state"], "downloading");
+    assert!(recovered.get("resubmitRequired").is_none());
+    assert_eq!(fixture.state.lock().unwrap().posts.len(), 1);
+    fixture.state.lock().unwrap().remote_id = None;
+    fixture.wait_for("failed").await;
+    let replacement = fixture.submit().await.unwrap();
+    assert_ne!(replacement["id"], submitted["id"]);
+    fixture.wait_for("downloading").await;
+    assert_eq!(fixture.state.lock().unwrap().posts.len(), 2);
 }
 
 #[tokio::test]
@@ -737,38 +890,66 @@ fn sync_progress_counts_leaves_and_never_publishes_status_text() {
         {},{},{}
     ]));
     assert_eq!(order.leaves, [2, 5, 6, 7, 8, 9]);
-    assert_eq!(order.processed("a [5/9files] [31 MB/47.2 MB]"), Some(1));
-    assert_eq!(order.processed("a [5/9files] finished one file"), Some(2));
-    assert_eq!(order.processed("a [9/9files] [0 Bytes/1.4 GB]"), Some(5));
+    assert_eq!(
+        order.progress("a [5/9files] [31 MB/47.2 MB]"),
+        Some((1, Some(65)))
+    );
+    assert_eq!(
+        order.progress("a [5/9files] finished one file"),
+        Some((2, None))
+    );
+    assert_eq!(
+        order.progress("a [9/9files] [0 Bytes/1.4 GB]"),
+        Some((5, Some(0)))
+    );
+    assert_eq!(
+        order.progress("a [9/9files] [512 KB/1 MB]"),
+        Some((5, Some(50)))
+    );
+    assert_eq!(
+        order.progress("a [9/9files] [1 MB/1 MB]"),
+        Some((5, Some(100)))
+    );
     for invalid in [
         "a [3/9files] finished one file",
         "a [2/8files] finished one file",
         "a [10/9files] finished one file",
         "a [2/9files] failed",
+        "a [2/9files] [0 Bytes/0 Bytes]",
+        "a [2/9files] [2 MB/1 MB]",
+        "a [2/9files] [-1 KB/1 MB]",
+        "a [2/9files] [NaN Bytes/1 MB]",
+        "a [2/9files] [5 MB/10 MB] failed",
     ] {
-        assert_eq!(order.processed(invalid), None);
+        assert_eq!(order.progress(invalid), None);
     }
     let job = super::Job::new(&json!({"workId":CODE,"sourceUrl":HOST}), &selection()).unwrap();
     let mut legacy = serde_json::to_value(job).unwrap();
     legacy
         .as_object_mut()
         .unwrap()
-        .retain(|k, _| k != "order" && k != "processed");
+        .retain(|k, _| !matches!(k.as_str(), "order" | "processed" | "acknowledged"));
     let mut job: super::Job = serde_json::from_value(legacy).unwrap();
+    assert_eq!(job.public()["serverAccepted"], false);
     let mut task = json!({"id":REMOTE_ID, "treeTracks":selection().tree,
         "finished":false,"stop":false,"error":false});
-    for (status, done) in [
-        ("01 [2/3files] [1 MB/2 MB]", 0),
-        ("01 [2/3files] finished one file", 1),
-        ("02 [3/3files] [31 MB/47.2 MB]", 1),
-        ("stale [2/3files] [1 MB/2 MB]", 1),
-        ("02 [3/3files] finished one file", 2),
+    for (status, done, percent) in [
+        ("01 [2/3files] [1 MB/2 MB]", 0, Some(50)),
+        ("01 [2/3files] finished one file", 1, None),
+        ("02 [3/3files] [31 MB/47.2 MB]", 1, Some(65)),
+        ("stale [2/3files] [1 MB/2 MB]", 1, Some(65)),
+        ("stale [3/3files] [1 MB/47.2 MB]", 1, Some(65)),
+        ("02 [3/3files] finished one file", 2, None),
     ] {
         task["status"] = json!(format!("{PRIVATE}{status}"));
         job.observe(&task);
         let public = job.public();
         assert_eq!(public["state"], "downloading");
         assert_eq!(public["completedFiles"], done);
+        assert_eq!(public["serverAccepted"], true);
+        assert_eq!(public["currentFilePercent"], json!(percent));
+        assert!(public.get("succeededFiles").is_none());
+        assert!(public.get("failedFiles").is_none());
         assert_eq!(public["downloadedBytes"], 0);
         assert!(public["currentFile"].is_null());
         assert!(!public.to_string().contains(PRIVATE));

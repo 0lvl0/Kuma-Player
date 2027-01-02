@@ -7,6 +7,74 @@ describe("AppShell", () => {
     localStorage.clear();
   });
 
+  it.each([true, false])("移动端本地和在线入口按布局分组并高亮当前页，紧凑布局 %s", compact => {
+    vi.stubGlobal("dlsitePlayer", { isTauri: true, isMobile: true });
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: compact && query.includes("max-width"), addEventListener() {}, removeEventListener() {},
+    }));
+    try {
+      const onNavigate = vi.fn();
+      const shell = (activeView: string, showLocalLibrary = true, showOffline = true) =>
+        <AppShell activeView={activeView} onNavigate={onNavigate} showOffline={showOffline}
+          showVoiceComics showLocalLibrary={showLocalLibrary} player={null}><div /></AppShell>;
+      const app = render(shell("offline"));
+      const nav = within(screen.getByRole("navigation", { name: "资料库导航" }));
+      const current = () => nav.getByRole("button", { current: "page" });
+      expect(nav.getAllByRole("button").map(button => button.textContent)).toEqual(compact
+        ? ["最近播放", "本地", "在线库", "漫画", "设置"]
+        : ["最近播放", "已缓存", "ASMR.ONE", "Kikoeru", "漫画", "本机", "设置"]);
+      expect(current()).toHaveTextContent(compact ? "本地" : "已缓存");
+      app.rerender(shell("library"));
+      expect(current()).toHaveTextContent(compact ? "本地" : "本机");
+      fireEvent.click(current());
+      expect(onNavigate).toHaveBeenLastCalledWith(compact ? "offline" : "library");
+      app.rerender(shell("library", false));
+      expect(current()).toHaveTextContent("本地");
+      fireEvent.click(current());
+      expect(onNavigate).toHaveBeenLastCalledWith("offline");
+      app.rerender(shell("library", true, false));
+      fireEvent.click(current());
+      expect(onNavigate).toHaveBeenLastCalledWith("library");
+      app.rerender(shell("kikoeru"));
+      expect(current()).toHaveTextContent(compact ? "在线库" : "Kikoeru");
+      app.rerender(shell("asmr-playlists"));
+      expect(current()).toHaveTextContent(compact ? "在线库" : "ASMR.ONE");
+      app.rerender(shell("favorites"));
+      expect(current()).toHaveTextContent("最近播放");
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it("手机在线库默认进 ASMR.ONE，重启保留 Kikoeru，隐藏 Kikoeru 后恢复 ASMR.ONE", () => {
+    vi.stubGlobal("dlsitePlayer", { isTauri: true, isMobile: true });
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: query.includes("max-width"), addEventListener() {}, removeEventListener() {},
+    }));
+    try {
+      const onNavigate = vi.fn();
+      const shell = (activeView: string, showKikoeru = true) =>
+        <AppShell activeView={activeView} showKikoeru={showKikoeru} onNavigate={onNavigate} player={null}>
+          <div />
+        </AppShell>;
+      const enter = () => fireEvent.click(screen.getByRole("button", { name: "在线库" }));
+      const app = render(shell("recent"));
+      expect(screen.queryByRole("button", { name: "本地" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "漫画" })).toBeNull();
+      enter();
+      expect(onNavigate).toHaveBeenLastCalledWith("asmr");
+      app.rerender(shell("kikoeru"));
+      app.unmount();
+      const restarted = render(shell("recent"));
+      enter();
+      expect(onNavigate).toHaveBeenLastCalledWith("kikoeru");
+      restarted.rerender(shell("settings", false));
+      enter();
+      expect(onNavigate).toHaveBeenLastCalledWith("asmr");
+      restarted.rerender(shell("recent"));
+      enter();
+      expect(onNavigate).toHaveBeenLastCalledWith("asmr");
+    } finally { vi.unstubAllGlobals(); }
+  });
+
   it("触摸弹层后，列表从静止鼠标下经过不会恢复悬停，移动鼠标才恢复", () => {
     const { unmount } = render(<AppShell activeView="recent" onNavigate={vi.fn()} player={null}>
       <button>作品</button>

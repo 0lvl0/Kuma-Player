@@ -260,8 +260,12 @@ impl Service {
         let Some(saved) = core.secret(self.key())? else {
             return Ok(Profiles::default());
         };
+        self.parse_profiles(&saved)
+    }
+
+    fn parse_profiles(self, saved: &str) -> Result<Profiles, String> {
         let invalid = "保存的服务配置无效，请重新连接。";
-        let profiles: Profiles = serde_json::from_str(&saved).map_err(|_| invalid)?;
+        let profiles: Profiles = serde_json::from_str(saved).map_err(|_| invalid)?;
         if profiles.entries.iter().any(|(url, p)| {
             url != &p.url
                 || self.normalize(url).as_ref() != Ok(url)

@@ -86,19 +86,20 @@ function SlideArt({ url, alt, current, copy, measured }: {
   </>;
 }
 
-const CoverReel = memo(function CoverReel({ images, index, select, activate, label, fullscreen, pan }: {
+const CoverReel = memo(function CoverReel({ images, index, select, activate, label, close, pan }: {
   pan: RefObject<ReelPan | null>;
   activate?: () => void;
   label?: string;
-  fullscreen?: boolean;
+  close?: () => void;
   images: ReturnType<typeof useWorkGallery>["images"];
   index: number;
   select: (index: number) => void;
 }) {
   const reel = useRef<HTMLDivElement>(null);
+  const fullscreen = !!close;
   const stopPaging = useRef<(() => void) | null>(null);
   useImageZoom(reel, fullscreen ? images[index].url : undefined, ".mobile-slide[data-current=true] img",
-    () => stopPaging.current?.());
+    () => stopPaging.current?.(), close);
   const selected = useRef(index);
   const move = useRef<((image: number) => void) | null>(null);
   selected.current = index;
@@ -267,7 +268,7 @@ const CoverReel = memo(function CoverReel({ images, index, select, activate, lab
       <div className="mobile-reel" ref={reel} data-paged={count > 1 || undefined}
         data-windowed={windowed || undefined} style={windowed ? { "--pages": length } as CSSProperties : undefined}
         aria-label={label ?? "作品图片浏览器"}
-        aria-description={fullscreen ? "双击切换原图大小和适应屏幕，双指捏合缩放，放大后拖动查看" : undefined}
+        aria-description={fullscreen ? "左右滑动翻页，上下滑动或轻点退出。双击切换原图大小和适应屏幕，双指捏合缩放，放大后拖动查看" : undefined}
         role={activate ? "button" : undefined} tabIndex={activate ? 0 : undefined}
         onClick={activate}
         onKeyDown={event => {
@@ -392,10 +393,15 @@ function MobilePlayer(player: MobilePlayerProps & { compact: boolean }) {
     </header>
     {toggling && !compact && <div className="mobile-track mobile-cover-title" inert>{heading}</div>}
     <div className="mobile-player-stage" ref={stage} data-switching={moving || (compact && toggling && expanded) || undefined}>
+      {/* Reserve the live cover's grid cell without loading a second copy of the photo. */}
+      {fullscreen && <div className="mobile-artwork" aria-hidden="true">
+        <div className="mobile-art-return" data-paged={images.length > 1 || undefined} />
+      </div>}
       {fullscreen ? <ModalDialog className="mobile-art-viewer" titleId="art-viewer-title" onClose={closeArt}>
+        <div className="image-shade" aria-hidden="true" />
         <span hidden id="art-viewer-title">图片查看</span>
         <button type="button" aria-label="关闭图片查看" onClick={closeArt}><X size={22} /></button>
-        <CoverReel pan={pan} images={images} index={currentIndex} select={setIndex} fullscreen />
+        <CoverReel pan={pan} images={images} index={currentIndex} select={setIndex} close={closeArt} />
       </ModalDialog> : <CoverReel pan={pan} images={images} index={currentIndex} select={setIndex} activate={coverAction}
         label={coverAction ? coverAction === toggleReader ? "展开同步字幕" : "全屏查看图片" : undefined} />}
       <div className="mobile-track">{heading}</div>

@@ -1,5 +1,6 @@
 import { useEffectEvent, useLayoutEffect, useRef, type RefObject } from "react";
-import { galleryMagnify, type GalleryMagnify } from "./reelGesture";
+import { galleryMagnify, imagePan, reelAxis, type GalleryMagnify, type GalleryPan } from "./reelGesture";
+import { imageDismiss } from "./imageDismiss";
 
 type Point = { x: number; y: number };
 type Pose = Point & { scale: number };
@@ -40,9 +41,9 @@ function measure(view: HTMLElement, selector: string) {
 // The existing reels still own one-finger paging at fit. Listen before React
 // and the player's native pull handler so a pinch can take over a live swipe.
 export function useImageZoom(surface: RefObject<HTMLDivElement | null>, url: string | undefined,
-  selector: string, interruptPage?: () => void, close?: () => void) {
-  const interrupt = useEffectEvent(() => interruptPage?.());
-  const singleTap = useEffectEvent(() => close?.());
+  selector: string, interruptPage: () => void, close?: (swiped: boolean) => void) {
+  const interrupt = useEffectEvent(interruptPage);
+  const exit = useEffectEvent((swiped: boolean) => close?.(swiped));
   const reset = useRef<(() => void) | null>(null);
   const enabled = url !== undefined;
   useLayoutEffect(() => {
@@ -50,6 +51,12 @@ export function useImageZoom(surface: RefObject<HTMLDivElement | null>, url: str
     if (!enabled || !view) return;
     const controller = new AbortController();
     const { signal } = controller;
+    const dismiss = imageDismiss(view, selector, () => exit(true));
+    let axis: ReturnType<typeof reelAxis> = "pending";
+    let continuing = false;
+    let began = 0;
+    let pad: number | "tracking" | undefined;
+    let pair: Point[] | undefined;
     const contacts = new Map<number, Point>();
     let frame: ReturnType<typeof measure>;
     let pose = fit;
@@ -75,8 +82,15 @@ export function useImageZoom(surface: RefObject<HTMLDivElement | null>, url: str
       window.clearTimeout(timer);
       lastTap = undefined;
     };
+    const beginDismiss = (time: number) => {
+      clearTap();
+      interrupt();
+      dismiss.begin(time);
+    };
     const clear = () => {
       clearTap();
+      pad = undefined;
+      dismiss.reset();
       paint(fit);
       frame = gestureStart = undefined;
     };
@@ -101,7 +115,7 @@ export function useImageZoom(surface: RefObject<HTMLDivElement | null>, url: str
       lastTap = point;
       timer = window.setTimeout(() => {
         lastTap = undefined;
-        singleTap();
+        exit(false);
       }, tapWindow);
     };
     const fingers = () => {
@@ -115,10 +129,18 @@ export function useImageZoom(surface: RefObject<HTMLDivElement | null>, url: str
     };
     view.addEventListener("pointerdown", event => {
       if (event.button !== 0 || event.ctrlKey || (!event.isPrimary && !contacts.size)) return;
+      if (dismiss.closing) return event.stopPropagation();
       window.clearTimeout(timer);
       contacts.set(event.pointerId, { x: event.clientX, y: event.clientY });
       moved = contacts.size > 1;
+      pair = contacts.size === 2 && !owned && axis === "pending" && event.pointerType === "touch" &&
+        !window.dlsitePlayer?.isMobile ? [...contacts.values()] : undefined;
       owned = moved || pose !== fit;
+      axis = "pending";
+      began = event.timeStamp;
+      continuing = view.hasAttribute("data-panning") || !!view.querySelector(".gallery-reel[data-moving]");
+      if (moved || pad !== undefined) dismiss.reset();
+      pad = undefined;
       if (moved) {
         clearTap();
         interrupt();
@@ -137,30 +159,100 @@ export function useImageZoom(surface: RefObject<HTMLDivElement | null>, url: str
       const point = { x: event.clientX, y: event.clientY };
       contacts.set(event.pointerId, point);
       if (distance(start, point) > 6) moved = true;
+      if (!owned && event.pointerType === "touch") {
+        const dy = point.y - start.y;
+        if (axis === "pending") {
+          axis = reelAxis(point.x - start.x, dy, continuing);
+          if (axis === "scroll") beginDismiss(began);
+        }
+        if (axis === "scroll") {
+          event.stopPropagation();
+          dismiss.move(dy, event.timeStamp);
+          return;
+        }
+      }
       if (!owned) return;
       const current = fingers();
+      // A desktop touchscreen can also send two parallel contacts. Wait for
+      // both to move before distinguishing a vertical pan from a pinch.
+      if (pair) {
+        const [a, b] = contacts.values();
+        const dy = current.point.y - start.y;
+        if (axis === "pending" && distance(a, pair[0]) > 4 && distance(b, pair[1]) > 4) {
+          const divergence = Math.hypot(a.x - pair[0].x - b.x + pair[1].x, a.y - pair[0].y - b.y + pair[1].y);
+          if (divergence > 14 + Math.abs(dy) * .2) pair = undefined;
+          else {
+            axis = reelAxis(current.point.x - start.x, dy, false);
+            if (axis === "scroll") {
+              paint(fit);
+              beginDismiss(began);
+            }
+          }
+        }
+        if (axis === "scroll") return dismiss.move(dy, event.timeStamp);
+      }
       const scale = span ? origin.scale * current.span / span : origin.scale;
       const photo = picture();
       if (photo) paint(photo.place(origin, start, current.point, scale));
     }, capture);
     const release = (event: PointerEvent) => {
       if (!contacts.delete(event.pointerId) || !start) return;
-      if (contacts.size) return rebase();
+      if (contacts.size) {
+        if (axis === "scroll") dismiss.end(event.timeStamp, event.type !== "pointerup");
+        pair = undefined;
+        axis = "pending";
+        return rebase();
+      }
       const point = { x: event.clientX, y: event.clientY };
-      if (event.type === "pointerup" && !moved && distance(start, point) <= 6) tap(point);
+      if (axis === "scroll") {
+        const cancelled = event.type !== "pointerup";
+        if (!cancelled) dismiss.move(point.y - start.y, event.timeStamp);
+        dismiss.end(event.timeStamp, cancelled);
+      } else if (event.type === "pointerup" && !moved && distance(start, point) <= 6) tap(point);
       else clearTap();
       owned = false;
     };
     window.addEventListener("pointerup", release, capture);
     window.addEventListener("pointercancel", release, capture);
+    view.addEventListener("lostpointercapture", event => {
+      if (axis === "scroll") release(event);
+    }, { signal });
     view.addEventListener("click", event => {
       // Real pointer taps were resolved above. Keyboard and accessibility
       // activations still use the viewer's immediate close action.
       if (event.detail) event.stopPropagation();
     }, { signal });
 
+    // Only native touchpad contacts have a real release. A mouse wheel and
+    // momentum scrolling never take this path, even with pixel-sized deltas.
+    const pan = (phase: GalleryPan["phase"], y: number) => {
+      if (contacts.size || pose !== fit || gestureStart || dismiss.closing) return;
+      if (phase === "start" && document.querySelector('[role="menu"]:not([hidden])')) return;
+      const now = performance.now();
+      if (phase === "start") pad = now;
+      if (pad === undefined) return;
+      if (phase === "cancel" || phase === "end") {
+        if (phase === "end") dismiss.move(y, now);
+        dismiss.end(now, phase === "cancel");
+        pad = undefined;
+      } else if (Math.abs(y) >= 5 || pad === "tracking") {
+        if (pad !== "tracking") {
+          beginDismiss(pad);
+          pad = "tracking";
+        }
+        dismiss.move(y, now);
+      }
+    };
+    view.addEventListener(imagePan, event => {
+      const { phase, distance } = (event as CustomEvent<GalleryPan>).detail;
+      pan(phase, distance);
+    }, { signal });
+    const stopPad = window.dlsitePlayer?.onImagePan?.(pan);
+    if (stopPad) signal.addEventListener("abort", stopPad, { once: true });
     const magnify = (point: Point, factor: number) => {
-      if (contacts.size) return;
+      if (contacts.size || dismiss.closing) return;
+      pad = undefined;
+      dismiss.reset();
       clearTap();
       if (pose === fit) interrupt();
       const photo = picture();
@@ -171,7 +263,7 @@ export function useImageZoom(surface: RefObject<HTMLDivElement | null>, url: str
       magnify(point, point.factor);
     }, { signal });
     view.addEventListener("wheel", event => {
-      if (!event.ctrlKey && pose === fit && !owned) return;
+      if (!event.ctrlKey && pose === fit && !owned && pad !== "tracking") return;
       event.preventDefault();
       event.stopPropagation();
       if (contacts.size || gestureStart) return;
@@ -191,6 +283,8 @@ export function useImageZoom(surface: RefObject<HTMLDivElement | null>, url: str
         gestureStart = undefined;
       } else if (event.type === "gesturestart" && !contacts.size) {
         clearTap();
+        dismiss.reset();
+        pad = undefined;
         interrupt();
         gestureStart = pose;
       } else if (gestureStart && !contacts.size) {
@@ -204,6 +298,7 @@ export function useImageZoom(surface: RefObject<HTMLDivElement | null>, url: str
     }
     window.addEventListener("resize", cancel, { signal });
     window.addEventListener("blur", cancel, { signal });
+    document.addEventListener("visibilitychange", cancel, { signal });
     return () => { controller.abort(); clear(); reset.current = null; };
   }, [surface, enabled, selector]);
   useLayoutEffect(() => { reset.current?.(); }, [url]);

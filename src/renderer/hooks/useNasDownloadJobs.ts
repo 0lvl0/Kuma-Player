@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { channels } from "../../main/ipc/channels";
-import type { NasDownloadEnqueueInput, NasDownloadJob } from "../../shared/nasDownload";
+import type { NasDownloadConfig, NasDownloadEnqueueInput, NasDownloadJob } from "../../shared/nasDownload";
+import { nasDownloadTargetKey } from "./nasJobStatus";
 import { api } from "../api/client";
 
 export function nasDownloadError(prefix: string, error: unknown): string {
@@ -20,8 +21,9 @@ function nextPollMs(job: NasDownloadJob): number {
 }
 
 /** A failed read keeps the last snapshot until the user retries. */
-export function useNasDownloadJobs(enabled: boolean, targetKey: string) {
-  const [jobs, setJobs] = useState<NasDownloadJob[] | null>(null);
+export function useNasJobController(enabled: boolean, targetKey: string, following?: ReadonlySet<string>) {
+  const [snapshot, setSnapshot] = useState<{ key: string; rows: NasDownloadJob[] } | null>(null);
+  const jobs = enabled && snapshot?.key === targetKey ? snapshot.rows : null;
   const [error, setError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [busyIds, setBusyIds] = useState<string[]>([]);
@@ -33,7 +35,7 @@ export function useNasDownloadJobs(enabled: boolean, targetKey: string) {
 
   // Discard the old server's rows and actions before the new selection is painted.
   useLayoutEffect(() => {
-    setJobs(null);
+    setSnapshot(null);
     setError(null);
     setRefreshing(false);
     pending.current.clear();
@@ -51,8 +53,8 @@ export function useNasDownloadJobs(enabled: boolean, targetKey: string) {
       if (listing.current !== request) return;
       // A late initial read can still supply all the unrelated jobs. Rows
       // updated after the read began always win over the older snapshot.
-      setJobs(request.updates.size
-        ? [...request.updates.values(), ...result.filter(row => !request.updates.has(row.id))] : result);
+      setSnapshot({ key: targetKey, rows: request.updates.size
+        ? [...request.updates.values(), ...result.filter(row => !request.updates.has(row.id))] : result });
       if (!request.changed) setError(null);
     }).catch(cause => {
       if (listing.current === request) setError(previous => request.changed && previous
@@ -68,11 +70,11 @@ export function useNasDownloadJobs(enabled: boolean, targetKey: string) {
 
   useEffect(() => {
     if (!enabled || refreshing || busyIds.length || error || !jobs?.length) return;
-    const delay = jobs.reduce((next, job) => Math.min(next, nextPollMs(job)), Infinity);
+    const delay = jobs.reduce((next, job) => following && !following.has(job.id) ? next : Math.min(next, nextPollMs(job)), Infinity);
     if (!Number.isFinite(delay)) return;
     const timer = setTimeout(() => setAttempt(value => value + 1), delay);
     return () => clearTimeout(timer);
-  }, [enabled, refreshing, busyIds, error, jobs]);
+  }, [enabled, refreshing, busyIds, error, jobs, following]);
 
   const perform = useCallback(async (kind: "enqueue" | "pause" | "retry", payload: NasDownloadEnqueueInput | { jobId: string }) => {
     const key = "jobId" in payload ? payload.jobId : payload.workId;
@@ -87,7 +89,8 @@ export function useNasDownloadJobs(enabled: boolean, targetKey: string) {
       const result = await api.invoke<NasDownloadJob>(channel, payload);
       if (generation.current !== version) return null;
       listing.current?.updates.set(result.id,result);
-      setJobs((previous) => [result, ...(previous ?? []).filter((job) => job.id !== result.id)]);
+      setSnapshot(previous => ({ key: targetKey, rows: [result, ...(previous?.key === targetKey
+        ? previous.rows.filter(job => job.id !== result.id) : [])] }));
       return result;
     } catch (cause) {
       if (generation.current === version) setError(nasDownloadError(kind === "enqueue" ? "提交自建库下载失败" : "更新自建库下载任务失败", cause));
@@ -102,7 +105,27 @@ export function useNasDownloadJobs(enabled: boolean, targetKey: string) {
         }
       }
     }
-  }, [enabled]);
+  }, [enabled, targetKey]);
 
-  return { jobs, error, refreshing, busyIds, perform, refresh: () => setAttempt((value) => value + 1) };
+  const refresh = useCallback(() => setAttempt(value => value + 1), []);
+  return { jobs, error, refreshing, busyIds, perform, refresh };
+}
+
+// Details and settings share one reader in the app. Isolated views can still
+// use the hook independently without a provider.
+export const NasJobsContext = createContext<{
+  key: string;
+  controller: ReturnType<typeof useNasJobController>;
+  watch: (config: NasDownloadConfig) => () => void;
+} | null>(null);
+
+export function useNasDownloadJobs(enabled: boolean, targetKey: string, config?: NasDownloadConfig | null) {
+  const shared = useContext(NasJobsContext);
+  const watch = shared?.watch;
+  useLayoutEffect(() => {
+    if (enabled && config && watch) return watch(config);
+  }, [enabled, watch, config]);
+  const local = useNasJobController(enabled && !watch, targetKey);
+  if (!enabled || !shared) return local;
+  return shared.key === nasDownloadTargetKey(config) ? shared.controller : { ...local, refreshing: true };
 }

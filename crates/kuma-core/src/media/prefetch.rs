@@ -106,6 +106,7 @@ impl Gateway {
             return skip();
         };
         let (work, url, payload) = (work.to_owned(), url.to_owned(), payload.clone());
+        let expected_scope = expected_scope.map(str::to_owned);
         let Some(source) = core
             .blocking(move |core| {
                 let source = match core.media.lookup(&url) {
@@ -125,15 +126,22 @@ impl Gateway {
                         Remote::from_track(&url, &scope, true, &payload)
                     }
                 };
-                Ok(source.active_blocking(core).then_some(source))
+                if expected_scope
+                    .as_ref()
+                    .is_some_and(|scope| &source.scope != scope)
+                    || !source.active_blocking(core)
+                    || (source.scope.starts_with("kikoeru:")
+                        && offline::playback_copy(core, &source.scope, &work, &payload).is_some())
+                {
+                    return Ok(None);
+                }
+                Ok(Some(source))
             })
             .await?
         else {
             return skip();
         };
-        if expected_scope.is_some_and(|scope| source.scope != scope)
-            || !source.mime.is_some_and(|mime| mime.starts_with("audio/"))
-            || !source.active(core).await
+        if !source.mime.is_some_and(|mime| mime.starts_with("audio/")) || !source.active(core).await
         {
             return skip();
         }

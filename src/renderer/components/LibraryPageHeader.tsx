@@ -2,6 +2,7 @@ import { ArrowLineUp, ArrowsClockwise, CaretLeft, Check, FunnelSimple, Magnifyin
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode, type Ref, type RefObject } from "react";
 import { useCompactMobileLayout } from "../hooks/useCompactMobileLayout";
 import { attachSearchPull } from "../hooks/searchPull";
+import { watchDetailPress } from "../mobile/detailPress";
 import "./library-page-header.css";
 
 // Use the existing metadata line. A fast refresh still gets a visible result,
@@ -41,40 +42,145 @@ export function useLibraryRefresh(verb: "同步" | "刷新", scope?: string) {
   return { run, pending, feedback, icon };
 }
 
-function scrollToTop(list: HTMLElement | null) {
-  if (!list || list.scrollTop <= 0 || document.hidden || list.closest("[inert], [hidden], [data-departing]")
-    || document.querySelector('[aria-modal="true"], [role="menu"], [data-back-popover]')) return;
-  // Avoid mounting and fetching covers for dozens of intermediate screens.
-  const instant = list.scrollTop > 8 * list.clientHeight || window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
-  list.scrollTo({ top: 0, behavior: instant ? "instant" : "smooth" });
+const wheelPause = 140;
+
+function canScrollToTop(list: HTMLElement) {
+  return list.scrollTop > 0 && !document.hidden && !list.closest("[inert], [hidden], [data-departing]")
+    && !document.querySelector('[aria-modal="true"], [role="menu"], [data-back-popover]');
+}
+
+function stopMomentum(list: HTMLElement, wheeling: boolean, animate?: () => void) {
+  const controller = new AbortController();
+  const { signal } = controller;
+  let timer = 0, frame = 0;
+  const overflow = !wheeling && window.dlsitePlayer?.platform === "ios" ? list.style.overflowY : undefined;
+  const resume = () => {
+    if (signal.aborted) return;
+    controller.abort();
+    window.clearTimeout(timer);
+    cancelAnimationFrame(frame);
+    if (overflow !== undefined) list.style.overflowY = overflow;
+  };
+  window.addEventListener("pointerdown", resume, { capture: true, passive: true, signal });
+  window.addEventListener("keydown", resume, { capture: true, signal });
+  const waitForWheelEnd = () => {
+    window.clearTimeout(timer);
+    timer = window.setTimeout(resume, wheelPause);
+  };
+  if (wheeling) {
+    list.addEventListener("wheel", event => {
+      if (event.deltaY <= 0 || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return resume();
+      if (event.cancelable) event.preventDefault();
+      if (timer) waitForWheelEnd();
+    }, { passive: false, signal });
+  } else {
+    list.addEventListener("wheel", resume, { passive: true, signal });
+  }
+  if (!animate) {
+    // Only an immediate return has to undo already queued scroll deltas.
+    if (overflow !== undefined) list.style.overflowY = "hidden";
+    list.addEventListener("scroll", () => { if (list.scrollTop > 0) list.scrollTop = 0; }, { passive: true, signal });
+    list.scrollTo({ top: 0, behavior: "instant" });
+  }
+  // Let the last compositor update land, then animate from the actual offset.
+  // A new touch, key or wheel gesture can cancel the pending return.
+  frame = requestAnimationFrame(() => {
+    // WKWebView needs one painted frame without native panning to stop coasting.
+    if (overflow !== undefined) list.style.overflowY = "hidden";
+    frame = requestAnimationFrame(() => {
+      if (wheeling) waitForWheelEnd();
+      else resume();
+      if (animate && canScrollToTop(list)) animate();
+    });
+  });
+  return resume;
 }
 
 function BackToTop({ listRef }: { listRef: RefObject<HTMLElement | null> }) {
   const [visible, setVisible] = useState(false);
+  const scrollToTop = useRef<() => void>(null);
   useEffect(() => {
     const list = listRef.current;
     if (!list) return;
-    const measure = () => setVisible(list.clientHeight > 0 && list.scrollTop >= list.clientHeight);
+    let lastScroll = -Infinity, lastWheel = -Infinity;
+    let measuredTop = list.scrollTop;
+    let resume: (() => void) | undefined;
+    // Some WebViews keep a native smooth scroll running through a new drag.
+    const interrupt = () => list.scrollTo({ top: list.scrollTop, behavior: "instant" });
+    const animate = () => {
+      list.addEventListener("pointerdown", interrupt, { passive: true, once: true });
+      list.scrollTo({ top: 0, behavior: "smooth" });
+    };
+    const measure = () => {
+      measuredTop = list.scrollTop;
+      if (measuredTop <= 0) list.removeEventListener("pointerdown", interrupt);
+      setVisible(list.clientHeight > 0 && measuredTop >= list.clientHeight);
+    };
+    const scroll = () => { lastScroll = performance.now(); measure(); };
+    const scrollEnd = () => { lastScroll = -Infinity; };
+    const wheel = (event: WheelEvent) => { lastWheel = event.deltaY > 0 ? performance.now() : -Infinity; };
+    const back = () => {
+      if (!canScrollToTop(list)) return;
+      const now = performance.now();
+      const wheeling = now - lastWheel < wheelPause;
+      const moving = wheeling || now - lastScroll < 100 || list.scrollTop !== measuredTop;
+      const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+      resume?.();
+      if (moving) resume = stopMomentum(list, wheeling, reduced ? undefined : animate);
+      else if (reduced) list.scrollTo({ top: 0, behavior: "instant" });
+      else animate();
+    };
+    scrollToTop.current = back;
     const resize = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
     resize?.observe(list);
-    list.addEventListener("scroll", measure, { passive: true });
+    list.addEventListener("scroll", scroll, { passive: true });
+    list.addEventListener("scrollend", scrollEnd);
+    list.addEventListener("wheel", wheel, { passive: true });
     measure();
     // A status bar tap also works before the floating button is visible.
-    const statusBar = () => scrollToTop(list);
-    if (window.dlsitePlayer?.platform === "ios") window.addEventListener("kuma:scroll-to-top", statusBar);
+    if (window.dlsitePlayer?.platform === "ios") window.addEventListener("kuma:scroll-to-top", back);
     return () => {
+      scrollToTop.current = null;
+      resume?.();
       resize?.disconnect();
-      list.removeEventListener("scroll", measure);
-      window.removeEventListener("kuma:scroll-to-top", statusBar);
+      list.removeEventListener("pointerdown", interrupt);
+      list.removeEventListener("scroll", scroll);
+      list.removeEventListener("scrollend", scrollEnd);
+      list.removeEventListener("wheel", wheel);
+      window.removeEventListener("kuma:scroll-to-top", back);
     };
   }, [listRef]);
   return visible ? <button className="library-back-top" type="button" title="回到顶部" aria-label="回到顶部"
-    onClick={() => scrollToTop(listRef.current)}>
+    onTouchStart={event => {
+      // During deceleration WKWebView can deliver touchend without a click.
+      if (event.defaultPrevented || event.touches.length !== 1) return;
+      const button = event.currentTarget;
+      watchDetailPress(event.touches[0], undefined, () => { if (button.isConnected) button.click(); });
+    }}
+    onClick={() => scrollToTop.current?.()}>
     <ArrowLineUp size={22} weight="bold" aria-hidden="true" />
   </button> : null;
 }
 
+const libraries = {
+  local: [["offline", "已缓存"], ["library", "本机文件"]],
+  online: [["asmr", "ASMR.ONE"], ["kikoeru", "Kikoeru"]],
+} as const;
+
+export function LibrarySwitcher({ group, current, onNavigate }: {
+  group: keyof typeof libraries;
+  current: string;
+  onNavigate: (view: string) => void;
+}) {
+  return <div className="library-switcher" role="group" aria-label={group === "local" ? "本地内容" : "在线库来源"}>
+    {libraries[group].map(([id, name]) =>
+      <button key={id} type="button" aria-pressed={current === id}
+        onClick={() => { if (current !== id) onNavigate(id); }}>{name}</button>)}
+  </div>;
+}
+
 interface LibraryPageHeaderProps {
+  switcher?: ReactNode;
   title: string;
   onBack?: () => void;
   meta?: ReactNode;
@@ -85,7 +191,7 @@ interface LibraryPageHeaderProps {
   notice?: ReactNode;
 }
 
-export function LibraryPageHeader({ title, onBack, meta, actions, search, searchList, controls, notice }: LibraryPageHeaderProps) {
+export function LibraryPageHeader({ title, switcher, onBack, meta, actions, search, searchList, controls, notice }: LibraryPageHeaderProps) {
   const compact = useCompactMobileLayout() && !!search;
   const [expanded, setExpanded] = useState(false);
   const controlsId = useId();
@@ -105,8 +211,9 @@ export function LibraryPageHeader({ title, onBack, meta, actions, search, search
         {onBack && <button type="button" className="library-header-back" data-page-back onClick={onBack} aria-label="返回最近播放">
           <CaretLeft size={20} weight="bold" aria-hidden="true" />返回
         </button>}
+        {switcher}
         <div className="library-header-identity">
-          <h1 title={title}>{title}</h1>
+          <h1 className={switcher ? "visually-hidden" : undefined} title={title}>{title}</h1>
           {meta && <div className="library-header-meta">{meta}</div>}
         </div>
         {actions && <div className="library-header-actions">{actions}</div>}

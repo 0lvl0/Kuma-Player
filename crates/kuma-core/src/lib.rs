@@ -30,6 +30,11 @@ type Listener = dyn Fn(&str, Value) + Send + Sync;
 type SampleListener = dyn Fn(playback::PlaybackSample) + Send + Sync;
 type KeySource = dyn Fn() -> Result<[u8; 32], String> + Send + Sync;
 
+enum UnsealError {
+    Unavailable(String),
+    Invalid(&'static str),
+}
+
 pub struct Core {
     pub db: Mutex<Connection>,
     pub data_dir: PathBuf,
@@ -216,12 +221,19 @@ impl Core {
         Ok(result)
     }
     pub fn unseal(&self, key: &str, value: &[u8]) -> Result<String, String> {
+        self.try_unseal(key, value).map_err(|error| match error {
+            UnsealError::Unavailable(message) => message,
+            UnsealError::Invalid(message) => message.into(),
+        })
+    }
+    fn try_unseal(&self, key: &str, value: &[u8]) -> Result<String, UnsealError> {
         if value.len() < 28 {
-            return Err("凭据损坏，请重新登录。".into());
+            return Err(UnsealError::Invalid("凭据损坏，请重新登录。"));
         }
         let (nonce, ciphertext) = value.split_at(12);
         let decoded = self
-            .cipher()?
+            .cipher()
+            .map_err(UnsealError::Unavailable)?
             .decrypt(
                 Nonce::from_slice(nonce),
                 Payload {
@@ -229,8 +241,18 @@ impl Core {
                     aad: key.as_bytes(),
                 },
             )
-            .map_err(|_| "无法解密登录凭据，请重新登录。")?;
-        String::from_utf8(decoded).map_err(|_| "登录凭据格式无效。".into())
+            .map_err(|_| UnsealError::Invalid("无法解密登录凭据，请重新登录。"))?;
+        String::from_utf8(decoded).map_err(|_| UnsealError::Invalid("登录凭据格式无效。"))
+    }
+    // Explicit recovery must not seal replacement data with a stale cached key.
+    // Compare without rotating the key used by this instance or other services.
+    fn vault_key_is_current(&self) -> bool {
+        let Ok(fresh) = (self.load_key)().map(Zeroizing::new) else {
+            return false;
+        };
+        self.key
+            .lock()
+            .is_ok_and(|cached| cached.as_ref() == Some(&fresh))
     }
     /// Check for a stored entry without fetching its ciphertext or unlocking the vault.
     pub fn has_secret(&self, key: &str) -> Result<bool, String> {

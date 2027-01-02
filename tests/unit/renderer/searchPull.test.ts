@@ -166,6 +166,11 @@ it("Mac 双指慢拉、停顿、回拉、松手和再次下拉都以原生接触
     vi.advanceTimersByTime(650);
     expect(input).not.toHaveFocus();
     expect(list.style.filter).toBe("");
+    send("pull", 0);
+    send("move", -40);
+    send("move", 130);
+    send("end", 130);
+    expect(input).not.toHaveFocus();
     send("wheel-y", -195);
     vi.advanceTimersByTime(220);
     expect(input).toHaveFocus();

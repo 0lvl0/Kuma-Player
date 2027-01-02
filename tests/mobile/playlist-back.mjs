@@ -77,7 +77,7 @@ async function exercise(browser, platform, width, height, { wheel = false, conne
   assert.match(await page.title(), /Kuma Player/);
   assert.equal(await page.locator("vite-error-overlay").count(), 0);
   const catalog = button("选择作品 公共作品");
-  await button("ASMR.ONE").click();
+  await button(await button("在线库").isVisible() ? "在线库" : "ASMR.ONE").click();
   await catalog.waitFor();
   if (connected || width < 500) await button("ASMR.ONE 列表").click();
   if (!connected) {

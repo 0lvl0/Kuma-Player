@@ -18,6 +18,10 @@ const bundle = await build({
     import "./src/renderer/styles.css";
     window.dlsitePlayer = { isTauri: true, platform: "win32" };
     window.routeGallery = gallerySwipeRouter();
+    window.dlsitePlayer.onImagePan = listener => {
+      window.routePad = listener;
+      return () => { window.routePad = undefined; };
+    };
     const images = ["red", "blue"].map(color => ({
       type: "image", relativePath: color,
       url: "data:image/svg+xml," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="2400" height="1800"><rect width="100%" height="100%" fill="' + color + '"/></svg>'),
@@ -71,6 +75,10 @@ try {
     const first = await active.getAttribute("src");
     await page.mouse.dblclick(300, 250);
     assert.ok(await viewer.isVisible(), name + " closed on double click");
+    await page.evaluate(() => {
+      window.routeGallery([400, 300, -12, "pull"]);
+      window.routeGallery([400, 300, -250, "end"]);
+    });
     // The point at (300,250) stays under the cursor as the image grows to natural size.
     assert.deepEqual(await bounds(), { x: -600, y: -500, width: 2400, height: 1800 });
     await page.mouse.dblclick(300, 250);
@@ -126,6 +134,39 @@ try {
     assert.notEqual(await active.getAttribute("src"), first, "paging resumes at fit");
     await page.mouse.click(400, 300);
     await viewer.waitFor({ state: "detached" });
+
+    // A wheel, even a burst of small pixel deltas, has no finger contacts.
+    await open.click();
+    await active.waitFor();
+    await page.mouse.move(400, 300);
+    await page.mouse.wheel(0, 560);
+    await page.evaluate(() => {
+      window.routeGallery([400, 300, -350, "wheel-y"]);
+      for (let i = 0; i < 25; i++) document.querySelector('[role="dialog"]').dispatchEvent(
+        new WheelEvent("wheel", { bubbles: true, cancelable: true, deltaY: -14 }));
+    });
+    await page.mouse.down();
+    await page.mouse.move(400, 90, { steps: 4 });
+    await page.mouse.up();
+    await page.waitForTimeout(350);
+    assert.deepEqual(await bounds(), fit, "ordinary wheel or mouse drag dismissed the viewer");
+    await page.evaluate(() => {
+      window.routePad("start", -15);
+      window.routePad("move", -180);
+      window.routePad("end", -180);
+    });
+    await viewer.waitFor({ state: "detached" });
+
+    await open.click();
+    await active.waitFor();
+    const pair = (type, y) => cdp.send("Input.dispatchTouchEvent", {
+      type, touchPoints: [300, 500].map((x, id) => ({ x, y, id: id + 1 })),
+    });
+    await pair("touchStart", 270);
+    await pair("touchMove", 310);
+    await pair("touchMove", 470);
+    await touch("touchEnd");
+    await viewer.waitFor({ state: "detached" });
   }
 
   // The animated reel is still moving when the user double-clicks.
@@ -141,6 +182,50 @@ try {
   assert.deepEqual(await bounds(), { x: -600, y: -500, width: 2400, height: 1800 });
   await page.keyboard.press("Escape");
   await viewer.waitFor({ state: "detached" });
+
+  // Exercise each direction on both full-screen surfaces, with motion enabled.
+  const vertical = (type, y) => cdp.send("Input.dispatchTouchEvent", {
+    type, touchPoints: y == null ? [] : [{ x: 400, y, id: 1 }],
+  });
+  const idle = () => page.waitForFunction(() => !document.querySelector("[data-zooming], [data-dismissing]"));
+  const pad = (mode, y) => page.evaluate(([mode, y]) => window.routeGallery([400, 300, y, mode]), [mode, y]);
+  for (const name of ["全屏查看图片", "查看文件"]) {
+    const open = page.getByRole("button", { name });
+    for (const direction of [-1, 1]) {
+      await open.click();
+      await active.waitFor();
+      await idle();
+      const src = await active.getAttribute("src");
+      await vertical("touchStart", 300);
+      await vertical("touchMove", 300 + direction * 160);
+      const during = await bounds();
+      assert.ok(Math.abs(during.y + during.height / 2 - (300 + direction * 160)) < 1);
+      assert.ok(during.width < fit.width && during.width > fit.width * .8);
+      await vertical("touchCancel");
+      await idle();
+      assert.deepEqual(await bounds(), fit);
+      await vertical("touchStart", 300);
+      await vertical("touchMove", 300 + direction * 185);
+      await vertical("touchEnd");
+      await viewer.waitFor({ state: "detached" });
+
+      await open.click();
+      await active.waitFor();
+      await idle();
+      await pad("pull", 0);
+      await pad("move", direction * 180);
+      assert.equal(await active.getAttribute("src"), src);
+      await page.waitForTimeout(180);
+      assert.ok(await viewer.isVisible(), "holding two fingers still must not count as release");
+      await pad("cancel", 0);
+      await idle();
+      assert.deepEqual(await bounds(), fit);
+      await pad("pull", direction * 12);
+      await pad("move", direction * 160);
+      await pad("end", direction * 160);
+      await viewer.waitFor({ state: "detached" });
+    }
+  }
   assert.deepEqual(errors, []);
-  console.log("Passed fullscreen cover and image preview zoom, pan, paging and close");
+  console.log("Passed fullscreen zoom, paging, touch and trackpad dismissals, cancellation and mouse wheel isolation");
 } finally { await browser.close(); }

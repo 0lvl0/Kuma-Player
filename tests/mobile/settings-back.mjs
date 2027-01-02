@@ -234,7 +234,7 @@ async function exercise(browser, platform, width, height, deviceScaleFactor = 1)
     assert.ok(await settings.isVisible());
   }
   await drag("最近播放", true, await blank(true));
-  await navigate(mobile ? "本机" : "本地文件夹");
+  await navigate(mobile ? (width <= 740 ? "本地" : "本机") : "本地文件夹");
   await open();
   await drag(mobile ? "本机文件" : "本地文件夹", true);
   await page.emulateMedia({ reducedMotion: "reduce" });

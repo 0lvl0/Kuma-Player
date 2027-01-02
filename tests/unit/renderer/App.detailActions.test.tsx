@@ -99,9 +99,10 @@ it.each([true,false])("adds a never-played online work to a local collection, as
   expect(card).not.toHaveAttribute("title");
   expect(card.querySelector(".fs-cover-frame [title]")).toBeNull();
   fireEvent.click(card);
-  const add = await screen.findByRole("button",{name:"添加到 Kuma 播放列表"});
+  const add = await screen.findByRole("button",{name:asmr ? "添加到播放列表" : "添加到 Kuma 播放列表"});
   await screen.findByRole("button",{name:"播放第一轨 01.wav"});
   fireEvent.click(add);
+  if (asmr) fireEvent.click(screen.getByRole("menuitem",{name:"Kuma 播放列表"}));
   fireEvent.click(await screen.findByRole("button",{name:"加入 雨声"}));
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   expect(screen.getByText("已添加到 Kuma 播放列表：林间小路")).toBeVisible();

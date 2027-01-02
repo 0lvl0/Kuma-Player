@@ -91,11 +91,11 @@ function EntryRow({ node, selected, toggle, depth, unavailable, missingSize }: T
   </li>;
 }
 
-function Selection({ preview, submitting, native, onConfirm }: {
-  preview: NasDownloadPreview; submitting: boolean; native: boolean; onConfirm: (paths: string[]) => void;
+function Selection({ preview, submitting, native, reselect, onConfirm }: {
+  preview: NasDownloadPreview; submitting: boolean; native: boolean; reselect: boolean; onConfirm: (paths: string[]) => void;
 }) {
   const tree = useMemo(() => buildTree(preview.entries), [preview.entries]);
-  const [selected, setSelected] = useState(() => new Set(tree.leaves));
+  const [selected, setSelected] = useState(() => new Set(reselect ? [] : tree.leaves));
   const files = preview.entries.filter((entry) => entry.type === "file" && selected.has(entry.path));
   const size = files.reduce((total, file) => total + (file.size ?? 0), 0);
   const unknown = files.filter((file) => file.size === null).length;
@@ -111,18 +111,18 @@ function Selection({ preview, submitting, native, onConfirm }: {
   };
   return <>
     <p className="nas-selection-work" title={preview.title}>{preview.workId} · {preview.title}</p>
-    <fieldset className="nas-selection-fieldset" disabled={submitting}>
-      <div className="nas-selection-toolbar">
-        <span>{native ? "请至少选择一个音频或视频文件" : "勾选需要保存的文件夹或文件"}</span>
-        <div className="nas-download-actions">
-          <button className="nas-download-secondary" type="button" onClick={() => setSelected(new Set(tree.leaves))}>全选</button>
-          <button className="nas-download-secondary" type="button" onClick={() => setSelected(new Set())}>全不选</button>
-        </div>
+    <div className="nas-selection-toolbar">
+      <span>{native ? "请至少选择一个音频或视频文件" : "勾选需要保存的文件夹或文件"}</span>
+      <div className="nas-download-actions">
+        <button className="nas-download-secondary" type="button" disabled={submitting} onClick={() => setSelected(new Set(tree.leaves))}>全选</button>
+        <button className="nas-download-secondary" type="button" disabled={submitting} onClick={() => setSelected(new Set())}>全不选</button>
       </div>
-      <div className="nas-selection-tree" aria-label="下载内容">
+    </div>
+    <div className="nas-selection-tree">
+      <fieldset className="nas-selection-fieldset" disabled={submitting} aria-label="下载内容">
         <EntryList node={tree} selected={selected} toggle={toggle} depth={0} />
-      </div>
-    </fieldset>
+      </fieldset>
+    </div>
     <div className="nas-selection-footer">
       <p aria-live="polite">已选 <strong>{files.length}</strong> / {preview.totalFiles} 个文件 · {bytesLabel(size)}
         {unknown ? <small>另有 {unknown} 个文件大小未知</small> : null}</p>
@@ -132,8 +132,8 @@ function Selection({ preview, submitting, native, onConfirm }: {
   </>;
 }
 
-export function NasDownloadSelectionDialog({ config, preview, preparing, submitting, error, onClose, onRetry, onConfirm, onChangeTarget }: {
-  config: NasDownloadConfig;
+export function NasDownloadSelectionDialog({ config, preview, preparing, submitting, error, onClose, onRetry, onConfirm, onChangeTarget, reselect = false }: {
+  config: NasDownloadConfig; reselect?: boolean;
   preview: NasDownloadPreview | null; preparing: boolean; submitting: boolean; error: string | null;
   onClose: () => void; onRetry: () => void; onConfirm: (paths: string[]) => void;
   onChangeTarget?: () => void;
@@ -149,17 +149,18 @@ export function NasDownloadSelectionDialog({ config, preview, preparing, submitt
         <NativeDownloadTarget config={config} />
         {onChangeTarget && <button type="button" className="nas-change-target" disabled={submitting}
           onClick={onChangeTarget}>更换目录</button>}<br />
-        关闭播放器后，Kikoeru 会继续下载。{config.watcherEnabled
-          ? "目录监控已开启，Kikoeru 会自动扫描。重新打开播放器可查看入库状态。"
-          : "目录监控未开启，请保持播放器运行或稍后重新打开，以便通知 Kikoeru 扫描入库。"}
+        {config.watcherEnabled ? "目录监控已开启，Kikoeru 会自动扫描入库。" : "目录监控未开启，重开播放器后扫描入库。"}
       </> : <>
         下载服务地址 <bdi>{config.serviceUrl}</bdi><br />
-        所选文件将保存到此下载服务配置的 Kikoeru 自建库。可按目录选择含 SE／无 SE、MP3／WAV 等版本。
+        所选文件将保存到此下载服务配置的 Kikoeru 自建库。
       </>}
+      <span className="nas-submit-hint" role="status">{submitting
+        ? "正在提交，请等待服务端确认，暂时不要退出播放器。"
+        : "提交后请等待服务端确认。"}</span>
     </p>
     {preparing ? <p className="nas-selection-loading" role="status">正在检查库存并读取作品文件…</p> : null}
     {error ? <div className="nas-selection-feedback"><p className="nas-download-error" role="alert">{error}</p>
       <button className="nas-download-secondary" type="button" disabled={preparing || submitting} onClick={onRetry}>重新读取文件列表</button></div> : null}
-    {preview && !preparing ? <Selection key={preview.manifestId} preview={preview} native={config.mode === "native"} submitting={submitting} onConfirm={onConfirm} /> : null}
+    {preview && !preparing ? <Selection key={preview.manifestId} preview={preview} native={config.mode === "native"} reselect={reselect} submitting={submitting} onConfirm={onConfirm} /> : null}
   </ModalDialog>;
 }

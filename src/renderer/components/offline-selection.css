@@ -10,7 +10,7 @@
 .offline-selection .nas-selection-toolbar,
 .offline-selection .nas-download-actions,
 .offline-selection .nas-selection-footer { flex-wrap: wrap; gap: 8px; }
-.offline-selection .nas-download-actions { margin-left: auto; }
+.offline-selection .nas-download-actions { margin-left: auto; max-width: 100%; }
 .offline-selection .nas-selection-tree {
   max-height: clamp(120px, 43dvh, 530px);
   overflow-x: hidden;

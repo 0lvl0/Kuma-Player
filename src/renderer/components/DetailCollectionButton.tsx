@@ -1,6 +1,8 @@
-import { Check, ListPlus, MusicNotes, Plus, X } from "@phosphor-icons/react";
+import { Check, Cloud, ListPlus, MusicNotes, Plus, X } from "@phosphor-icons/react";
 import { useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { useAsmrPlaylistAction } from "./AsmrPlaylistEditor";
+import { DetailActionMenu } from "./DetailActionMenu";
 import { ModalDialog } from "./ModalDialog";
 import type { CollectionSummary, WorkSummary } from "./types";
 import "./detail-collection.css";
@@ -16,11 +18,20 @@ interface Props {
 
 export function DetailCollectionButton(props: Props) {
   const [open, setOpen] = useState(false);
+  const online = useAsmrPlaylistAction(props.work);
   return <>
-    <button type="button" className="work-detail-tool-action work-detail-collection-button" data-context-action="add"
-      aria-haspopup="dialog" aria-expanded={open} onClick={() => setOpen(true)}>
-      <ListPlus aria-hidden="true" size={19} weight="bold" />{addLabel}
-    </button>
+    {window.dlsitePlayer?.isTauri && online ? <DetailActionMenu label="添加到播放列表" icon={ListPlus}>
+      <button type="button" role="menuitem" data-context-action="add" aria-haspopup="dialog" onClick={() => setOpen(true)}>
+        <MusicNotes aria-hidden="true" size={18} />Kuma 播放列表
+      </button>
+      <button type="button" role="menuitem" data-context-action="asmr" aria-haspopup="dialog" onClick={online.open}>
+        <Cloud aria-hidden="true" size={18} />ASMR.ONE 在线列表
+      </button>
+    </DetailActionMenu> : <button type="button" className="work-detail-tool-action work-detail-collection-button" data-context-action="add"
+      aria-label={addLabel} aria-haspopup="dialog" aria-expanded={open} onClick={() => setOpen(true)}>
+      <ListPlus aria-hidden="true" size={19} weight="bold" />
+      <span>添加到<span className="work-detail-collection-scope"> Kuma </span>播放列表</span>
+    </button>}
     {open && createPortal(<CollectionPicker {...props} close={() => setOpen(false)} />, document.body)}
   </>;
 }

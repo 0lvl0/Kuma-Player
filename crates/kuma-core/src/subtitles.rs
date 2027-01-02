@@ -15,8 +15,26 @@ pub async fn load(core: &Arc<Core>, v: &Value) -> Result<Value, String> {
         .filter(|s| !s.is_empty())
         .ok_or("缺少字幕路径。")?;
     let raw = raw.to_owned();
+    let hints = v["workId"]
+        .as_str()
+        .filter(|id| id.starts_with("kikoeru:"))
+        .map(|work| {
+            (
+                work.to_owned(),
+                json!({"relativePath":v["relativePath"],"type":"subtitle",
+            "mediaId":v["mediaId"],"sizeBytes":v["sizeBytes"]}),
+            )
+        });
     let path = core
-        .blocking(move |core| Ok(core.durable_url(&raw).unwrap_or(raw)))
+        .blocking(move |core| {
+            let path = core.durable_url(&raw).unwrap_or(raw);
+            let Some((work, track)) = hints else {
+                return Ok(path);
+            };
+            let scope = crate::kikoeru::resource_scope(core, &path, Some(&work))?;
+            Ok(media::offline::playback_copy(core, &scope, &work, &track)
+                .map_or(path, |file| file.path))
+        })
         .await?;
     let mut data = vec![];
     let mut local_revision = None;

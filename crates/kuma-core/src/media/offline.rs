@@ -1,10 +1,41 @@
 //! Explicit copies use the same authenticated, failover-aware read as playback,
 //! but stream directly to a private temporary file without filling the LRU.
 use super::*;
+use crate::library::{self, offline::OfflinePlaybackFile};
 use std::path::Path;
 use tokio::io::AsyncWriteExt;
 
 const RESERVE: u64 = 100 * 1024 * 1024;
+
+// Check the file and its parents after releasing the catalog lock. A missing,
+// truncated or redirected download must leave the original stream usable.
+pub(crate) fn usable(file: &OfflinePlaybackFile) -> bool {
+    library::offline::present(&file.path, file.size)
+        && library::is_bound_path(Path::new(&file.path))
+}
+
+// Only called for a remote URL already authorized for this work and account.
+pub(crate) fn playback_copy(
+    core: &Core,
+    scope: &str,
+    work: &str,
+    track: &Value,
+) -> Option<OfflinePlaybackFile> {
+    let file = {
+        let db = core.db.lock().ok()?;
+        library::offline::playback_file(&db, scope, work, track)
+    };
+    file.filter(usable)
+}
+
+pub(super) fn resolve(core: &Core, scope: &str, track: &Value) -> Option<Value> {
+    if track["preferOffline"] != true {
+        return None;
+    }
+    let file = playback_copy(core, scope, work_id(track)?, track)?;
+    let url = core.media.indexed(file.work, Some(file.slot), &file.path);
+    Some(json!({"url":url,"offline":true}))
+}
 
 #[cfg(unix)]
 pub(crate) fn available(dir: &Path) -> Option<u64> {
@@ -120,7 +151,7 @@ pub(crate) async fn save(
     scope: &str,
     track: &Value,
     dir: &Path,
-    progress: impl Fn(u64),
+    progress: impl Fn(u64, Option<u64>),
 ) -> Result<(tempfile::TempPath, u64), String> {
     let url = track["path"].as_str().ok_or("缺少媒体地址。")?;
     let source = Remote::from_track(url, scope, false, track);
@@ -179,7 +210,7 @@ pub(crate) async fn save(
             return Err(mismatch.into());
         }
         output.write_all(&bytes).await.map_err(|_| io_error)?;
-        progress(written);
+        progress(written, expected);
     }
     if written == 0 || expected.is_some_and(|n| written != n) {
         return Err(mismatch.into());

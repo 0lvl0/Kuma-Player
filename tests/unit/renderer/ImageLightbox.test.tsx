@@ -141,6 +141,35 @@ describe("ImageLightbox", () => {
     expect(onClose).toHaveBeenCalledOnce();
   });
 
+  it.each([-1, 1])("单图在适屏时支持快速竖滑，反向、停顿和中断不退出（方向 %i）", direction => {
+    vi.stubGlobal("matchMedia", () => ({ matches: true }));
+    const onClose = vi.fn();
+    render(<ImageLightbox images={[images[0]]} initialIndex={0} open onClose={onClose} />);
+    const view = screen.getByRole("dialog");
+    view.setPointerCapture = vi.fn();
+    const point = (type: string, y: number, time: number) => {
+      const event = new MouseEvent(type, { bubbles: true, clientX: 130, clientY: 300 + y * direction });
+      Object.defineProperty(event, "timeStamp", { value: time });
+      fireEvent(view, Object.assign(event, { pointerType: "touch", isPrimary: true, pointerId: 1 }));
+    };
+    point("pointerdown", 0, 0);
+    point("pointermove", 250, 240);
+    point("pointermove", 170, 300);
+    point("pointerup", 170, 310);
+    point("pointerdown", 0, 400);
+    point("pointermove", 56, 440);
+    point("pointerup", 56, 650);
+    point("pointerdown", 0, 700);
+    point("pointermove", 180, 800);
+    fireEvent.blur(window);
+    point("pointerup", 180, 830);
+    expect(onClose).not.toHaveBeenCalled();
+    point("pointerdown", 0, 900);
+    point("pointermove", 56, 960);
+    point("pointerup", 56, 973);
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
   it("hides navigation when only one image", () => {
     const single = [images[0]];
     render(

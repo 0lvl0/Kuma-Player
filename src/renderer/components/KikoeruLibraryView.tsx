@@ -35,6 +35,7 @@ import { KikoeruTagPicker } from "./KikoeruTagPicker";
 import { PlayerNotice } from "./PlayerNotice";
 import { AsmrPlaylistButton } from "./AsmrPlaylistEditor";
 import { WorkCoverBadges } from "./WorkCoverBadges";
+import { OfflineCardBadge, useOfflineCard } from "./OfflineCardBadge";
 import { FavoriteButton } from "./WorkFavorites";
 import "../focused-studio.css";
 
@@ -46,6 +47,7 @@ export type KikoeruSourceScope = "recent" | "kikoeru" | "asmr" | "local";
 const noTags: KikoeruTag[] = [];
 
 export interface KikoeruLibraryViewProps {
+  switcher?: ReactNode;
   title?: string;
   headerMeta?: ReactNode;
   headerActions?: ReactNode;
@@ -95,6 +97,7 @@ const sortLabels: Record<KikoeruSortMode, string> = {
 };
 
 export function KikoeruLibraryView({
+  switcher,
   title,
   headerMeta,
   headerActions,
@@ -223,6 +226,7 @@ export function KikoeruLibraryView({
     <section className="fs-library-view catalog-page"
       data-asmr-catalog={requestedPage !== undefined || undefined} aria-label={`${libraryTitle} 作品库`}>
       <LibraryPageHeader
+        switcher={switcher}
         title={libraryTitle}
         searchList={results}
         meta={<>
@@ -617,6 +621,7 @@ const WorkCard = memo(function WorkCard({
   // mounted cards, without rebuilding a second copy of the entire feed.
   const work = useMemo(() => summarizeWork?.(card) ?? card, [card, summarizeWork]);
   const mediaSummaryId = useId();
+  const cached = useOfflineCard(work.id);
   const title = work.title?.trim() || work.rjCode || work.externalId || "未命名作品";
   const circle = firstText(work.metadataJson?.circle, work.metadataJson?.maker, work.metadataJson?.brand, work.creator) ?? "未知社团";
 
@@ -642,12 +647,13 @@ const WorkCard = memo(function WorkCard({
           ) : null}
         </span>
         <span className="fs-work-card-copy">
-          <strong title={title}>{title}</strong>
+          <strong title={title}>{cached && <OfflineCardBadge />}{title}</strong>
           <small title={circle}>{circle}</small>
           <span hidden id={mediaSummaryId}>
             {work.mediaCountsKnown === false ? "音轨数待加载" : `${work.audioCount} 音频`}
             {work.videoCount > 0 ? ` · ${work.videoCount} 视频` : ""}
             {work.hasSubtitles ? " · 有字幕" : " · 无字幕"}
+            {cached && " · 有缓存"}
           </span>
         </span>
       </button>

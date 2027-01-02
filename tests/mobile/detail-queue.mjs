@@ -37,7 +37,7 @@ const bundle = await build({
       window.dlsitePlayer.platform = mobile ? "ios" : "darwin";
       const mediaFiles = Array.from({ length: count }, (_, index) => {
         const album = "第 " + (Math.floor(index / size) + 1) + " 章 · 海岸散步";
-        const label = index === 1 ? "晚风与远处的灯火" : "海浪与微风 " + (index + 1);
+        const label = (index + 1) + (index === 1 ? " 晚风与远处的灯火" : " 海浪与微风");
         const folder = index < size || index >= 2 * size ? album : album.repeat(5);
         return { type:"audio", path:"audio-" + index, relativePath: (size ? folder + "/" : "") + label + ".wav",
           url:"audio-" + index, durationMs:135000, sizeBytes:5242880 };
@@ -170,7 +170,7 @@ try {
     const finger = await pressTrack();
     await send("touchMove", { ...finger, x: finger.x + 2, y: finger.y + 1 });
     await actions.waitFor();
-    assert.equal(await actions.locator("h2").innerText(), "晚风与远处的灯火.wav");
+    assert.equal(await actions.locator("h2").innerText(), "2 晚风与远处的灯火.wav");
     await page.waitForTimeout(150);
     await send("touchEnd");
     await settle();

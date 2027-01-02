@@ -5,7 +5,7 @@ type Zoom = { opening: boolean; animations: Animation[]; width: number; height: 
 
 // The reel fills its slot, but the picture inside can be letterboxed or
 // cropped. Match the rendered pixels, keeping the same scale on both axes.
-function compactFrame(image: HTMLImageElement, slot: HTMLElement, full: DOMRect, crop: boolean) {
+export function compactFrame(image: HTMLImageElement, slot: HTMLElement, full: DOMRect, crop: boolean, roundImage = false) {
   const box = slot.getBoundingClientRect();
   const w = box.width - 2 * slot.clientLeft;
   const h = box.height - 2 * slot.clientTop;
@@ -14,8 +14,9 @@ function compactFrame(image: HTMLImageElement, slot: HTMLElement, full: DOMRect,
   const scale = smallFit / Math.min(full.width / image.naturalWidth, full.height / image.naturalHeight);
   const x = box.left - full.left + (box.width - full.width) / 2;
   const y = box.top - full.top + (box.height - full.height) / 2;
-  const vertical = Math.max(0, (full.height - h / scale) / 2);
-  const horizontal = Math.max(0, (full.width - w / scale) / 2);
+  // The mobile player rounds the painted photo, even when it is letterboxed.
+  const vertical = Math.max(0, (full.height - (roundImage ? image.naturalHeight * smallFit : h) / scale) / 2);
+  const horizontal = Math.max(0, (full.width - (roundImage ? image.naturalWidth * smallFit : w) / scale) / 2);
   const radius = parseFloat(getComputedStyle(slot).borderTopLeftRadius) || 0;
   return {
     transform: `translate3d(${x}px, ${y}px, 0) scale(${scale})`,
@@ -62,8 +63,16 @@ export function useArtworkZoom(surface: RefObject<HTMLDivElement | null>, crop: 
     transition.animations.forEach(animation => animation.cancel());
   }
 
-  function zoom(open = !(active.current?.opening ?? fullscreen)) {
+  function zoom(open = !(active.current?.opening ?? fullscreen), swiped = false) {
     const running = active.current;
+    if (swiped) {
+      // The gesture has already animated out. Never restart at full size.
+      if (running) {
+        running.opening = false;
+        return complete(running);
+      }
+      return setFullscreen(false);
+    }
     if (running) {
       if (running.opening !== open) {
         running.opening = open;

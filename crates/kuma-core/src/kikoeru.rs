@@ -533,6 +533,10 @@ impl InventorySources {
 // advances. Snapshot one identity per source, never per track or time event.
 pub(crate) fn playback_scopes(core: &Core) -> Result<HashMap<u64, String>, String> {
     let db = database(core)?;
+    playback_scopes_in(&db)
+}
+
+pub(crate) fn playback_scopes_in(db: &Connection) -> Result<HashMap<u64, String>, String> {
     let mut query = db.prepare_cached(Root::ACTIVE).map_err(db_error)?;
     let mut scopes = HashMap::new();
     for root in query.query_map([], Root::read).map_err(db_error)? {

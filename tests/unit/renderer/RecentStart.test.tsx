@@ -172,8 +172,8 @@ it("手机首次使用时优先显示在线播放，开启本机后才提供导�
   expect(await button("浏览 ASMR.ONE")).toBeVisible();
   expect(screen.queryByRole("button", { name: "导入文件" })).toBeNull();
   fireEvent.click(await button("设置"));
-  const localSwitch = screen.getByRole("switch", { name: "在底栏显示「本机」" });
-  expect(localSwitch).toHaveAccessibleDescription("导入或浏览本地音声时开启。");
+  const localSwitch = screen.getByRole("switch", { name: "宽屏底栏单独显示「本机」" });
+  expect(localSwitch).toHaveAccessibleDescription(/本地 → 本机文件.*宽屏/);
   fireEvent.click(localSwitch);
   fireEvent.click(await button("最近播放"));
   expect(await button("导入文件")).toBeVisible();

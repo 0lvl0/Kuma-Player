@@ -288,7 +288,7 @@ export function ArtworkReel({ images, index, offset: step, move, detailTitle, fa
     stop();
     place(0);
     setOutgoing(null);
-  }, () => zoom(false));
+  }, swiped => zoom(false, swiped));
 
   const pan = useEffectEvent(({ phase, distance }: GalleryPan) => {
     if (viewer.current?.hasAttribute("data-magnified")) return;
@@ -352,7 +352,7 @@ export function ArtworkReel({ images, index, offset: step, move, detailTitle, fa
     suppressClick.current = false;
     if (!fullscreen) event.currentTarget.closest<HTMLElement>(".now-playing-gallery")?.focus({ preventScroll: true });
     const canPage = count > 1;
-    const touch: DetailTouch | null = detail && count > 1 && event.pointerType === "touch" && window.dlsitePlayer?.isMobile ? {
+    const touch: DetailTouch | null = count > 1 && event.pointerType === "touch" && (fullscreen || (detail && window.dlsitePlayer?.isMobile)) ? {
       axis: "pending", continuing: !!animation.current,
       list: fullscreen ? null : event.currentTarget.closest<HTMLElement>(".detail-stack"),
       lastY: event.clientY, lastTime: event.timeStamp, velocity: 0,
@@ -455,11 +455,12 @@ export function ArtworkReel({ images, index, offset: step, move, detailTitle, fa
   const mounted = [...pages].sort(([a], [b]) => (urls.get(a) ?? -1) - (urls.get(b) ?? -1));
   return (
     <div ref={viewer} className={detail ? "artwork-viewer work-detail-cover-view" : "artwork-viewer"}
+      data-crop={fullscreen && detail && index === 0 || undefined}
       popover={fullscreen ? "manual" : undefined}
       tabIndex={fullscreen ? -1 : undefined}
       role={fullscreen ? "dialog" : undefined} aria-modal={fullscreen || undefined}
       aria-label={fullscreen ? "全屏查看图片" : undefined}
-      aria-description={fullscreen ? "双击切换原图大小和适应屏幕，双指捏合缩放，放大后拖动查看。单击或按 Esc 退出全屏" : undefined}
+      aria-description={fullscreen ? "左右滑动翻页，上下滑动、轻点或按 Esc 退出全屏。双击切换原图大小和适应屏幕，双指捏合缩放，放大后拖动查看" : undefined}
       onContextMenu={event => { if (fullscreen) event.preventDefault(); }}
       onKeyDown={event => {
         if (event.nativeEvent.isComposing || event.ctrlKey || event.metaKey || event.altKey) return;

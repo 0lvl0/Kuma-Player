@@ -36,6 +36,31 @@ pub fn may_prefetch() -> bool {
     MAY_PREFETCH.load(Ordering::Acquire)
 }
 
+pub fn install_update(path: &str, version: &str) -> Result<bool, String> {
+    const FAILED: &str = "无法打开系统安装器，请回到播放器重试或选择手动下载。";
+    let status: String = application(FAILED, |env, app| {
+        let path = env.new_string(path)?;
+        let version = env.new_string(version)?;
+        let result = env
+            .call_method(
+                app,
+                "installUpdate",
+                "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+                &[JValue::Object(&path), JValue::Object(&version)],
+            )?
+            .l()?;
+        let text: String = env.get_string(&JString::from(result))?.into();
+        Ok(text)
+    })?;
+    match status.as_str() {
+        "opened" => Ok(true),
+        "permission" => Ok(false),
+        "signature" => Err("APK 签名与当前应用不一致，请保留原应用并核对来源。".into()),
+        "old" => Err("APK 的系统版本号不高于当前应用，无法升级。".into()),
+        _ => Err("更新包校验失败，已停止安装。请重新下载。".into()),
+    }
+}
+
 pub fn set_video_status_bar_hidden(
     window: &tauri::WebviewWindow,
     hidden: bool,

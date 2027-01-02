@@ -38,6 +38,8 @@ const jobSchema = z.object({
   retryInSeconds: nonNegativeInteger.nullish(),
   totalFiles: nonNegativeInteger,
   completedFiles: nonNegativeInteger,
+  succeededFiles: nonNegativeInteger.optional(),
+  failedFiles: nonNegativeInteger.optional(),
   totalBytes: nonNegativeInteger,
   downloadedBytes: nonNegativeInteger,
   currentFile: shortText.nullable(),
@@ -45,7 +47,7 @@ const jobSchema = z.object({
   destination: shortText.nullable(),
   createdAt: z.string().datetime({ offset: true }),
   updatedAt: z.string().datetime({ offset: true }),
-});
+}).refine((job) => (job.succeededFiles ?? 0) + (job.failedFiles ?? 0) <= job.totalFiles);
 const jobsSchema = z.array(jobSchema).max(10_000);
 const statusSchema = z.object({
   version: z.string().min(1).max(128),

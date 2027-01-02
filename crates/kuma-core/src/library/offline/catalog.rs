@@ -1,7 +1,7 @@
 use super::*;
 use std::fs;
 
-fn owned_name(path: &Path) -> bool {
+pub(super) fn owned_name(path: &Path) -> bool {
     path.file_stem()
         .and_then(|s| s.to_str())
         .is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -67,7 +67,7 @@ pub(crate) fn recover(core: &Core) -> Fallible<()> {
 
 fn entries(db: &Connection, stable: &str) -> Fallible<Vec<IndexedFile>> {
     let mut query = db.prepare(
-        "SELECT f.type,f.path,f.relative_path,f.size_bytes,f.duration_ms
+        "SELECT f.type,f.path,f.relative_path,f.size_bytes,f.duration_ms,f.remote_id
          FROM media_files f JOIN works w ON w.id=f.work_id
          JOIN offline_roots o ON o.root_id=w.root_id
          WHERE w.stable_id=? ORDER BY f.sort_order",
@@ -79,6 +79,7 @@ fn entries(db: &Connection, stable: &str) -> Fallible<Vec<IndexedFile>> {
             relative: row.get(2)?,
             size: row.get(3)?,
             duration: row.get(4)?,
+            remote_id: row.get(5)?,
             ..Default::default()
         })
     })?;
@@ -151,7 +152,11 @@ pub(super) fn list(core: &Core, filter: Option<String>, summary: bool) -> Fallib
                 *counts.entry(f.kind.as_str()).or_insert(0) += 1;
             }
             if !summary {
-                files.push(json!({"relativePath":f.relative,"type":f.kind,"sizeBytes":f.size,"missing":missing}));
+                let mut item = json!({"relativePath":f.relative,"type":f.kind,"sizeBytes":f.size,"missing":missing});
+                if let Some(id) = &f.remote_id {
+                    item["mediaId"] = json!(id);
+                }
+                files.push(item);
             }
         }
         work["audioCount"] = json!(counts.get("audio").copied().unwrap_or_default());
@@ -354,8 +359,8 @@ fn index(
     Ok(())
 }
 
-// The offline work id binds the source and account. The offline catalog has
-// no upstream media id, so never infer a match from the track name alone.
+// Earlier downloads have no upstream media id. Keep all the other checks
+// even when the ids match, and never migrate across a known replacement.
 fn restore_repair_position(
     db: &Connection,
     dir: &Path,
@@ -378,6 +383,7 @@ fn restore_repair_position(
         || old.kind != file.kind
         || old.size != file.size
         || old.duration != file.duration
+        || matches!((&old.remote_id, &file.remote_id), (Some(a), Some(b)) if a != b)
         || path.parent() != Some(dir)
         || !owned_name(path)
         || classify(path) != Some(&file.kind)
@@ -440,8 +446,8 @@ pub(super) fn commit(
             params![stable, managed_root(&tx, base)?],
             |r| r.get(0),
         )?;
-        tx.execute("INSERT INTO media_files(work_id,sort_order,type,path,relative_path,size_bytes,duration_ms)
-            VALUES(?,?,?,?,?,?,?)",params![row,saved.len(),file.kind,file.path,file.relative,file.size,file.duration])?;
+        tx.execute("INSERT INTO media_files(work_id,sort_order,type,path,relative_path,size_bytes,duration_ms,remote_id)
+            VALUES(?,?,?,?,?,?,?,?)",params![row,saved.len(),file.kind,file.path,file.relative,file.size,file.duration,file.remote_id])?;
         tx.execute("UPDATE works SET audio_count=audio_count+(?1='audio'),video_count=video_count+(?1='video'),
             image_count=image_count+(?1='image'),has_subtitles=has_subtitles OR ?1='subtitle',
             cover_path=CASE WHEN ?1='image' THEN coalesce(cover_path,?2) ELSE cover_path END WHERE id=?3",

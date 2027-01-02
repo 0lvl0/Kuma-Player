@@ -52,12 +52,6 @@
 .mobile-tabs svg { box-sizing: content-box; padding: 2px 12px; border-radius: 16px; }
 .mobile-tabs [aria-current] { color: var(--fs-accent); font-weight: 650; }
 .mobile-tabs [aria-current] svg { background: var(--fs-accent-soft); }
-@media (max-width: 349px) {
-  .mobile-app .app-shell [data-tauri-stage] .work-detail-primary-action:not(.secondary) {
-    min-width: 88px;
-    padding-inline: 12px;
-  }
-}
 @media (max-width: 369px) {
   .mobile-tabs button { font-size: 11px; }
   .mobile-tabs svg { padding-inline: 10px; }
@@ -297,14 +291,16 @@
 .mobile-app .app-shell .work-detail-toolbar-actions { flex-wrap: nowrap; gap: 6px; }
 .mobile-app .app-shell .work-detail-toolbar button { flex: none; min-height: 44px; }
 .mobile-app .app-shell .work-detail-creator-filter { margin: 0; padding-inline: 0; min-height: 30px; }
-.mobile-app .app-shell .work-detail-column[data-compact] {
-  display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; min-width: 0; gap: 9px;
+/* Switch columns with the viewport in the same layout pass. Waiting for a
+   React media-query update can leave the action row unpainted in split view. */
+@media (max-width: 740px), (max-height: 520px) and (max-width: 960px) {
+  .mobile-app .app-shell .work-detail-column {
+    display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; min-width: 0; gap: 9px;
+  }
+  .mobile-app .app-shell .work-detail-column .work-detail-hero-copy { display: contents; }
+  .mobile-app .app-shell .work-detail-column .work-detail-actions { grid-area: auto; margin-top: 2px; gap: 9px; }
+  .mobile-app .app-shell .work-detail-column .work-detail-metadata { order: 1; }
 }
-.mobile-app .app-shell .work-detail-column[data-compact] .work-detail-hero-copy { display: contents; }
-.mobile-app .app-shell .work-detail-column[data-compact] .work-detail-actions {
-  grid-area: auto; margin-top: 2px; gap: 9px; flex-wrap: wrap;
-}
-.mobile-app .app-shell .work-detail-column[data-compact] .work-detail-metadata { order: 1; }
 .mobile-app .app-shell .work-detail .work-detail-hero[data-tauri-stage] { --detail-button-height: 44px; }
 .mobile-app .app-shell .work-detail-tabs button { flex: none; }
 .mobile-app .mobile-track-pending { display: grid; gap: 12px; font-size: 14px; color: var(--fs-text-muted); }
@@ -369,7 +365,7 @@
   .mobile-app .app-shell .work-detail .work-detail-hero[data-tauri-stage] {
     display: grid; grid-template-columns: 32% minmax(0, 1fr);
   }
-  .mobile-app .app-shell [data-tauri-stage] > .work-detail-column[data-compact] { grid-area: 1 / 2 / span 2; }
+  .mobile-app .app-shell [data-tauri-stage] > .work-detail-column { grid-area: 1 / 2 / span 2; }
   .mobile-app .app-shell [data-tauri-stage] > .work-detail-cover-frame { max-height: none; }
   .mobile-tabs { padding-block: 1px; }
   .mobile-app .library-page-header { max-height: 40dvh; overflow-y: auto; }

@@ -1,7 +1,8 @@
+import { CheckCircle } from "@phosphor-icons/react";
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
-import { audioExtensions, imageExtensions, subtitleExtensions, videoExtensions, type MediaType } from "../../shared/mediaTypes";
+import { offlineCoverage } from "../hooks/offlineCoverage";
 import type { OfflineFile, OfflineStore } from "../../shared/offline";
-import type { LibrarySubtitleItem, LibraryWorkSummary } from "../../shared/types";
+import type { LibraryWorkSummary } from "../../shared/types";
 import { upstreamWorkId } from "../hooks/useKikoeruLibrary";
 import { buildTree, bytesLabel, EntryList } from "./NasDownloadSelectionDialog";
 import "./nas-download.css";
@@ -12,43 +13,24 @@ interface SelectionProps {
   saved: OfflineFile[];
   availableBytes: number | null;
   busy: boolean;
+  message?: string | null;
   blockSubmit?: boolean;
   sizes?: OfflineStore["sizes"];
-  onDownload: (selected: { relativePath: string; id: string }[]) => void;
+  onDownload: (selected: { relativePath: string; id: string; sizeBytes: number | null }[]) => void;
 }
 
 const reserveBytes = 100 * 1024 ** 2;
-const extensions: Record<MediaType, readonly string[]> = {
-  audio: audioExtensions, video: videoExtensions, image: imageExtensions, subtitle: subtitleExtensions,
-};
 type Attempt = "visible" | "selected";
-type Entry = { path: string; id: string; type: "file"; size: number | null; kind: MediaType; tried?: Attempt };
 type Estimates = Map<string, { id: string; sizeBytes: number | null; tried: Attempt }>;
 
-function manifest(work: LibraryWorkSummary, saved: OfflineFile[], estimates: Estimates) {
-  const downloaded = new Set(saved.map(file => file.relativePath));
-  const entries = new Map<string, Entry>();
-  const unavailable = new Map<string, string>();
-  function add(file: LibrarySubtitleItem, kind: MediaType) {
-    const { relativePath: path, id = "", sizeBytes } = file;
-    if (entries.has(path)) {
-      if (!downloaded.has(path)) unavailable.set(path, "路径重复");
-      return;
-    }
-    const cached = estimates.get(path);
-    const estimate = cached?.id === id ? cached : undefined;
-    const size = sizeBytes != null && Number.isSafeInteger(sizeBytes) && sizeBytes > 0 ? sizeBytes
-      : estimate?.sizeBytes ?? null;
-    entries.set(path, { path, id, size, kind, type: "file", tried: estimate?.tried });
-    const extension = /\.([^./]+)$/.exec(path)?.[1].toLowerCase();
-    if (downloaded.has(path)) unavailable.set(path, "已下载");
-    else if (!id.trim()) unavailable.set(path, "缺少文件标识");
-    else if (!extension || !extensions[kind].includes(extension)) unavailable.set(path, "暂不支持");
-  }
-  for (const media of work.mediaFiles) add(media, media.type);
-  for (const subtitle of work.subtitleFiles) add(subtitle, "subtitle");
-  const files = [...entries.values()];
-  return { tree: buildTree(files), entries, files, downloaded, unavailable };
+function manifest(coverage: ReturnType<typeof offlineCoverage>, estimates: Estimates, showSaved: boolean) {
+  const files = [...coverage.entries.values()].map(entry => {
+    const cached = estimates.get(entry.path);
+    const estimate = cached?.id === entry.id ? cached : undefined;
+    return { ...entry, type: "file" as const, size: entry.size ?? estimate?.sizeBytes ?? null, tried: estimate?.tried };
+  });
+  const tree = buildTree(showSaved ? files : files.filter(f => !coverage.downloaded.has(f.path)));
+  return { tree, entries: new Map(files.map(f => [f.path, f])), files };
 }
 
 // Only rows inside the scrollport need a preview. Collapsing a folder or
@@ -80,9 +62,12 @@ function useVisibleFiles() {
   return { visible, observe };
 }
 
-function FileSelection({ work, saved, availableBytes, busy, blockSubmit, sizes, onDownload }: SelectionProps) {
+function FileSelection({ work, saved, availableBytes, busy, blockSubmit, sizes, onDownload, message }: SelectionProps) {
   const [estimates, setEstimates] = useState<Estimates>(() => new Map());
-  const { tree, entries, files, downloaded, unavailable } = useMemo(() => manifest(work, saved, estimates), [work, saved, estimates]);
+  const coverage = useMemo(() => offlineCoverage(work, saved), [work, saved]);
+  const { downloaded, unavailable, complete, remaining: toSave, conflict } = coverage;
+  const [showSaved, setShowSaved] = useState(false);
+  const { tree, entries, files } = useMemo(() => manifest(coverage, estimates, showSaved), [coverage, estimates, showSaved]);
   // A refresh can replace a file without changing its path. Never apply a
   // previous selection to another file, or submit URLs as file identities.
   const [choices, setChoices] = useState(() => new Map<string, string>());
@@ -174,11 +159,19 @@ function FileSelection({ work, saved, availableBytes, busy, blockSubmit, sizes, 
   const disabled = busy || blockSubmit || !chosen.length || !playable || insufficient;
 
   if (!files.length) return <p className="nas-download-muted">当前作品没有可下载的文件。</p>;
-  return <div className="offline-selection">
+  if (complete) return <p className="offline-caption offline-result" role="status">
+    <CheckCircle aria-hidden="true" size={21} weight="fill" />已全部缓存，共 {downloaded.size} 项。
+  </p>;
+  return <>
+    {message && <p className="offline-caption" role="status">{message}</p>}
+    <div className="offline-selection">
     <fieldset disabled={busy} className="nas-selection-fieldset">
+      {conflict && <p className="offline-caption">同一路径存在不同版本。要换成新版，请先到「本地缓存」管理并移除旧文件。</p>}
       <div className="nas-selection-toolbar" data-matched={matched.size > 0 || undefined}>
-        <span>勾选要下载的文件夹或文件</span>
+        <span>{downloaded.size && toSave ? `还可补充 ${toSave} 项` : "勾选要下载的文件夹或文件"}</span>
         <div className="nas-download-actions">
+          {downloaded.size > 0 && <button type="button" className="nas-download-secondary"
+            onClick={() => setShowSaved(value => !value)}>{showSaved ? "隐藏已缓存" : "显示已缓存"}</button>}
           {!!matched.size && <button type="button" className="nas-download-secondary" disabled={!unmatched.length}
             onClick={() => toggle(unmatched, true)}>
             {unmatched.length ? `勾选匹配字幕（${unmatched.length}）` : "已勾选匹配字幕"}
@@ -188,7 +181,8 @@ function FileSelection({ work, saved, availableBytes, busy, blockSubmit, sizes, 
         </div>
       </div>
       <div className="nas-selection-tree" role="group" aria-label="离线文件">
-        <EntryList node={tree} selected={selected} toggle={toggle} depth={0} unavailable={unavailable} missingSize={missingSize} />
+        <EntryList key={String(showSaved) + ":" + downloaded.size} node={tree} selected={selected} toggle={toggle}
+          depth={0} unavailable={unavailable} missingSize={missingSize} />
       </div>
     </fieldset>
     <div className="nas-selection-footer">
@@ -213,12 +207,13 @@ function FileSelection({ work, saved, availableBytes, busy, blockSubmit, sizes, 
       <button type="button" className="nas-selection-confirm" disabled={disabled}
         onClick={() => {
           probe.current?.abort();
-          onDownload(chosen.map(({ path, id }) => ({ relativePath: path, id })));
+          onDownload(chosen.map(({ path, id, size }) => ({ relativePath: path, id, sizeBytes: size })));
         }}>
         下载所选文件
       </button>
     </div>
-  </div>;
+    </div>
+  </>;
 }
 
 export function OfflineSelection(props: SelectionProps) {

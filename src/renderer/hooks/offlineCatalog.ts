@@ -1,6 +1,6 @@
 import type { QueryClient } from "@tanstack/react-query";
 import { channels } from "../../main/ipc/channels";
-import { isOfflineWorkId, type OfflineAlbum, type OfflineStore, type OfflineSummary } from "../../shared/offline";
+import { isOfflineWorkId, type OfflineAlbum, type OfflineStore, type OfflineTransferFile, type OfflineSummary } from "../../shared/offline";
 
 export const offlineIndex = ["offline", "summary"] as const;
 export const offlineDetails = ["offline", "files"] as const;
@@ -138,6 +138,7 @@ export function watchOfflineFiles(client: QueryClient) {
 
 export type OfflineOperation = {
   download: Parameters<OfflineStore["download"]>[0];
+  files?: OfflineTransferFile[];
   previous?: { id: string; missingCover: boolean };
 } | { id: string; paths: string[] };
 

@@ -1,0 +1,18 @@
+/* Share the title's first line, away from the controls and cover overlays.
+   Compact landscape search hides the creator line but keeps the title. */
+.offline-card-badge,
+.app-shell .work-card-body .offline-card-badge {
+  display: inline-flex;
+  align-items: center;
+  vertical-align: middle;
+  gap: 2px;
+  margin-inline-end: 4px;
+  padding-inline: 4px;
+  color: var(--fs-online);
+  background: color-mix(in srgb, var(--fs-online) 13%, transparent);
+  border-radius: 4px;
+  font-size: max(11px, .76em);
+  font-weight: 650;
+  line-height: 1.4;
+  white-space: nowrap;
+}

@@ -2,7 +2,7 @@ import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { isIpcEventChannel, isIpcInvokeChannel } from "../../main/ipc/channels";
 import type { RendererApi } from "../../shared/rendererApi";
-import { gallerySwipeRouter, type GallerySwipe } from "../hooks/reelGesture";
+import { gallerySwipeRouter, type GalleryPan, type GallerySwipe } from "../hooks/reelGesture";
 import { trimCoverPool, imageChanged } from "../hooks/coverPool";
 import { trimSubtitleCache } from "../hooks/remoteSubtitles";
 import { markTransientFailure, watchGateway } from "./mediaRecovery";
@@ -21,27 +21,36 @@ let checkId = Date.now() * 1000;
 let sizeCheckId = Date.now() * 1000;
 // A quick rotate and close must reach the native window in that order.
 let statusBarUpdate = Promise.resolve();
+let touchpadUpdate = Promise.resolve();
+function watchImagePan(enabled: boolean) {
+  // Serialize quick reopens so the previous viewer cannot detach the new one.
+  touchpadUpdate = touchpadUpdate.then(() => request<void>("window:imageTouchpad", enabled))
+    .catch(() => console.warn("无法更新图片触控板手势。"));
+}
 function setVideoStatusBarHidden(hidden: boolean) {
   statusBarUpdate = statusBarUpdate.then(() => request<void>("window:videoStatusBarHidden", hidden))
     .catch(() => console.warn("无法更新视频状态栏。"));
 }
 const bridge: RendererApi = {
-  appUpdates: platform === "linux" ? undefined : {
+  openReleases: () => request("app:update", { op: "releases" }),
+  appUpdates: platform === "darwin" || platform === "win32" || platform === "android" ? {
     allowAutomaticCheck: import.meta.env.PROD,
     currentVersion: () => request("app:version"),
     cancelCheck: channel => request("app:update", { op: "cancelCheck", channel, id: checkId }),
     hasBetaCode: () => request("app:update", { op: "hasCode", channel: "beta" }),
     check: (channel, code) => request("app:update", { op: "check", channel, id: ++checkId, ...(channel === "beta" && code ? { code } : {}) }),
     open: (channel, { version, build }) => request("app:update", { op: "open", channel, version, build }),
-    desktop: mobile ? undefined : {
+    installer: {
+      kind: platform === "android" ? "android" : "desktop",
       download: (channel, { version, build }) => request("app:update", { op: "download", channel, version, build }),
       cancel: channel => request("app:update", { op: "cancel", channel }),
       install: (channel, { version, build }) => request("app:update", { op: "install", channel, version, build }),
       onProgress: listener => subscribe("app:updateProgress", listener),
     },
-  },
+  } : undefined,
   queueHistory: queueHistoryTransport(),
   offline: {
+    matches: workIds => request("library:offline", { op: "matches", workIds }),
     summary: verify => request("library:offline", { op: "summary", verify }),
     list: workId => request("library:offline", { op: "list", workId }),
     sizes: async (input, signal) => {
@@ -56,7 +65,7 @@ const bridge: RendererApi = {
       }
     },
     download: input => request("library:offline", { op: "download", ...input }),
-    progress: () => request("library:offline", { op: "progress" }),
+    progress: known => request("library:offline", { op: "progress", ...known }),
     cancel: workId => request("library:offline", { op: "cancel", workId }),
     remove: (id, paths) => request("library:offline", { op: "remove", id, paths }),
   },
@@ -90,6 +99,11 @@ const bridge: RendererApi = {
     clear: () => request("diagnostics:clear"),
   },
   isTauri: true, isMobile: Boolean(mobile),
+  onImagePan: platform === "win32" ? listener => {
+    const stop = subscribe<[GalleryPan["phase"], number]>("gallery:touchpad", data => listener(...data));
+    watchImagePan(true);
+    return () => { stop(); watchImagePan(false); };
+  } : undefined,
   onAppearanceChange: platform === "win32" ? listener => subscribe("kuma:appearance", listener) : undefined,
   platform, supportsMediaCache: true, supportsNasDownload: true, supportsKikoeruDelete: true,
   supportsVoiceComics: true, supportsLocalComics: true,

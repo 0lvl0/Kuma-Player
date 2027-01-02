@@ -51,7 +51,8 @@ try {
   await page.addScriptTag({ content: bundle.outputFiles.find(f => f.path.endsWith(".js")).text });
   // Keep Recent mounted behind Kikoeru. Both react to the cover-badge breakpoint.
   await page.locator('.mobile-page[data-page="recent"] .local-library-body').waitFor();
-  await page.locator(".mobile-tabs").getByRole("button", { name: "Kikoeru", exact: true }).tap();
+  await page.locator(".mobile-tabs").getByRole("button", { name: "在线库", exact: true }).tap();
+  await page.getByRole("group", { name: "在线库来源" }).getByRole("button", { name: "Kikoeru" }).tap();
   const list = page.locator(".fs-library-results");
   const back = page.locator(".work-detail-back");
   const settle = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));

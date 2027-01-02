@@ -146,6 +146,60 @@ async function openRemote() {
   return dialog;
 }
 
+function brokenRemote(mobile: boolean, initialError: string) {
+  const view = start({ mobile, enabled: true, online: true });
+  const original = view.invoke.getMockImplementation()!;
+  let failure = initialError;
+  view.invoke.mockImplementation(async (op, input) => {
+    if (failure && (op === channels.voiceComicGetConfig || op === channels.voiceComicGetConnection
+      || op === channels.voiceComicRecentWorks)) throw new Error(failure);
+    const result = await original(op, input);
+    if (op === channels.voiceComicSetup && input && (input as { token: string }).token === "test-key") failure = "";
+    return result;
+  });
+  return { ...view, unlock: () => { failure = ""; } };
+}
+
+it.each([true, false])("连接损坏时明确选择重新填写，取消和验证失败不清空原资料，移动端 %s", async mobile => {
+  const { calls } = brokenRemote(mobile, "VOICE_COMIC_PROFILE_UNREADABLE");
+  expect(await screen.findByText(/无法读取已保存的漫画连接/)).toBeVisible();
+  await navigate(mobile ? "漫画" : "音声漫画");
+  await click(remoteSource);
+  const dialog = within(await screen.findByRole("dialog", { name: remoteSource }));
+  expect(await dialog.findByRole("alert")).toHaveTextContent("原设置仍保留");
+  fireEvent.click(dialog.getByRole("button", { name: "重新填写" }));
+  expect(dialog.getByLabelText("服务地址")).toHaveValue("");
+  expect(dialog.getByLabelText("访问密钥")).toBeRequired();
+  fireEvent.click(dialog.getByRole("button", { name: "取消" }));
+  expect(calls(channels.voiceComicSetup)).toHaveLength(0);
+  fireEvent.click(dialog.getByRole("button", { name: "重新填写" }));
+  fireEvent.change(dialog.getByLabelText("服务地址"), { target: { value: serviceUrl } });
+  fireEvent.change(dialog.getByLabelText("访问密钥"), { target: { value: "wrong" } });
+  fireEvent.click(dialog.getByRole("button", { name: "连接服务" }));
+  expect(await dialog.findByRole("alert")).toHaveTextContent("地址或密钥错误");
+  expect(dialog.getByLabelText("服务地址")).toHaveValue(serviceUrl);
+  expect(calls(channels.voiceComicListWorks)).toHaveLength(0);
+  fireEvent.change(dialog.getByLabelText("访问密钥"), { target: { value: "test-key" } });
+  fireEvent.click(dialog.getByRole("button", { name: "连接服务" }));
+  expect(await card("远程作品")).toBeVisible();
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(calls(channels.voiceComicSetup).at(-1)?.[1]).toEqual({ serviceUrl, token: "test-key", recoverUnreadable: true });
+});
+
+it("系统安全存储暂时不可用只允许重试，恢复后能正常填写地址", async () => {
+  const { unlock, calls } = brokenRemote(true, "系统安全存储不可用，请解锁钥匙串或凭据管理器后重试。");
+  expect(await screen.findByText(/暂时无法读取漫画连接，请解锁设备/)).toBeVisible();
+  await navigate("漫画");
+  await click(remoteSource);
+  const dialog = within(await screen.findByRole("dialog", { name: remoteSource }));
+  expect(await dialog.findByRole("alert")).toHaveTextContent("解锁设备");
+  expect(dialog.queryByRole("button", { name: "重新填写" })).toBeNull();
+  unlock();
+  fireEvent.click(dialog.getByRole("button", { name: "重试" }));
+  expect(await dialog.findByLabelText("服务地址")).toBeVisible();
+  expect(calls(channels.voiceComicSetup)).toHaveLength(0);
+});
+
 it.each([false, true])("快速开始选本地音声漫画后自动启用并离线进入，移动端 %s", async mobile => {
   const { invoke, calls, pick } = start({ mobile });
   await click("打开音声漫画");

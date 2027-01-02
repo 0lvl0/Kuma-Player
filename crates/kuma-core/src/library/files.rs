@@ -312,7 +312,12 @@ pub(super) fn detail(core: &Core, db: &Connection, stable: &str) -> Fallible<Val
         };
         let mut item =
             json!({"path":path,"url":url,"relativePath":row.get::<_,String>("relative_path")?});
-        if let Some(id) = row.get::<_, Option<String>>("remote_id")? {
+        // Offline media IDs are only for matching the original server file.
+        // Keep the downloaded album's local queue and progress identity.
+        if let Some(id) = row
+            .get::<_, Option<String>>("remote_id")?
+            .filter(|_| !is_offline)
+        {
             item["id"] = json!(id);
         }
         let kind = row.get::<_, String>("type")?;

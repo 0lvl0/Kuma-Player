@@ -503,7 +503,14 @@ impl Gateway {
                     if let Some(source) = core.media.lookup(url) {
                         let valid = match source {
                             Source::Remote(r) if r.scope.starts_with("kikoeru:") => {
-                                kikoeru::resource_scope(core, &r.url, work_id)? == r.scope
+                                let valid =
+                                    kikoeru::resource_scope(core, &r.url, work_id)? == r.scope;
+                                if valid && r.cache {
+                                    if let Some(local) = offline::resolve(core, &r.scope, &v) {
+                                        return Ok(local);
+                                    }
+                                }
+                                valid
                             }
                             Source::Remote(r) => r.active_blocking(core),
                             Source::Comic(file) => file.resolve(core).is_some(),
@@ -518,6 +525,9 @@ impl Gateway {
                     }
                     let id = work_id.ok_or("缺少作品编号。")?;
                     let scope = kikoeru::resource_scope(core, url, Some(id))?;
+                    if let Some(local) = offline::resolve(core, &scope, &v) {
+                        return Ok(local);
+                    }
                     let handle = core
                         .media
                         .try_named_remote(url, None, &scope, true, &v)

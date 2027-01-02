@@ -1,0 +1,62 @@
+.download-notice {
+  position: fixed;
+  z-index: 160;
+  --download-offset: env(safe-area-inset-bottom, 0px);
+  bottom: calc(var(--download-offset) + 12px);
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(420px, calc(100% - 32px));
+  max-height: calc(100% - var(--download-offset) - env(safe-area-inset-top, 0px) - 24px);
+  overflow-y: auto;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) 36px;
+  align-items: start;
+  gap: 4px 11px;
+  padding: 16px 8px 16px 16px;
+  border-radius: 16px;
+  border: 1px solid var(--fs-border-strong);
+  background: var(--fs-surface-raised);
+  box-shadow: 0 12px 32px var(--fs-shadow);
+  color: var(--fs-text);
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.download-notice > svg { color: var(--fs-accent); }
+.download-notice[data-kind="success"] > svg { color: var(--fs-online); }
+.download-notice[data-kind="warning"] > svg { color: var(--fs-danger); }
+.download-notice strong, .download-notice span {
+  display: block;
+  font-size: 15px;
+  line-height: 1.45;
+}
+.download-notice strong { word-break: keep-all; text-wrap: balance; }
+@media (max-width: 360px) {
+  .download-notice { column-gap: 8px; padding-left: 12px; }
+  .download-notice strong { font-size: 14px; }
+}
+.download-notice span { margin-top: 5px; font-size: 13px; color: var(--fs-text-muted); }
+.download-notice button {
+  border: none;
+  background: transparent;
+  color: var(--fs-text-muted);
+  min-height: 44px;
+  min-width: 44px;
+  margin: -10px 0 0 -8px;
+  display: grid;
+  place-items: center;
+  font: inherit;
+  cursor: pointer;
+}
+.download-notice .download-notice-action {
+  grid-column: 2;
+  justify-self: start;
+  margin: 0 0 -10px;
+  color: var(--fs-accent);
+  padding: 0;
+  font-size: 14px;
+  font-weight: 650;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .download-notice { animation: download-appear .22s ease-out; }
+  @keyframes download-appear { from { opacity: 0; transform: translate(-50%, 8px); } }
+}

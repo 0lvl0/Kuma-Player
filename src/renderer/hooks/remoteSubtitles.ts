@@ -77,9 +77,13 @@ function displayable(cue: SubtitleCue) {
     && (visibleText.test(cue.sourceText) || visibleText.test(translation ?? ""));
 }
 
-async function parse(path: string, local = false, previous?: LocalTimeline) {
+async function parse(path: string, local = false, previous?: LocalTimeline,
+  online?: { workId: string; file: LibrarySubtitleItem }) {
+  const hints = online && window.dlsitePlayer?.offline ? {
+    workId: online.workId, relativePath: online.file.relativePath, mediaId: online.file.id, sizeBytes: online.file.sizeBytes,
+  } : undefined;
   const result = await api.invoke<SubtitleCue[] | { revision: string; unchanged?: boolean; cues?: SubtitleCue[] }>(
-    channels.subtitleParse, local ? { path, localRevision: previous?.revision ?? "" } : { path },
+    channels.subtitleParse, local ? { path, localRevision: previous?.revision ?? "" } : { path, ...hints },
   );
   if (local && previous && !Array.isArray(result) && result?.unchanged && result.revision === previous.revision) {
     return previous;
@@ -111,7 +115,7 @@ export function readSubtitle(workId: string | undefined, file: LibrarySubtitleIt
   const entry: Entry = {
     workId, bytes: old?.local ? old.bytes : 0, expires: Infinity, local: old?.local,
     reusable: () => reads.get(key) === entry && (inFlight.has(entry) || !local && entry.expires > performance.now()),
-    request: parse(path, local, old?.local).then(result => {
+    request: parse(path, local, old?.local, remote ? { workId, file } : undefined).then(result => {
       inFlight.delete(entry);
       if (reads.get(key) === entry) {
         entry.expires = performance.now() + lifetime;

@@ -2341,7 +2341,7 @@ dependencies = [
 
 [[package]]
 name = "kuma-core"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "aes-gcm",
  "async-stream",
@@ -2381,7 +2381,7 @@ dependencies = [
 
 [[package]]
 name = "kuma-tauri"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "base64 0.22.1",
  "block2",
@@ -2396,6 +2396,7 @@ dependencies = [
  "reqwest 0.12.28",
  "semver",
  "serde_json",
+ "sha2 0.10.9",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",

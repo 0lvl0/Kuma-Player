@@ -14,6 +14,8 @@ export interface NativeAudioState {
   positionMs: number;
   durationMs: number | null;
   bufferedMs?: number;
+  /** The current decoder opened an explicit offline copy of an online track. */
+  offline?: boolean;
   volume: number;
   canNext: boolean;
   canPrevious: boolean;
@@ -61,7 +63,8 @@ export type QueueEdit =
   | { splice: { at: number; remove: number; insert: QueueTrack[] } }
   | { refresh: [index: number, track: QueueTrack][] };
 export type AudioControl =
-  | { op: "play" | "pause" | "toggle" | "previous" | "next" | "stop" | "recover" }
+  | { op: "play"; preferOffline?: boolean }
+  | { op: "pause" | "toggle" | "previous" | "next" | "stop" | "recover" }
   | { op: "seek"; positionMs: number }
   | { op: "volume"; volume: number }
   | { op: "select"; index: number };

@@ -85,6 +85,7 @@ export function usePlaybackPlan(session: PlaybackSession | null, audio: RefObjec
     if (!workId.startsWith("kikoeru:") || !url || !/^https?:\/\//i.test(url)) return;
     return watchNextAudio(audio.current, {
       url, workId, type: "audio", relativePath: next.relativePath, sizeBytes: next.sizeBytes,
+      mediaId: next.id,
     });
   }, [audio, currentUrl, plan, session, pauseAtTrackEnd]);
   return plan;

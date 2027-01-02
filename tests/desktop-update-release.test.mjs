@@ -170,7 +170,7 @@ test('iOS 只生成签名提示与下载页面，拒绝错误的包内 Build', {
   assert.match(html, /KumaPlayer-0\.3\.0-9-ios\.ipa/)
 })
 
-test('Android 下载页提示覆盖安装的签名要求，清单不含应用内安装字段', { skip: process.platform !== 'darwin' }, t => {
+test('Android 签名清单包含应用内下载所用的 APK 文件名和摘要，下载页提示覆盖安装要求', { skip: process.platform !== 'darwin' }, t => {
   const { root, out, manifest, release } = project(t)
   const lib = join(root, 'lib/arm64-v8a')
   mkdirSync(lib, { recursive: true })
@@ -181,6 +181,8 @@ test('Android 下载页提示覆盖安装的签名要求，清单不含应用内
   success(release({ platform: 'android', package: apk }))
   const info = manifest('beta', 'android')
   assert.ok(!('url' in info) && !('signature' in info))
+  assert.equal(info.files['KumaPlayer-0.3.0-9-android.apk'],
+    createHash('sha256').update(readFileSync(join(root, apk))).digest('hex'))
   const html = readFileSync(join(out, 'beta/android/0.3.0-9/index.html'), 'utf8')
   assert.match(html, /签名/)
   assert.match(html, /KumaPlayer-0\.3\.0-9-android\.apk/)

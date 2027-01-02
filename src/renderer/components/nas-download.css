@@ -76,24 +76,60 @@
 .nas-download-job-state { flex: none; padding: 3px 8px; border-radius: 5px; color: var(--fs-accent); background: var(--fs-accent-soft); font-size: 12px; }
 .nas-download-job-state[data-state="completed"], .nas-download-job-state[data-state="exists"] { color: var(--fs-online); background: color-mix(in srgb, var(--fs-online) 12%, transparent); }
 .nas-download-job-state[data-state="failed"] { color: var(--fs-danger); background: color-mix(in srgb, var(--fs-danger) 12%, transparent); }
-.nas-download-job-bottom { font-size: 12px; color: var(--fs-text-muted); font-variant-numeric: tabular-nums; }
-.nas-download-job-bottom > span { flex: 1 1 160px; }
+.nas-download-job-bottom { justify-content: flex-end; }
+.nas-download-job-bottom:empty { display: none; }
+.nas-download-job-bottom > .nas-download-path { flex: 1 1 120px; }
 .settings-view .nas-download-job .nas-download-secondary { min-height: 30px; padding: 4px 8px; font-size: 12px; }
+.mobile-app .settings-view .nas-download-jobs .nas-download-secondary { min-height: 44px; }
 .nas-download-path { margin: 0; color: var(--fs-text-muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .nas-save-warning { color: var(--fs-danger); }
-.app-shell .nas-save-button[data-progress] { position: relative; padding-block: 3px 11px; }
-.nas-save-button[data-progress]::after {
-  content: attr(data-progress);
-  position: absolute;
-  bottom: 1px;
-  font: 500 10px/1 system-ui, sans-serif;
+.nas-job-progress, .nas-job-issue {
+  display: grid;
+  flex-basis: 100%;
+  min-width: 0;
+  gap: 6px;
+}
+.work-detail-actions > .nas-job-progress {
+  flex: 1 1 300px;
+  padding: 10px 12px;
+  border-radius: var(--fs-radius-md);
+  background: var(--fs-accent-soft);
+}
+.nas-save-actions:has(+ .nas-job-progress) { align-self: center; }
+.nas-job-progress p { text-wrap: pretty; }
+.nas-job-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+  justify-content: space-between;
+  color: var(--fs-text);
+  font-size: 12px;
+  line-height: 1.5;
   font-variant-numeric: tabular-nums;
 }
+.nas-job-meter {
+  display: block;
+  height: 5px;
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--fs-border-strong);
+  color: var(--fs-accent);
+}
+.nas-job-progress[data-state="paused"] .nas-job-meter { color: var(--fs-text-muted); }
+.nas-job-progress[data-state="failed"] .nas-job-meter { color: var(--fs-danger); }
+.nas-job-meter > span { display: block; height: 100%; transform-origin: left; background: currentColor; }
+@media (prefers-reduced-motion: no-preference) {
+  .nas-job-meter > span { transition: transform 440ms linear; }
+  .nas-job-meter[data-pending] > span { width: 36%; animation: nas-job-wait 1.25s ease-in-out infinite; }
+}
+@keyframes nas-job-wait { from { transform: translateX(-100%); } to { transform: translateX(280%); } }
+.nas-submit-hint { display: block; color: var(--fs-text); }
 .nas-save-actions { display: inline-flex; min-width: min(128px, 100%); gap: 4px; }
 .nas-save-selection:not([hidden]) { display: contents; }
 .nas-inventory-notice { flex-basis: 100%; color: var(--fs-text-muted); font-size: 13px; line-height: 1.5; }
 .app-shell .nas-save-actions .nas-save-button { flex: 1; gap: 5px; padding-inline: 5px; }
 .app-shell .nas-save-actions .nas-recheck { width: 36px; padding-inline: 0; }
+.mobile-app .app-shell .nas-save-actions .nas-recheck { width: 44px; }
 .dialog-box.nas-selection-dialog { display: flex; flex-direction: column; gap: 16px; width: min(780px, calc(100vw - 48px)); max-width: none; max-height: calc(100dvh - 64px); padding: 24px; text-align: left; overflow: auto; border-radius: var(--fs-radius-lg); }
 .nas-selection-heading { display: flex; align-items: center; justify-content: space-between; gap: 20px; }
 .dialog-box.native-target-dialog { width: min(460px, calc(100vw - 32px)); }
@@ -111,7 +147,11 @@
 .nas-selection-dialog #nas-selection-description { margin: 0; color: var(--fs-text-muted); font-size: 13px; line-height: 1.65; overflow-wrap: anywhere; }
 .nas-selection-dialog #nas-selection-description bdi { color: var(--fs-text); }
 .nas-selection-work { margin: 0; color: var(--fs-text); font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.nas-selection-dialog > :not(.nas-selection-tree) { flex: none; }
 .nas-selection-fieldset { border: 0; padding: 0; margin: 0; display: flex; flex-direction: column; min-height: 136px; min-width: 0; }
+.nas-selection-dialog .nas-selection-fieldset { display: block; min-height: 0; }
+.nas-selection-dialog .nas-selection-toolbar { margin-bottom: 0; }
+.nas-selection-dialog .nas-selection-feedback { flex-wrap: wrap; }
 .nas-download-actions { display: flex; gap: 8px; }
 .nas-selection-toolbar .nas-download-actions { flex-shrink: 0; white-space: nowrap; }
 @media (max-width: 460px) {
@@ -139,3 +179,15 @@
 .nas-selection-feedback { display: flex; gap: 10px; align-items: center; justify-content: space-between; }
 .nas-selection-loading { margin: 24px 0; color: var(--fs-text-muted); font-size: 13px; }
 @media (max-height: 700px) { .dialog-box.nas-selection-dialog { gap: 10px; padding: 18px; max-height: calc(100dvh - 40px); } .nas-selection-tree { max-height: 42dvh; } }
+@media (max-width: 460px) {
+  .dialog-box.nas-selection-dialog { width: calc(100vw - 28px); padding: 14px; gap: 10px; }
+  .nas-selection-dialog .nas-selection-row { gap: 4px; padding-right: 8px; }
+  .nas-selection-dialog .nas-selection-row label { gap: 6px; flex-wrap: wrap; }
+  .nas-selection-dialog .nas-selection-row label:has(input) { flex-wrap: nowrap; }
+  .nas-selection-dialog .nas-selection-expand-spacer { width: 12px; }
+  .nas-selection-dialog .nas-selection-confirm { width: 100%; }
+}
+@media (max-height: 450px) {
+  .dialog-box.nas-selection-dialog { padding-block: 8px; gap: 6px; }
+  .nas-selection-dialog .nas-selection-footer { padding-top: 6px; }
+}

@@ -91,7 +91,7 @@ describe("NAS download entry", () => {
       act(() => { viewport.dispatchEvent(new Event("change")); });
     };
     try {
-      render(<WorkDetail work={work} onBack={vi.fn()} onSelectMedia={vi.fn()} onSelectSubtitle={vi.fn()}
+      render(<WorkDetail work={work} onBack={vi.fn()} onSelectMedia={vi.fn()} onSelectSubtitle={vi.fn()} onDownload={vi.fn()}
         collectionAction={<DetailCollectionButton work={work} collections={[]} onAdd={vi.fn()} />} />);
       const trigger = screen.getByRole("button", { name: "添加到 Kuma 播放列表" });
       trigger.focus();
@@ -104,7 +104,11 @@ describe("NAS download entry", () => {
       fireEvent.click(screen.getByRole("button", { name: "关闭列表选择" }));
       expect(trigger).toHaveFocus();
 
-      const dialog = await openSelection();
+      const download = await screen.findByRole("button", { name: "下载" });
+      fireEvent.click(download);
+      fireEvent.click(await screen.findByRole("menuitem", { name: "保存到资源库" }));
+      const dialog = await screen.findByRole("dialog", { name: "选择下载内容" });
+      await within(dialog).findByRole("button", { name: "保存所选内容" });
       fireEvent.click(screen.getByRole("button", { name: "全不选" }));
       fireEvent.click(screen.getByRole("checkbox", { name: "选择 无 SE/WAV" }));
       resize(false);
@@ -112,6 +116,14 @@ describe("NAS download entry", () => {
       expect(screen.getByRole("checkbox", { name: "选择 无 SE/WAV" })).toBeChecked();
       expect(screen.getByRole("checkbox", { name: "选择 含 SE" })).not.toBeChecked();
       expect(invoke.mock.calls.filter(([channel]) => channel === channels.nasDownloadPreview)).toHaveLength(1);
+      fireEvent.keyDown(dialog, { key: "Escape" });
+      expect(screen.getByRole("button", { name: "下载" })).toBe(download);
+      fireEvent.click(download);
+      expect(screen.getByRole("menuitem", { name: "缓存到本地" })).toBeDisabled();
+      expect(screen.getByRole("menuitem", { name: "保存到资源库" })).toHaveFocus();
+      fireEvent.keyDown(document, { key: "Escape" });
+      expect(download).toHaveFocus();
+      expect(screen.queryByRole("menu")).toBeNull();
     } finally {
       vi.unstubAllGlobals();
     }
@@ -142,6 +154,9 @@ describe("NAS download entry", () => {
       workId: job.workId, sourceUrl: job.sourceUrl, manifestId: preview.manifestId, selectedPaths: allScopes,
     }));
     expect(await screen.findByRole("button", { name: "排队中" })).toHaveAccessibleDescription("2/5 个文件");
+    expect(screen.getByText(/下载服务已接收任务。可关闭此页或退出播放器/)).toBeVisible();
+    expect(screen.getByText("400 B / 1000 B")).toBeVisible();
+    expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "400");
     rerender(<WorkDetail work={{ ...work, rootPaths: ["https://kikoeru.example.com"] }} onBack={vi.fn()} onSelectMedia={vi.fn()} onSelectSubtitle={vi.fn()} />);
     expect(screen.queryByRole("button", { name: "保存到自建库" })).toBeNull();
   });
@@ -323,12 +338,12 @@ describe("NAS download entry", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
-  it("keeps both NAS failures inside the same button and refreshes both queries on retry", async () => {
+  it("shows both NAS failures on touch screens and refreshes both queries on retry", async () => {
     const lookup = deferred<NasWorkInventory>();
     const list = vi.fn().mockRejectedValueOnce(new Error("下载服务请求超时")).mockResolvedValue([]);
     const check = vi.fn().mockReturnValueOnce(lookup.promise).mockResolvedValue(inventory);
     const invoke = install({ [channels.nasDownloadInventory]: check, [channels.nasDownloadJobs]: list });
-    const { container } = render(<NasSaveButton work={work} />);
+    render(<NasSaveButton work={work} />);
     const button = await screen.findByRole("button", { name: "正在检查自建库…" });
     await waitFor(() => expect(list).toHaveBeenCalledTimes(1));
     expect(button.querySelector(".work-detail-spin")).toBeVisible();
@@ -337,7 +352,7 @@ describe("NAS download entry", () => {
     expect(button.title).toContain("库存未确认");
     expect(button.title).toContain("下载服务请求超时");
     expect(button.firstElementChild).toHaveClass("nas-save-warning");
-    expect(container.textContent).toBe("重新检查库存");
+    expect(screen.getByRole("alert")).toHaveTextContent(/下载服务请求超时.*库存未确认/);
     expect(screen.getAllByRole("button")).toHaveLength(1);
     fireEvent.click(button);
     expect(await screen.findByRole("button", { name: "保存到自建库" })).toBe(button);
@@ -345,6 +360,46 @@ describe("NAS download entry", () => {
     expect(list).toHaveBeenCalledTimes(2);
     expect(check).toHaveBeenCalledTimes(2);
     expect(invoke).not.toHaveBeenCalledWith(channels.nasDownloadPreview, expect.anything());
+    expect(invoke).not.toHaveBeenCalledWith(channels.nasDownloadEnqueue, expect.anything());
+  });
+
+  it("详情断线时保留进度并停止提示可退出，刷新后重试同一个失败任务", async () => {
+    vi.useFakeTimers();
+    try {
+      const list = vi.fn().mockResolvedValueOnce([job]).mockRejectedValueOnce(new Error("下载服务离线"))
+        .mockResolvedValue([{ ...job, state: "failed", error: "磁盘空间不足", succeededFiles: 2, failedFiles: 1 }]);
+      const invoke = install({ [channels.nasDownloadJobs]: list, [channels.nasDownloadRetry]: () => job });
+      await act(async () => { render(<NasSaveButton work={work} />); });
+      expect(screen.getByText(/可关闭此页/)).toBeVisible();
+      await act(async () => vi.advanceTimersByTimeAsync(3000));
+      expect(screen.getByRole("alert")).toHaveTextContent(/下载服务离线/);
+      expect(screen.getByText(/上次读取的进度/)).toBeVisible();
+      expect(screen.queryByText(/可关闭此页/)).toBeNull();
+      expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "400");
+      await act(async () => { fireEvent.click(screen.getByRole("button", { name: "刷新任务" })); });
+      expect(screen.getByText("磁盘空间不足")).toBeVisible();
+      expect(screen.getByText(/共 5 个文件 · 成功 2 · 失败 1 · 未完成 2/)).toBeVisible();
+      await act(async () => { fireEvent.click(screen.getByRole("button", { name: "重试下载" })); });
+      expect(invoke).toHaveBeenCalledWith(channels.nasDownloadRetry, { jobId: job.id });
+      expect(invoke).not.toHaveBeenCalledWith(channels.nasDownloadEnqueue, expect.anything());
+      expect(screen.getByText(/可关闭此页/)).toBeVisible();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each([0, 100])("大小未知或仅有部分文件大小时按文件显示进度，暂停后继续原任务 (totalBytes=%i)", async totalBytes => {
+    const invoke = install({
+      [channels.nasDownloadJobs]: () => [{ ...job, state: "paused", totalBytes }],
+      [channels.nasDownloadRetry]: () => job,
+    });
+    render(<NasSaveButton work={work} />);
+    const resume = await screen.findByRole("button", { name: "继续下载" });
+    expect(screen.getByText("已下载 400 B")).toBeVisible();
+    expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "2");
+    expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuemax", "5");
+    expect(screen.queryByText(/可关闭此页/)).toBeNull();
+    fireEvent.click(resume);
+    expect(await screen.findByText(/可关闭此页/)).toBeVisible();
+    expect(invoke).toHaveBeenCalledWith(channels.nasDownloadRetry, { jobId: job.id });
     expect(invoke).not.toHaveBeenCalledWith(channels.nasDownloadEnqueue, expect.anything());
   });
 
@@ -543,7 +598,7 @@ describe("NAS download settings and jobs", () => {
     expect(screen.queryByRole("radio")).toBeNull();
     const help = screen.getByRole("button", { name: "了解独立下载服务" });
     fireEvent.focus(help);
-    expect(screen.getByRole("tooltip")).toHaveTextContent(/Kikoeru 原生下载.*ASMR.ONE.*保存到自建库/);
+    expect(screen.getByRole("tooltip")).toHaveTextContent(/Kikoeru 原生下载.*ASMR.ONE.*下载 → 保存到资源库/);
     fireEvent.keyDown(help, { key: "Escape" });
     expect(screen.queryByRole("tooltip")).toBeNull();
     expect(invoke).not.toHaveBeenCalledWith(channels.nasDownloadJobs);
@@ -830,7 +885,7 @@ describe("NAS download settings and jobs", () => {
     fireEvent.click(screen.getByRole("button", { name: "刷新任务" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("读取自建库下载任务失败：下载服务暂时离线");
     expect(screen.getByRole("button", { name: "暂停 RJ01000001" })).toBeVisible();
-    expect(screen.getByRole("progressbar", { name: "RJ01000001 下载进度" })).toHaveAttribute("value", "400");
+    expect(screen.getByRole("progressbar", { name: "RJ01000001 下载进度" })).toHaveAttribute("aria-valuenow", "400");
     fireEvent.click(screen.getByRole("button", { name: "刷新任务" }));
     expect(await screen.findByText("已入库")).toBeVisible();
     expect(screen.queryByRole("alert")).toBeNull();

@@ -58,6 +58,27 @@ function suite(snapshot?: NativeAudioState | Error) {
 
 afterEach(()=>{cleanup();localStorage.clear();vi.unstubAllGlobals();vi.restoreAllMocks();});
 
+it("同一解码行显式重选可请求本地源，按原生确认的来源隐藏缓冲，切歌后不沿用", () => {
+  const { start, emit, result, actions } = suite();
+  const revision = start();
+  emit(state({ revision, bufferedMs: 22000 }));
+  const transport = () => result.current.transport;
+  expect(transport().offline).toBe(false);
+  expect(transport().clock.buffered()).toEqual([12, 22]);
+  act(() => transport().playAt(undefined, true));
+  expect(actions("play")).toEqual([{ op: "play", revision, preferOffline: true }]);
+  expect(actions("select")).toHaveLength(0);
+  expect(transport().offline).toBe(false);
+  emit(state({ revision, id: 2, sequence: 2, offline: true, bufferedMs: 45000 }));
+  expect(transport().offline).toBe(true);
+  expect(transport().clock.position()).toBe(12);
+  expect(transport().clock.buffered()).toBeNull();
+  emit(state({ revision, index: 1, id: 3, sequence: 3, bufferedMs: 30000 }));
+  emit(state({ revision, id: 2, sequence: 2, offline: true }));
+  expect(transport().offline).toBe(false);
+  expect(transport().clock.buffered()).toEqual([12, 30]);
+});
+
 it("锁屏暂停和手动切歌撤销待播，自然推进、重复通知和旧会话不抢操作", () => {
   const {start, emit, opts} = suite();
   const revision = start();
@@ -144,11 +165,12 @@ it("原生音频从整部作品切到当前目录时只更新队列，保留播�
   const branch = item("YES/next.wav");
   const album = { ...work, mediaFiles: [a, branch, b], audioCount: 3, videoCount: 0 };
   act(() => result.current.start({ work: album, track: a }));
+  expect(result.current.session?.queue).toEqual([a, b, branch]);
   const first = actions("set")[0] as { revision: number };
   emit(state({ revision: first.revision }));
   act(() => result.current.start({ work: album, track: a, queue: [a, b], fromFileTree: true }));
   expect(actions("set")).toHaveLength(1);
-  expect(actions("edit")).toMatchObject([{ baseRevision: first.revision, splice: { at: 1, remove: 1, insert: [] } }]);
+  expect(actions("edit")).toMatchObject([{ baseRevision: first.revision, splice: { at: 2, remove: 1, insert: [] } }]);
   expect(result.current.transport.clock.position()).toBe(12);
   act(() => result.current.start({ work: album, track: branch, queue: [branch], fromFileTree: true }));
   expect(actions("set").at(-1)).toMatchObject({ index: 0, tracks: [{ relativePath: branch.relativePath }] });

@@ -1,6 +1,7 @@
 import type { LibraryMediaItem, LibraryWorkSummary } from "../shared/types";
 import type { PlaybackSession, PlayableMediaItem } from "./hooks/usePlaybackSession";
 import { audioVersion } from "./shuffleAudioQueue";
+import { naturalPlayback } from "./trackOrder";
 
 import type { NativeHistory, SavedQueue as SavedPlayback } from "../shared/queueHistory";
 
@@ -282,7 +283,7 @@ export function resumeTarget(work: LibraryWorkSummary, active?: LibraryMediaItem
   }
   if (!track || track.type === "image") return null;
   let number = 0;
-  for (const file of files) {
+  for (const file of naturalPlayback(files)) {
     if (file.type === track.type) number++;
     if (file === track) break;
   }
@@ -296,7 +297,7 @@ export function restorePlayback(work: LibraryWorkSummary, selected: PlayableMedi
   const repeatMode = saved.repeatMode === "all" || saved.repeatMode === "one" ? saved.repeatMode : "off";
   if (!saved.manual && !saved.shuffled) {
     if (!findSaved(work.mediaFiles, saved.track)) return null;
-    const queue = work.mediaFiles.filter((f): f is PlayableMediaItem => f.type === "audio" || f.type === "video");
+    const queue = naturalPlayback(work.mediaFiles);
     const queueIndex = queue.indexOf(selected);
     return queueIndex < 0 ? null : {work,track:selected,queue,queueIndex,repeatMode};
   }
@@ -310,7 +311,7 @@ export function restorePlayback(work: LibraryWorkSummary, selected: PlayableMedi
     }
     return [...seen];
   };
-  const original = saved.manual ? resolve(saved.manual) : [...items.values()];
+  const original = saved.manual ? resolve(saved.manual) : naturalPlayback(work.mediaFiles);
   // A shuffle may omit alternate formats, but it must never reintroduce
   // a row that was removed from the manual order.
   const allowed = saved.manual && saved.shuffled ? new Set(original) : null;

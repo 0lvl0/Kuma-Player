@@ -402,6 +402,7 @@ class WorkerTests(Base):
         self.kikoeru.scanned = False
         job = self.process()
         self.assertEqual(job["state"], "scan_pending")
+        self.assertEqual((public_job(job)["succeededFiles"], public_job(job)["failedFiles"]), (3, 0))
         downloads = len(self.remote.requests)
         self.kikoeru.scanned = True
         self.store.retry(job["id"])
@@ -551,6 +552,32 @@ class WorkerTests(Base):
         self.assertEqual(job["state"], "failed")
         self.assertFalse((self.config.library / "RJ123456").exists())
 
+    def test_failed_file_count_excludes_unattempted_files_and_resets_on_retry(self):
+        self.remote.scripted[CDN + "/readme"] = [Response(status=403) for _ in range(3)]
+        job = self.process()
+        self.assertEqual(job["state"], "failed")
+        self.store.close()
+        self.store = self.worker.store = Store(self.config.data / "jobs.sqlite3")
+        failed = self.store.public_jobs()[0]
+        self.assertEqual((failed["totalFiles"], failed["succeededFiles"], failed["failedFiles"]), (3, 1, 1))
+        self.assertIsNone(failed["retryInSeconds"])
+        self.assertIsNone(failed["currentFile"])
+        self.assertNotIn("说明.txt", json.dumps(failed, ensure_ascii=False))
+        self.assertEqual([url for url, _ in self.remote.requests], [CDN + "/audio"] + [CDN + "/readme"] * 3)
+
+        queued = public_job(self.store.retry(job["id"]))
+        self.assertEqual((queued["succeededFiles"], queued["failedFiles"]), (1, 0))
+        done = public_job(self.process(self.store.take()))
+        self.assertEqual((done["state"], done["succeededFiles"], done["failedFiles"]), ("completed", 3, 0))
+        self.assertEqual([url for url, _ in self.remote.requests[4:]], [CDN + "/readme", CDN + "/zip"])
+
+    def test_preflight_failure_does_not_count_as_a_file_failure(self):
+        job = self.worker.prepare(self.job())
+        self.kikoeru.error = DownloadError("Kikoeru 不可用")
+        result = public_job(self.process(job))
+        self.assertEqual((result["state"], result["succeededFiles"], result["failedFiles"]), ("failed", 0, 0))
+        self.assertEqual(self.remote.requests, [])
+
     def test_missing_proxy_fails_closed(self):
         self.worker.config = replace(self.config, proxy_url="")
         job = self.process()
@@ -614,6 +641,26 @@ class WorkerTests(Base):
         restored = self.process(self.store.take())
         self.assertEqual((restored["state"], restored["totalBytes"]), ("completed", 4))
         self.assertEqual(len(self.remote.requests), 1)
+
+    def test_public_total_waits_for_all_file_sizes_without_losing_partial_progress(self):
+        del self.remote.nodes[2]["size"]
+        preview = self.worker.preview("RJ123456", API)
+        self.assertEqual((preview["totalBytes"], preview["unknownSizeFiles"]), (9, 1))
+        job = self.worker.prepare(self.job())
+        self.assertEqual(public_job(job)["totalBytes"], 0)
+        self.assertEqual(job["totalBytes"], 9)
+        url = CDN + "/zip"
+        self.remote.scripted[url] = [Response(status=503) for _ in range(3)]
+        failed = self.process(job)
+        self.assertEqual((failed["state"], failed["totalBytes"]), ("failed", 9))
+        partial = self.store.public_jobs()[0]
+        self.assertEqual((partial["downloadedBytes"], partial["totalBytes"], partial["completedFiles"]), (9, 0, 2))
+
+        totals = []
+        self.remote.scripted[url] = [Response(b"zip", callback=lambda: totals.append(self.store.public_jobs()[0]["totalBytes"]))]
+        done = public_job(self.process(self.store.retry(job["id"])))
+        self.assertEqual(totals, [12])
+        self.assertEqual((done["state"], done["downloadedBytes"], done["totalBytes"]), ("completed", 12, 12))
 
     def test_recovered_file_still_obeys_the_current_storage_limit(self):
         staged = self.interrupt_staged_move()
@@ -909,6 +956,7 @@ class WorkerTests(Base):
         job = self.process()
         self.assertEqual(job["state"], "failed")
         self.assertTrue(job["autoRetry"])
+        self.assertEqual(public_job(job)["failedFiles"], 1)
         self.assertIn("自动重试", job["error"])
         with patch("nas_downloader.store.time.time", return_value=job["nextAttempt"] - 20.2):
             self.assertEqual(public_job(job)["retryInSeconds"], 21)
@@ -916,6 +964,7 @@ class WorkerTests(Base):
         self.store.update(job["id"], nextAttempt=0)
         taken = self.store.take()
         self.assertEqual(taken["id"], job["id"])
+        self.assertEqual(public_job(taken)["failedFiles"], 0)
         self.worker.process(taken["id"])
         self.assertEqual(self.store.get(job["id"])["state"], "completed")
 
@@ -1218,6 +1267,14 @@ class OriginalArchiveTests(Base):
 
 
 class StateAndTransportTests(Base):
+    def test_no_guessed_counts_without_a_manifest_or_legacy_failure_details(self):
+        job = self.job()
+        self.assertNotIn("succeededFiles", public_job(job))
+        self.assertNotIn("failedFiles", public_job(job))
+        job.update(state="failed", totalFiles=3, completedFiles=1)
+        self.assertEqual(public_job(job)["succeededFiles"], 1)
+        self.assertNotIn("failedFiles", public_job(job))
+
     def test_older_service_update_invalidates_progress_when_reupgrading(self):
         job = self.worker.prepare(self.job())
         key = job["id"]

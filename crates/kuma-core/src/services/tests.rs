@@ -523,6 +523,42 @@ async fn nas_job_retry_delay_is_optional_and_validated() {
 }
 
 #[tokio::test]
+async fn nas_job_file_counts_are_optional_and_bounded_by_the_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open(&dir);
+    let server = Server::new().await;
+    server.import(&core);
+    let mut failed = job();
+    failed["state"] = json!("failed");
+    failed["totalFiles"] = json!(3);
+    failed["completedFiles"] = json!(1);
+    failed["succeededFiles"] = json!(1);
+    failed["failedFiles"] = json!(1);
+    let mut private = failed.clone();
+    private["files"] = json!([{"path": "private"}]);
+    server.json(json!([job(), private]));
+    assert_eq!(
+        call(&core, "nasDownload:jobs", Value::Null).await,
+        json!([job(), failed])
+    );
+    for (key, count) in [
+        ("succeededFiles", json!(-1)),
+        ("failedFiles", json!(1.5)),
+        ("failedFiles", json!("1")),
+        ("succeededFiles", Value::Null),
+        ("succeededFiles", json!(3)),
+    ] {
+        let mut invalid = failed.clone();
+        invalid[key] = count;
+        server.json(json!([invalid]));
+        assert!(core
+            .dispatch("nasDownload:jobs", Value::Null)
+            .await
+            .is_err());
+    }
+}
+
+#[tokio::test]
 async fn nas_issued_manifest_and_explicit_actions() {
     let dir = tempfile::tempdir().unwrap();
     let core = open(&dir);
@@ -2182,6 +2218,244 @@ async fn comic_first_setup_verifies_before_enabling_and_cannot_replace_a_disable
         call(&core, "voiceComic:getConnection", Value::Null).await["serviceUrl"],
         server.base
     );
+}
+
+#[tokio::test]
+async fn comic_recovery_verifies_first_and_archives_the_original_ciphertext() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = open(&dir);
+    original.start_media().await.unwrap();
+    let server = Server::new().await;
+    let before = server.comic(&original).await;
+    let work = server.catalog(&original).await;
+    call(
+        &original,
+        "voiceComic:rememberWork",
+        json!({
+            "workId":work["id"],"mediaId":work["mediaFiles"][0]["id"]
+        }),
+    )
+    .await;
+    server.import(&original);
+    let rows = |core: &Core| {
+        let store = core.store.lock().unwrap();
+        let mut query = store
+            .prepare("SELECT name,value FROM vault ORDER BY name")
+            .unwrap();
+        query
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+            })
+            .unwrap()
+            .collect::<Result<BTreeMap<_, _>, _>>()
+            .unwrap()
+    };
+    let saved = rows(&original);
+    let key = Service::Comic.key();
+    let core = Core::with_key_source(dir.path().into(), || Ok([23; 32])).unwrap();
+    for action in [
+        "voiceComic:getConnection",
+        "voiceComic:getConfig",
+        "voiceComic:recentWorks",
+    ] {
+        assert_eq!(
+            core.dispatch(action, Value::Null).await.unwrap_err(),
+            "VOICE_COMIC_PROFILE_UNREADABLE"
+        );
+    }
+    let setup = |input| call(&core, "voiceComic:setup", input);
+    let input = json!({"serviceUrl":server.base,"token":TOKEN,"recoverUnreadable":true});
+    let hits = server.requests().len();
+    for invalid in [
+        json!({"serviceUrl":server.base,"token":TOKEN}),
+        json!({"serviceUrl":server.base,"recoverUnreadable":true}),
+        json!({"serviceUrl":server.base,"token":"","recoverUnreadable":true}),
+        json!({"token":TOKEN,"recoverUnreadable":true}),
+    ] {
+        assert!(setup(invalid).await["error"].is_string());
+    }
+    core.set_setting("voiceComic.enabled", &json!(false))
+        .unwrap();
+    assert_ne!(
+        core.dispatch("voiceComic:getConnection", json!({"firstSetup":true}))
+            .await
+            .unwrap_err(),
+        "VOICE_COMIC_PROFILE_UNREADABLE"
+    );
+    let mut first = input.clone();
+    first["firstSetup"] = json!(true);
+    assert!(setup(first).await["error"].is_string());
+    assert!(setup(input.clone()).await["error"].is_string());
+    core.set_setting("voiceComic.enabled", &json!(true))
+        .unwrap();
+    assert_eq!(server.requests().len(), hits);
+    let offline = Server::new().await;
+    let mut unreachable = input.clone();
+    unreachable["serviceUrl"] = json!(offline.base);
+    drop(offline);
+    tokio::task::yield_now().await;
+    assert!(setup(unreachable).await["error"].is_string());
+    assert!(rows(&core) == saved);
+    for status in [401, 503] {
+        server.failure(status);
+        let result = setup(input.clone()).await;
+        assert!(result["error"].is_string());
+        assert!(!result.to_string().contains(TOKEN));
+        assert!(rows(&core) == saved);
+    }
+    server.json(json!({"libraryKind":"kikoeru"}));
+    assert!(setup(input.clone()).await["error"].is_string());
+    assert!(rows(&core) == saved);
+    // The backup and replacement must roll back together.
+    core.store.lock().unwrap().execute_batch(
+        "CREATE TEMP TRIGGER fail_update BEFORE UPDATE ON vault BEGIN SELECT RAISE(ABORT,'private storage details'); END;"
+    ).unwrap();
+    server.json(json!({"libraryKind":SUMMARY}));
+    let failed = setup(input.clone()).await;
+    assert!(failed["error"].is_string());
+    assert!(!failed.to_string().contains("private storage details"));
+    assert!(rows(&core) == saved);
+    core.store
+        .lock()
+        .unwrap()
+        .execute_batch("DROP TRIGGER fail_update")
+        .unwrap();
+    server.json(json!({"libraryKind":SUMMARY}));
+    let result = setup(input.clone()).await;
+    assert_eq!(result["connection"]["configured"], true);
+    assert!(!result.to_string().contains(TOKEN));
+    let after = call(&core, "voiceComic:getConfig", Value::Null).await;
+    assert_ne!(after["sourceId"], before["sourceId"]);
+    assert_eq!(
+        call(&core, "voiceComic:recentWorks", Value::Null).await,
+        json!([])
+    );
+    let current = rows(&core);
+    assert_eq!(current.len(), saved.len() + 1);
+    assert!(current[Service::Nas.key()] == saved[Service::Nas.key()]);
+    let backup = current
+        .iter()
+        .find(|(name, _)| !saved.contains_key(*name))
+        .unwrap()
+        .1;
+    assert!(backup == &saved[key]);
+    assert!(original.unseal(key, backup).is_ok());
+    let hits = server.requests().len();
+    assert!(setup(input).await["error"].is_string());
+    assert_eq!(server.requests().len(), hits);
+    assert!(rows(&core) == current);
+    // Restoring the encrypted record under its original name also restores its history.
+    original
+        .store
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE vault SET value=?1 WHERE name=?2",
+            rusqlite::params![backup, key],
+        )
+        .unwrap();
+    assert_eq!(
+        call(&original, "voiceComic:getConfig", Value::Null).await,
+        before
+    );
+    assert_eq!(
+        call(&original, "voiceComic:recentWorks", Value::Null).await[0]["id"],
+        work["id"]
+    );
+}
+
+#[tokio::test]
+async fn comic_recovery_refuses_unavailable_storage_or_a_changed_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = open(&dir);
+    let server = Server::new().await;
+    let saved = server.comic(&original).await;
+    let input = json!({"serviceUrl":server.base,"token":TOKEN,"recoverUnreadable":true});
+    let unavailable =
+        Core::with_key_source(dir.path().into(), || Err("private failure".into())).unwrap();
+    for action in ["voiceComic:getConnection", "voiceComic:recentWorks"] {
+        let error = unavailable.dispatch(action, Value::Null).await.unwrap_err();
+        assert_ne!(error, "VOICE_COMIC_PROFILE_UNREADABLE");
+        assert!(!error.contains("private failure"));
+    }
+    let result = call(&unavailable, "voiceComic:setup", input.clone()).await;
+    assert!(result["error"].is_string());
+    assert!(!result.to_string().contains("private failure"));
+    assert_eq!(server.requests().len(), 1);
+    assert_eq!(
+        call(&original, "voiceComic:getConfig", Value::Null).await,
+        saved
+    );
+    let key = Service::Comic.key();
+    let valid = original.secret(key).unwrap().unwrap();
+    original.set_secret(key, "invalid profile").unwrap();
+    assert_eq!(
+        original
+            .dispatch("voiceComic:getConnection", Value::Null)
+            .await
+            .unwrap_err(),
+        "VOICE_COMIC_PROFILE_UNREADABLE"
+    );
+    let (started, release) = server.delayed_json(json!({"libraryKind":SUMMARY}));
+    let attempt = tokio::spawn({
+        let core = original.clone();
+        async move { call(&core, "voiceComic:setup", input).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), started)
+        .await
+        .unwrap()
+        .unwrap();
+    original.set_secret(key, &valid).unwrap();
+    release.send(()).unwrap();
+    assert!(attempt.await.unwrap()["error"].is_string());
+    assert_eq!(
+        call(&original, "voiceComic:getConfig", Value::Null).await,
+        saved
+    );
+    assert_eq!(
+        original
+            .store
+            .lock()
+            .unwrap()
+            .query_row("SELECT count(*) FROM vault", [], |row| row
+                .get::<_, usize>(0))
+            .unwrap(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn comic_recovery_rechecks_the_system_key_after_network_verification() {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let original = open(&dir);
+    let server = Server::new().await;
+    let before = server.comic(&original).await;
+    for changed in [0, 72] {
+        let source = Arc::new(AtomicU8::new(23));
+        let key = source.clone();
+        let app = Core::with_key_source(dir.path().into(), move || {
+            match key.load(Ordering::SeqCst) {
+                0 => Err("keychain locked".into()),
+                byte => Ok([byte; 32]),
+            }
+        })
+        .unwrap();
+        let input = json!({"serviceUrl":server.base,"token":TOKEN,"recoverUnreadable":true});
+        let (started, release) = server.delayed_json(json!({"libraryKind":SUMMARY}));
+        let attempt = tokio::spawn(async move { call(&app, "voiceComic:setup", input).await });
+        tokio::time::timeout(std::time::Duration::from_secs(5), started)
+            .await
+            .unwrap()
+            .unwrap();
+        source.store(changed, Ordering::SeqCst);
+        release.send(()).unwrap();
+        assert!(attempt.await.unwrap()["error"].is_string());
+        assert_eq!(
+            call(&original, "voiceComic:getConfig", Value::Null).await,
+            before
+        );
+    }
 }
 
 #[tokio::test]

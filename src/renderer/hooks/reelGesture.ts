@@ -9,6 +9,8 @@ export function reelAxis(dx: number, dy: number, continuing: boolean): "pending"
 }
 
 export const galleryPan = "kuma:gallery-pan";
+export const imagePan = "kuma:image-pan";
+const fullscreenImage = ".artwork-viewer[aria-modal], .lightbox-content";
 export const galleryMagnify = "kuma:gallery-magnify";
 export type GalleryMagnify = { x: number; y: number; factor: number };
 export type GalleryPan = { phase: "start" | "move" | "end" | "cancel"; distance: number };
@@ -43,7 +45,7 @@ export function gallerySwipeRouter() {
       const top = window.innerHeight - y;
       const target = document.elementFromPoint(x, top);
       if (mode === "magnify") {
-        const viewer = target?.closest(".artwork-viewer[aria-modal], .lightbox-content");
+        const viewer = target?.closest(fullscreenImage);
         viewer?.dispatchEvent(new CustomEvent<GalleryMagnify>(galleryMagnify, {
           detail: { x, y: top, factor: 1 + distance },
         }));
@@ -63,7 +65,15 @@ export function gallerySwipeRouter() {
       }
       send?.("cancel", 0);
       send = undefined;
-      if (!target || target.closest("[inert]") || trackpadBlocked(target)) return;
+      if (!target || target.closest("[inert]")) return;
+      const viewer = target.closest(fullscreenImage);
+      if (mode === "pull" && viewer) {
+        send = (phase, distance) => viewer.dispatchEvent(
+          new CustomEvent<GalleryPan>(imagePan, { detail: { phase, distance } }));
+        send("start", distance);
+        return;
+      }
+      if (trackpadBlocked(target)) return;
       if (mode === "pull") {
         // Retain the scroll surface even if the original cover is recycled.
         const list = target.closest("[data-search-pull]");

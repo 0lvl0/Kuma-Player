@@ -85,7 +85,7 @@
 }
 /* Keep :has() on the shell itself. A descendant selector here invalidates
    thousands of unrelated buttons and labels when a catalog row changes. */
-.app-shell:has(.artwork-viewer[aria-modal]:not([data-zooming])) {
+.app-shell:has(.artwork-viewer[aria-modal]:not([data-zooming], [data-dismissing])) {
   --gallery-chrome: hidden;
 }
 .app-shell > :is(.sidebar, .player-bar) {
@@ -122,7 +122,7 @@
   overscroll-behavior: contain;
 }
 
-.artwork-viewer[aria-modal][data-zooming] { background: transparent; }
+.artwork-viewer[aria-modal]:is([data-zooming], [data-dismissing]) { background: transparent; }
 .artwork-viewer::backdrop { background: transparent; }
 
 .artwork-shade {

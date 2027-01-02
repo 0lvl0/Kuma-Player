@@ -1,5 +1,7 @@
 import { isMobileApp, useCompactMobileLayout } from "../hooks/useCompactMobileLayout";
 import { isAsmrServerUrl, kikoeruImageUrl } from "../../shared/kikoeruProvider";
+import type { offlineCoverage } from "../hooks/offlineCoverage";
+import type { Transfer } from "../hooks/offlineTransfer";
 import { isOfflineWorkId } from "../../shared/offline";
 import {
   ArrowLeft,
@@ -28,7 +30,9 @@ import {
 } from "@phosphor-icons/react";
 import { createContext, memo, type ReactNode, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { queueMenuKeys } from "../queueWork";
+import { naturalPlayback } from "../trackOrder";
 import { DetailSection, DetailToolbar } from "./DetailToolbar";
+import { DetailActionMenu } from "./DetailActionMenu";
 import { OpenTrackActions } from "../mobile/MobileTrackActions";
 import { useTrackWindow, type FolderWindow } from "../mobile/useTrackWindow";
 import { audioExtensions } from "../../shared/mediaTypes";
@@ -41,7 +45,8 @@ import { NasSaveButton } from "./NasSaveButton";
 import { KikoeruSourceHint, type KikoeruSource } from "./KikoeruSourceHint";
 import { KikoeruDeleteButton, type KikoeruDeleteResult, type KikoeruDeleteTarget } from "./KikoeruDeleteButton";
 import { formatTrackDuration, formatTrackTitle } from "./PlaybackControls";
-import { CachedAudioBadge, cachedAudioDescription } from "./CachedAudioBadge";
+import { OfflineProgressBar } from "./OfflineProgressBar";
+import { CachedAudioBadge, cachedAudioDescription, downloadedDescription } from "./CachedAudioBadge";
 import { loadPlayback, resumeTarget } from "../playbackHistory";
 import { useDetailPager } from "../hooks/useDetailPager";
 import type { EditField, WorkDrafts, WorkEdit } from "../hooks/useWorkEdits";
@@ -66,6 +71,10 @@ interface WorkDetailProps {
   kikoeruDeleteTarget?: KikoeruDeleteTarget;
   onKikoeruDeleted?: (result: KikoeruDeleteResult) => void;
   onDownload?: () => void;
+  coverage?: ReturnType<typeof offlineCoverage>;
+  needsCover?: boolean;
+  transfer?: Transfer;
+  playingOffline?: boolean;
   work: WorkSummary;
   locate?: { fromFiles: boolean };
   backToWork?: boolean;
@@ -208,9 +217,7 @@ function trackFileInfo(fileName: string) {
 }
 
 function groupAudioTracks(tracks: LibraryMediaItem[]): TrackGroup[] {
-  // Match the queue and the first-track button, even if a server interleaves folders.
   const groups: TrackGroup[] = [];
-  const occurrences = new Map<string, number>();
 
   for (const [start, track] of tracks.entries()) {
     const segments = track.relativePath.split(/[/\\]/).filter(Boolean);
@@ -218,10 +225,7 @@ function groupAudioTracks(tracks: LibraryMediaItem[]): TrackGroup[] {
     const directory = segments.join("/");
     let group = groups[groups.length - 1];
     if (group?.directory !== directory) {
-      // A directory can occur in several separate runs in the playback queue.
-      const occurrence = occurrences.get(directory) ?? 0;
-      occurrences.set(directory, occurrence + 1);
-      group = { key: `${occurrence}:${directory}`, start, directory, label: directory || "主目录", formats: [], tracks: [] };
+      group = { key: directory, start, directory, label: directory || "主目录", formats: [], tracks: [] };
       groups.push(group);
     }
     group.tracks.push(track);
@@ -368,6 +372,7 @@ const TreeView = memo(function TreeView({
   nodes, level = 0, cachedAudio, onSelectMedia, onSelectSubtitle, subtitleSelection, revealPath, current, activeDurationSeconds, toggled, onToggle,
 }: TreeViewProps) {
   const keys = useContext(MenuKeys);
+  const downloaded = useContext(DownloadedFiles);
   const handleClick = (node: TreeNode) => {
     if (node.type === "directory") {
       onToggle(node.path);
@@ -390,6 +395,7 @@ const TreeView = memo(function TreeView({
         const isDirectory = node.type === "directory";
         const duration = formatTrackDuration(node.mediaItem?.durationMs, node.mediaItem === current ? activeDurationSeconds : undefined);
         const size = formatFileSize(node.mediaItem?.sizeBytes);
+        const local = downloaded?.has((node.mediaItem ?? node.subtitleItem)?.relativePath ?? "");
         const cached = node.mediaItem && cachedAudio.has(node.mediaItem);
         const subtitle = node.subtitleItem && subtitleRow(node.subtitleItem, subtitleSelection);
 
@@ -398,7 +404,7 @@ const TreeView = memo(function TreeView({
             <button
               aria-expanded={isDirectory ? isExpanded : undefined}
               aria-current={node.mediaItem && node.mediaItem === current ? "true" : undefined}
-              aria-description={cached ? cachedAudioDescription : undefined}
+              aria-description={local ? downloadedDescription : cached ? cachedAudioDescription : undefined}
               aria-label={isDirectory
                 ? `${isExpanded ? "收起" : "展开"}文件夹 ${node.name}`
                 : getFileActionLabel(node)}
@@ -421,7 +427,7 @@ const TreeView = memo(function TreeView({
                   {node.name}
                   {subtitle?.failed && <small className="work-detail-tree-error">{subtitle.failed}，点按重试</small>}
                 </span>
-                {cached ? <CachedAudioBadge /> : null}
+                {local || cached ? <CachedAudioBadge downloaded={local} /> : null}
               </span>
               {isDirectory ? (
                 <span className="tree-count work-detail-tree-meta">{node.children?.length ?? 0} 项</span>
@@ -464,7 +470,7 @@ function RefreshFilesButton({ busy, onRefresh, title }: {
   // Finish the current turn even if the request resolves before the next paint.
   const [turning, setTurning] = useState(false);
   return (
-    <button type="button" className="work-detail-tool-action" title={title}
+    <button type="button" className="work-detail-tool-action work-detail-refresh" title={title}
       aria-busy={busy} disabled={busy} onClick={() => {
         setTurning(!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
         onRefresh();
@@ -478,14 +484,14 @@ function RefreshFilesButton({ busy, onRefresh, title }: {
   );
 }
 
-function DetailHeaderContent({ children, actions, code, compact }: {
-  children: ReactNode; actions: ReactNode; code: ReactNode; compact: boolean;
+function DetailHeaderContent({ children, actions, code }: {
+  children: ReactNode; actions: ReactNode; code: ReactNode;
 }) {
   const copy = <div className="work-detail-hero-copy">{children}</div>;
   if (!isMobileApp()) return <>{copy}{code}{actions}</>;
   // Keep the same parent for action dialogs across rotation and split view.
   return <>
-    <div className="work-detail-column" data-compact={compact || undefined}>{copy}{actions}</div>
+    <div className="work-detail-column">{copy}{actions}</div>
     {code}
   </>;
 }
@@ -537,13 +543,16 @@ function DetailTitle({ title }: { title: string }) {
   );
 }
 
+const DownloadedFiles = createContext<ReadonlySet<string> | undefined>(undefined);
 const MenuKeys = createContext<ReturnType<typeof queueMenuKeys>>(undefined);
 
 export function WorkDetail(props: WorkDetailProps) {
   // An input blur, an expanded folder or a late draft must belong to the
   // original work. Refreshing the same directory preserves its editor.
   return <MenuKeys.Provider value={queueMenuKeys(props.work)}>
-    <WorkDetailContent key={props.work.id} {...props} />
+    <DownloadedFiles.Provider value={props.coverage?.downloaded}>
+      <WorkDetailContent key={props.work.id} {...props} />
+    </DownloadedFiles.Provider>
   </MenuKeys.Provider>;
 }
 
@@ -551,6 +560,10 @@ function WorkDetailContent({
   kikoeruDeleteTarget,
   onKikoeruDeleted,
   onDownload,
+  needsCover,
+  coverage,
+  transfer,
+  playingOffline,
   work,
   locate,
   backToWork,
@@ -615,7 +628,7 @@ function WorkDetailContent({
   // 因此本地作品始终允许编辑，即使它恰好带有 RJ 编号。
   const canEdit = work.sourceType === "local" && Boolean(onUpdateWork);
   const audioFiles = useMemo(
-    () => work.mediaFiles.filter((media) => media.type === "audio"),
+    () => naturalPlayback(work.mediaFiles).filter((media) => media.type === "audio"),
     [work.mediaFiles],
   );
   const libraryRef = useRef<HTMLElement>(null);
@@ -655,12 +668,6 @@ function WorkDetailContent({
   const [editingTitle, setEditingTitle] = useState(false);
   const [emptyTitle, setEmptyTitle] = useState(false);
   const [editingCreator, setEditingCreator] = useState(false);
-  const [showAllTags, setShowAllTags] = useState(false);
-  const tagLimit = compact ? 3 : VISIBLE_TAG_COUNT;
-  const visibleGenres = showAllTags
-    ? metadata.genres
-    : metadata.genres.slice(0, tagLimit);
-  const hiddenTagCount = metadata.genres.length - tagLimit;
   const selectedVideo = activeVideo !== undefined ? activeVideo : internalActiveVideo;
 
   function handleSaveTitle(value: string) {
@@ -770,7 +777,7 @@ function WorkDetailContent({
     [work, activeAudio, activeVideo, lastPath, cursor, resolving],
   );
   const primary = resume?.track ?? audioFiles[0] ?? videoFiles[0];
-  const secondary = primary?.type === "video" ? audioFiles[0] : videoFiles[0];
+  const secondary = tauri ? null : primary?.type === "video" ? audioFiles[0] : videoFiles[0];
   const playButton = (media: LibraryMediaItem, secondaryAction = false) => {
     const video = media.type === "video";
     const label = !secondaryAction && resume ? resume.label : video ? "播放第一个视频" : "播放第一轨";
@@ -785,7 +792,10 @@ function WorkDetailContent({
         type="button"
       >
         <Icon aria-hidden="true" size={18} weight="fill" />
-        {!secondaryAction && !resume ? "播放" : label}
+        {secondaryAction ? label : !resume ? "播放" : <>
+          <span className="work-detail-resume-label">{label}</span>
+          <span className="work-detail-resume-short">续播</span>
+        </>}
       </button>
     );
   };
@@ -809,6 +819,34 @@ function WorkDetailContent({
       )}
     </div>
   );
+  const complete = coverage?.complete;
+  const savedCount = coverage?.downloaded.size ?? 0;
+  const refresh = onRefreshFiles && <RefreshFilesButton key={work.id} busy={isRefreshingFiles} onRefresh={onRefreshFiles}
+    title={work.sourceType === "kikoeru" ? "重新读取服务器上的文件目录" : "重新读取作品文件"} />;
+  const cacheAction = (inMenu = false) => {
+    const role = inMenu ? "menuitem" : undefined;
+    const className = inMenu ? undefined : "work-detail-tool-action";
+    if (transfer) return <button type="button" role={role} className={className} data-caching aria-haspopup="dialog"
+      aria-label="查看缓存进度" onClick={onDownload}>
+      <SpinnerGap className="work-detail-spin" size={17} aria-hidden="true" />{inMenu ? "查看缓存进度" : "缓存中"}
+      {!inMenu && <OfflineProgressBar progress={transfer} compact />}
+    </button>;
+    if (complete && !(tauri && needsCover)) return <button type="button" role={role}
+      className={className} disabled data-fully-cached>
+      <CheckCircle size={18} weight="fill" aria-hidden="true" />已全部缓存
+    </button>;
+    return <button type="button" role={role} className={className}
+      aria-haspopup="dialog" title="选择要离线保存的文件" onClick={onDownload}
+      disabled={!complete && !audioFiles.length && !videoFiles.length}>
+      <DownloadSimple size={18} aria-hidden="true" />{complete ? "补存封面" : savedCount ? "继续缓存" : "缓存到本地"}
+    </button>;
+  };
+  const downloadActions = (library: ReactNode) => library
+    ? <DetailActionMenu label="下载" icon={DownloadSimple} progress={transfer && <OfflineProgressBar progress={transfer} compact />}>
+      {cacheAction(true)}
+      {library}
+    </DetailActionMenu>
+    : cacheAction();
   const actions = (
     <div className="work-detail-actions" data-context-menu="作品操作">
       {preparingPlayback || (primary && resolving) ? (
@@ -826,20 +864,21 @@ function WorkDetailContent({
         </button>
       )}
       {tauri && collectionAction}
-      {(onDownload || onRefreshFiles) && (
+      {!tauri && (onDownload || refresh) && (
         <div className="work-detail-data-actions">
-          {onDownload && <button type="button" className="work-detail-tool-action"
-            aria-haspopup="dialog" title="选择要离线保存的文件" onClick={onDownload}
-            disabled={!work.mediaFiles.some(file => file.type === "audio" || file.type === "video")}>
-            <DownloadSimple size={18} aria-hidden="true" />缓存到本地
-          </button>}
-          {onRefreshFiles && <RefreshFilesButton key={work.id} busy={isRefreshingFiles} onRefresh={onRefreshFiles}
-            title={work.sourceType === "kikoeru" ? "重新读取服务器上的文件目录" : "重新读取作品文件"} />}
+          {onDownload && cacheAction()}
+          {refresh}
         </div>
       )}
       {secondary && playButton(secondary, true)}
       {!tauri && codeActions}
-      <NasSaveButton work={work} lookup={selfHostedSource} root={nativeDownloadRoot} />
+      <NasSaveButton work={work} lookup={selfHostedSource} root={nativeDownloadRoot}
+        renderActions={tauri && onDownload ? downloadActions : undefined} />
+      {!transfer && savedCount > 0 && !complete && <span className="work-detail-offline">
+        已缓存 {savedCount} 项{coverage?.remaining ? `，还可补充 ${coverage.remaining} 项` : ""}
+      </span>}
+      {!tauri && !transfer && complete && needsCover && onDownload && <button className="work-detail-tool-action"
+        type="button" onClick={onDownload} aria-haspopup="dialog">补存封面</button>}
     </div>
   );
 
@@ -869,9 +908,10 @@ function WorkDetailContent({
         {tab === "tracks" && <TrackBrowser visible={mounted} previewTop={neighbour?.top}
           activeAudio={activeAudio ? resume?.track : null} reveal={current && !chosenTab ? target : undefined}
           activeDurationSeconds={activeAudio ? activeDurationSeconds : undefined}
-          cachedAudio={cachedAudio} groups={trackGroups} onSelectMedia={handleSelectMedia} />}
+          cachedAudio={cachedAudio} playingOffline={playingOffline} groups={trackGroups} onSelectMedia={handleSelectMedia} />}
         {tab === "videos" ? (
           <VideoBrowser
+            playingOffline={playingOffline}
             activeVideo={activeVideo ? resume?.track ?? null : selectedVideo}
             activeDurationSeconds={activeVideo ? activeDurationSeconds : undefined}
             onSelectVideo={handleSelectMedia}
@@ -912,7 +952,8 @@ function WorkDetailContent({
           {compact ? "返回" : backToWork ? "返回上一部作品" : "返回作品库"}
         </button>
         <div className="work-detail-toolbar-actions">
-          <AsmrPlaylistButton placement="detail" work={work} />
+          {tauri && refresh}
+          {(!tauri || !collectionAction) && <AsmrPlaylistButton placement="detail" work={work} />}
           {window.dlsitePlayer?.supportsKikoeruDelete === true && kikoeruDeleteTarget && onKikoeruDeleted
             && work.sourceType === "kikoeru" && !isOfflineWorkId(work.id) && !work.rootPaths?.some(isAsmrServerUrl)
             && <KikoeruDeleteButton key={`${kikoeruDeleteTarget.rootId}:${kikoeruDeleteTarget.workId}`}
@@ -941,7 +982,7 @@ function WorkDetailContent({
         <header className="work-detail-hero" data-tauri-stage={tauri || undefined}>
           <WorkDetailCover key={work.id} work={work} title={title} />
 
-          <DetailHeaderContent compact={compact} actions={tauri && actions} code={tauri && codeActions}>
+          <DetailHeaderContent actions={tauri && actions} code={tauri && codeActions}>
             {editingTitle ? (
               <div className="edit-field work-detail-edit-field">
                 <DetailEditInput label="作品标题" initialValue={titleDraft?.value ?? work.title ?? ""}
@@ -1034,26 +1075,8 @@ function WorkDetailContent({
                 {metadata.genres.length > 0 ? (
                   <div className="work-detail-metadata-row">
                     <span className="work-detail-metadata-label">标签</span>
-                    <span className="metadata-chip-list work-detail-chip-list">
-                      {visibleGenres.map((genre) => (
-                        <MetadataChip
-                          ariaLabel={`按详情标签筛选 ${genre}`}
-                          key={genre}
-                          onSelect={onTagFilter ?? onMetadataFilter}
-                          value={genre}
-                        />
-                      ))}
-                      {hiddenTagCount > 0 ? (
-                        <button
-                          aria-expanded={showAllTags}
-                          className="metadata-chip clickable work-detail-more-tags"
-                          onClick={() => setShowAllTags((current) => !current)}
-                          type="button"
-                        >
-                          {showAllTags ? "收起" : `+${hiddenTagCount}`}
-                        </button>
-                      ) : null}
-                    </span>
+                    <DetailTags genres={metadata.genres} minimum={compact ? 3 : VISIBLE_TAG_COUNT}
+                      onSelect={onTagFilter ?? onMetadataFilter} />
                   </div>
                 ) : null}
               </div>
@@ -1103,6 +1126,7 @@ interface TrackPlaybackProps {
   activeAudio?: LibraryMediaItem | null;
   activeDurationSeconds?: number;
   cachedAudio: ReadonlySet<LibraryMediaItem>;
+  playingOffline?: boolean;
   onSelectMedia: (media: LibraryMediaItem) => void;
 }
 
@@ -1173,7 +1197,7 @@ function WindowedTracks({ groups, collapsed, visible, previewTop, ...playback }:
 }
 
 const TrackFolder = memo(function TrackFolder({
-  group, showHeading, collapsed, onToggle, activeAudio, activeDurationSeconds, cachedAudio, onSelectMedia, section,
+  group, showHeading, collapsed, onToggle, activeAudio, activeDurationSeconds, cachedAudio, playingOffline, onSelectMedia, section,
 }: TrackPlaybackProps & {
   group: TrackGroup;
   section?: FolderWindow;
@@ -1219,7 +1243,7 @@ const TrackFolder = memo(function TrackFolder({
           const track = group.tracks[index];
           return <TrackRow key={index + ":" + mediaItemKey(track)} group={group} index={index} current={track === activeAudio}
             durationSeconds={track === activeAudio ? activeDurationSeconds : undefined}
-            cached={cachedAudio.has(track)} onSelectMedia={onSelectMedia} openActions={openActions}
+            playingOffline={track === activeAudio && playingOffline} cached={cachedAudio.has(track)} onSelectMedia={onSelectMedia} openActions={openActions}
             measure={section?.measure} rowIndex={row?.index} top={row?.top} />;
         })}
       </ol>
@@ -1230,13 +1254,14 @@ const TrackFolder = memo(function TrackFolder({
 // Window positions are rebuilt on every range change. Pass only the
 // coordinates so rows that stay in view can keep their controls and handlers.
 const TrackRow = memo(function TrackRow({
-  group, index, current, durationSeconds, cached, onSelectMedia, openActions, measure, rowIndex, top,
+  group, index, current, durationSeconds, cached, playingOffline, onSelectMedia, openActions, measure, rowIndex, top,
 }: {
   group: TrackGroup;
   index: number;
   current: boolean;
   durationSeconds?: number;
   cached: boolean;
+  playingOffline?: boolean;
   onSelectMedia: TrackPlaybackProps["onSelectMedia"];
   openActions: React.ContextType<typeof OpenTrackActions>;
   measure?: FolderWindow["measure"];
@@ -1244,6 +1269,7 @@ const TrackRow = memo(function TrackRow({
   top?: number;
 }) {
   const track = group.tracks[index];
+  const local = useContext(DownloadedFiles)?.has(track.relativePath);
   const menuKey = useContext(MenuKeys)?.get(track) ?? track.path;
   const trackNumber = group.start + index + 1;
   const duration = formatTrackDuration(track.durationMs, durationSeconds);
@@ -1256,7 +1282,7 @@ const TrackRow = memo(function TrackRow({
       aria-posinset={measure && index + 1} aria-setsize={measure && group.tracks.length}>
       <button
         aria-current={current ? "true" : undefined}
-        aria-description={cached ? cachedAudioDescription : undefined}
+        aria-description={local ? downloadedDescription : cached ? cachedAudioDescription : undefined}
         aria-label={`播放音轨 ${fileName}`}
         data-queue-item={menuKey}
         className="work-detail-track-row"
@@ -1279,7 +1305,7 @@ const TrackRow = memo(function TrackRow({
           <span className="cached-audio-label">
             {format && <span aria-hidden="true" data-track-format={format}>{format}</span>}
             <strong title={fileName}>{formatTrackTitle(title, trackNumber - 1)}</strong>
-            {cached ? <CachedAudioBadge /> : null}
+            {local || cached ? <CachedAudioBadge downloaded={local} playing={playingOffline} /> : null}
           </span>
           {group.directory ? <small>{getParentPath(track.relativePath)}</small> : null}
         </span>
@@ -1298,16 +1324,19 @@ const TrackRow = memo(function TrackRow({
 
 const VideoBrowser = memo(function VideoBrowser({
   videos,
+  playingOffline,
   activeVideo,
   activeDurationSeconds,
   onSelectVideo,
 }: {
   videos: LibraryMediaItem[];
+  playingOffline?: boolean;
   activeVideo: LibraryMediaItem | null;
   activeDurationSeconds?: number;
   onSelectVideo: (media: LibraryMediaItem) => void;
 }) {
   const keys = useContext(MenuKeys);
+  const downloaded = useContext(DownloadedFiles);
   if (videos.length === 0) {
     return <EmptyContent icon={<FilmSlate aria-hidden="true" size={28} />} message="这部作品没有可播放视频。" />;
   }
@@ -1323,6 +1352,7 @@ const VideoBrowser = memo(function VideoBrowser({
           {videos.map((video, index) => {
             const fileName = getFileName(video.relativePath);
             const isActive = video === activeVideo;
+            const local = downloaded?.has(video.relativePath);
             const metadata = [formatTrackDuration(video.durationMs, isActive ? activeDurationSeconds : undefined), formatFileSize(video.sizeBytes)]
               .filter(Boolean)
               .join(" · ");
@@ -1331,6 +1361,7 @@ const VideoBrowser = memo(function VideoBrowser({
                 <button
                   aria-current={isActive ? "true" : undefined}
                   aria-label={`播放视频 ${fileName}`}
+                  aria-description={local ? downloadedDescription : undefined}
                   data-queue-item={keys?.get(video) ?? video.path}
                   data-context-menu="视频操作" data-context-action="play" data-context-copy={fileName}
                   className={`work-detail-video-row ${isActive ? "active" : ""}`}
@@ -1344,7 +1375,8 @@ const VideoBrowser = memo(function VideoBrowser({
                       : <FilmSlate aria-hidden="true" size={17} />}
                   </span>
                   <span className="work-detail-video-row-copy">
-                    <strong title={fileName}>{fileName}</strong>
+                    <span className="cached-audio-label"><strong title={fileName}>{fileName}</strong>
+                      {local && <CachedAudioBadge downloaded playing={isActive && playingOffline} />}</span>
                     <small>{isActive ? `正在播放${metadata ? ` · ${metadata}` : ""}` : metadata || getParentPath(video.relativePath)}</small>
                   </span>
                 </button>
@@ -1379,6 +1411,7 @@ const ImageGallery = memo(function ImageGallery({
   onSelectMedia: (media: LibraryMediaItem) => void;
   title: string;
 }) {
+  const downloaded = useContext(DownloadedFiles);
   if (images.length === 0) {
     return <EmptyContent icon={<Images aria-hidden="true" size={28} />} message="这部作品没有附带图片。" />;
   }
@@ -1390,6 +1423,7 @@ const ImageGallery = memo(function ImageGallery({
         return (
           <button
             aria-label={`预览图片 ${fileName}`}
+            aria-description={downloaded?.has(image.relativePath) ? downloadedDescription : undefined}
             className="work-detail-image-card"
             data-context-menu="图片操作" data-context-action="preview" data-context-copy={fileName}
             key={image.id ?? image.path}
@@ -1403,7 +1437,8 @@ const ImageGallery = memo(function ImageGallery({
               <span className="work-detail-image-overlay"><Images aria-hidden="true" size={19} />预览</span>
             </span>
             <span className="work-detail-image-caption">
-              <strong>{fileName}</strong>
+              <span className="cached-audio-label"><strong>{fileName}</strong>
+                {downloaded?.has(image.relativePath) && <CachedAudioBadge downloaded />}</span>
               <small>{getParentPath(image.relativePath)}</small>
             </span>
           </button>
@@ -1422,6 +1457,7 @@ const SubtitleList = memo(function SubtitleList({
   onSelectSubtitle: (subtitle: LibrarySubtitleItem) => void;
   selection?: DetailSubtitleSelection;
 }) {
+  const downloaded = useContext(DownloadedFiles);
   if (subtitles.length === 0) {
     return <EmptyContent icon={<ClosedCaptioning aria-hidden="true" size={28} />} message="这部作品没有可加载字幕。" />;
   }
@@ -1434,6 +1470,7 @@ const SubtitleList = memo(function SubtitleList({
           <li key={subtitle.id ?? subtitle.path}>
             <button
               {...row.props}
+              aria-description={downloaded?.has(subtitle.relativePath) ? downloadedDescription : undefined}
               className="work-detail-subtitle-row"
               data-context-menu="字幕文件操作" data-context-action="subtitle" data-context-copy={row.name}
               onClick={() => onSelectSubtitle(subtitle)}
@@ -1442,7 +1479,8 @@ const SubtitleList = memo(function SubtitleList({
             >
               <span className="work-detail-subtitle-icon">{row.icon ?? <ClosedCaptioning aria-hidden="true" size={21} />}</span>
               <span>
-                <strong>{row.name}</strong>
+                <span className="cached-audio-label"><strong>{row.name}</strong>
+                  {downloaded?.has(subtitle.relativePath) && <CachedAudioBadge downloaded />}</span>
                 <small>{row.failed && `${row.failed} · `}{getParentPath(subtitle.relativePath)}</small>
               </span>
               <span className="work-detail-subtitle-action">{row.action ?? "加载字幕"}</span>
@@ -1461,6 +1499,78 @@ function EmptyContent({ icon, message }: { icon: React.ReactNode; message: strin
       <p>{message}</p>
     </div>
   );
+}
+
+function DetailTags({ genres, minimum, onSelect }: {
+  genres: string[]; minimum: number; onSelect?: (value: string) => void;
+}) {
+  const list = useRef<HTMLSpanElement>(null);
+  const [limit, setLimit] = useState(minimum);
+  const [expanded, setExpanded] = useState(false);
+  // Metadata normalization returns new arrays even on playback updates.
+  const labels = JSON.stringify(genres);
+  useLayoutEffect(() => {
+    const row = list.current!;
+    if (genres.length <= minimum) return;
+    const cover = row.closest(".work-detail-hero")!.querySelector(".work-detail-cover-frame")!;
+    const copy = row.closest(".work-detail-hero-copy")!;
+    const measure = () => {
+      const bounds = row.getBoundingClientRect();
+      if (!bounds.width) return;
+      const art = cover.getBoundingClientRect();
+      const space = art.right <= bounds.left ? art.bottom - bounds.top : 0;
+      // Measure the same flex layout outside the grid flow, so the extra
+      // rows can neither move the action bar nor enlarge their own budget.
+      const sample = row.cloneNode(false) as HTMLElement;
+      sample.classList.add("work-detail-tag-sample");
+      sample.style.width = bounds.width + "px";
+      const chips = genres.map(label => {
+        const chip = row.firstElementChild!.cloneNode(false) as HTMLElement;
+        chip.textContent = label;
+        sample.append(chip);
+        return chip;
+      });
+      row.after(sample);
+      const bottom = Math.max(chips[minimum - 1].getBoundingClientRect().bottom,
+        sample.getBoundingClientRect().top + space) + .5;
+      // Try all labels before reserving any space for the count.
+      let count = chips.findIndex(chip => chip.getBoundingClientRect().bottom > bottom);
+      if (count < 0) count = genres.length;
+      else {
+        for (const chip of chips.slice(count)) chip.remove();
+        const more = document.createElement("button");
+        more.className = "metadata-chip clickable work-detail-more-tags";
+        sample.append(more);
+        while (count > minimum) {
+          more.textContent = "+" + (genres.length - count);
+          if (more.getBoundingClientRect().bottom <= bottom) break;
+          chips[--count].remove();
+        }
+      }
+      sample.remove();
+      setLimit(count);
+    };
+    measure();
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
+    for (const element of [row, cover, copy]) observer?.observe(element);
+    if (!observer) window.addEventListener("resize", measure);
+    document.fonts?.addEventListener("loadingdone", measure);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", measure);
+      document.fonts?.removeEventListener("loadingdone", measure);
+    };
+  }, [labels, minimum, !!onSelect]);
+
+  const visible = Math.max(minimum, limit);
+  return <span className="metadata-chip-list work-detail-chip-list" ref={list}>
+    {(expanded ? genres : genres.slice(0, visible)).map(genre =>
+      <MetadataChip ariaLabel={`按详情标签筛选 ${genre}`} key={genre} onSelect={onSelect} value={genre} />)}
+    {genres.length > visible && <button aria-expanded={expanded} className="metadata-chip clickable work-detail-more-tags"
+      onClick={() => setExpanded(!expanded)} type="button">
+      {expanded ? "收起" : `+${genres.length - visible}`}
+    </button>}
+  </span>;
 }
 
 function MetadataChip({

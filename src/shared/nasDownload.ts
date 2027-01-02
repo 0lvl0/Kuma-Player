@@ -48,6 +48,12 @@ export interface NasDownloadJob {
   retryInSeconds?: number | null;
   totalFiles: number;
   completedFiles: number;
+  /** Processed entries are not necessarily verified successes on Kikoeru. */
+  succeededFiles?: number;
+  failedFiles?: number;
+  serverAccepted?: boolean;
+  resubmitRequired?: boolean;
+  currentFilePercent?: number;
   totalBytes: number;
   downloadedBytes: number;
   currentFile: string | null;

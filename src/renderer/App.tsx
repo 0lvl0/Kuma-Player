@@ -21,8 +21,14 @@ import { readPreference, rememberPreference } from "./uiPreferences";
 import { PlaybackScrubContext, type PlaybackScrubScope } from "./hooks/usePlaybackScrub";
 import { useNowPlayingQueue } from "./hooks/useNowPlayingQueue";
 import { usePlayerTransition } from "./hooks/usePlayerTransition";
+import { useCompactMobileLayout } from "./hooks/useCompactMobileLayout";
+import { LibrarySwitcher } from "./components/LibraryPageHeader";
 import { AppShell } from "./components/AppShell";
 import { OfflineDownloadPicker, OfflineEmpty, OfflineFileManager, useOfflineDownloads } from "./components/OfflineLibrary";
+import { NasDownloadCenter } from "./components/NasDownloadCenter";
+import { OfflineCardProvider } from "./components/OfflineCardBadge";
+import { fileQuery, offlineDetails } from "./hooks/offlineCatalog";
+import { offlineCoverage } from "./hooks/offlineCoverage";
 import { WindowsTitleBar } from "./components/WindowsTitleBar";
 import { RecentStart, type SetupService } from "./components/RecentStart";
 import { createLibraryPositions, LibraryGrid } from "./components/LibraryGrid";
@@ -66,6 +72,7 @@ import { asmrAutoSelectSettingKey, asmrServers } from "../shared/asmrServers";
 import { useAsmrServers } from "./hooks/useAsmrServers";
 import { loadPlayback, matchingPlaybackEntry, movedLocalFile, noteLocalMoves, rememberPlayback, rememberWebPlayback, resumeTarget, sameLocalSelection } from "./playbackHistory";
 import { queueMenuKeys } from "./queueWork";
+import { naturalPlayback } from "./trackOrder";
 import { queueRowKey } from "./queueRowKey";
 import type { SavedQueue } from "../shared/queueHistory";
 import { type EnqueueFile, usePlaybackSession } from "./hooks/usePlaybackSession";
@@ -385,7 +392,7 @@ function AppContent() {
     [activeCollection, showingFavorites, favorites.entries],
   );
   // A service shortcut opens its setup form, while a row in Settings opens its overview.
-  const [settingsRoute, setSettingsRoute] = useState<{ from?: string; server?: RemoteLibraryView | SetupService; section?: MobileSettingsSection }>({});
+  const [settingsRoute, setSettingsRoute] = useState<{ from?: string; server?: RemoteLibraryView | SetupService; section?: MobileSettingsSection; downloadJob?: string }>({});
   const { server: settingsServer, from: settingsSource = "recent" } = settingsRoute;
   const openSettings = useCallback((server?: RemoteLibraryView | SetupService) => {
     setSettingsRoute(route => ({ server, from: activeView === "settings" ? route.from : activeView }));
@@ -453,6 +460,9 @@ function AppContent() {
   }, [storedCollections, indexedIds, voiceComicEnabled, historyOnly]);
   const offline = window.dlsitePlayer?.offline;
   const showingOffline = !!offline && activeView === "offline";
+  const compact = useCompactMobileLayout();
+  const groupLocal = mobile && offline && (compact || !showLocalLibrary);
+  const localAvailable = showLocalLibrary || !!groupLocal;
   const [location, setLocation] = useState<{
     workId: string; fromFiles: boolean; sequence: number;
     origin?: { work: WorkSummary; media: LibraryMediaItem | null; loadingFiles: boolean };
@@ -705,7 +715,7 @@ function AppContent() {
   // An incoming skip must not start the old path while the new directory
   // is in flight. A confirmed decoder can stay in place until handoff.
   const awaitingMove = !playbackStarted && webSession && movedLocalFile(webSession.work, webSession.track);
-  const { url: webUrl, warning: mediaCacheWarning, dismissWarning: dismissMediaCacheWarning, retry: retryLookup }
+  const { url: webUrl, offline: webOffline, switchToOffline, warning: mediaCacheWarning, dismissWarning: dismissMediaCacheWarning, retry: retryLookup }
     = useCachedMediaUrl(awaitingMove ? null : webSource, playbackWork?.id);
   const loadedWebTrack = useRef<LibraryMediaItem | null>(null);
   loadedWebTrack.current = webUrl && !webFailed ? playingMedia : null;
@@ -742,7 +752,8 @@ function AppContent() {
   }, [cancelPendingPlayback, getActivePlaybackElement, playback.stop]);
   const sleepTimer = useSleepTimer(handleStopPlayback, decoderEntry, native.active);
   const playbackPlan = usePlaybackPlan(webSession, audioRef, pendingPlayId ? null : webUrl, sleepTimer.timer?.track);
-  const playingOffline = !!playbackWork && (isOfflineWorkId(playbackWork.id) || isLocalComicId(playbackWork.id));
+  const playingOffline = !!playbackWork && (isOfflineWorkId(playbackWork.id) || isLocalComicId(playbackWork.id)
+    || (native.active ? native.offline : webOffline));
   const scrub = useMemo<PlaybackScrubScope>(() => ({
     offline: playingOffline,
     mediaUrl: currentMediaUrl, transport: { current: native.active ? native.clock.transport : null },
@@ -783,12 +794,6 @@ function AppContent() {
       if (message && playbackRequestRef.current === requestId && !isReconnecting(element)) reportWebFailure(message);
     });
   }, [currentMediaUrl, getActivePlaybackElement, native.active, native.playAt, retryMedia, reportWebFailure]);
-  const handlePlayQueueItem = useCallback((index: number) => {
-    cancelPendingPlayback();
-    if (playback.session?.queueIndex === index) resumeCurrent();
-    else if (native.active) native.playAt(index);
-    else playback.playAt(index);
-  }, [cancelPendingPlayback, native.active, native.playAt, playback.playAt, playback.session?.queueIndex, resumeCurrent]);
   const {
     cues: subtitleCues, path: currentSubtitlePath, selection: subtitleSelection, feedback: detailSubtitleFeedback,
     select: handleSelectSubtitle, selectForDetail: handleSelectDetailSubtitle, timing: subtitleTiming, detailSelection: detailSubtitleSelection,
@@ -808,13 +813,6 @@ function AppContent() {
   const kikoeruRoot = activeRemoteRoot(libraryRoots, "kikoeru");
   const asmrRoot = activeRemoteRoot(libraryRoots, "asmr");
   const downloadRoot = showKikoeru && window.dlsitePlayer?.supportsNasDownload ? kikoeruRoot : null;
-  const resumedRoot = useRef<number | undefined>(undefined);
-  useEffect(() => {
-    const id = downloadRoot?.id;
-    if (resumedRoot.current === id) return;
-    resumedRoot.current = id;
-    if (id) void api.invoke(channels.nasDownloadConfig, { resume: true, kikoeruRootId: id }).catch(() => {});
-  }, [downloadRoot?.id]);
   const favoriteWorks = useMemo(() => showingFavorites ? resolveFavorites(favorites.entries, allWorks, asmrRoot) : [],
     [showingFavorites, favorites.entries, allWorks, asmrRoot]);
   const favoriteCount = useMemo(() => favorites.entries.filter(entry =>
@@ -989,6 +987,22 @@ function AppContent() {
     playback.detachSource((work, track) => work.id === id && removed.has(track.relativePath));
   });
   const { setManaging: setOfflineManager, setSource: setDownloadSource } = downloads;
+  const offlineScope = JSON.stringify([downloads.revision, kikoeruRoot?.id, kikoeruRoot?.path, asmrRoot?.id,
+    asmrRoot?.path, asmrUsername, kikoeru.accounts.find(a => a.serverUrl === kikoeruRoot?.path)?.username]);
+  // Share the picker's verified list. The original work remains the queue and
+  // history owner, even when the decoder uses a file from the local album.
+  const onlineDetailId = detailRoot && selectedWork ? selectedWork.id : "";
+  const cachedDetail = useQuery({
+    ...fileQuery(offline!, onlineDetailId), enabled: !!offline && !!onlineDetailId,
+  });
+  const cachedAlbum = onlineDetailId && !cachedDetail.isError ? cachedDetail.data?.album : undefined;
+  const coverage = useMemo(() => selectedWork && cachedAlbum
+    ? offlineCoverage(selectedWork, cachedAlbum.files) : undefined,
+  [selectedWork?.mediaFiles, selectedWork?.subtitleFiles, cachedAlbum]);
+  const managedSource = downloads.managing && playingOffline && playbackRoot ? playbackWork?.id : undefined;
+  const managedCopy = useQuery({
+    ...fileQuery(offline!, managedSource ?? ""), enabled: !!offline && !!managedSource,
+  });
   const needsIndex = activeView === "library" || showingFavorites || activeView.startsWith("collection:");
   useEffect(() => {
     if (!historyOnly || !needsIndex) return;
@@ -1473,6 +1487,8 @@ function AppContent() {
       ? { ...current, origin: undefined } : current);
     setMediaRevision(value => value + 1);
     clearSourceSubtitles(root.id);
+    queryClient.removeQueries({ queryKey: offlineDetails, predicate: query =>
+      String(query.queryKey[2]).startsWith(`kikoeru:root-${root.id}:`) });
     invalidatePlaybackSource(root.id);
     clearCoverPool();
     queryClient.removeQueries({ queryKey: ["kikoeru", root.id, root.path], type: "inactive" });
@@ -1707,6 +1723,26 @@ function AppContent() {
     } else start(saved);
   }, [playback, preparePlayback, decoderEntry]);
 
+  // Don't interrupt a running stream when a download finishes. Re-evaluate
+  // the source on an explicit tap, without losing the current position.
+  const replayCurrent = useCallback((requestId: number) => {
+    if (playingOffline || !offline || !playbackRoot) return resumeCurrent();
+    if (native.active) return native.playAt(undefined, true);
+    if (!switchToOffline) return resumeCurrent();
+    const current = () => playbackRequestRef.current === requestId;
+    if (native.fallback) retryHandoff.current = native.fallback;
+    void switchToOffline(current).then(switched => {
+      if (!switched && current()) resumeCurrent();
+    });
+  }, [playingOffline, offline, playbackRoot, native.active, native.playAt, native.fallback, switchToOffline, resumeCurrent]);
+
+  const handlePlayQueueItem = useCallback((index: number) => {
+    const requestId = cancelPendingPlayback();
+    if (playback.session?.queueIndex === index) replayCurrent(requestId);
+    else if (native.active) native.playAt(index);
+    else playback.playAt(index);
+  }, [cancelPendingPlayback, native.active, native.playAt, playback.playAt, playback.session?.queueIndex, replayCurrent]);
+
   const startMediaPlayback = useCallback((work: WorkSummary, media: LibraryMediaItem, options: StartMediaOptions = {}) => {
     if (media.type !== "audio" && media.type !== "video") return;
     const requestId = cancelPendingPlayback();
@@ -1718,7 +1754,7 @@ function AppContent() {
       if (options.folderQueue || (playback.session?.fromFileTree && !options.resume)) {
         startMediaPlaybackNow(work, media, options, true);
       }
-      resumeCurrent();
+      replayCurrent(requestId);
       return;
     }
     const filesystemRoot = libraryRoots.find(
@@ -1784,7 +1820,7 @@ function AppContent() {
       });
     }
     reconnect();
-  }, [cancelPendingPlayback, preparePlayback, libraryRoots, performLibraryRootReconnect, playback.session?.fromFileTree, playbackWork, playingMedia, queryClient, refreshWorks, resumeCurrent, startMediaPlaybackNow]);
+  }, [cancelPendingPlayback, preparePlayback, libraryRoots, performLibraryRootReconnect, playback.session?.fromFileTree, playbackWork, playingMedia, queryClient, refreshWorks, replayCurrent, startMediaPlaybackNow]);
 
   const handleSelectMedia = useCallback((media: LibraryMediaItem, selection?: MediaSelection) => {
     setActiveMedia(media);
@@ -1947,7 +1983,7 @@ function AppContent() {
     setNowPlayingVisible(false);
   };
   // The destination can disappear while editing the visible services.
-  const settingsReturn = (settingsSource === "library" && !showLocalLibrary) ||
+  const settingsReturn = (settingsSource === "library" && !localAvailable) ||
     (settingsSource === "kikoeru" && !showKikoeru) || (settingsSource === "voice-comic" && !voiceComicEnabled) ||
     (settingsSource === "offline" && !offline) ||
     (settingsSource.startsWith("collection:") && !storedCollections.some(list => settingsSource === `collection:${list.id}`))
@@ -2070,7 +2106,7 @@ function AppContent() {
     } else {
       catalogReturn.current = null;
       const view = activeView === "recent" || activeView === "favorites" || activeView === "offline" || activeCollection
-        ? activeView : showLocalLibrary ? "library" : "recent";
+        ? activeView : localAvailable ? "library" : "recent";
       setSearchQueries((current) => ({ ...current, [view]: query }));
       setActiveView(view);
     }
@@ -2225,13 +2261,16 @@ function AppContent() {
 
   const viewWorks = useMemo(() => {
     if (showingOffline) return downloads.works;
+    if (mobile && offline && activeView === "library") {
+      return filterWorksByView(allWorks, activeView).filter(work => !isOfflineWorkId(work.id));
+    }
     const byId = activeCollection ? new Map(allWorks.map((work) => [work.id, work])) : null;
     return showingFavorites ? favoriteWorks : activeCollection && byId
       ? activeCollection.workIds
         .map((id) => byId.get(id))
         .filter((w): w is WorkSummary => w !== undefined)
       : filterWorksByView(allWorks, activeView);
-  }, [allWorks, activeView, activeCollection, showingFavorites, favoriteWorks, showingOffline, downloads.works]);
+  }, [allWorks, activeView, activeCollection, showingFavorites, favoriteWorks, showingOffline, downloads.works, mobile, offline]);
   const recent = useRecentPlayback(viewWorks, activeView === "recent",
     playbackStarted && playbackTransport.playing && !playback.session?.waitingForPlay ? playbackWork?.id : undefined,
     decoderEntry, setScanMessage);
@@ -2386,7 +2425,7 @@ function AppContent() {
     const saved = window.dlsitePlayer?.queueHistory ? await loadPlayback(work) : undefined;
     if (requestId !== playbackRequestRef.current) return;
     const track = resumeTarget(work, null, remoteHistory.get(work.id)?.lastPlayedRelativePath, saved)?.track
-      ?? work.mediaFiles.find(media => media.type === "audio")
+      ?? naturalPlayback(work.mediaFiles).find(media => media.type === "audio")
       ?? work.mediaFiles.find(media => media.type === "video");
     if (!track) {
       preparePlayback(null);
@@ -2408,16 +2447,26 @@ function AppContent() {
     const requestId = cancelPendingPlayback();
     if (cancel) return;
     if (playbackWork?.id === work.id && playingMedia) {
-      resumeCurrent();
-      return;
-    }
-    if (!onlineManager.isOnline()) {
-      setSuccessNotice(null);
-      setQuickPlayError("网络已断开，恢复后请重新点播。");
+      replayCurrent(requestId);
       return;
     }
     preparePlayback(work.id);
     try {
+      if (!onlineManager.isOnline()) {
+        const saved = offline && resolveWorkRoot(work)
+          ? (await queryClient.fetchQuery(fileQuery(offline, work.id)))?.album : undefined;
+        if (requestId !== playbackRequestRef.current) return;
+        if (saved && saved.files.some(f => !f.missing && (f.type === "audio" || f.type === "video"))) {
+          const files = await queryClient.fetchQuery({ ...indexedFiles(saved.work.id), staleTime: 0 });
+          if (requestId === playbackRequestRef.current) {
+            await playFromHistory({ ...saved.work, ...files, filesDeferred: false }, requestId);
+          }
+          return;
+        }
+        setSuccessNotice(null);
+        setQuickPlayError("网络已断开，恢复后请重新点播。");
+        return;
+      }
       const tracks = await ensureWorkTracks(work);
       if (requestId !== playbackRequestRef.current) return;
       await playFromHistory(mergeKikoeruTracks(work, tracks), requestId);
@@ -2515,6 +2564,7 @@ function AppContent() {
   const remoteLibrary = (
     <KikoeruLibraryView
       key={remoteView}
+      switcher={compact && showKikoeru && <LibrarySwitcher group="online" current={remoteView} onNavigate={handleNavigate} />}
       authRequired={remote.authRequired}
       scrollFeed={remote.scrollFeed}
       asmrUsername={asmrUsername}
@@ -2600,7 +2650,7 @@ function AppContent() {
       onOpenComics={openComics}
       localComicsBusy={voiceComic.local?.pending || toggleComics.isPending}
       connecting={!asmrRoot && (startupAsmrPending || asmrLibrary.isConnecting)}
-      onLocal={showLocalLibrary ? () => {
+      onLocal={localAvailable ? () => {
         handleNavigate("library");
         if (!hasLocal) addLibrary();
       } : undefined}
@@ -2620,6 +2670,7 @@ function AppContent() {
         sleepTimer={sleepTimer}
         focusServer={settingsServer === "voice-comic" && !setupComic ? undefined : settingsServer}
         mobileSection={settingsRoute.section}
+        downloadJob={settingsRoute.downloadJob}
         onMobileSectionChange={section => {
           openPlaylistsAfterLoginRef.current = false;
           setSettingsRoute({ from: settingsSource, section });
@@ -2732,7 +2783,9 @@ function AppContent() {
     ) : null;
   const detail = downloads.album && !selectedWork
     ? <OfflineFileManager downloads={downloads} album={downloads.album}
-        playing={playbackWork?.id === downloads.album.work.id} onBack={() => dismissPage(closeWork)} />
+        playing={playbackWork?.id === downloads.album.work.id || Boolean(managedSource && (managedCopy.isPending
+          || managedCopy.isError || managedCopy.data?.album?.work.id === downloads.album.work.id))}
+        onBack={() => dismissPage(closeWork)} />
     : selectedWork && (!settings || settingsReturn === settingsSource) ? comicId ? (
     comicDetail && voiceComic.paging && <VoiceComicDetail key={comicDetail.id}
       work={comicDetail} paging={voiceComic.paging}
@@ -2755,6 +2808,10 @@ function AppContent() {
           backToWork={!!origin}
           onDownload={offline && detailRoot && isKikoeruWork(selectedWork)
             ? () => downloads.setSource(selectedWork) : undefined}
+          coverage={coverage}
+          needsCover={!!selectedWork.coverPath && cachedAlbum?.coverBytes === 0}
+          transfer={downloads.transfer?.workId === selectedWork.id ? downloads.transfer : undefined}
+          playingOffline={playingOffline}
           selfHostedSource={selfHostedSource}
           nativeDownloadRoot={downloadRoot ?? undefined}
           onOpenSelfHosted={handleOpenKikoeruDetails}
@@ -2765,7 +2822,10 @@ function AppContent() {
             : undefined}
           lastPlayedRelativePath={remoteHistory.get(selectedWork.id)?.lastPlayedRelativePath}
           isRefreshingMetadata={isRefreshingMetadata}
-          onRefreshFiles={isKikoeruWork(selectedWork) ? () => void handleRefreshKikoeruFiles(selectedWork)
+          onRefreshFiles={isKikoeruWork(selectedWork) ? () => {
+            if (offline && onlineDetailId) void cachedDetail.refetch();
+            void handleRefreshKikoeruFiles(selectedWork);
+          }
             : directory.isError ? () => void directory.refetch() : undefined}
           isRefreshingFiles={directory.isFetching || (fileRefresh?.workId === selectedWork.id && fileRefresh.loading)}
           fileRefreshError={fileRefresh?.workId === selectedWork.id ? fileRefresh.error
@@ -2850,6 +2910,8 @@ function AppContent() {
     ) : (
       <LibraryGrid
         positions={libraryPositions}
+        switcher={groupLocal && (showingOffline || activeView === "library")
+          && <LibrarySwitcher group="local" current={activeView} onNavigate={handleNavigate} />}
         loading={showingOffline ? downloads.index.isPending
           : (loadingHistory || showingFavorites && favorites.isPending) && !filteredWorks.length}
         onBack={mobile && (showingOffline || showingFavorites || activeCollection)
@@ -3074,17 +3136,20 @@ function AppContent() {
         onLogin={() => openServerSettings("asmr", true)}>
         <FavoriteContext.Provider value={favorites.controls}>
           <SleepTimerContext.Provider value={sleepTimer}>
-            <PlaybackScrubContext.Provider value={scrub}>{appShell}</PlaybackScrubContext.Provider>
+            <OfflineCardProvider scope={offlineScope}>
+              <NasDownloadCenter rootId={downloadRoot?.id}
+                account={kikoeru.accounts.find(a => a.serverUrl === downloadRoot?.path)?.username}
+                onOpenJobs={downloadJob => {
+                  handleNavigate("settings");
+                  setSettingsRoute({ from: activeView === "settings" ? settingsSource : activeView, section: "nas", downloadJob });
+                }}>
+                <PlaybackScrubContext.Provider value={scrub}>{appShell}</PlaybackScrubContext.Provider>
+              </NasDownloadCenter>
+            </OfflineCardProvider>
           </SleepTimerContext.Provider>
         </FavoriteContext.Provider>
       </AsmrPlaylistEditor>
-      {downloads.source && <OfflineDownloadPicker source={downloads.source} downloads={downloads}
-        onOpen={work => {
-          if (activeView === "settings") setActiveView("recent");
-          setNowPlayingVisible(false);
-          setSelectedWork(work);
-          setActiveMedia(null);
-        }} />}
+      {downloads.source && <OfflineDownloadPicker source={downloads.source} downloads={downloads} />}
       {managedCollection ? (
         <ManageCollectionDialog
           name={managedCollection.name}
@@ -3110,6 +3175,7 @@ function AppContent() {
         <ComicRemoteDialog
           connection={voiceComic.connection}
           error={voiceComic.connectionError}
+          canRecover={voiceComic.canRecoverConnection}
           kikoeru={kikoeruRoot?.path}
           onRetry={voiceComic.retryConnection}
           onSetup={setupVoiceComic}

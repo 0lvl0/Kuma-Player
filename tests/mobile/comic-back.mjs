@@ -107,12 +107,18 @@ async function recentVideoToAudio(page) {
   await dock.waitFor();
   const audio = page.getByRole("button", { name: "打开作品 潮声" });
   await audio.click();
-  const buttons = [/^返回/, /^从 Kikoeru 删除作品$/];
+  const buttons = [/^返回/, /^刷新数据$/, /^从 Kikoeru 删除作品$/];
   const top = await checkToolbar(page, "Audio after docking paused video", buttons);
   const actions = page.locator(".work-detail-actions");
   const cache = actions.getByRole("button", { name: "缓存到本地", exact: true });
   await cache.waitFor();
-  await actions.getByRole("button", { name: "刷新数据", exact: true }).waitFor();
+  await page.locator(".work-detail-toolbar-actions").getByRole("button", { name: "刷新数据", exact: true }).waitFor();
+  await actions.getByRole("button", { name: "添加到 Kuma 播放列表", exact: true }).waitFor();
+  assert.ok(await actions.getByRole("button").evaluateAll(buttons => {
+    const boxes = buttons.map(button => button.getBoundingClientRect());
+    return boxes.length === 3 && boxes.every((box, i) => box.top === boxes[0].top && box.height === boxes[0].height
+      && box.left >= (boxes[i - 1]?.right ?? 0) && box.right <= innerWidth && buttons[i].scrollWidth <= buttons[i].clientWidth);
+  }), "The three single-target actions must fit in one row");
   assert.ok(await dock.evaluate(el => el.paused && el.videoWidth > 0));
   assert.ok(await page.locator(".detail-stack").evaluate(el => {
     el.scrollTop = el.scrollHeight;
@@ -124,7 +130,7 @@ async function recentVideoToAudio(page) {
   await page.locator(".detail-stack").evaluate(el => el.scrollTop = 0);
   await cache.click();
   await page.getByRole("dialog", { name: "缓存到本地" }).getByRole("group", { name: "离线文件" }).waitFor();
-  await page.getByRole("button", { name: "关闭离线下载" }).click();
+  await page.getByRole("button", { name: "关闭本地缓存" }).click();
   await page.locator(".work-detail-back").click();
   await audio.waitFor();
 }
@@ -158,6 +164,7 @@ async function exercise(browser, platform, width, height, wheel = false) {
       subtitleFiles: [], mediaFiles: Array.from({ length: 30 }, (_, i) => ({ type: "audio", id: "a" + i,
         path: i + ".wav", relativePath: i + ".wav", url: root.path + "/" + i + ".wav" })) };
     if (ios) {
+      localStorage.setItem("mobile.showLocalLibrary", "true");
       // Exercise the real video element with a silent, in-memory clip.
       const canvas = document.createElement("canvas");
       const context = canvas.getContext("2d");
@@ -196,7 +203,14 @@ async function exercise(browser, platform, width, height, wheel = false) {
   assert.equal(page.url(), "https://player.invalid/");
   assert.match(await page.title(), /Kuma Player/);
   assert.equal(await page.locator("vite-error-overlay").count(), 0);
-  if (platform === "ios") await recentVideoToAudio(page);
+  if (platform === "ios") {
+    const compact = width <= 740 || (height <= 520 && width <= 960);
+    await recentVideoToAudio(page);
+    const tabs = page.locator(".mobile-tabs");
+    assert.deepEqual(await tabs.getByRole("button").allTextContents(), compact
+      ? ["最近播放", "本地", "在线库", "漫画", "设置"]
+      : ["最近播放", "已缓存", "ASMR.ONE", "Kikoeru", "漫画", "本机", "设置"]);
+  }
   await page.getByRole("button", { name: mobile ? "漫画" : "音声漫画", exact: true }).click();
   const list = page.locator(".voice-comic-library");
   await list.locator(".voice-comic-card").first().waitFor();

@@ -11,7 +11,7 @@ export function menuPoint(event: ReactMouseEvent | MouseEvent): MenuPoint {
 
 export function ContextMenu({ point, label, onClose, onEscape, children, editor }: {
   editor?: HTMLElement;
-  point: MenuPoint;
+  point: MenuPoint | HTMLButtonElement;
   label: string;
   onClose: () => void;
   onEscape: () => void;
@@ -28,13 +28,23 @@ export function ContextMenu({ point, label, onClose, onEscape, children, editor 
     const { offsetWidth: width, offsetHeight: height } = popup;
     const fit = (p: number, size: number, limit: number) =>
       Math.max(6, Math.min(limit - size - 6, p + size + 6 > limit ? p - size : p));
-    popup.style.left = fit(point.x, width, window.innerWidth) + "px";
-    popup.style.top = fit(point.y, height, window.innerHeight) + "px";
+    if (point instanceof HTMLButtonElement) {
+      const box = point.getBoundingClientRect();
+      const below = box.bottom + 6;
+      const top = below + height + 6 <= innerHeight ? below : box.top - height - 6;
+      popup.style.left = Math.max(6, Math.min(box.left, innerWidth - width - 6)) + "px";
+      popup.style.top = Math.max(6, top) + "px";
+    } else {
+      popup.style.left = fit(point.x, width, window.innerWidth) + "px";
+      popup.style.top = fit(point.y, height, window.innerHeight) + "px";
+    }
     // Keep inline editors alive. Some fields save and unmount on blur.
     if (!editor) popup.querySelector<HTMLButtonElement>("button:enabled")?.focus({ preventScroll: true });
 
-    const dismissOutside = (event: PointerEvent | FocusEvent | WheelEvent) => {
+    const dismissOutside = (event: Event) => {
       if (event.type === "focusin" && event.target === editor) return;
+      if (point instanceof HTMLButtonElement && event.target instanceof Node && point.contains(event.target)
+        && (event.type === "pointerdown" || event.type === "focusin")) return;
       if (!(event.target instanceof Node) || !popup.contains(event.target)) close();
     };
     const listeners = new AbortController();
@@ -53,6 +63,7 @@ export function ContextMenu({ point, label, onClose, onEscape, children, editor 
     }, { capture: true, signal });
     document.addEventListener("pointerdown", dismissOutside, { signal });
     document.addEventListener("focusin", dismissOutside, { signal });
+    if (point instanceof HTMLButtonElement) document.addEventListener("scroll", dismissOutside, { capture: true, signal });
     window.addEventListener("resize", close, { signal });
     window.addEventListener("blur", close, { signal });
     window.addEventListener("wheel", dismissOutside, { passive: true, signal });
@@ -60,11 +71,16 @@ export function ContextMenu({ point, label, onClose, onEscape, children, editor 
   }, [point, editor]);
 
   return <div className="context-menu" ref={ref} role="menu" aria-label={label}
+    data-back-popover={point instanceof HTMLButtonElement || undefined}
     popover={typeof HTMLElement.prototype.showPopover === "function" ? "manual" : undefined}
     onMouseDown={editor ? event => event.preventDefault() : undefined}
     onContextMenu={event => event.preventDefault()}
     onClick={event => {
-      if (event.target instanceof Element && event.target.closest("button:enabled")) onClose();
+      if (event.target instanceof Element && event.target.closest("button:enabled")) {
+        // A dialog opened by this choice restores focus to the persistent trigger.
+        if (point instanceof HTMLButtonElement) point.focus({ preventScroll: true });
+        onClose();
+      }
     }}
     onKeyDown={event => {
       event.stopPropagation();

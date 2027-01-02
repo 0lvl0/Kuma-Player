@@ -8,3 +8,10 @@
 .comic-remote-fields .settings-card-footer { flex-direction: row-reverse; }
 .comic-remote-fields .settings-connection-row { flex-wrap: wrap; }
 .comic-remote-fields .settings-section { gap: 16px; }
+.comic-connection-actions {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 18px;
+}

@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Profiler } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { channels } from "../../../src/main/ipc/channels";
@@ -8,6 +9,7 @@ import { detailTurn } from "../../../src/renderer/hooks/useDetailPager";
 import { clearWorkImages } from "../../../src/renderer/hooks/workImages";
 import { useMobileBack } from "../../../src/renderer/mobile/useMobileBack";
 import { AsmrPlaylistEditor } from "../../../src/renderer/components/AsmrPlaylistEditor";
+import { DetailCollectionButton } from "../../../src/renderer/components/DetailCollectionButton";
 import type { WorkSummary } from "../../../src/renderer/components/types";
 
 const work: WorkSummary = {
@@ -88,24 +90,32 @@ describe("WorkDetail", () => {
     expect(play).not.toHaveBeenCalled();
   });
 
-  it("Tauri 封面下保留复制和跳转，续播旁添加到 Kuma 播放列表，独立保留 ASMR.ONE 工具栏入口", async () => {
-    vi.stubGlobal("dlsitePlayer", { isTauri: true });
+  it.each(["桌面", "手机", "平板竖屏"])("%s详情保留三个主操作，刷新在右上角，两个菜单分别打开对应入口", async layout => {
+    const invoke = vi.fn().mockResolvedValue({ serviceUrl: "", hasToken: false });
+    vi.stubGlobal("dlsitePlayer", { isTauri: true, isMobile: layout !== "桌面", supportsNasDownload: true, invoke });
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: layout === "手机" || (layout === "平板竖屏" && query.includes("orientation: portrait")),
+    }));
     const writeText = vi.fn().mockResolvedValue(undefined);
     vi.stubGlobal("navigator", { clipboard: { writeText } });
     const onSelectMedia = vi.fn();
-    const collect = vi.fn();
+    const cache = vi.fn();
+    const refresh = vi.fn();
     const root = {
       id: 7, type: "kikoeru", name: "ASMR.ONE", path: "https://api.asmr-200.com", status: "available",
       workDirectoryDepth: 1, workCount: 1, lastScannedAt: null, lastSeenAt: null, lastError: null,
     } as const;
-    const { container } = render(
+    const album = { ...work, id: "kikoeru:root-7:1000001", sourceType: "kikoeru" as const, rootPaths: [root.path],
+      coverPath: "file:///first.jpg" };
+    const { container } = render(<QueryClientProvider client={new QueryClient()}>
       <AsmrPlaylistEditor root={root} username={null} onLogin={vi.fn()}>
         <WorkDetail onBack={vi.fn()} onSelectMedia={onSelectMedia} onSelectSubtitle={vi.fn()}
-          activeAudio={work.mediaFiles[0]} onDownload={vi.fn()} onRefreshFiles={vi.fn()}
-          collectionAction={<button type="button" onClick={collect}>添加到 Kuma 播放列表</button>}
-          work={{ ...work, id: "kikoeru:root-7:1000001", sourceType: "kikoeru", rootPaths: [root.path],
-            coverPath: "file:///first.jpg" }} />
+          activeAudio={work.mediaFiles[0]} onDownload={cache} onRefreshFiles={refresh}
+          nativeDownloadRoot={{ ...root, id: 9, path: "https://library.test" }}
+          collectionAction={<DetailCollectionButton work={album} collections={[]} onAdd={vi.fn()} />}
+          work={album} />
       </AsmrPlaylistEditor>
+      </QueryClientProvider>
     );
     const stage = container.querySelector(".work-detail-hero[data-tauri-stage]")!;
     const code = screen.getByRole("button", { name: "复制番号 RJ01000001" });
@@ -115,20 +125,32 @@ describe("WorkDetail", () => {
     await screen.findByText("已复制");
     expect(writeText).toHaveBeenCalledWith("RJ01000001");
     const toolbar = container.querySelector(".work-detail-toolbar-actions");
-    const online = screen.getByRole("button", { name: "加入 ASMR.ONE 播放列表" });
-    expect(toolbar).toContainElement(online);
-    expect(online).toHaveTextContent("ASMR.ONE 列表");
+    const reload = screen.getByRole("button", { name: "刷新数据" });
+    expect(toolbar).toContainElement(reload);
+    fireEvent.click(reload);
+    expect(refresh).toHaveBeenCalledOnce();
     const play = screen.getByRole("button", { name: "从第 1 轨继续 track.wav" });
-    const add = screen.getByRole("button", { name: "添加到 Kuma 播放列表" });
-    expect(play.nextElementSibling).toBe(add);
-    expect(play.parentElement).toContainElement(screen.getByRole("button", { name: "缓存到本地" }));
-    expect(play.parentElement).toContainElement(screen.getByRole("button", { name: "刷新数据" }));
-    expect(play.parentElement?.parentElement).toBe(stage);
+    const add = screen.getByRole("button", { name: "添加到播放列表" });
+    const download = screen.getByRole("button", { name: "下载" });
+    expect(within(play.parentElement!).getAllByRole("button")).toEqual([play, add, download]);
+    expect(play.closest(".work-detail-hero")).toBe(stage);
     fireEvent.click(add);
-    expect(collect).toHaveBeenCalledOnce();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Kuma 播放列表" }));
+    expect(screen.queryByRole("menu")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "关闭列表选择" }));
+    expect(add).toHaveFocus();
+    fireEvent.keyDown(add, { key: "ArrowDown" });
+    fireEvent.click(screen.getByRole("menuitem", { name: "ASMR.ONE 在线列表" }));
+    fireEvent.keyDown(screen.getByRole("dialog", { name: "加入 ASMR.ONE 播放列表" }), { key: "Escape" });
+    fireEvent.click(download);
+    expect(screen.getByRole("menuitem", { name: "保存到资源库" })).toBeEnabled();
+    fireEvent.click(screen.getByRole("menuitem", { name: "缓存到本地" }));
+    expect(cache).toHaveBeenCalledOnce();
+    expect(invoke).not.toHaveBeenCalledWith(channels.nasDownloadNativeTargets, expect.anything());
     fireEvent.click(play);
     expect(onSelectMedia).toHaveBeenCalledWith(work.mediaFiles[0], { resume: true });
-    fireEvent.click(screen.getByRole("button", { name: "播放第一个视频 sample.mp4" }));
+    fireEvent.click(screen.getByRole("tab", { name: "视频 1" }));
+    fireEvent.click(screen.getByRole("button", { name: "播放视频 sample.mp4" }));
     expect(onSelectMedia).toHaveBeenLastCalledWith(work.mediaFiles[1]);
     fireEvent.wheel(stage.querySelector(".work-detail-cover")!, { deltaX: 80 });
     expect(stage.querySelector(".work-detail-cover")).toHaveAttribute("src", work.mediaFiles[2].url);
@@ -487,7 +509,7 @@ describe("WorkDetail", () => {
     };
     const { rerender } = render(<WorkDetail {...props} />);
     expect(read).toHaveBeenCalledWith(work.id, true);
-    expect(screen.queryByRole("button", { name: /从第 1 轨继续/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /从第 .* 轨继续/ })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "播放" }));
     expect(props.onResolvePlayback).toHaveBeenCalledOnce();
     expect(props.onSelectMedia).not.toHaveBeenCalled();
@@ -499,7 +521,7 @@ describe("WorkDetail", () => {
     expect(props.onResolvePlayback).toHaveBeenCalledTimes(2);
     expect(props.onSelectMedia).toHaveBeenCalledOnce();
     rerender(<WorkDetail {...props} />);
-    fireEvent.click(screen.getByRole("button", { name: "从第 2 轨继续 next.wav" }));
+    fireEvent.click(screen.getByRole("button", { name: "从第 1 轨继续 next.wav" }));
     expect(props.onSelectMedia).toHaveBeenLastCalledWith(next, { resume: true });
     expect(read).toHaveBeenCalledOnce();
   });
@@ -520,14 +542,14 @@ describe("WorkDetail", () => {
       onBack: vi.fn(), onSelectMedia: vi.fn(), onSelectSubtitle: vi.fn(), onResolvePlayback: vi.fn(),
     };
     const { rerender } = render(<WorkDetail {...props} lastPlayedRelativePath={first.relativePath} />);
-    expect(await screen.findByRole("button", { name: "从第 1 轨继续 track.wav" })).toBeVisible();
+    expect(await screen.findByRole("button", { name: "从第 2 轨继续 track.wav" })).toBeVisible();
     rerender(<WorkDetail {...props} lastPlayedRelativePath={next.relativePath} />);
     expect(screen.getByRole("button", { name: "播放" })).toBeEnabled();
     rerender(<WorkDetail {...props} activeAudio={next} lastPlayedRelativePath={next.relativePath} />);
     await act(async () => finish());
-    expect(screen.getByRole("button", { name: "从第 2 轨继续 next.wav" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "从第 1 轨继续 next.wav" })).toBeVisible();
     rerender(<WorkDetail {...props} lastPlayedRelativePath={next.relativePath} />);
-    expect(await screen.findByRole("button", { name: "从第 2 轨继续 next.wav" })).toBeVisible();
+    expect(await screen.findByRole("button", { name: "从第 1 轨继续 next.wav" })).toBeVisible();
     expect(read).toHaveBeenCalledTimes(3);
   });
 
@@ -555,14 +577,14 @@ describe("WorkDetail", () => {
     render(<WorkDetail onBack={vi.fn()} onSelectMedia={onSelectMedia} onSelectSubtitle={vi.fn()}
       activeAudio={{ ...original }} work={{ ...work, mediaFiles: [opening, original, ending] }} />);
     const tracks = screen.getAllByRole("button", { name: /^播放音轨 / });
-    expect(within(tracks[0]).getByText("opening")).toHaveAttribute("title", "opening.wav");
-    expect(tracks[1]).toHaveAttribute("aria-current", "true");
-    expect(within(tracks[2]).getByText("ending")).toHaveAttribute("title", "ending.wav");
-    const resume = screen.getByRole("button", { name: "从第 2 轨继续 track.wav" });
-    expect(resume).toHaveTextContent("从第 2 轨继续");
+    expect(tracks[0]).toHaveAttribute("aria-current", "true");
+    expect(within(tracks[1]).getByText("ending")).toHaveAttribute("title", "ending.wav");
+    expect(within(tracks[2]).getByText("opening")).toHaveAttribute("title", "opening.wav");
+    const resume = screen.getByRole("button", { name: "从第 1 轨继续 track.wav" });
+    expect(resume).toHaveTextContent("从第 1 轨继续");
     fireEvent.click(resume);
     expect(onSelectMedia).toHaveBeenCalledWith(original, { resume: true });
-    fireEvent.click(tracks[0]);
+    fireEvent.click(tracks[2]);
     expect(onSelectMedia).toHaveBeenLastCalledWith(opening);
   });
 
@@ -937,17 +959,17 @@ describe("WorkDetail", () => {
       work={{ ...work, mediaFiles: [remoteTrack, ...work.mediaFiles.slice(1)] }} />);
 
     const track = () => screen.getByRole("button", { name: "播放音轨 track.wav" });
-    expect(await within(track()).findByTitle("已缓存到本地")).toBeVisible();
+    expect(await within(track()).findByTitle("临时缓存完整")).toBeVisible();
     expect(invoke).toHaveBeenCalledWith(channels.mediaCacheAudioStatus, {
       workId: work.id,
       tracks: [{ url: streamUrl, sizeBytes: remoteTrack.sizeBytes }],
     });
     fireEvent.click(screen.getByRole("tab", { name: "文件 4" }));
-    expect(within(track()).getByTitle("已缓存到本地")).toBeVisible();
+    expect(within(track()).getByTitle("临时缓存完整")).toBeVisible();
 
     invoke.mockResolvedValue([]);
     refresh?.();
-    await waitFor(() => expect(within(track()).queryByTitle("已缓存到本地")).toBeNull());
+    await waitFor(() => expect(within(track()).queryByTitle("临时缓存完整")).toBeNull());
   });
 
   it("shows real image thumbnails and opens the selected image preview", () => {

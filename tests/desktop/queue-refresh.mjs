@@ -77,7 +77,7 @@ try {
     await page.getByRole("button", { name, exact: true }).click();
   }
   const rounds = 24;
-  const refresh = page.locator(".work-detail-actions").getByRole("button", { name: "刷新数据", exact: true });
+  const refresh = page.locator(".work-detail-toolbar-actions").getByRole("button", { name: "刷新数据", exact: true });
   await page.locator('button[data-repeat="off"]:visible').first().click();
   await page.waitForFunction(() => window.started.length === 1);
   for (let i = 1; i <= rounds; i++) {

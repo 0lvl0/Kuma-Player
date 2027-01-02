@@ -314,9 +314,13 @@ try {
   await page.locator(".mobile-player[data-tablet]").waitFor();
   await checkTitle();
   await checkSlide(12);
-  await page.locator(".mobile-reel").click();
-  await page.locator(".mobile-art-viewer").evaluate(el => Promise.all(el.getAnimations().map(a => a.finished)));
-  await checkSlide(12);
+  const viewer = page.locator(".mobile-art-viewer");
+  const openPhoto = async n => {
+    await page.getByRole("button", { name: "全屏查看图片" }).tap();
+    await viewer.evaluate(el => Promise.all(el.getAnimations().map(a => a.finished)));
+    await checkSlide(n);
+  };
+  await openPhoto(12);
   const photo = page.locator(".mobile-art-viewer .mobile-slide[data-current=true] img");
   const fit = await photo.boundingBox();
   const doubleTap = async () => {
@@ -346,6 +350,11 @@ try {
   await up();
   await checkSlide(12);
   assert.ok(Math.abs((await photo.boundingBox()).width - fit.width * 2) < 2);
+  const zoomed = await photo.boundingBox();
+  await down(417, 590);
+  await move(417, 320);
+  await up();
+  assert.ok((await photo.boundingBox()).y < zoomed.y - 100, "vertical drag pans the zoomed photo");
   await doubleTap();
   assert.deepEqual(await photo.boundingBox(), fit);
   await down(670, 590);
@@ -355,9 +364,47 @@ try {
   await checkSlide(13);
   await doubleTap();
   await page.getByRole("button", { name: "关闭图片查看" }).click();
-  await page.setViewportSize({width:390,height:844});
+
+  // Swipe only the fullscreen photo. The player must stay put on the selected page.
+  const backAtCover = async () => {
+    await viewer.waitFor({ state: "detached" });
+    await checkSlide(13);
+    assert.equal(await top(), 0);
+    assert.deepEqual(await phases(), []);
+  };
+  for (const [width, height] of [[834, 1194], [1194, 834], [844, 390], [390, 844]]) {
+    await page.setViewportSize({ width, height });
+    await checkSlide(13);
+    const cx = width / 2, cy = height / 2;
+    for (const direction of [-1, 1]) {
+      await openPhoto(13);
+      const origin = await photo.boundingBox();
+      await down(cx, cy);
+      await move(cx, cy + direction * 42);
+      const dy = direction * Math.round(height * .31);
+      await move(cx + 8, cy + dy);
+      await frame();
+      const box = await photo.boundingBox();
+      assert.ok(Math.abs(box.y - origin.y + (box.height - origin.height) / 2 - dy) < 3, "photo follows vertical movement");
+      assert.ok(box.width < origin.width && box.width > origin.width * .7, "photo shrinks slightly during drag");
+      await up();
+      await backAtCover();
+    }
+  }
   await page.locator(".mobile-player:not([data-tablet])").waitFor();
-  await checkSlide(13);
+  await openPhoto(13);
+  const resting = await photo.boundingBox();
+  await down(195, 420);
+  await move(195, 448);
+  await frame();
+  assert.ok((await photo.boundingBox()).y > resting.y + 15);
+  await up();
+  await page.waitForFunction(() => {
+    const box = document.querySelector(".mobile-art-viewer .mobile-reel")?.getBoundingClientRect();
+    return box && Math.abs(box.top) < .1 && Math.abs(box.width - innerWidth) < .1;
+  });
+  await page.touchscreen.tap(195, 420);
+  await backAtCover();
   assert.ok((await page.locator(".mobile-slide[data-current=true] img").boundingBox()).width <= 390);
 
   // The blurred first line occupies its reading position before playback reaches it.
@@ -436,7 +483,7 @@ try {
     assert.ok(await back.evaluate(el => el === document.activeElement));
   }
   assert.deepEqual(errors, []);
-  console.log("Passed: title taps and pulls, touch scrubbing, rotated video, diagonal and repeated paging, long pull, reversal, cancellation, handoff, video dock, reduced motion.");
+  console.log("Passed: title taps and pulls, touch scrubbing, rotated video, diagonal and repeated paging, fullscreen photo gestures, long pull, reversal, cancellation, handoff, video dock, reduced motion.");
 } finally {
   await browser.close();
 }

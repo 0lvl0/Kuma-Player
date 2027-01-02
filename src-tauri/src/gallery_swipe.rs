@@ -60,7 +60,8 @@ impl Stroke {
                     // No visual movement until the initial axis is known.
                     *self = Self::Pending { x, y };
                     began.then_some((0., "pull"))
-                } else if -y > x.abs() * 1.3 {
+                } else if y.abs() > x.abs() * 1.3 {
+                    // Signed displacement follows the picture: up is negative.
                     *self = Self::Pull(-y);
                     Some((-y, if began { "pull" } else { "move" }))
                 } else {
@@ -199,13 +200,36 @@ mod tests {
     }
 
     #[test]
-    fn upward_or_modified_strokes_stay_silent_until_the_next_begin() {
+    fn diagonal_or_modified_strokes_stay_silent_until_the_next_begin() {
         let mut stroke = Stroke::default();
-        for (x, y, modified) in [(1., 5., false), (12., 10., false), (90., 1., true)] {
+        for (x, y, modified) in [(12., 10., false), (90., 1., true), (1., 90., true)] {
             assert_eq!(stroke.push(Phase::Began, x, y, modified), None);
             assert_eq!(stroke.push(Phase::Changed, 100., 0., false), None);
             assert_eq!(stroke.push(Phase::Ended, 0., 0., false), None);
         }
+    }
+
+    #[test]
+    fn upward_pulls_include_pending_points_and_keep_their_sign_on_release() {
+        let mut stroke = Stroke::default();
+        assert_eq!(stroke.push(Phase::Began, 1., 2., false), Some((0., "pull")));
+        assert_eq!(
+            stroke.push(Phase::Changed, 0., 6., false),
+            Some((-8., "move"))
+        );
+        assert_eq!(
+            stroke.push(Phase::Ended, 0., 3., false),
+            Some((-11., "end"))
+        );
+        assert_eq!(
+            stroke.push(Phase::Began, 1., 5., false),
+            Some((-5., "pull"))
+        );
+        assert_eq!(
+            stroke.push(Phase::Changed, 0., 9., true),
+            Some((0., "cancel"))
+        );
+        assert_eq!(stroke.push(Phase::Ended, 0., 0., false), None);
     }
 
     #[test]

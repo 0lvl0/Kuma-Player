@@ -95,20 +95,26 @@ export function AsmrPlaylistEditor({ root, username, onLogin, onBackgroundError,
   </Editor.Provider>;
 }
 
-export function AsmrPlaylistButton({ work, placement }: {
-  work: LibraryWorkSummary; placement: "card" | "detail";
-}) {
+export function useAsmrPlaylistAction(work: LibraryWorkSummary) {
   const editor = useContext(Editor);
   if (!editor || work.sourceType !== "kikoeru") return null;
   // Never infer a write target from a display RJ code or another server's ID.
   const match = /^kikoeru:root-(\d+):([1-9]\d*)$/.exec(work.id);
   if (!match || Number(match[1]) !== editor.rootId || !Number.isSafeInteger(Number(match[2]))) return null;
   const title = work.title || work.rjCode || match[2];
+  return { title, open: () => editor.open({ workId: Number(match[2]), title }) };
+}
+
+export function AsmrPlaylistButton({ work, placement }: {
+  work: LibraryWorkSummary; placement: "card" | "detail";
+}) {
+  const action = useAsmrPlaylistAction(work);
+  if (!action) return null;
   const label = "加入 ASMR.ONE 播放列表";
   const style = { card: "asmr-card-add", detail: "work-detail-tool-action" };
   return <button type="button" className={style[placement]} data-context-action="asmr" title={placement === "card" && window.dlsitePlayer?.isTauri ? undefined : label} aria-haspopup="dialog"
-    aria-label={placement === "card" ? `将 ${title} 加入 ASMR.ONE 播放列表` : label}
-    onClick={() => editor.open({ workId: Number(match[2]), title })}>
+    aria-label={placement === "card" ? `将 ${action.title} 加入 ASMR.ONE 播放列表` : label}
+    onClick={action.open}>
     <ListPlus aria-hidden="true" size={20} weight="bold" />{placement === "detail" && (window.dlsitePlayer?.isTauri ? "ASMR.ONE 列表" : "加入列表")}
   </button>;
 }

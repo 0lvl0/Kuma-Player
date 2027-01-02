@@ -38,7 +38,7 @@ const pageTitles: Record<LibraryMode, string> = {
   kikoeru: "Kikoeru",
   recent: "最近播放",
   favorites: "我喜欢的",
-  offline: "离线下载",
+  offline: "本地缓存",
 };
 
 interface MetadataFacet {
@@ -86,6 +86,7 @@ function readMetadataFilter(): MetadataFilter {
 }
 
 interface LibraryGridProps {
+  switcher?: ReactNode;
   works: WorkSummary[];
   positions?: ReturnType<typeof createLibraryPositions>;
   onBack?: () => void;
@@ -137,6 +138,7 @@ interface LibraryGridProps {
 }
 
 export function LibraryGrid({
+  switcher,
   works,
   positions: sharedPositions,
   onBack,
@@ -401,6 +403,7 @@ export function LibraryGrid({
         }
       }}>
       <LibraryPageHeader
+        switcher={switcher}
         key={`${mode}:${activeCollectionId}`}
         title={title}
         searchList={viewportRef}

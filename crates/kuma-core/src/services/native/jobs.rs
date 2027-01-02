@@ -136,6 +136,8 @@ struct Job {
     source: String,
     title: String,
     remote_id: Option<String>,
+    #[serde(default)]
+    acknowledged: bool,
     // Old completed tasks remain in Kikoeru's queue after the work is
     // deleted. Keep only their ID digests until this submission is bound.
     #[serde(default, skip_serializing_if = "HashSet::is_empty")]
@@ -144,11 +146,17 @@ struct Job {
     // the reply after a lost response without storing any download links.
     signature: String,
     media: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    attachments: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    verified: Option<usize>,
     total_files: usize,
     #[serde(default)]
     order: FileOrder,
     #[serde(default)]
     processed: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    current_file_percent: Option<u8>,
     total_bytes: u64,
     phase: Phase,
     error: Option<String>,
@@ -180,14 +188,14 @@ impl FileOrder {
         order
     }
 
-    fn processed(&self, status: &str) -> Option<usize> {
+    fn progress(&self, status: &str) -> Option<(usize, Option<u8>)> {
         // Accept only the two numeric progress suffixes. Never retain or
         // forward the free-form prefix, skip/error messages or rounded sizes.
         static PROGRESS: LazyLock<regex::Regex> = LazyLock::new(|| {
             regex::Regex::new(concat!(
                 r" \[([1-9][0-9]{0,4})/([1-9][0-9]{0,4})files\] ",
-                r"(?:(finished one file)|\[[0-9]+(?:\.[0-9]+)? (?:Bytes|[KMGTPEZY]B)/",
-                r"[0-9]+(?:\.[0-9]+)? (?:Bytes|[KMGTPEZY]B)\])$"
+                r"(?:(finished one file)|\[([0-9]{1,16}(?:\.[0-9]{1,8})?) (Bytes|[KMGTPEZY]B)/",
+                r"([0-9]{1,16}(?:\.[0-9]{1,8})?) (Bytes|[KMGTPEZY]B)\])$"
             ))
             .unwrap()
         });
@@ -196,7 +204,21 @@ impl FileOrder {
             return None;
         }
         let index = self.leaves.binary_search(&fields[1].parse().ok()?).ok()?;
-        Some(index + usize::from(fields.get(3).is_some()))
+        if fields.get(3).is_some() {
+            return Some((index + 1, None));
+        }
+        // The syncer's human-readable sizes use binary units. Only the
+        // approximate fraction is useful, not reconstructed byte counts.
+        let size = |value: &str, unit: &str| {
+            let power = "BKMGTPEZY".find(unit.chars().next()?)?;
+            Some(value.parse::<f64>().ok()? * 1024f64.powi(power as i32))
+        };
+        let received = size(&fields[4], &fields[5])?;
+        let total = size(&fields[6], &fields[7])?;
+        if total <= 0.0 || received > total {
+            return None;
+        }
+        Some((index, Some((received / total * 100.0).floor() as u8)))
     }
 }
 
@@ -209,7 +231,7 @@ fn media(path: &str) -> bool {
     })
 }
 
-fn indexed_media(tree: &Value) -> HashSet<String> {
+fn indexed_files(tree: &Value) -> HashSet<String> {
     let mut paths = HashSet::new();
     let mut stack = vec![(tree, String::new())];
     while let Some((nodes, prefix)) = stack.pop() {
@@ -226,7 +248,10 @@ fn indexed_media(tree: &Value) -> HashSet<String> {
             let path = format!("{prefix}{title}");
             match node["type"].as_str() {
                 Some("folder") => stack.push((&node["children"], format!("{path}/"))),
-                Some("audio" | "video") if media(&path) => {
+                Some("audio" | "video") => {
+                    paths.insert(digest(&path));
+                }
+                Some("image" | "text" | "other") if !media(&path) => {
                     paths.insert(digest(&path));
                 }
                 _ => (),
@@ -238,13 +263,13 @@ fn indexed_media(tree: &Value) -> HashSet<String> {
 
 impl Job {
     fn new(source: &Value, selection: &Selection) -> Result<Self, String> {
-        let media: Vec<_> = selection
+        let media_paths: Vec<_> = selection
             .paths
             .iter()
             .filter(|p| media(p))
             .map(digest)
             .collect();
-        if media.is_empty() {
+        if media_paths.is_empty() {
             return Err("请至少选择一个 Kikoeru 可识别的音频或视频文件。".into());
         }
         let now = Utc::now().timestamp();
@@ -260,12 +285,21 @@ impl Job {
                 .to_owned(),
             title: selection.title.clone(),
             remote_id: None,
+            acknowledged: false,
             prior_tasks: HashSet::new(),
             signature: digest(selection.tree.to_string()),
-            media,
+            media: media_paths,
+            attachments: selection
+                .paths
+                .iter()
+                .filter(|p| !media(p))
+                .map(digest)
+                .collect(),
+            verified: None,
             total_files: selection.paths.len(),
             order: FileOrder::from_tree(&selection.tree),
             processed: 0,
+            current_file_percent: None,
             total_bytes: selection.bytes,
             phase: Phase::Preparing,
             error: None,
@@ -281,23 +315,46 @@ impl Job {
     }
 
     fn public(&self) -> Value {
-        let complete = self.phase == Phase::Completed;
+        let complete = self.phase == Phase::Completed && self.verified == Some(self.total_files);
         let stamp = |t| chrono::DateTime::<Utc>::from_timestamp(t, 0).map(|dt| dt.to_rfc3339());
         // Upstream progress is human-readable text and includes host paths,
         // not reliable byte counts. Only report completed totals on confirmation.
-        let saved = matches!(self.phase, Phase::ScanPending | Phase::Completed);
-        json!({
+        let processed = matches!(self.phase, Phase::ScanPending | Phase::Completed);
+        let mut result = json!({
             "id": self.id, "workId": self.code, "title": self.title, "sourceUrl": self.source,
             "state": self.phase, "error": self.error, "currentFile": null,
-            "totalFiles": self.total_files, "completedFiles": if saved { self.total_files } else { self.processed },
+            "serverAccepted": self.acknowledged || self.remote_id.is_some(),
+            "totalFiles": self.total_files, "completedFiles": if processed { self.total_files } else { self.processed },
             "totalBytes": self.total_bytes, "downloadedBytes": if complete { self.total_bytes } else { 0 },
-            "destination": saved.then_some(&self.code),
+            "destination": processed.then_some(&self.code),
             "createdAt": stamp(self.created), "updatedAt": stamp(self.updated),
             "retryInSeconds": self.active().then_some(3)
-        })
+        });
+        if self.requires_resubmission() {
+            result["resubmitRequired"] = json!(true);
+        }
+        if let Some(percent) = self.current_file_percent {
+            result["currentFilePercent"] = json!(percent);
+        }
+        // The queue lists neither individual failures nor the outcome of
+        // skipped files. Never infer failures from gaps in the library index.
+        if let Some(verified) = self.verified {
+            result["succeededFiles"] = json!(verified);
+            if verified == self.total_files {
+                result["failedFiles"] = json!(0);
+            }
+        }
+        result
+    }
+
+    fn requires_resubmission(&self) -> bool {
+        self.phase == Phase::Failed && self.error.as_deref() == Some(MISSING)
     }
 
     fn set(&mut self, phase: Phase, error: Option<&str>) {
+        if phase != Phase::Downloading {
+            self.current_file_percent = None;
+        }
         self.phase = phase;
         self.error = error.map(str::to_owned);
         self.updated = Utc::now().timestamp();
@@ -366,26 +423,39 @@ impl Job {
                 // checked this remote tree against the original signature.
                 self.order = FileOrder::from_tree(&task["treeTracks"]);
             }
-            let count = task["status"]
-                .as_str()
-                .and_then(|s| self.order.processed(s))
-                .unwrap_or(0)
-                .min(self.total_files);
-            if self.phase != Phase::Downloading || count > self.processed {
-                self.processed = self.processed.max(count);
-                self.set(Phase::Downloading, None);
+            if let Some((count, percent)) =
+                task["status"].as_str().and_then(|s| self.order.progress(s))
+            {
+                // Older samples can arrive after a newer one. A file boundary
+                // resets the fraction even when the previous file reached 100%.
+                if count > self.processed {
+                    self.processed = count;
+                    self.current_file_percent = percent;
+                } else if count == self.processed {
+                    self.current_file_percent = self.current_file_percent.max(percent);
+                }
             }
+            self.set(Phase::Downloading, None);
         }
     }
 
-    async fn confirmed(&self, remote: &Client) -> Result<bool, String> {
+    async fn confirmed(&mut self, remote: &Client) -> Result<bool, String> {
         if !remote.contains(&self.code).await? {
+            self.verified = None;
             return Ok(false);
         }
         // A completed syncer task can still contain a failed file. Kikoeru
-        // does not expose all attachments, so verify every selected media path.
-        let paths = indexed_media(&remote.tracks(&self.code).await?);
-        Ok(!self.media.is_empty() && self.media.iter().all(|p| paths.contains(p)))
+        // does not expose all attachments. Only the selected media determine
+        // library readiness; count extra files only when individually visible.
+        let paths = indexed_files(&remote.tracks(&self.code).await?);
+        let media_count = self.media.iter().filter(|p| paths.contains(*p)).count();
+        let attachments = self
+            .attachments
+            .iter()
+            .filter(|p| paths.contains(*p))
+            .count();
+        self.verified = Some(media_count + attachments);
+        Ok(!self.media.is_empty() && media_count == self.media.len())
     }
 
     async fn save(&self, core: &Arc<Core>, target: &Target) -> Result<(), String> {
@@ -472,7 +542,7 @@ pub(super) async fn submit(
     let _lock = core.services.native_jobs.change.lock().await;
     let mut job = Job::new(source, &selection)?;
     let remote = client(core, target).await?;
-    let previous = load(core, target, Some(&job.code), None, false)
+    let mut previous = load(core, target, Some(&job.code), None, false)
         .await?
         .pop();
     if let Some(existing) = previous
@@ -497,7 +567,21 @@ pub(super) async fn submit(
         }
         return Err("Kikoeru 已有这部作品，未重复下载。".into());
     }
-    job.check_queue(&remote.tasks().await?)?;
+    let tasks = remote.tasks().await?;
+    // A lost task can reappear while the user is choosing files again. Bind
+    // the original receipt in that case, even if the job just finished.
+    if let Some(existing) = previous.as_mut().filter(|j| j.requires_resubmission()) {
+        if let Some(task) = existing.remote(&tasks, target) {
+            existing.observe(task);
+            existing.save(core, target).await?;
+            resume(core, target);
+            if existing.signature == job.signature {
+                return Ok(existing.public());
+            }
+            return Err("已找回之前的 Kikoeru 任务，未重复提交。请刷新后核对文件范围。".into());
+        }
+    }
+    job.check_queue(&tasks)?;
     let mut body = json!({
         "code": job.code, "host": job.source,
         "rootFolderName": target.folder, "overwrite": false
@@ -510,14 +594,15 @@ pub(super) async fn submit(
     job.persist(core, target, previous.map(|j| j.id)).await?;
     // The request may have been accepted despite a lost response. Reconcile
     // against the server queue instead of automatically posting a second time.
-    if remote.submit(&body).await.is_err() {
+    job.acknowledged = remote.submit(&body).await.is_ok();
+    if !job.acknowledged {
         job.set(
             Phase::Preparing,
             Some("尚未收到 Kikoeru 的提交确认，正在核对任务。"),
         );
-        job.save(core, target).await?;
     }
     resume(core, target);
+    job.save(core, target).await?;
     Ok(job.public())
 }
 
@@ -543,7 +628,13 @@ async fn control(
         || action == "retry" && matches!(job.phase, Phase::Paused | Phase::Failed)
     {
         let tasks = remote.tasks().await?;
-        let task = job.remote(&tasks, target).ok_or(MISSING)?;
+        let Some(task) = job.remote(&tasks, target) else {
+            if action == "retry" && !job.requires_resubmission() {
+                job.set(Phase::Failed, Some(MISSING));
+                job.save(core, target).await?;
+            }
+            return Err(MISSING.into());
+        };
         job.observe(task);
         let remote_id = job.remote_id.as_deref().ok_or(MISSING)?;
         if action == "pause" && job.phase == Phase::Downloading {
@@ -551,7 +642,11 @@ async fn control(
             remote.control(remote_id, false).await?;
             job.set(Phase::Paused, None);
         } else if action == "retry" && matches!(job.phase, Phase::Paused | Phase::Failed) {
-            if task["finished"] != true || !(task["error"] == true || task["stop"] == true) {
+            if task["finished"] != true
+                || !task["error"].is_boolean()
+                || !task["stop"].is_boolean()
+                || !(task["error"] == true || task["stop"] == true)
+            {
                 return Err("请等待 Kikoeru 停止写入后再继续。".into());
             }
             if tasks.iter().any(|other| {
@@ -563,6 +658,8 @@ async fn control(
             }
             ensure_current(core, target).await?;
             remote.control(remote_id, true).await?;
+            job.processed = 0;
+            job.verified = None;
             job.set(Phase::Downloading, None);
         }
     } else {
@@ -627,9 +724,14 @@ async fn refresh(core: &Arc<Core>, target: &Target, jobs: Vec<Job>) -> Result<()
     for mut job in jobs {
         if job.phase != Phase::ScanPending {
             if let Some(task) = job.remote(&tasks, target) {
-                let before = (job.phase, job.processed);
+                let before = (job.phase, job.processed, job.current_file_percent);
                 job.observe(task);
-                if (job.phase, job.processed) != before {
+                if job.phase == Phase::Failed && task["error"] == true && task["finished"] == true {
+                    // A failed transfer may still have published some tracks.
+                    // A read-only check must not start a scan or mask the error.
+                    let _ = job.confirmed(&remote).await;
+                }
+                if (job.phase, job.processed, job.current_file_percent) != before {
                     job.save(core, target).await?
                 }
             } else if job.remote_id.is_some() || now.saturating_sub(job.created) >= 30 {
@@ -640,11 +742,13 @@ async fn refresh(core: &Arc<Core>, target: &Target, jobs: Vec<Job>) -> Result<()
         if job.phase != Phase::ScanPending {
             continue;
         }
+        let previous_count = job.verified;
         if job.confirmed(&remote).await.unwrap_or(false) {
             job.set(Phase::Completed, None);
             // No further scans for a completed receipt. Avoid carrying a
             // large list of path digests on every future history query.
             job.media.clear();
+            job.attachments.clear();
             job.save(core, target).await?;
         } else if let Some(since) = job.scanning_since {
             if now.saturating_sub(since) >= SCAN_WAIT {
@@ -652,6 +756,9 @@ async fn refresh(core: &Arc<Core>, target: &Target, jobs: Vec<Job>) -> Result<()
                     Phase::ScanPending,
                     Some("尚未确认全部所选音视频入库，请检查同步文件与文件监听状态，再重试入库。"),
                 );
+                job.save(core, target).await?;
+            } else if previous_count != job.verified {
+                job.updated = now;
                 job.save(core, target).await?;
             }
         } else {

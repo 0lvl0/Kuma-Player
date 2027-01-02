@@ -84,6 +84,25 @@ try {
     const waitForPage = n => page.waitForFunction(n => window.pending.has(n), n);
     const release = n => page.evaluate(n => window.pending.get(n)(), n);
     const settle = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    const traceReturn = () => list.evaluate(el => {
+      window.returnFrames = [];
+      window.addEventListener("click", () => {
+        window.returnFrames = [el.scrollTop];
+        function sample() {
+          window.returnFrames.push(el.scrollTop);
+          if (el.scrollTop > 0 && window.returnFrames.length < 300) requestAnimationFrame(sample);
+        }
+        requestAnimationFrame(sample);
+      }, { capture: true, once: true });
+    });
+    const expectReturn = async () => {
+      await page.waitForFunction(() => window.returnFrames?.at(-1) === 0);
+      await settle();
+      const frames = await page.evaluate(() => window.returnFrames);
+      const middle = frames.filter(y => y > frames[0] * .05 && y < frames[0] * .95);
+      assert.ok(new Set(middle).size >= 3, "Expected a visible return animation: " + frames);
+      assert.equal(await list.evaluate(el => el.scrollTop), 0);
+    };
     const revisit = async (check = false) => {
       await page.evaluate(() => window.show(false));
       await list.waitFor({ state: "detached" });
@@ -145,12 +164,92 @@ try {
     // The first row has been recycled. Return without restarting the feed,
     // even while the next page is still pending.
     assert.equal(await list.locator('[data-work-id="1"]').count(), 0);
+    await traceReturn();
     if (mobile) await backToTop.tap();
     else await backToTop.click();
-    await backToTop.waitFor({ state: "hidden" });
-    await settle();
+    await expectReturn();
     assert.deepEqual(await position(), { top: 0, id: "1", count: visible.length });
     assert.deepEqual(await page.evaluate(() => window.calls), calls);
+
+    // A fling can commit a queued delta after the tap. Reproduce that
+    // ordering even on machines that finish decelerating between test steps.
+    await list.evaluate(el => { el.scrollTop = 3 * el.clientHeight; });
+    await backToTop.waitFor();
+    await traceReturn();
+    await list.evaluate(el => {
+      window.addEventListener("click", () => requestAnimationFrame(() => { el.scrollTop += 52; }), { once: true });
+    });
+    if (mobile) {
+      // WKWebView sometimes dispatches only touch events while decelerating.
+      await backToTop.evaluate(button => {
+        const list = document.querySelector(".fs-library-results");
+        const { x, y } = button.getBoundingClientRect();
+        const send = (type, dy = 0) => {
+          const point = new Touch({ target: button, identifier: 1, clientX: x + 22, clientY: y + 22 + dy });
+          button.dispatchEvent(new TouchEvent(type, { bubbles: true, cancelable: true,
+            touches: type === "touchstart" || type === "touchmove" ? [point] : [], changedTouches: [point] }));
+        };
+        const top = list.scrollTop;
+        send("touchstart"); send("touchcancel");
+        send("touchstart"); send("touchmove", -48); send("touchend", -48);
+        if (list.scrollTop !== top) throw Error("A drag or cancelled touch activated the button");
+        send("touchstart");
+        list.scrollTop += 180;
+        send("touchend");
+      });
+    } else {
+      const box = await list.boundingBox();
+      const button = await backToTop.boundingBox();
+      await page.mouse.move(box.x + 100, box.y + 100);
+      await page.mouse.wheel(0, 160);
+      await page.mouse.click(button.x + button.width / 2, button.y + button.height / 2);
+      await page.mouse.move(box.x + 100, box.y + 100);
+      for (const dy of [80, 40, 18]) await page.mouse.wheel(0, dy);
+    }
+    await expectReturn();
+    assert.deepEqual(await position(), { top: 0, id: "1", count: visible.length });
+    assert.equal(await backToTop.isVisible(), false);
+    assert.equal(await list.evaluate(el => el.style.overflowY), "");
+    assert.deepEqual(await page.evaluate(() => window.calls), calls);
+    // A new contact during the handoff owns the list. The pending animation
+    // must never drag it back, even after the button disappears.
+    await list.evaluate(el => { el.scrollTop = 2 * el.clientHeight; });
+    await backToTop.waitFor();
+    await list.evaluate(el => {
+      el.scrollTop += 120;
+      document.querySelector(".library-back-top").click();
+      el.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerType: "touch" }));
+      el.scrollTop = 180;
+    });
+    await settle();
+    assert.deepEqual(await list.evaluate(el => [el.scrollTop, el.style.overflowY]), [180, ""]);
+    // A touch during the animation must stop it at the visible position.
+    await list.evaluate(el => { el.scrollTop = 3 * el.clientHeight; });
+    await backToTop.click();
+    await page.waitForFunction(() => {
+      const el = document.querySelector(".fs-library-results");
+      return el.scrollTop > el.clientHeight && el.scrollTop < 2.8 * el.clientHeight;
+    });
+    await list.evaluate(el => el.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerType: "touch" })));
+    await settle();
+    const stopped = await list.evaluate(el => el.scrollTop);
+    await settle();
+    assert.ok(stopped > 0 && stopped === await list.evaluate(el => el.scrollTop));
+
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await list.evaluate(el => { el.scrollTop = 3 * el.clientHeight; });
+    await backToTop.waitFor();
+    assert.equal(await list.evaluate(el => {
+      el.scrollTop += 100;
+      document.querySelector(".library-back-top").click();
+      return el.scrollTop;
+    }), 0);
+    await settle();
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+    if (!mobile) {
+      await page.mouse.wheel(0, 120);
+      await page.waitForFunction(() => document.querySelector(".fs-library-results").scrollTop > 0);
+    }
     await list.evaluate(el => { el.scrollTop = 3900; });
     await settle();
     const saved = await position();

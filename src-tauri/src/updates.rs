@@ -1,5 +1,5 @@
-// The renderer can select a channel and request an operation. Only the signed
-// release checked by this process can be downloaded, opened or installed.
+// Only the signed release checked by this process can be downloaded or installed.
+// The public Releases link is fixed and never accepts a renderer-supplied URL.
 use base64::{engine::general_purpose::STANDARD, Engine};
 use kuma_core::Core;
 use minisign_verify::{PublicKey, Signature};
@@ -13,14 +13,19 @@ use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_updater::UpdaterExt;
 
 const BASE: &str = "https://kikoclaw.cloud/kuma/updates/v1";
+const RELEASES: &str = "https://github.com/0lvl0/Kuma-Player/releases";
 const PLATFORM: &str = std::env::consts::OS;
 const BETA_SECRET: &str = "updates.beta.v1";
 const INVALID: &str = "更新信息验证失败，请稍后重试。";
 const NETWORK: &str = "无法连接更新服务，请检查网络后重试。";
 const RECHECK: &str = "请重新检查更新。";
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "android", test))]
 const BAD_PACKAGE: &str = "更新包校验失败，已停止安装。请重新下载。";
 
+#[cfg(any(target_os = "android", test))]
+mod apk;
+#[cfg(target_os = "android")]
+use apk::download;
 #[cfg(any(target_os = "macos", windows))]
 mod cache;
 
@@ -63,7 +68,7 @@ impl Checks {
 pub struct Session {
     checks: std::sync::Mutex<Checks>,
     current: tokio::sync::Mutex<Option<Release>>,
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", windows, target_os = "android"))]
     cancel: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
@@ -72,6 +77,8 @@ struct Release {
     page: String,
     #[cfg(any(target_os = "macos", windows))]
     package: Option<Arc<Vec<u8>>>,
+    #[cfg(target_os = "android")]
+    package: Option<tempfile::TempPath>,
 }
 
 fn decode(text: &str) -> Option<String> {
@@ -137,20 +144,23 @@ fn select(
     Ok(Some(Release {
         manifest: data,
         page,
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(any(target_os = "macos", windows, target_os = "android"))]
         package: None,
     }))
 }
 
 // Do not follow redirects, even within the site. Beta credentials are scoped
 // to this one host and are never put into download links or renderer state.
-async fn fetch(
+async fn fetch<W: tokio::io::AsyncWrite + Unpin>(
     url: &str,
     password: Option<&str>,
     max: usize,
     timeout: Duration,
+    mut sink: W,
     mut progress: impl FnMut(usize, Option<u64>),
-) -> Result<Option<Vec<u8>>, &'static str> {
+) -> Result<Option<W>, &'static str> {
+    use tokio::io::AsyncWriteExt;
+    const WRITE_ERROR: &str = "无法保存更新包，请检查存储空间后重试。";
     let client = Client::builder()
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
@@ -173,15 +183,17 @@ async fn fetch(
     if len.is_some_and(|n| n > max as u64) {
         return Err(INVALID);
     }
-    let mut result = Vec::with_capacity(len.unwrap_or(0) as usize);
+    let mut downloaded = 0;
     while let Some(bytes) = response.chunk().await.map_err(|_| NETWORK)? {
-        if bytes.len() > max - result.len() {
+        if bytes.len() > max - downloaded {
             return Err(INVALID);
         }
-        result.extend_from_slice(&bytes);
-        progress(result.len(), len);
+        sink.write_all(&bytes).await.map_err(|_| WRITE_ERROR)?;
+        downloaded += bytes.len();
+        progress(downloaded, len);
     }
-    Ok(Some(result))
+    sink.flush().await.map_err(|_| WRITE_ERROR)?;
+    Ok(Some(sink))
 }
 
 async fn access_code(
@@ -220,6 +232,7 @@ async fn check<R: Runtime>(
         password.as_deref(),
         128 * 1024,
         Duration::from_secs(15),
+        Vec::new(),
         |_, _| {},
     )
     .await?;
@@ -349,22 +362,23 @@ async fn refresh<R: Runtime>(
     }))
 }
 
-#[cfg(any(target_os = "macos", windows))]
-async fn download<R: Runtime>(
+#[cfg(any(target_os = "macos", windows, target_os = "android"))]
+async fn fetch_package<R: Runtime, W: tokio::io::AsyncWrite + Unpin>(
     app: &AppHandle<R>,
     core: &Arc<Core>,
     channel: &str,
-    release: &Release,
-) -> Result<Arc<Vec<u8>>, String> {
+    url: &str,
+    sink: W,
+) -> Result<W, String> {
     use tauri::Emitter;
-    let update = updater(app, channel, release)?;
     let password = access_code(core, channel, None).await?;
     let mut last = std::time::Instant::now();
-    let bytes = fetch(
-        update.download_url.as_str(),
+    Ok(fetch(
+        url,
         password.as_deref(),
         256 * 1024 * 1024,
         Duration::from_secs(600),
+        sink,
         |downloaded, total| {
             if last.elapsed() >= Duration::from_millis(100) || total == Some(downloaded as u64) {
                 let _ = app.emit_to(
@@ -377,7 +391,18 @@ async fn download<R: Runtime>(
         },
     )
     .await?
-    .ok_or(BAD_PACKAGE)?;
+    .ok_or(BAD_PACKAGE)?)
+}
+
+#[cfg(any(target_os = "macos", windows))]
+async fn download<R: Runtime>(
+    app: &AppHandle<R>,
+    core: &Arc<Core>,
+    channel: &str,
+    release: &Release,
+) -> Result<Arc<Vec<u8>>, String> {
+    let update = updater(app, channel, release)?;
+    let bytes = fetch_package(app, core, channel, update.download_url.as_str(), Vec::new()).await?;
     update.verify(&bytes).map_err(|_| BAD_PACKAGE)?;
     Ok(Arc::new(bytes))
 }
@@ -436,6 +461,16 @@ pub async fn handle<R: Runtime>(
         return Err("测试环境已停用软件更新。".into());
     }
     let op = payload["op"].as_str().ok_or(INVALID)?;
+    if !matches!(PLATFORM, "macos" | "windows" | "android") {
+        if op != "releases" {
+            return Err("此设备不支持应用内更新。".into());
+        }
+        let browser = cfg!(target_os = "ios").then_some("inAppBrowser");
+        app.opener()
+            .open_url(RELEASES, browser)
+            .map_err(|_| "无法打开发布页。")?;
+        return Ok(Value::Null);
+    }
     let channel = payload["channel"]
         .as_str()
         .filter(|v| matches!(*v, "stable" | "beta"))
@@ -462,7 +497,7 @@ pub async fn handle<R: Runtime>(
     if op == "check" {
         return refresh(app, core, channel, &payload, &session).await;
     }
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", windows, target_os = "android"))]
     if op == "cancel" {
         if let Some(stop) = session.cancel.lock().map_err(|_| RECHECK)?.take() {
             let _ = stop.send(());
@@ -483,15 +518,14 @@ pub async fn handle<R: Runtime>(
         .ok_or(RECHECK)?;
     match op {
         "open" => {
-            // The iOS opener's Safari controller is presented on the main
-            // queue. Other platforms use their default external browser.
-            let browser = cfg!(target_os = "ios").then_some("inAppBrowser");
             app.opener()
-                .open_url(&release.page, browser)
+                .open_url(&release.page, None::<&str>)
                 .map_err(|_| "无法打开下载页，请稍后重试。")?;
             Ok(Value::Null)
         }
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(target_os = "android")]
+        "install" => apk::install(release).await,
+        #[cfg(any(target_os = "macos", windows, target_os = "android"))]
         "download" => {
             let (stop, cancelled) = tokio::sync::oneshot::channel();
             *session.cancel.lock().map_err(|_| RECHECK)? = Some(stop);
@@ -501,16 +535,20 @@ pub async fn handle<R: Runtime>(
                 result = download(app, core, channel, release) => result,
             };
             session.cancel.lock().map_err(|_| RECHECK)?.take();
-            let bytes = result?;
-            release.package = Some(bytes.clone());
-            let retained = if let Ok(root) = app.path().app_cache_dir() {
-                let manifest = release.manifest.clone();
-                tokio::task::spawn_blocking(move || cache::save(&root, &manifest, &bytes))
-                    .await
-                    .unwrap_or(false)
-            } else {
-                false
-            };
+            release.package = Some(result?);
+            #[cfg(target_os = "android")]
+            let retained = false;
+            #[cfg(any(target_os = "macos", windows))]
+            let retained =
+                if let (Ok(root), Some(bytes)) = (app.path().app_cache_dir(), &release.package) {
+                    let manifest = release.manifest.clone();
+                    let bytes = bytes.clone();
+                    tokio::task::spawn_blocking(move || cache::save(&root, &manifest, &bytes))
+                        .await
+                        .unwrap_or(false)
+                } else {
+                    false
+                };
             Ok(json!({ "retained": retained }))
         }
         #[cfg(any(target_os = "macos", windows))]

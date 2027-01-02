@@ -21,6 +21,7 @@ import { flushSync } from "react-dom";
 import { catalogScrollRoot } from "../hooks/useNearComicViewport";
 import { AppUpdateContext, useAppUpdates } from "../hooks/useAppUpdates";
 import { usePointerInput } from "../hooks/usePointerInput";
+import { useCompactMobileLayout } from "../hooks/useCompactMobileLayout";
 import type { CollectionSummary } from "./types";
 import { useDarkAppearance } from "../appearance";
 import { ContextMenu, menuPoint, type MenuPoint } from "./ContextMenu";
@@ -68,14 +69,7 @@ const primaryNavItems: NavItem[] = [
 const kikoeru = { id: "kikoeru", label: "Kikoeru", icon: Headphones, groupLabel: "Kikoeru 资料库" };
 const asmr = { id: "asmr", label: "ASMR.ONE", icon: Waveform, groupLabel: "ASMR.ONE 资料库" };
 const remoteNavGroups = [kikoeru, asmr];
-const mobileNavItems: NavItem[] = [
-  primaryNavItems[0],
-  asmr,
-  kikoeru,
-  { id: "voice-comic", label: "漫画", icon: FilmStrip },
-  { id: "library", label: "本机", icon: Folder },
-  { id: "settings", label: "设置", icon: Gear },
-];
+const lastOnlineKey = "mobile.lastOnlineLibrary";
 
 const sidebarCollapsedKey = "sidebar.collapsed";
 
@@ -181,11 +175,30 @@ export function AppShell({
     setIsCreatingCollection(false);
   }, [collectionName, onCreateCollection]);
 
-  const mobileTabs = mobile ? mobileNavItems.filter(({ id }) =>
-    (id !== "kikoeru" || showKikoeru) && (id !== "voice-comic" || showVoiceComics)
-    && (id !== "library" || showLocalLibrary)) : [];
+  const compact = useCompactMobileLayout();
+  const groupLocal = compact || (showOffline && !showLocalLibrary);
   const currentTab = activeView === "asmr-playlists" ? "asmr"
-    : activeView === "favorites" || activeView === "offline" || activeView.startsWith("collection:") ? "recent" : activeView;
+    : activeView === "favorites" || activeView.startsWith("collection:") ? "recent" : activeView;
+  const online = currentTab === "asmr" || currentTab === "kikoeru";
+  const local = currentTab === "offline" || currentTab === "library";
+  // A switch in the page header or a wide iPad tab also sets the next phone destination.
+  const lastOnline = useRef<string | null>(null);
+  useEffect(() => {
+    if (!mobile || (showKikoeru && !online)) return;
+    const next = showKikoeru ? currentTab : "asmr";
+    if (lastOnline.current === next) return;
+    lastOnline.current = next;
+    rememberPreference(lastOnlineKey, next);
+  }, [currentTab, mobile, online, showKikoeru]);
+  const openOnline = () => {
+    const preferred = lastOnline.current ?? readPreference(lastOnlineKey);
+    onNavigate(showKikoeru && preferred === "kikoeru" ? "kikoeru" : "asmr");
+  };
+  const tab = ({ id, icon: Icon, label }: NavItem, selected = currentTab === id, open = () => onNavigate(id)) =>
+    <button key={id} type="button" aria-current={selected ? "page" : undefined} onClick={open}
+      data-has-update={(id === "settings" && available) || undefined} title={id === "settings" ? updateTitle : undefined}>
+      <Icon aria-hidden="true" size={24} weight={selected ? "fill" : "regular"} />{label}
+    </button>;
   const workspace = <section className="workspace" ref={workspaceRef}>
     {notice ? (
       <PlayerNotice key={notice.kind + notice.text} text={notice.text} onDismiss={onDismissNotice}
@@ -199,11 +212,15 @@ export function AppShell({
       className={`app-shell ${collapsed ? "sidebar-collapsed" : ""} ${playerExpanded ? "player-expanded" : ""} ${playerImmersive ? "player-immersive" : ""}`}>
       {mobile ? (
         <nav inert={playerExpanded} aria-hidden={playerExpanded || undefined} className="mobile-tabs" aria-label="资料库导航">
-          {mobileTabs.map(({ id, icon: Icon, label }) =>
-            <button key={id} type="button" aria-current={currentTab === id ? "page" : undefined} onClick={() => onNavigate(id)}
-              data-has-update={(id === "settings" && available) || undefined} title={id === "settings" ? updateTitle : undefined}>
-              <Icon aria-hidden="true" size={24} weight={currentTab === id ? "fill" : "regular"} />{label}
-            </button>)}
+          {tab(primaryNavItems[0])}
+          {groupLocal
+            ? (showOffline || showLocalLibrary) && tab({ id: showOffline ? "offline" : "library", label: "本地", icon: Folder }, local)
+            : showOffline && tab({ id: "offline", label: "已缓存", icon: DownloadSimple })}
+          {compact ? tab({ id: "online", label: "在线库", icon: Waveform }, online, openOnline)
+            : <>{tab(asmr)}{showKikoeru && tab(kikoeru)}</>}
+          {showVoiceComics && tab({ id: "voice-comic", label: "漫画", icon: FilmStrip })}
+          {!groupLocal && showLocalLibrary && tab({ id: "library", label: "本机", icon: Folder })}
+          {tab({ id: "settings", label: "设置", icon: Gear })}
         </nav>
       ) : <aside className="sidebar" aria-label="资料库导航">
         <button
@@ -343,9 +360,9 @@ export function AppShell({
               </button>
               {showOffline && <button type="button" aria-current={activeView === "offline" ? "page" : undefined}
                 className={`nav-item collection-nav-item ${activeView === "offline" ? "active" : ""}`}
-                aria-label="离线下载" title="离线下载" onClick={() => onNavigate("offline")}>
+                aria-label="本地缓存" title="本地缓存" onClick={() => onNavigate("offline")}>
                 <DownloadSimple aria-hidden="true" className="nav-icon" size={20} />
-                {!collapsed && <span className="nav-label">离线下载</span>}
+                {!collapsed && <span className="nav-label">本地缓存</span>}
               </button>}
               {collections.map((collection) => {
                 const id = `collection:${collection.id}`;

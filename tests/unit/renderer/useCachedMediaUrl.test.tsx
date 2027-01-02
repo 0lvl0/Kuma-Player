@@ -1,8 +1,10 @@
-import { act, renderHook, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, waitFor } from "@testing-library/react";
+import { createRef } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { channels } from "../../../src/main/ipc/channels";
 import type { LibraryMediaItem } from "../../../src/shared/types";
 import { useCachedMediaUrl, type CachedMediaUrl } from "../../../src/renderer/hooks/useCachedMediaUrl";
+import { PlayerBar } from "../../../src/renderer/components/PlayerBar";
 
 const media: LibraryMediaItem = {
   id: "track-1",
@@ -30,6 +32,84 @@ function installBridge(invoke = vi.fn().mockResolvedValue("kuma-media-cache://tr
 afterEach(() => { vi.restoreAllMocks(); });
 
 describe("useCachedMediaUrl", () => {
+  const workId = "kikoeru:root-1:42";
+  const local = { url: "http://127.0.0.1:1234/kuma/offline/file.mp3", offline: true };
+  const stream = "http://127.0.0.1:1234/kuma/stream/file.mp3";
+
+  it.each(["audio", "video"] as const)("用当前作品和音轨信息解析 %s，切换同地址文件或来源时立即清除本地标记", async type => {
+    const invoke = installBridge(vi.fn().mockResolvedValueOnce(local).mockResolvedValue(stream));
+    window.dlsitePlayer.isTauri = true;
+    const { result, rerender } = renderHook(({ owner, track }) => useCachedMediaUrl(track, owner), {
+      initialProps: { owner: workId, track: { ...media, type } },
+    });
+    await waitFor(() => expect(result.current).toMatchObject(local));
+    expect(result.current.switchToOffline).toBeUndefined();
+    expect(invoke).toHaveBeenCalledWith(channels.mediaCacheResolve, {
+      workId, type, url: media.streamUrl!.trim(), relativePath: media.relativePath, sizeBytes: media.sizeBytes,
+      mediaId: media.id, preferOffline: true,
+    });
+    rerender({ owner: workId, track: { ...media, type, relativePath: "CD2/track.mp3" } });
+    expect(result.current).toMatchObject({ url: null, offline: false });
+    await waitFor(() => expect(result.current.url).toBe(stream));
+    rerender({ owner: "kikoeru:root-2:42", track: { ...media, type } });
+    expect(result.current).toMatchObject({ url: null, offline: false });
+    await waitFor(() => expect(result.current).toMatchObject({ url: stream, offline: false }));
+  });
+
+  it("重选同轨时保持原来源，忽略未命中、用户取消和切歌后迟到的本地地址", async () => {
+    const pending = deferred<typeof local>();
+    const invoke = installBridge(vi.fn().mockResolvedValue(stream));
+    window.dlsitePlayer.isTauri = true;
+    const { result, rerender } = renderHook((track) => useCachedMediaUrl(track, workId), { initialProps: media });
+    await waitFor(() => expect(result.current.url).toBe(stream));
+    const lookup = result.current.switchToOffline!;
+    expect(await lookup(() => true)).toBe(false);
+    invoke.mockResolvedValueOnce(local);
+    let valid = true;
+    const cancelled = lookup(() => valid);
+    valid = false;
+    expect(await cancelled).toBe(false);
+    invoke.mockReturnValueOnce(pending.promise);
+    const late = lookup(() => true);
+    expect(result.current).toMatchObject({ url: stream, offline: false });
+    rerender({ ...media, id: "track-2", relativePath: "track-2.mp3" });
+    await waitFor(() => expect(result.current.url).toBe(stream));
+    pending.resolve(local);
+    expect(await late).toBe(false);
+    expect(result.current).toMatchObject({ url: stream, offline: false });
+  });
+
+  it("同曲从远程切换到本地时保留播放器进度，不重读历史", async () => {
+    const invoke = installBridge(vi.fn().mockImplementation(async channel =>
+      channel === channels.mediaCacheResolve ? stream : null));
+    window.dlsitePlayer.isTauri = true;
+    vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(function(this: HTMLMediaElement) { this.currentTime = 0; });
+    vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+    vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue();
+    const audioRef = createRef<HTMLAudioElement>(), videoRef = createRef<HTMLVideoElement>();
+    let source!: CachedMediaUrl;
+    function Player() {
+      source = useCachedMediaUrl(media, workId);
+      return <PlayerBar audioRef={audioRef} videoRef={videoRef} workId={workId} entryKey="1"
+        currentMediaUrl={source.url} currentFilePath={media.path} currentMediaType="audio"
+        trackName={media.relativePath} workTitle="测试" creator={null} coverPath={null}
+        subtitleVisible={false} onToggleSubtitle={() => {}} />;
+    }
+    await act(async () => { render(<Player />); });
+    const audio = audioRef.current!;
+    expect(audio.src).toBe(stream);
+    Object.defineProperty(audio, "duration", { value: 60, configurable: true });
+    fireEvent.loadedMetadata(audio);
+    audio.currentTime = 18.5;
+    fireEvent.timeUpdate(audio);
+    invoke.mockClear().mockResolvedValueOnce(local);
+    await act(async () => { expect(await source.switchToOffline!(() => true)).toBe(true); });
+    expect(audio.src).toBe(local.url);
+    fireEvent.loadedMetadata(audio);
+    expect(audio.currentTime).toBe(18.5);
+    expect(invoke.mock.calls.some(([channel]) => channel === channels.playbackGetState)).toBe(false);
+  });
+
   it("waits for the cache URL and resolves the preferred stream with stable media metadata", async () => {
     const pending = deferred<string>();
     const invoke = installBridge(vi.fn().mockReturnValue(pending.promise));

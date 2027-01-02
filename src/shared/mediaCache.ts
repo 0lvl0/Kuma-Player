@@ -17,6 +17,7 @@ export interface ResolveMediaCachePayload {
   url: string;
   workId: string;
   type: "audio" | "video";
+  preferOffline?: boolean;
   mediaId?: string;
   relativePath?: string;
   sizeBytes?: number;

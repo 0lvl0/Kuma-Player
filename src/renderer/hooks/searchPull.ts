@@ -134,7 +134,7 @@ export function attachSearchPull(list: HTMLElement, input: HTMLInputElement, hin
       if (atTop() && available()) trackpad = "pending";
     }
     if (!trackpad) return;
-    if (phase === "cancel" || !atTop() || list.closest(blocked)) return cancel();
+    if (phase === "cancel" || (trackpad === "pending" && y < 0) || !atTop() || list.closest(blocked)) return cancel();
     if (phase === "end") {
       distance = y;
       return finish();

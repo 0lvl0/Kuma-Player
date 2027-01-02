@@ -35,7 +35,7 @@ const bundle = await build({
     const file = (path, type, url = path) => ({ type, path, relativePath: path, url });
     const tracks = ["清晨的站台", "穿过松林", "海边的小路", "渔船归港", "屋檐下的雨声", "灯塔亮起时",
       "傍晚的集市", "栈桥上的晚风", "星空下的海湾", "末班渡轮", "潮声渐远", "回家"]
-      .map((name, i) => ({ ...file(name + ".wav", "audio"), durationMs: 185000 + i * 13000 }));
+      .map((name, i) => ({ ...file((i + 1) + " " + name + ".wav", "audio"), durationMs: 185000 + i * 13000 }));
     const images = [file("封面.png", "image", cover), file("插图.png", "image", illustration)];
     for (let i = images.length; i < 5; i++) images.push(file("海岸 " + i + ".png", "image", cover));
     if (location.pathname.endsWith("/phone")) {
@@ -45,7 +45,8 @@ const bundle = await build({
     }
     const work = { id: "coast", sourceType: "local", title: "沿海慢车 · 从清晨到日落", creator: "海岸录音室",
       language: "zh", workKind: "folder", audioCount: tracks.length, videoCount: 0, imageCount: images.length, coverPath: cover,
-      metadataJson: { genres: ["自然声", "旅行", "海浪"] },
+      metadataJson: { genres: location.pathname.endsWith("/ipad")
+        ? Array.from({ length: 24 }, (_, i) => "海浪 " + (i + 1)) : ["自然声", "旅行", "海浪"] },
       mediaFiles: [...tracks, ...images],
       subtitleFiles: [file("清晨的站台.lrc", "subtitle"), file("穿过松林.lrc", "subtitle")] };
     const album = { ...work, id: "album", imageCount: 130,
@@ -369,6 +370,36 @@ async function resizeImages(page, name, reopen, check, settle) {
   await page.evaluate(() => window.longGallery = false);
 }
 
+async function resizeTags(page, settle) {
+  const original = page.viewportSize();
+  const list = page.locator(".work-detail-chip-list");
+  const more = list.locator(".work-detail-more-tags");
+  const tags = list.locator(".metadata-chip:not(.work-detail-more-tags)");
+  const fits = async () => {
+    await settle();
+    assert.equal(await more.count(), 0);
+    assert.equal(await tags.count(), 24);
+    const cover = await page.locator(".work-detail-cover-frame").boundingBox();
+    const box = await list.boundingBox();
+    assert.ok(box.y + box.height <= cover.y + cover.height + 1);
+  };
+  await fits();
+  await page.setViewportSize({ width: 768, height: 1024 });
+  await more.waitFor();
+  await settle();
+  const visible = await tags.count();
+  assert.ok(visible >= 8 && visible < 24);
+  assert.equal(await more.innerText(), "+" + (24 - visible));
+  await more.tap();
+  assert.equal(await tags.count(), 24);
+  assert.equal(await more.innerText(), "收起");
+  await more.tap();
+  assert.equal(await tags.count(), visible);
+  await page.setViewportSize(original);
+  await more.waitFor({ state: "hidden" });
+  await fits();
+}
+
 async function resizeWithDraft(page, settle) {
   const original = page.viewportSize();
   const trigger = page.locator(".work-detail-collection-button");
@@ -453,7 +484,10 @@ async function exercise(browser, name, width, height) {
   await page.locator(".work-detail-cover[data-ready]").waitFor();
   await check("音轨");
   if (name === "phone") await clickTabs(page, check);
-  if (name === "ipad") await resizeWithDraft(page, settle);
+  if (name === "ipad") {
+    await resizeTags(page, settle);
+    await resizeWithDraft(page, settle);
+  }
   if (name === "mac") {
     await trackpad(page, check, panel);
     await page.close();
@@ -530,14 +564,14 @@ async function exercise(browser, name, width, height) {
   await page.touchscreen.tap(cover.x + cover.width / 2, cover.y + 40);
   await check("图片", ["封面.png"]);
   await release(distance);
-  const row = page.locator('.work-detail-track-row[data-queue-item="穿过松林.wav"]');
+  const row = page.locator('.work-detail-track-row[data-queue-item="2 穿过松林.wav"]');
   const track = await row.boundingBox();
   await send("touchStart", { x: track.x + track.width * .84, y: track.y + track.height / 2 });
   const sheet = mobile ? page.locator(".mobile-track-actions") : page.getByRole("menu", { name: "音轨操作" });
   await sheet.waitFor();
   await send("touchEnd");
   if (mobile) {
-    assert.equal(await sheet.locator("h2").textContent(), "穿过松林.wav");
+    assert.equal(await sheet.locator("h2").textContent(), "2 穿过松林.wav");
     await sheet.getByRole("button", { name: "取消" }).tap();
   } else {
     await sheet.getByRole("menuitem", { name: "下一首播放" }).waitFor();
@@ -547,7 +581,7 @@ async function exercise(browser, name, width, height) {
   await release(35);
   const rebound = await row.boundingBox();
   await page.touchscreen.tap(rebound.x + rebound.width / 2, rebound.y + rebound.height / 2);
-  await check("音轨", ["穿过松林.wav"]);
+  await check("音轨", ["2 穿过松林.wav"]);
   if (name === "android") {
     for (const dx of [-distance, -35]) {
       await release(dx);

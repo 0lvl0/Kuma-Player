@@ -15,6 +15,7 @@ type UpdateState = {
   historical: boolean;
   retained: boolean;
   ready: boolean;
+  androidPrompt: "permission" | "opened" | null;
   restart: boolean;
   progress: UpdateProgress | null;
   error: string;
@@ -30,7 +31,7 @@ const expiredCode = {
 } as const;
 const reset = {
   busy: null, release: null, ready: false, checked: false, progress: null,
-  restart: false, error: "", probing: false, historical: false, retained: false,
+  restart: false, error: "", probing: false, historical: false, retained: false, androidPrompt: null,
 };
 
 function errorMessage(error: unknown, fallback: string) {
@@ -40,7 +41,8 @@ function errorMessage(error: unknown, fallback: string) {
 // Keep the download and the user's restart choice alive across settings navigation.
 // Only the settings card needs each progress event. The sidebar watches a boolean.
 function createUpdates(api: AppUpdates) {
-  const desktop = api.desktop;
+  const { installer } = api;
+  const android = installer.kind === "android";
   let state: UpdateState = {
     ...reset,
     access: "loading",
@@ -146,7 +148,9 @@ function createUpdates(api: AppUpdates) {
       }
       return active.result;
     }
-    if (state.busy || state.ready || (background && !automaticAllowed())) return Promise.resolve(false);
+    // A dismissed Android installer leaves the APK available for retry. A
+    // manual recheck can replace it, but a background check must not.
+    if (state.busy || (state.ready && (!android || background)) || (background && !automaticAllowed())) return Promise.resolve(false);
     const { channel, access } = state;
     const entered = channel === "beta" ? code?.trim() : undefined;
     if (channel === "beta" && access !== "saved" && !entered) return Promise.resolve(false);
@@ -161,7 +165,7 @@ function createUpdates(api: AppUpdates) {
         if (channel === "beta") rememberExpiry(false);
         lastSuccess = Date.now();
         retryDelay = retryAt = 0;
-        const cached = !!desktop && release?.cached === true;
+        const cached = !android && release?.cached === true;
         set({ ...reset, checked: true, release, ready: cached, retained: cached, access: entered ? "saved" : access });
         remember();
         return true;
@@ -210,12 +214,14 @@ function createUpdates(api: AppUpdates) {
   }
 
   async function install() {
-    if (!desktop || state.busy || !state.ready || !state.release) return;
-    set({ busy: "installing", error: "" });
+    if (state.busy || !state.ready || !state.release) return;
+    set({ busy: "installing", error: "", androidPrompt: null });
     let resume: (() => void) | undefined;
     try {
-      resume = await prepareUpdatePlayback();
-      await desktop.install(state.channel, state.release);
+      // Android hands off to the system. The user can decline and keep listening.
+      if (!android) resume = await prepareUpdatePlayback();
+      const prompt = await installer.install(state.channel, state.release);
+      if (android) set({ busy: null, androidPrompt: prompt });
     } catch (error) {
       resume?.();
       failPackageAction(error, "安装失败，请重试或手动下载。");
@@ -224,7 +230,7 @@ function createUpdates(api: AppUpdates) {
 
   let transfer = 0;
   async function download(restart: boolean) {
-    if (!desktop || state.busy || state.ready || !state.release) return;
+    if (state.busy || state.ready || !state.release) return;
     const wasRetained = state.historical && state.retained;
     if ((state.historical || active) && !await confirmRelease()) return;
     if (state.ready) {
@@ -239,7 +245,7 @@ function createUpdates(api: AppUpdates) {
     const id = ++transfer;
     set({ busy: "downloading", restart, progress: null, error: "" });
     try {
-      const saved = await desktop.download(state.channel, state.release);
+      const saved = await installer.download(state.channel, state.release);
       if (id !== transfer) return;
       set({ busy: null, ready: true, retained: saved?.retained === true });
       remember();
@@ -253,12 +259,12 @@ function createUpdates(api: AppUpdates) {
   }
 
   async function cancel() {
-    if (!desktop || state.busy !== "downloading") return;
+    if (state.busy !== "downloading") return;
     // Revoke permission to restart immediately, even if native verification wins the race.
     ++transfer;
     set({ busy: "cancelling", restart: false });
     try {
-      await desktop.cancel(state.channel);
+      await installer.cancel(state.channel);
       set({ busy: null, progress: null });
     } catch (error) {
       set({ ...reset, error: errorMessage(error, "取消下载失败，请重新检查更新。") });
@@ -280,7 +286,7 @@ function createUpdates(api: AppUpdates) {
 
   return {
     check, download, install, cancel, open,
-    desktop: !!desktop,
+    android,
     subscribe(listener: () => void) {
       listeners.add(listener);
       return () => { listeners.delete(listener); };
@@ -339,7 +345,7 @@ function createUpdates(api: AppUpdates) {
       document.addEventListener("visibilitychange", foreground);
       window.addEventListener("online", reconnected);
       window.addEventListener("focus", foreground);
-      const unsubscribe = desktop?.onProgress(progress => {
+      const unsubscribe = installer.onProgress(progress => {
         if (state.busy === "downloading") set({ progress });
       });
       return () => {
