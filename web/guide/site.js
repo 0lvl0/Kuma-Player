@@ -31,7 +31,9 @@
     drawer.showModal()
     drawer.scrollTop = 0
   }
-  window.addEventListener('pageshow', () => {
+  window.addEventListener('pageshow', event => {
+    // Only reset restored dialogs. Readers can already be searching while images load.
+    if (!event.persisted) return
     for (const d of $$('dialog[open]')) d.close()
   })
   for (const button of $$('.zoom')) {
