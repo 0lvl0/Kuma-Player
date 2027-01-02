@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import App from "../../../src/renderer/App";
 import { channels } from "../../../src/main/ipc/channels";
@@ -83,14 +83,10 @@ describe.each([false, true])("跨字段搜索，移动端 %s", mobile => {
     }
     await check(["A 海风", "C 星夜", "D 微雨"]);
     expect(invoke).toHaveBeenCalledWith(channels.librarySearchMedia, { terms: ["小白", "助眠", "蓝屋", "海风"] });
-    if (mobile) fireEvent.click(button("Kuma 播放列表"));
     fireEvent.click(button(/^我喜欢的/));
     await screen.findByRole("button", { name: "打开作品 C 星夜" });
     await check(["A 海风", "C 星夜"]);
-    if (mobile) {
-      fireEvent.click(within(screen.getByLabelText("资料库导航")).getByRole("button", { name: /最近/ }));
-      fireEvent.click(button("Kuma 播放列表"));
-    }
+    if (mobile) fireEvent.click(button("自建列表"));
     fireEvent.click(button(/^睡前/));
     await check(["C 星夜", "D 微雨"]);
     fireEvent.click(button(mobile ? "本机" : "本地文件夹"));

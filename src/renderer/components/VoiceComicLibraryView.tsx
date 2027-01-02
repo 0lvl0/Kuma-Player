@@ -1,5 +1,6 @@
 import { ArrowClockwise, ArrowSquareOut, Check, FilmSlate, FolderOpen, FolderSimple, GearSix, MagnifyingGlass, Play, Tag, X } from "@phosphor-icons/react";
-import { type RefObject, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { onlineManager } from "@tanstack/react-query";
+import { type ReactNode, type RefObject, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { ComicPaging } from "../hooks/usePagedVoiceComics";
 import { ScrollFeedEnd } from "../hooks/useScrollFeed";
 import { LibraryPlaceholder } from "./LibraryPlaceholder";
@@ -9,7 +10,7 @@ import { ModalDialog } from "./ModalDialog";
 import { editionLabels, formatDuration, pageLayout, productCode, tagKey, useOfficialComicTags, versionFileLabels, withComicTags } from "./comicPresentation";
 import { ComicCover } from "./ComicCover";
 import { localCardPreview } from "./CardArtwork";
-import { ComicSourceChooser, ComicSourceManager, LocalComicSources, type LocalComicControls } from "./LocalComicSources";
+import { ComicSourceChooser, ComicSourceManager, ComicSourceSwitcher, LocalComicSources, type LocalComicControls } from "./LocalComicSources";
 import { CatalogGrid } from "./CatalogGrid";
 import { catalogSelection, remountPosition, revealCard, useCatalogSnapshot, type CatalogPosition } from "../hooks/useCatalogSnapshot";
 import { FavoriteButton } from "./WorkFavorites";
@@ -70,6 +71,19 @@ export interface VoiceComicLibraryViewProps {
 
 const emptyWorks: VoiceComicWork[] = [];
 type Filter = "all" | "translated" | "original";
+
+function MobileComicSummary({ local, count, failed }: {
+  local: LocalComicControls; count: ReactNode; failed: boolean;
+}) {
+  const online = useSyncExternalStore(onlineManager.subscribe, () => onlineManager.isOnline());
+  return <span className="comic-library-summary">
+    {local.active ? <span>{local.roots.length} 个文件夹</span>
+      : !online || failed ? <span className="fs-connection fs-offline">{online ? "连接失败" : "离线"}</span>
+      : <span className="fs-connection fs-online"><i aria-hidden="true" />已连接</span>}
+    {count}
+  </span>;
+}
+
 export function VoiceComicLibraryView({
   layout = "desktop", unconnectedArt, paging, onOpenDetail, returnPosition, local,
   works = emptyWorks, preview = false, onShowPreview, onOpenSettings, onPlay, onLoadDlsiteTags,
@@ -78,6 +92,8 @@ export function VoiceComicLibraryView({
   const mobile = local?.mobile ?? window.dlsitePlayer?.isMobile;
   const [managing, setManaging] = useState(false);
   const firstSource = local && !local.hasServer && !local.roots.length;
+  const mobileControls = mobile && layout === "desktop" && local;
+  const mobileSource = mobileControls && !firstSource ? local : undefined;
   const localLibrary = local?.active ? local : undefined;
   const scan = localLibrary || firstSource ? undefined : serverScan;
   const connectionError = localLibrary || firstSource ? null : serverError;
@@ -231,15 +247,26 @@ export function VoiceComicLibraryView({
       : <>{hasFilters ? `显示 ${filteredWorks.length} / ` : ""}{works.length} 部作品</>}
   </span>;
 
-  return <section className="voice-comic-page catalog-page" aria-label="音声漫画作品库" data-comic-sources={local ? true : undefined}>
+  const inlineSource = local && !firstSource && !mobileSource ? local : undefined;
+  const summary = mobileSource && !paging?.waitingForNetwork && !paging?.pending && !paging?.retainingGrid
+    ? <MobileComicSummary local={mobileSource} failed={!!connectionError}
+        count={connectionError && !hasWorks ? null : count} />
+    : count;
+
+  return <section className="voice-comic-page catalog-page" aria-label="音声漫画作品库"
+    data-comic-sources={local ? true : undefined} data-mobile-source={mobileSource ? true : undefined}>
     <LibraryPageHeader
       title="音声漫画"
+      switcher={mobileSource && <ComicSourceSwitcher mobile local={mobileSource} onOpenSettings={onOpenSettings} />}
       searchList={desktop && showBrowse ? scroll : undefined}
-      meta={!local && (showBrowse || scan || preview) ? <>
+      meta={mobileSource ? summary : !local && (showBrowse || scan || preview) ? <>
         {showBrowse || scan ? count : null}
         {preview ? <span role="status">示例作品 · 仅用于预览界面</span> : null}
       </> : undefined}
-      actions={local || scan || (connectionError && onReconnect) ? <>
+      actions={mobileControls ? <button type="button" className="comic-source-settings"
+        aria-haspopup="dialog" aria-expanded={managing} onClick={() => setManaging(true)}>
+        <GearSix size={20} aria-hidden="true" />来源设置
+      </button> : local || scan || (connectionError && onReconnect) ? <>
         {connectionError && onReconnect ? <button type="button" className="library-header-action" onClick={onReconnect}>
           <ArrowClockwise aria-hidden="true" size={16} />重新连接远程音声漫画
         </button> : null}
@@ -253,8 +280,8 @@ export function VoiceComicLibraryView({
           <GearSix size={21} aria-hidden="true" />
         </button>}
       </> : undefined}
-      search={showBrowse || (local && !firstSource) ? <>
-        {local && <LocalComicSources local={local} onOpenSettings={onOpenSettings}
+      search={showBrowse || inlineSource ? <>
+        {inlineSource && <LocalComicSources local={inlineSource} onOpenSettings={onOpenSettings}
           onManage={() => setManaging(true)} count={count} />}
         {showBrowse && <LibrarySearch value={query} onChange={setQuery} inputRef={searchRef}
           label="搜索音声漫画" placeholder="搜索标题、编号、社团或标签" />}
@@ -295,7 +322,8 @@ export function VoiceComicLibraryView({
         </div> : null}
       </> : undefined}
     />
-    {managing && local && <ComicSourceManager local={local} onOpenSettings={onOpenSettings} onClose={() => setManaging(false)} />}
+    {managing && local && <ComicSourceManager local={local} onOpenSettings={onOpenSettings}
+      scan={scan} onReconnect={connectionError ? onReconnect : undefined} onClose={() => setManaging(false)} />}
     {paging?.tagsOpen && <ComicTagPicker paging={paging} />}
     {emptyScan && confirmingScan === emptyScan.id && <ModalDialog
       role="alertdialog" initialFocusRef={keepIndex} titleId={`${dialogId}-empty-title`}
@@ -318,9 +346,10 @@ export function VoiceComicLibraryView({
       : emptyLocal && localLibrary ? <div className="voice-comic-empty comic-local-empty">
         <FolderOpen aria-hidden="true" size={44} weight="duotone" />
         <h2>{localLibrary.pending ? "正在读取本地音声漫画…" : "没有找到可播放的音声漫画"}</h2>
-        <button type="button" className="voice-comic-primary-button" disabled={localLibrary.pending} onClick={localLibrary.add}>
-          添加文件夹
-        </button>
+        {mobileControls ? <p>在「来源设置」中添加文件夹或重新扫描。</p>
+          : <button type="button" className="voice-comic-primary-button" disabled={localLibrary.pending} onClick={localLibrary.add}>
+            添加文件夹
+          </button>}
       </div> : paging?.waitingForNetwork && !works.length ? <div className="voice-comic-empty" role="status">
         网络已断开，联网后自动读取作品。
       </div> : paging?.pending && mobile ? <LibraryPlaceholder label="正在加载漫画作品…" comic />

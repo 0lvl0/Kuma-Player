@@ -73,7 +73,7 @@ it.each([false, true])("批量移除后重启仍生效，自建列表保留全�
   await button("打开作品 夜雨");
   expect(screen.queryByText("海风")).toBeNull();
   expect(screen.queryByText("晚霞")).toBeNull();
-  if (mobile) fireEvent.click(await button("Kuma 播放列表"));
+  if (mobile) fireEvent.click(await button("自建列表"));
   fireEvent.click(await screen.findByRole("button", { name: /^睡前/ }));
   for (const work of works) expect(await button("打开作品 " + work.title)).toBeVisible();
 });
@@ -175,11 +175,11 @@ it("手机首次使用时优先显示在线播放，开启本机后才提供导�
   const localSwitch = screen.getByRole("switch", { name: "宽屏底栏单独显示「本机」" });
   expect(localSwitch).toHaveAccessibleDescription(/本地 → 本机文件.*宽屏/);
   fireEvent.click(localSwitch);
-  fireEvent.click(await button("最近播放"));
+  fireEvent.click(await button("播放列表"));
   expect(await button("导入文件")).toBeVisible();
 });
 
-it("手机隐藏本机后仍显示已有文件的播放记录，删除当前列表后回到最近播放", async () => {
+it("手机隐藏本机后仍显示已有文件的播放记录，删除当前列表后回到自建列表", async () => {
   const list = { id: 1, name: "睡前听", workIds: [] };
   const getLists = vi.fn().mockResolvedValueOnce([]).mockResolvedValue([list]);
   const invoke = start({
@@ -189,14 +189,17 @@ it("手机隐藏本机后仍显示已有文件的播放记录，删除当前列�
     [channels.collectionDelete]: () => ({ ok: true }),
   }, true);
   expect(await button("打开作品 夜雨")).toBeVisible();
-  fireEvent.click(await button("Kuma 播放列表"));
-  fireEvent.change(screen.getByLabelText("新列表名称"), { target: { value: " 睡前听 " } });
+  fireEvent.click(await button("自建列表"));
   fireEvent.click(await button("新建列表"));
+  fireEvent.change(screen.getByLabelText("新列表名称"), { target: { value: " 睡前听 " } });
+  fireEvent.click(await button("创建"));
   await screen.findByRole("heading", { name: list.name });
   expect(invoke).toHaveBeenCalledWith(channels.collectionCreate, { name: list.name });
   fireEvent.click(await button("管理列表"));
   fireEvent.click(await button("删除列表"));
   fireEvent.click(await button("确认删除"));
+  expect(await screen.findByText("还没有自建列表")).toBeVisible();
+  fireEvent.click(await button("播放列表"));
   expect(await screen.findByRole("heading", { name: "最近播放" })).toBeVisible();
   expect(screen.queryByRole("button", { name: "本机" })).toBeNull();
   expect(await button("打开作品 夜雨")).toBeVisible();

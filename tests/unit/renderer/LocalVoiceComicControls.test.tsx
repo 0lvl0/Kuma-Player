@@ -68,7 +68,7 @@ it.each([false, true])("首次只展示两种来源，首扫前可管理在线�
   expect(button("远程音声漫画")).toHaveAccessibleDescription(/有.*服务地址.*密钥/);
   expect(screen.queryByText(/复制到本机|占用|存储空间|在线补全资料/)).toBeNull();
   expect(screen.queryByLabelText("搜索音声漫画")).toBeNull();
-  fireEvent.click(button("管理来源"));
+  fireEvent.click(button(mobile ? "来源设置" : "管理来源"));
   const toggle = screen.getByRole("switch", { name: "在线补全资料" });
   expect(toggle).toHaveAccessibleDescription(/DLsite/);
   fireEvent.click(toggle);
@@ -137,11 +137,98 @@ it("已配置两种来源时只展示当前库的操作和错误，切换无需�
   expect(local.add).not.toHaveBeenCalled();
 });
 
+it("移动端来源切换与在线库共用页头，远程状态、扫描、换服和管理入口各自可用", () => {
+  const local = controls({ mobile: true, active: false, hasServer: true, serverName: "comics.example.test" });
+  const scan = { start: vi.fn(), disabled: false, scanUnavailable: false, error: null, message: null };
+  const props = { local, scan, works: [work], onOpenSettings: vi.fn(), onReconnect: vi.fn() };
+  const { container, rerender } = render(<VoiceComicLibraryView {...props} />);
+  const heading = container.querySelector(".library-header-heading")!;
+  const sources = screen.getByRole("group", { name: "音声漫画来源" });
+  expect(heading.firstElementChild).toBe(sources);
+  expect(sources).toHaveClass("library-switcher");
+  expect(sources.querySelector("svg")).toBeNull();
+  expect(screen.getByRole("heading", { name: "音声漫画" })).toHaveClass("visually-hidden");
+  expect(heading).toHaveTextContent("已连接");
+  expect(heading).toHaveTextContent("1 部作品");
+  expect(screen.queryByText(local.serverName!)).toBeNull();
+  expect(container.querySelector(".comic-source-bar")).toBeNull();
+  expect(within(heading as HTMLElement).getAllByRole("button")).toHaveLength(3);
+  expect(screen.queryByRole("button", { name: "扫描远程目录" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "更换服务" })).toBeNull();
+  expect(button("来源设置")).toHaveTextContent("来源设置");
+  fireEvent.click(button("来源设置"));
+  expect(screen.getByRole("dialog", { name: "来源设置" })).toHaveTextContent(local.serverName!);
+  expect(button("扫描远程目录")).toHaveAccessibleDescription(/服务器.*所有设备共用/);
+  expect(button("更换服务")).toHaveAccessibleDescription(/切换已保存的服务/);
+  fireEvent.click(screen.getByText(/所有设备共用的漫画目录/));
+  fireEvent.click(screen.getByText(/切换已保存的服务/));
+  fireEvent.click(button("完成"));
+  expect(scan.start).not.toHaveBeenCalled();
+  expect(props.onOpenSettings).not.toHaveBeenCalled();
+  fireEvent.click(button("来源设置"));
+  fireEvent.click(button("扫描远程目录"));
+  expect(scan.start).toHaveBeenCalledOnce();
+  expect(screen.queryByRole("dialog")).toBeNull();
+  fireEvent.click(button("来源设置"));
+  fireEvent.click(button("更换服务"));
+  expect(props.onOpenSettings).toHaveBeenCalledOnce();
+  rerender(<VoiceComicLibraryView {...props} connectionError="服务无响应" />);
+  expect(screen.queryByText("已连接")).toBeNull();
+  expect(heading).toHaveTextContent("连接失败");
+  fireEvent.click(button("来源设置"));
+  fireEvent.click(button("重新连接"));
+  expect(props.onReconnect).toHaveBeenCalledOnce();
+});
+
+it("移动端设置解释远程服务不支持扫描的原因，禁用时不能开始扫描", () => {
+  const local = controls({ mobile: true, active: false, hasServer: true });
+  const scan = { start: vi.fn(), disabled: true, scanUnavailable: true, error: null, message: null };
+  render(<VoiceComicLibraryView local={local} works={[work]} scan={scan} />);
+  fireEvent.click(button("来源设置"));
+  expect(button("扫描远程目录")).toBeDisabled();
+  expect(button("扫描远程目录")).toHaveAccessibleDescription(/未开放扫描/);
+  fireEvent.click(button("扫描远程目录"));
+  expect(scan.start).not.toHaveBeenCalled();
+});
+
+it("移动端本地操作只放在设置内，并说明复制、重扫和补全的范围", () => {
+  const local = controls({ mobile: true, hasServer: true });
+  const { rerender } = render(<VoiceComicLibraryView local={local} works={[work]} />);
+  expect(screen.getByText("1 个文件夹")).toBeVisible();
+  expect(button("本地音声漫画")).toHaveAttribute("aria-pressed", "true");
+  for (const name of ["添加文件夹", "重新扫描", "更新作品信息"]) {
+    expect(screen.queryByRole("button", { name })).toBeNull();
+  }
+  fireEvent.click(button("来源设置"));
+  expect(button("添加文件夹")).toHaveAccessibleDescription(/复制到本机/);
+  expect(button("重新扫描")).toHaveAccessibleDescription(/已导入的本机副本/);
+  expect(button("更新作品信息")).toHaveAccessibleDescription(/DLsite/);
+  fireEvent.click(button("重新扫描"));
+  fireEvent.click(button("来源设置"));
+  fireEvent.click(button("添加文件夹"));
+  expect(local.refresh).toHaveBeenCalledOnce();
+  expect(local.add).toHaveBeenCalledOnce();
+  rerender(<VoiceComicLibraryView local={{ ...local, pending: true }} works={[work]} />);
+  expect(button("远程音声漫画")).toBeDisabled();
+  fireEvent.click(button("来源设置"));
+  for (const name of ["添加文件夹", "重新扫描", "更新作品信息"]) expect(button(name)).toBeDisabled();
+});
+
+it("桌面端保留原来的漫画标题、带图标的来源栏和文件夹名称", () => {
+  const { container } = render(<VoiceComicLibraryView local={controls()} works={[work]} />);
+  expect(screen.getByRole("heading", { name: "音声漫画" })).not.toHaveClass("visually-hidden");
+  expect(container.querySelector(".library-header-heading .library-switcher")).toBeNull();
+  expect(container.querySelector(".library-header-toolbar .comic-source-bar")).toHaveTextContent(root.name);
+  expect(button("本地音声漫画").querySelector("svg")).not.toBeNull();
+  expect(button("更换文件夹")).toBeVisible();
+});
+
 it.each([false, true])("移除时单独确认对原件或副本的影响，取消后保留来源，移动端 %s", mobile => {
   const local = controls({ mobile, roots: [{ ...root, imported: mobile, path: mobile ? "" : root.path }] });
   render(<VoiceComicLibraryView local={local} works={[work]} />);
-  fireEvent.click(button("管理来源"));
-  const dialog = screen.getByRole("dialog", { name: "管理来源" });
+  const name = mobile ? "来源设置" : "管理来源";
+  fireEvent.click(button(name));
+  const dialog = screen.getByRole("dialog", { name });
   expect(dialog).not.toHaveTextContent(/占用本机空间|占用存储空间/);
   if (!mobile) expect(dialog).toHaveTextContent(root.path);
   fireEvent.click(button("移除 夜空"));

@@ -208,8 +208,8 @@ async function exercise(browser, platform, width, height, wheel = false) {
     await recentVideoToAudio(page);
     const tabs = page.locator(".mobile-tabs");
     assert.deepEqual(await tabs.getByRole("button").allTextContents(), compact
-      ? ["最近播放", "本地", "在线库", "漫画", "设置"]
-      : ["最近播放", "已缓存", "ASMR.ONE", "Kikoeru", "漫画", "本机", "设置"]);
+      ? ["播放列表", "本地", "在线库", "漫画", "设置"]
+      : ["播放列表", "已缓存", "ASMR.ONE", "Kikoeru", "漫画", "本机", "设置"]);
   }
   await page.getByRole("button", { name: mobile ? "漫画" : "音声漫画", exact: true }).click();
   const list = page.locator(".voice-comic-library");

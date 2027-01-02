@@ -2,6 +2,7 @@ import { readPreference, rememberPreference } from "../uiPreferences";
 import {
   MusicNoteSimple,
   PencilSimple,
+  Playlist,
   Trash,
   CaretDoubleLeft,
   CaretDoubleRight,
@@ -201,7 +202,7 @@ export function AppShell({
   const compact = useCompactMobileLayout();
   const groupLocal = compact || (showOffline && !showLocalLibrary);
   const currentTab = activeView === "asmr-playlists" ? "asmr"
-    : activeView === "favorites" || activeView.startsWith("collection:") ? "recent" : activeView;
+    : activeView === "favorites" || activeView === "collections" || activeView.startsWith("collection:") ? "recent" : activeView;
   const online = currentTab === "asmr" || currentTab === "kikoeru";
   const local = currentTab === "offline" || currentTab === "library";
   // A switch in the page header or a wide iPad tab also sets the next phone destination.
@@ -235,7 +236,7 @@ export function AppShell({
       className={`app-shell ${collapsed ? "sidebar-collapsed" : ""} ${playerExpanded ? "player-expanded" : ""} ${playerImmersive ? "player-immersive" : ""}`}>
       {mobile ? (
         <nav inert={playerExpanded} aria-hidden={playerExpanded || undefined} className="mobile-tabs" aria-label="资料库导航">
-          {tab(primaryNavItems[0])}
+          {tab({ id: "recent", label: "播放列表", icon: Playlist })}
           {groupLocal
             ? (showOffline || showLocalLibrary) && tab({ id: showOffline ? "offline" : "library", label: "本地", icon: Folder }, local)
             : showOffline && tab({ id: "offline", label: "已缓存", icon: DownloadSimple })}

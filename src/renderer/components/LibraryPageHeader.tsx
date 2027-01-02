@@ -163,6 +163,7 @@ function BackToTop({ listRef }: { listRef: RefObject<HTMLElement | null> }) {
 }
 
 const libraries = {
+  playlists: [["recent", "最近播放"], ["favorites", "我喜欢的"], ["collections", "自建列表"]],
   local: [["offline", "已缓存"], ["library", "本机文件"]],
   online: [["asmr", "ASMR.ONE"], ["kikoeru", "Kikoeru"]],
 } as const;
@@ -172,7 +173,8 @@ export function LibrarySwitcher({ group, current, onNavigate }: {
   current: string;
   onNavigate: (view: string) => void;
 }) {
-  return <div className="library-switcher" role="group" aria-label={group === "local" ? "本地内容" : "在线库来源"}>
+  const label = { playlists: "播放列表分类", local: "本地内容", online: "在线库来源" }[group];
+  return <div className="library-switcher" data-group={group} role="group" aria-label={label}>
     {libraries[group].map(([id, name]) =>
       <button key={id} type="button" aria-pressed={current === id}
         onClick={() => { if (current !== id) onNavigate(id); }}>{name}</button>)}
@@ -183,6 +185,7 @@ interface LibraryPageHeaderProps {
   switcher?: ReactNode;
   title: string;
   onBack?: () => void;
+  backLabel?: string;
   meta?: ReactNode;
   actions?: ReactNode;
   search?: ReactNode;
@@ -191,7 +194,7 @@ interface LibraryPageHeaderProps {
   notice?: ReactNode;
 }
 
-export function LibraryPageHeader({ title, switcher, onBack, meta, actions, search, searchList, controls, notice }: LibraryPageHeaderProps) {
+export function LibraryPageHeader({ title, switcher, onBack, backLabel, meta, actions, search, searchList, controls, notice }: LibraryPageHeaderProps) {
   const compact = useCompactMobileLayout() && !!search;
   const [expanded, setExpanded] = useState(false);
   const controlsId = useId();
@@ -208,7 +211,7 @@ export function LibraryPageHeader({ title, switcher, onBack, meta, actions, sear
     {searchList && <BackToTop listRef={searchList} />}
     <header ref={header} className="library-page-header">
       <div className="library-header-heading">
-        {onBack && <button type="button" className="library-header-back" data-page-back onClick={onBack} aria-label="返回最近播放">
+        {onBack && <button type="button" className="library-header-back" data-page-back onClick={onBack} aria-label={backLabel ?? "返回最近播放"}>
           <CaretLeft size={20} weight="bold" aria-hidden="true" />返回
         </button>}
         {switcher}

@@ -101,8 +101,8 @@ export function DesktopPages({ catalog, settings, ...props }: DetailProps & { ca
   </>;
 }
 
-export function MobilePages({ view, catalog, settings, asmr, detail, stacked, playerOpen, preview }: DetailProps & {
-  view: string; catalog: ReactNode; settings?: ReactNode; asmr: ReactNode; preview: boolean;
+export function MobilePages({ view, catalog, settings, asmr, lists, detail, stacked, playerOpen, preview }: DetailProps & {
+  view: string; catalog: ReactNode; settings?: ReactNode; asmr: ReactNode; lists?: ReactNode; preview: boolean;
 }) {
   const home = view === "recent";
   const covered = !!detail || playerOpen || !!settings;
@@ -110,7 +110,10 @@ export function MobilePages({ view, catalog, settings, asmr, detail, stacked, pl
     <MobilePage name="recent" covered={!home || covered}>{home && catalog}</MobilePage>
     {(view === "asmr" || view === "asmr-playlists") &&
       <MobilePage name="asmr" covered={view === "asmr-playlists" || covered}>{asmr}</MobilePage>}
-    {!home && view !== "asmr" && <MobilePage key={view} name={view} covered={covered}>{catalog}</MobilePage>}
+    {(view === "collections" || view.startsWith("collection:")) &&
+      <MobilePage name="collections" covered={view !== "collections" || covered}>{lists}</MobilePage>}
+    {!home && view !== "asmr" && view !== "collections" &&
+      <MobilePage key={view} name={view} covered={covered}>{catalog}</MobilePage>}
     <DetailPages mobile detail={detail} stacked={stacked && !!detail} covered={playerOpen || !!settings} />
     {settings && <MobilePage name="settings" covered={playerOpen}>{settings}</MobilePage>}
   </div>;

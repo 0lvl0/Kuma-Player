@@ -238,9 +238,9 @@ describe("App voice-comic playback", () => {
       expect(attempts).toBe(2);
       expect(nav.queryByRole("button", tab)).toBeNull();
       expect(screen.queryByText("音声漫画开关保存失败，请重试。")).toBeNull();
-      fireEvent.click(nav.getByRole("button", { name: "最近播放" }));
+      fireEvent.click(nav.getByRole("button", { name: mobile ? "播放列表" : "最近播放" }));
       await act(async () => { fireEvent(window, new Event("online")); });
-      expect(nav.getByRole("button", { name: "最近播放" })).toHaveAttribute("aria-current", "page");
+      expect(nav.getByRole("button", { name: mobile ? "播放列表" : "最近播放" })).toHaveAttribute("aria-current", "page");
       expect(attempts).toBe(2);
     } finally {
       act(() => onlineManager.setOnline(true));

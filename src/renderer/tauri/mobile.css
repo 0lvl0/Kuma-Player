@@ -61,19 +61,76 @@
   .mobile-tabs svg { padding: 0; }
   .mobile-tabs [aria-current] svg { background: transparent; }
 }
-.mobile-lists-button {
-  display: inline-flex;
+/* The three destinations have equal hit areas, even on a 320px phone. */
+.mobile-app .library-switcher[data-group="playlists"] button {
+  min-width: 0;
+  padding-inline: clamp(5px, 2.6vw, 16px);
+}
+@media (max-width: 539px) {
+  .mobile-app .library-switcher[data-group="playlists"] + .library-header-identity:has(.library-header-meta) {
+    min-height: 44px;
+    justify-content: center;
+  }
+}
+.mobile-lists .mobile-list-new, .mobile-list-create button, .mobile-list-row button {
+  display: flex;
   align-items: center;
+  justify-content: center;
   gap: 6px;
   min-height: 44px;
-  padding: 0 4px;
+  min-width: 44px;
+  padding: 0;
   font-size: 15px;
-  font-weight: 550;
+  font-weight: 600;
   color: var(--fs-accent);
-  background: none;
-  border: none;
+  background: transparent;
+  border: 0;
 }
-:where(html[data-mouse-hover]) .mobile-lists-button:active { color: var(--fs-accent-hover); }
+.mobile-lists button:disabled { color: var(--fs-text-faint); }
+.mobile-list-create { flex: 1; display: flex; gap: 10px; min-width: 0; }
+.mobile-list-create input {
+  flex: 1;
+  min-width: 0;
+  padding: 0 12px;
+  border: 1px solid var(--fs-border);
+  border-radius: 10px;
+  background: var(--fs-control);
+}
+.mobile-lists .local-library-body { padding-top: 0; }
+.mobile-list-row { display: flex; align-items: center; border-bottom: 1px solid var(--fs-border); }
+.mobile-list-row .mobile-list-open {
+  flex: 1;
+  min-width: 0;
+  justify-content: flex-start;
+  text-align: start;
+  color: var(--fs-text);
+  gap: 12px;
+  padding-block: 12px;
+}
+.mobile-list-icon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 48px;
+  height: 48px;
+  border-radius: 13px;
+  background: var(--fs-accent-soft);
+  color: var(--fs-accent);
+}
+.mobile-list-open strong { font-size: 16px; font-weight: 600; overflow-wrap: anywhere; }
+.mobile-list-open small { margin-inline-start: auto; flex: none; color: var(--fs-text-muted); font-weight: 400; }
+.mobile-lists-empty {
+  display: grid;
+  justify-items: center;
+  align-content: center;
+  min-height: 78%;
+  gap: 9px;
+  text-align: center;
+  color: var(--fs-text-muted);
+  font-size: 14px;
+}
+.mobile-lists-empty strong { font-size: 17px; color: var(--fs-text); }
+.mobile-lists-empty svg { color: var(--fs-accent); }
 .mobile-app .dialog-overlay {
   padding: max(calc(12px + var(--dialog-covered-top, 0px)), env(safe-area-inset-top)) max(12px, env(safe-area-inset-right))
     max(calc(12px + var(--dialog-covered-bottom, 0px)), env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
@@ -86,9 +143,8 @@
 .mobile-app .import-dialog button { padding-inline: 8px; }
 .mobile-app .import-dialog [role="alert"] { color: var(--fs-danger); }
 .mobile-app .mobile-menu { width: min(100%, 470px); max-height: min(88dvh, 100%); padding: 8px 20px 16px; }
-.mobile-menu :is(header, div, form) { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.mobile-menu :is(header, div) { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .mobile-menu h2 { font-size: 21px; margin: 0; }
-.mobile-menu form { margin-top: 8px; padding-block: 10px; border-top: 1px solid var(--fs-border); }
 .mobile-menu button, .mobile-settings-services button, .mobile-settings-back {
   display: flex;
   align-items: center;
@@ -106,7 +162,6 @@
 .mobile-menu div > button + button { justify-content: center; }
 .mobile-menu svg, .mobile-settings-services svg { color: var(--fs-accent); flex: none; }
 .mobile-menu small, .mobile-settings-services svg:last-child { margin-inline-start: auto; color: var(--fs-text-muted); }
-.mobile-menu input { flex: 1; min-width: 0; font-size: 16px; padding: 10px; border-radius: 10px; border: 1px solid var(--fs-border); background: var(--fs-control); }
 
 /* The search field stays available when secondary filters are collapsed. */
 .mobile-app .app-shell .library-page-header { --library-control-height: 44px; }

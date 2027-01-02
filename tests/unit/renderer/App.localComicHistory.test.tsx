@@ -84,7 +84,7 @@ const button = (name: string | RegExp) => screen.findByRole("button", { name });
 const card = () => button("打开作品 山间来信");
 
 async function openList(mobile: boolean, name: string) {
-  if (mobile) fireEvent.click(await button("Kuma 播放列表"));
+  if (mobile && name !== "我喜欢的") fireEvent.click(await button("自建列表"));
   fireEvent.click(await button(new RegExp("^" + name)));
 }
 
@@ -109,7 +109,7 @@ it.each([false, true])("从最近播放移除本地漫画，重启后在列表�
   fireEvent.loadedMetadata(video);
   await waitFor(() => expect(video.currentTime).toBe(42));
   fireEvent.click(await button("返回"));
-  fireEvent.click(within(screen.getByLabelText("资料库导航")).getByRole("button", { name: "最近播放" }));
+  fireEvent.click(within(screen.getByLabelText("资料库导航")).getByRole("button", { name: mobile ? "播放列表" : "最近播放" }));
   const recent = within(await screen.findByRole("region", { name: "最近播放" }));
   expect(await recent.findByRole("button", { name: "打开作品 山间来信" })).toBeVisible();
   expect(invoke.mock.calls.some(([channel]) => channel === channels.voiceComicListWorks)).toBe(false);

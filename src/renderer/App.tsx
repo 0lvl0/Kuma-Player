@@ -139,7 +139,7 @@ function storeConnectedRoot(roots: LibraryRootSummary[], connected: LibraryRootS
 
 function filterWorksByView(works: WorkSummary[], view: string): WorkSummary[] {
   // A missing collection must not expose the whole index while lists refresh.
-  if (view.startsWith("collection:")) return [];
+  if (view === "collections" || view.startsWith("collection:")) return [];
   if (view === "kikoeru") return works.filter(isKikoeruWork);
   if (view === "recent") {
     return works
@@ -1994,6 +1994,7 @@ function AppContent() {
     else if (activeView === "settings") handleNavigate(settingsReturn, settingsReturn === settingsSource && !!(selectedWork || downloads.album));
     else if (selectedWork || downloads.album) closeWork();
     else if (activeView === "asmr-playlists") handleNavigate("asmr");
+    else if (mobile && activeCollection) handleNavigate("collections");
     else if (activeView !== "recent") handleNavigate("recent");
     else if (recent.manager?.editing) recent.manager.setEditing(false);
     else return false;
@@ -2130,7 +2131,7 @@ function AppContent() {
 
   const handleCreateCollection = useCallback(async (rawName: string) => {
     const name = rawName.trim();
-    if (!name || creatingList) return;
+    if (!name || creatingList) return false;
     const destination = navigation.current;
     setCreatingList(true);
     try {
@@ -2139,11 +2140,13 @@ function AppContent() {
       commitCollectionEdit(current => current.some(list => list.id === created.id) ? current : [...current, created]);
       if (navigation.current !== destination) {
         setSuccessNotice({ text: `已创建列表「${created.name}」` });
-        return;
+        return true;
       }
       handleNavigate(`collection:${created.id}`);
+      return true;
     } catch (error) {
       setScanMessage(error instanceof Error ? error.message : "创建列表失败。");
+      return false;
     } finally {
       setCreatingList(false);
     }
@@ -2166,7 +2169,7 @@ function AppContent() {
       commitCollectionEdit((lists) => lists.filter((list) => list.id !== collectionId));
       const view = `collection:${collectionId}`;
       setSearchQueries((queries) => ({ ...queries, [view]: "" }));
-      const destination = mobile ? "recent" : "library";
+      const destination = mobile ? "collections" : "library";
       setActiveView((current) => current === view ? destination : current);
       setSuccessNotice({ text: `已删除列表「${managedCollection.name}」`, destination });
     }
@@ -2858,7 +2861,7 @@ function AppContent() {
         />
       </>
     ) : null;
-  const catalog = settings ? null : (activeView === "voice-comic" && (voiceComicEnabled || voiceComic.local) ? (
+  const catalog = settings || activeView === "collections" ? null : (activeView === "voice-comic" && (voiceComicEnabled || voiceComic.local) ? (
       <VoiceComicLibraryView
         local={voiceComic.local}
         works={voiceComic.displayWorks}
@@ -2910,12 +2913,14 @@ function AppContent() {
     ) : (
       <LibraryGrid
         positions={libraryPositions}
-        switcher={groupLocal && (showingOffline || activeView === "library")
-          && <LibrarySwitcher group="local" current={activeView} onNavigate={handleNavigate} />}
+        switcher={mobile && (activeView === "recent" || showingFavorites)
+          ? <LibrarySwitcher group="playlists" current={activeView} onNavigate={handleNavigate} />
+          : groupLocal && (showingOffline || activeView === "library")
+            && <LibrarySwitcher group="local" current={activeView} onNavigate={handleNavigate} />}
         loading={showingOffline ? downloads.index.isPending
           : (loadingHistory || showingFavorites && favorites.isPending) && !filteredWorks.length}
-        onBack={mobile && (showingOffline || showingFavorites || activeCollection)
-          ? () => dismissPage(() => handleNavigate("recent")) : undefined}
+        onBack={mobile && (showingOffline || activeCollection)
+          ? () => dismissPage(() => handleNavigate(activeCollection ? "collections" : "recent")) : undefined}
         offline={showingOffline ? {
           summary: downloads.summary,
           footer: downloads.footer,
@@ -2926,8 +2931,6 @@ function AppContent() {
         } : undefined}
         recentEmpty={startHere}
         recentManager={recent.manager}
-        recentActions={mobile && <MobileLists creating={creatingList} collections={collections} favoriteCount={favoriteCount} showOffline={!!offline}
-          onNavigate={handleNavigate} onCreate={handleCreateCollection} onManage={setManagedCollection} />}
         returnPosition={catalogReturn}
         activeCollectionId={activeCollection?.id ?? null}
         onManageCollection={setManagedCollection}
@@ -2984,6 +2987,7 @@ function AppContent() {
     activeView !== "asmr-playlists" &&
     activeView !== "voice-comic" &&
     activeView !== "recent" &&
+    activeView !== "collections" &&
     !showingOffline &&
     !showingFavorites &&
     !selectedWork &&
@@ -3117,6 +3121,8 @@ function AppContent() {
     >
       {mobile ? <DismissPane.Provider value={dismissPage}>
         <MobilePages view={settings ? settingsReturn : activeView} settings={settings} catalog={catalog} asmr={remoteLibrary} detail={detail}
+          lists={<MobileLists creating={creatingList} collections={collections}
+            onNavigate={handleNavigate} onCreate={handleCreateCollection} onManage={setManagedCollection} />}
           stacked={!!origin} playerOpen={playerOpen} preview={preview} />
       </DismissPane.Provider> : <DesktopPages detail={detail} stacked={!!origin} playerOpen={playerOpen} settings={settings}
         catalog={<CatalogSnapshot.Provider value={keepDesktopCatalog() ? null : catalogSnapshot}>

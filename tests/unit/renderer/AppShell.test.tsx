@@ -21,8 +21,8 @@ describe("AppShell", () => {
       const nav = within(screen.getByRole("navigation", { name: "资料库导航" }));
       const current = () => nav.getByRole("button", { current: "page" });
       expect(nav.getAllByRole("button").map(button => button.textContent)).toEqual(compact
-        ? ["最近播放", "本地", "在线库", "漫画", "设置"]
-        : ["最近播放", "已缓存", "ASMR.ONE", "Kikoeru", "漫画", "本机", "设置"]);
+        ? ["播放列表", "本地", "在线库", "漫画", "设置"]
+        : ["播放列表", "已缓存", "ASMR.ONE", "Kikoeru", "漫画", "本机", "设置"]);
       expect(current()).toHaveTextContent(compact ? "本地" : "已缓存");
       app.rerender(shell("library"));
       expect(current()).toHaveTextContent(compact ? "本地" : "本机");
@@ -40,7 +40,7 @@ describe("AppShell", () => {
       app.rerender(shell("asmr-playlists"));
       expect(current()).toHaveTextContent(compact ? "在线库" : "ASMR.ONE");
       app.rerender(shell("favorites"));
-      expect(current()).toHaveTextContent("最近播放");
+      expect(current()).toHaveTextContent("播放列表");
     } finally { vi.unstubAllGlobals(); }
   });
 

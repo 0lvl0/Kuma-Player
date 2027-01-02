@@ -495,7 +495,7 @@ describe("移动端资料库导航", () => {
     expect(localSwitch()).not.toBeChecked();
   });
 
-  it.each(["我喜欢的", "夜间歌单"])("从「Kuma 播放列表」进入%s，可从页头返回最近播放", async name => {
+  it("手机播放列表默认显示最近播放，收藏直达，自建列表逐层返回并保留目录位置", async () => {
     const invoke = installMobileBridge();
     Object.assign(window.dlsitePlayer, {
       invoke: async (channel: string, payload?: unknown) => channel === channels.collectionList
@@ -503,15 +503,30 @@ describe("移动端资料库导航", () => {
     });
     render(<App />);
     await screen.findByText("NAS 作品");
-    const recent = within(screen.getByRole("region", { name: "最近播放" }));
-    expect(tabs().queryByRole("button", { name: "已缓存" })).toBeNull();
-    fireEvent.click(recent.getByRole("button", { name: "Kuma 播放列表" }));
-    const lists = within(screen.getByRole("dialog", { name: "Kuma 播放列表" }));
-    fireEvent.click(lists.getByRole("button", { name: new RegExp("^" + name) }));
-    expect(screen.queryByRole("dialog")).toBeNull();
-    expect(await screen.findByRole("heading", { name })).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "返回最近播放" }));
-    expect(await screen.findByRole("region", { name: "最近播放" })).toBeVisible();
+    const group = () => within(screen.getByRole("group", { name: "播放列表分类" }));
+    const tab = (name: string) => group().getByRole("button", { name });
+    const home = tabs().getByRole("button", { name: "播放列表" });
+    expect(group().getAllByRole("button").map(b => b.textContent)).toEqual(["最近播放", "我喜欢的", "自建列表"]);
+    expect(tab("最近播放")).toHaveAttribute("aria-pressed", "true");
+    expect(screen.queryByRole("button", { name: "Kuma 播放列表" })).toBeNull();
+    fireEvent.click(tab("我喜欢的"));
+    expect(tab("我喜欢的")).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("region", { name: "我喜欢的" })).toBeVisible();
+    expect(home).toHaveAttribute("aria-current", "page");
+    fireEvent.click(tab("自建列表"));
+    expect(tab("自建列表")).toHaveAttribute("aria-pressed", "true");
+    const directory = screen.getByRole("region", { name: "自建列表" });
+    const body = directory.querySelector(".local-library-body")!;
+    body.scrollTop = 240;
+    fireEvent.click(within(directory).getByRole("button", { name: /^夜间歌单/ }));
+    expect(await screen.findByRole("heading", { name: "夜间歌单" })).toBeVisible();
+    expect(home).toHaveAttribute("aria-current", "page");
+    fireEvent.click(screen.getByRole("button", { name: "返回自建列表" }));
+    expect(await screen.findByRole("region", { name: "自建列表" })).toBe(directory);
+    expect(body.scrollTop).toBe(240);
+    fireEvent.click(home);
+    expect(tab("最近播放")).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("region", { name: "最近播放" })).toBeVisible();
   });
 
   it("从服务设置重按设置标签直接返回开关所在的概览", async () => {
@@ -883,11 +898,11 @@ async function openOfflinePage(mobile: boolean) {
   return page;
 }
 
-it("手机仍可从 Kuma 播放列表打开本地缓存，底栏选中本地，返回后选中最近播放", async () => {
+it("手机播放列表的三栏不再重复显示本地缓存，底栏本地仍可返回最近播放", async () => {
   renderOfflineApp(true, true);
-  fireEvent.click(await screen.findByRole("button", { name: "Kuma 播放列表" }));
-  const lists = within(screen.getByRole("dialog", { name: "Kuma 播放列表" }));
-  fireEvent.click(lists.getByRole("button", { name: "本地缓存" }));
+  fireEvent.click(await screen.findByRole("button", { name: "自建列表" }));
+  expect(screen.queryByRole("button", { name: "本地缓存" })).toBeNull();
+  fireEvent.click(within(screen.getByLabelText("资料库导航")).getByRole("button", { name: "本地" }));
   expect(screen.queryByRole("dialog")).toBeNull();
   const page = within(await screen.findByRole("region", { name: "本地缓存" }));
   const nav = within(screen.getByLabelText("资料库导航"));
@@ -895,7 +910,7 @@ it("手机仍可从 Kuma 播放列表打开本地缓存，底栏选中本地，�
   expect(await page.findByRole("button", { name: "打开作品 离线副本" })).toBeVisible();
   fireEvent.click(page.getByRole("button", { name: "返回最近播放" }));
   expect(await screen.findByRole("region", { name: "最近播放" })).toBeVisible();
-  expect(nav.getByRole("button", { current: "page" })).toHaveTextContent("最近播放");
+  expect(nav.getByRole("button", { current: "page" })).toHaveTextContent("播放列表");
 });
 
 it.each([
@@ -1216,9 +1231,11 @@ describe("离开后完成的操作", () => {
   it.each([true, false])("新建列表时打开新详情，回执不改页面也不依赖第二次读取 · 移动端 %s", async mobile => {
     const {invoke, done} = defer(channels.collectionCreate, mobile);
     await screen.findByText("ASMR 作品");
-    await click(mobile ? "Kuma 播放列表" : "新建列表");
+    if (mobile) await click("自建列表");
+    await click("新建列表");
     change(mobile ? "新列表名称" : "列表名称", "通勤");
-    await click(mobile ? "新建列表" : "创建列表");
+    await click(mobile ? "创建" : "创建列表");
+    if (mobile) await click("最近播放");
     await click("打开作品 NAS 作品");
     await screen.findByRole("button", {name:/播放音轨 NAS 作品/});
     await act(async () => done());
@@ -1226,7 +1243,7 @@ describe("离开后完成的操作", () => {
     expect(screen.getByText("已创建列表「通勤」")).toBeVisible();
     expect(invoke.mock.calls.filter(([c]) => c === channels.collectionList)).toHaveLength(1);
     await click("返回作品库");
-    if (mobile) await click("Kuma 播放列表");
+    if (mobile) await click("自建列表");
     await click(/^通勤/);
     expect(await screen.findByRole("heading", {name:"通勤"})).toBeVisible();
   });

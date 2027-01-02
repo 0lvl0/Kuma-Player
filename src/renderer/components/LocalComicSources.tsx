@@ -4,6 +4,7 @@ import { createPortal } from "react-dom";
 import type { LocalComicRoot } from "../../shared/voiceComics";
 import libraryArt from "../assets/kuma-cloud-library.webp";
 import { ModalDialog } from "./ModalDialog";
+import type { VoiceComicLibraryViewProps } from "./VoiceComicLibraryView";
 
 export interface LocalComicControls {
   active: boolean;
@@ -67,6 +68,21 @@ export function ComicSourceChooser({ local, onOpenSettings }: SourcesProps) {
   </div>;
 }
 
+export function ComicSourceSwitcher({ local, onOpenSettings, mobile }: SourcesProps & { mobile?: boolean }) {
+  const { roots, active, pending } = local;
+  // Adding a source selects it only once the picker or connection succeeds.
+  return <div className={mobile ? "library-switcher" : "comic-source-switch"} role="group" aria-label="音声漫画来源">
+    <button type="button" aria-pressed={active} disabled={pending}
+      onClick={() => !active && (roots.length ? local.select(true) : local.add())}>
+      {!mobile && <FolderOpen size={18} aria-hidden="true" />}本地音声漫画
+    </button>
+    <button type="button" aria-pressed={!active} disabled={pending || (!local.hasServer && !onOpenSettings)}
+      onClick={() => active && (local.hasServer ? local.select(false) : onOpenSettings?.())}>
+      {!mobile && <HardDrives size={18} aria-hidden="true" />}远程音声漫画
+    </button>
+  </div>;
+}
+
 export function LocalComicSources({ local, onOpenSettings, onManage, count }: SourcesProps & {
   onManage: () => void;
   count: ReactNode;
@@ -75,18 +91,8 @@ export function LocalComicSources({ local, onOpenSettings, onManage, count }: So
   const Icon = active ? FolderOpen : HardDrives;
   const name = active ? (roots.length === 1 ? roots[0].name : `${roots.length} 个文件夹`)
     : local.serverName || "远程音声漫画";
-  // Adding a new source selects it only after the picker or connection succeeds.
   return <div className="comic-source-bar">
-    <div className="comic-source-switch" role="group" aria-label="音声漫画来源">
-      <button type="button" aria-pressed={active} disabled={pending}
-        onClick={() => !active && (roots.length ? local.select(true) : local.add())}>
-        <FolderOpen size={18} aria-hidden="true" />本地音声漫画
-      </button>
-      <button type="button" aria-pressed={!active} disabled={pending || (!local.hasServer && !onOpenSettings)}
-        onClick={() => active && (local.hasServer ? local.select(false) : onOpenSettings?.())}>
-        <HardDrives size={18} aria-hidden="true" />远程音声漫画
-      </button>
-    </div>
+    <ComicSourceSwitcher local={local} onOpenSettings={onOpenSettings} />
     <div className="comic-current-source">
       <Icon size={20} aria-hidden="true" />
       <strong title={name}>{name}</strong>
@@ -98,11 +104,27 @@ export function LocalComicSources({ local, onOpenSettings, onManage, count }: So
   </div>;
 }
 
-export function ComicSourceManager(props: SourcesProps & { onClose: () => void }) {
+interface ManagerProps extends SourcesProps {
+  onClose: () => void;
+  scan?: VoiceComicLibraryViewProps["scan"];
+  onReconnect?: () => void;
+}
+
+export function ComicSourceManager(props: ManagerProps) {
   return createPortal(<ComicFolders {...props} />, document.body);
 }
 
-function ComicFolders({ local, onOpenSettings, onClose }: SourcesProps & { onClose: () => void }) {
+function SourceAction({ label, children, disabled, onClick }: {
+  label: string; children: ReactNode; disabled?: boolean; onClick: () => void;
+}) {
+  const hint = useId();
+  return <div className="comic-source-action">
+    <button type="button" disabled={disabled} aria-describedby={hint} onClick={onClick}>{label}</button>
+    <small id={hint}>{children}</small>
+  </div>;
+}
+
+function ComicFolders({ local, onOpenSettings, onClose, scan, onReconnect }: ManagerProps) {
   const id = useId();
   const done = useRef<HTMLButtonElement>(null);
   const [removing, setRemoving] = useState<number | null>(null);
@@ -126,6 +148,69 @@ function ComicFolders({ local, onOpenSettings, onClose }: SourcesProps & { onClo
     </div>
   </ModalDialog>;
 
+  const folders = <ul>
+    {local.roots.map(root => <li key={root.id}>
+      <div>
+        <strong title={root.name}>{root.name}</strong>
+        {root.path && <small>{root.path}</small>}
+      </div>
+      <span>{root.workCount} 部</span>
+      <button type="button" aria-label={`移除 ${root.name}`} disabled={local.pending} onClick={() => setRemoving(root.id)}>
+        {mobile ? "移除" : <X size={16} aria-hidden="true" />}
+      </button>
+    </li>)}
+  </ul>;
+  const metadata = <>
+    <LocalComicMetadata local={local} />
+    {(local.error || local.message) && <small role={local.error ? "alert" : "status"}>{local.error || local.message}</small>}
+  </>;
+
+  if (mobile) {
+    const remoteSettings = (onOpenSettings || scan || onReconnect) && <section key="remote">
+      <h4>远程音声漫画</h4>
+      {local.hasServer && local.serverName && <small>当前服务 · {local.serverName}</small>}
+      {onReconnect && <SourceAction label="重新连接" onClick={() => run(onReconnect)}>
+        使用当前服务地址重试，不修改已保存的连接。
+      </SourceAction>}
+      {onOpenSettings && <SourceAction label={local.hasServer ? "更换服务" : "连接服务"}
+        disabled={local.pending} onClick={() => run(onOpenSettings)}>
+        {local.hasServer ? "切换已保存的服务，或添加新连接。" : "填写服务地址和访问密钥，浏览远程作品。"}
+      </SourceAction>}
+      {scan && <SourceAction label="扫描远程目录" disabled={scan.disabled || scan.scanUnavailable} onClick={() => run(scan.start)}>
+        {scan.scanUnavailable ? "当前服务未开放扫描，请联系管理员。"
+          : scan.disabled && scan.message ? scan.message
+          : "扫描服务器上的文件，更新所有设备共用的漫画目录。"}
+      </SourceAction>}
+    </section>;
+    const localSettings = <section key="local">
+      <h4>本地音声漫画</h4>
+      <SourceAction label="添加文件夹" disabled={local.pending} onClick={() => run(local.add)}>
+        将所选文件夹中的漫画复制到本机，保留原文件。
+      </SourceAction>
+      {local.roots.length > 0 && <>
+        {folders}
+        <SourceAction label="重新扫描" disabled={local.pending} onClick={() => run(local.refresh)}>
+          只检查已导入的本机副本。要导入新作品，请重新添加文件夹。
+        </SourceAction>
+      </>}
+      {metadata}
+      {local.roots.length > 0 && local.onlineMetadata !== false && onRefreshMetadata &&
+        <SourceAction label="更新作品信息" disabled={local.pending} onClick={() => run(onRefreshMetadata)}>
+          从 DLsite 更新已导入作品的资料，保留本机文件名。
+        </SourceAction>}
+    </section>;
+    return <ModalDialog key="folders" className="comic-folders comic-source-panel" titleId={id} initialFocusRef={done} onClose={onClose}>
+      <div className="comic-folder-heading">
+        <h3 id={id}>来源设置</h3>
+        <button ref={done} type="button" onClick={onClose}>完成</button>
+      </div>
+      <div className="comic-source-content">
+        {local.active ? localSettings : remoteSettings}
+        {local.active ? remoteSettings : localSettings}
+      </div>
+    </ModalDialog>;
+  }
+
   return <ModalDialog key="folders" className="comic-folders" titleId={id} initialFocusRef={done} onClose={onClose}>
     <div className="comic-folder-heading">
       <h3 id={id}>管理来源</h3>
@@ -138,18 +223,7 @@ function ComicFolders({ local, onOpenSettings, onClose }: SourcesProps & { onClo
       </button>
     </div>
     {local.roots.length > 0 && <>
-      <ul>
-        {local.roots.map(root => <li key={root.id}>
-          <div>
-            <strong title={root.name}>{root.name}</strong>
-            {root.path && <small>{root.path}</small>}
-          </div>
-          <span>{root.workCount} 部</span>
-          <button type="button" aria-label={`移除 ${root.name}`} disabled={local.pending} onClick={() => setRemoving(root.id)}>
-            <X size={16} aria-hidden="true" />
-          </button>
-        </li>)}
-      </ul>
+      {folders}
       <div className="comic-folder-tools">
         <button type="button" disabled={local.pending} onClick={() => run(local.refresh)}>
           <ArrowsClockwise size={16} aria-hidden="true" />重新扫描
@@ -158,8 +232,7 @@ function ComicFolders({ local, onOpenSettings, onClose }: SourcesProps & { onClo
           onClick={() => run(onRefreshMetadata)}>更新作品信息</button>}
       </div>
     </>}
-    <LocalComicMetadata local={local} />
-    {(local.error || local.message) && <small role={local.error ? "alert" : "status"}>{local.error || local.message}</small>}
+    {metadata}
     {onOpenSettings && <div className="comic-folder-heading comic-folder-section">
       <h4><HardDrives size={18} aria-hidden="true" />远程音声漫画</h4>
       <button type="button" disabled={local.pending} onClick={() => run(onOpenSettings)}>

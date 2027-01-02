@@ -133,8 +133,9 @@ const navigate = async (name: string) =>
 const chooser = () => screen.findByRole("heading", { name: "已部署音声漫画服务吗？" });
 const source = (name: string) => within(screen.getByRole("group", { name: "音声漫画来源" })).getByRole("button", { name });
 const manage = async () => {
-  await click("管理来源");
-  return within(await screen.findByRole("dialog", { name: "管理来源" }));
+  const name = window.dlsitePlayer.isMobile ? "来源设置" : "管理来源";
+  await click(name);
+  return within(await screen.findByRole("dialog", { name }));
 };
 const rescan = async () => fireEvent.click((await manage()).getByRole("button", { name: "重新扫描" }));
 

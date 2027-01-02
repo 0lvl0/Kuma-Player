@@ -45,6 +45,9 @@ async function exercise(browser, platform, width, height, deviceScaleFactor = 1)
       on: () => () => {},
       async invoke(channel) {
         if (channel === "library:listWorks") return [work];
+        if (channel === "favorite:list") return [{ id: work.id, remote: null }];
+        if (channel === "collection:list" && mobile) return Array.from({ length: 30 }, (_, i) =>
+          ({ id: i + 1, name: "列表 " + (i + 1), workIds: [work.id] }));
         if (channel === "settings:get") return null;
         return [];
       },
@@ -86,6 +89,26 @@ async function exercise(browser, platform, width, height, deviceScaleFactor = 1)
     assert.deepEqual(await player.boundingBox(), baseline);
     assert.ok(await audio.evaluate(el => el.isConnected && !el.paused));
   };
+  if (mobile) {
+    const switcher = page.getByRole("group", { name: "播放列表分类" });
+    await switcher.getByRole("button", { name: "我喜欢的" }).click();
+    await page.getByRole("region", { name: "我喜欢的" }).locator(".work-card-main").waitFor();
+    await switcher.getByRole("button", { name: "自建列表" }).click();
+    const directory = page.locator(".mobile-lists .local-library-body");
+    const top = await directory.evaluate(el => { el.scrollTop = 600; return el.scrollTop; });
+    assert.ok(top > 0);
+    await directory.locator(".mobile-list-open").nth(9).click();
+    await page.getByRole("button", { name: "返回自建列表" }).waitFor();
+    const end = await stroke({ x: 5, y: height * .6 }, 185);
+    assert.equal(await page.locator("[data-revealed]").getAttribute("data-page"), "collections");
+    await end();
+    await rest();
+    assert.equal(await switcher.getByRole("button", { pressed: true }).innerText(), "自建列表");
+    assert.equal(await directory.evaluate(el => el.scrollTop), top);
+    await navigate("播放列表");
+    assert.equal(await switcher.getByRole("button", { pressed: true }).innerText(), "最近播放");
+    await rest();
+  }
   const open = async () => {
     await navigate("设置");
     await settings.waitFor();

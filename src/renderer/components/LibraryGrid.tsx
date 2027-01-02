@@ -100,7 +100,6 @@ interface LibraryGridProps {
   returnPosition?: RefObject<CatalogPosition | null>;
   mode?: LibraryMode;
   recentEmpty?: ReactNode;
-  recentActions?: ReactNode;
   recentManager?: RecentManager;
   loading?: boolean;
   isScanning?: boolean;
@@ -145,7 +144,6 @@ export function LibraryGrid({
   offline,
   mode = "library",
   recentEmpty,
-  recentActions,
   recentManager,
   loading = false,
   isScanning = false,
@@ -408,6 +406,7 @@ export function LibraryGrid({
         title={title}
         searchList={viewportRef}
         onBack={onBack}
+        backLabel={activeCollection ? "返回自建列表" : undefined}
         meta={selection ? <span role="status">已选 {selection.size} 部</span> : !showStart && !pending && (
           <>
             <span>{displayedWorks.length} {hasFilter ? "部匹配作品" : "部作品"}{offline && !hasFilter && offline.summary}</span>
@@ -417,7 +416,7 @@ export function LibraryGrid({
           </>
         )}
         notice={offline?.status}
-        actions={mode === "recent" ? !editing && recentActions : favorites || offline ? (
+        actions={mode === "recent" ? null : favorites || offline ? (
           <button className="library-header-action" disabled={refreshingCollection} onClick={onRescan} type="button">
             <ArrowsClockwise aria-hidden="true" className={refreshingCollection ? "fs-spin" : undefined} size={16} />
             刷新

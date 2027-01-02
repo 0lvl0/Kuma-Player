@@ -194,7 +194,7 @@ it.each([false, true])("只恢复当前页最后一次筛选，已有索引时�
     fireEvent.click(screen.getByRole("button", { name: "日文原版" }));
     fireEvent.click(screen.getByRole("button", { name: "汉化版" }));
     expect(screen.getByText("等待联网")).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "最近播放" }));
+    fireEvent.click(screen.getByRole("button", { name: mobile ? "播放列表" : "最近播放" }));
     await act(async () => { fireEvent(window, new Event("online")); });
     expect(calls.map(row => row.mode)).toEqual(["page"]);
     fireEvent.click(screen.getByRole("button", tab));
