@@ -180,6 +180,8 @@ try {
   await touch("touchStart", x, y);
   for (const distance of [24, 52, 90, 125]) await touch("touchMove", x - distance / 2, y - distance);
   await page.waitForFunction(top => document.querySelector(".mobile-queue").scrollTop > top + 60, scrollStart);
+  // Stop the drag before lifting. A fling consumes the next tap to stop inertia.
+  await page.waitForTimeout(175);
   await touch("touchEnd");
   assert.deepEqual(await page.evaluate(() => window.moved), [2501, 2500]);
   assert.equal(await page.evaluate(() => window.played), undefined);
@@ -349,6 +351,11 @@ try {
   await page.setViewportSize(portrait);
   await page.waitForFunction(() => document.querySelector(".mobile-queue")?.clientHeight < 500);
   await centered(25);
+  await inspect("queue", 25);
+  await page.setViewportSize(landscape);
+  await page.waitForFunction(() => document.querySelector(".mobile-queue")?.clientHeight > 500);
+  await centered(25);
+  await inspect("queue", 25);
   await page.evaluate(() => window.mini(true));
   await page.locator(".mobile-mini").waitFor();
   await page.setViewportSize(portrait);

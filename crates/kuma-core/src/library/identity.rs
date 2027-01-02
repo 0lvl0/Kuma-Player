@@ -4,6 +4,9 @@ use super::*;
 use crate::queue_history::LocalRenames;
 use std::{collections::BTreeMap, fs};
 
+#[cfg(windows)]
+mod ntfs;
+
 pub(super) const CHANGED: &str = "无法确认这是原来的磁盘、共享或文件夹，已保留原索引。请接回原来源后重试，或将新来源挂载到其他位置再添加。若确定要替换，请先在「来源」中移除旧索引（会丢失手动编辑的资料）。";
 pub(super) const WAIT: &str = "暂时无法核对磁盘或共享，已保留原索引。请检查连接和读取权限后重试。";
 
@@ -317,11 +320,15 @@ pub(super) fn accept(db: &Connection, id: u64, raw: &str, token: &str) -> Fallib
 pub(super) struct Source {
     token: String,
     mount: Option<String>,
+    #[cfg(windows)]
+    ntfs: Option<String>,
     pub scope: String,
 }
 
 impl Source {
     pub(super) fn load(core: &Core, root: u64, path: &Path) -> Fallible<Self> {
+        #[cfg(windows)]
+        let ntfs = ntfs::volume(path);
         let db = lock(&core.db)?;
         Ok(db.query_row(
             "SELECT i.token,r.mount_url,i.scope FROM local_root_identity i
@@ -331,6 +338,8 @@ impl Source {
                 Ok(Self {
                     token: r.get(0)?,
                     mount: r.get(1)?,
+                    #[cfg(windows)]
+                    ntfs,
                     scope: r.get(2)?,
                 })
             },
@@ -450,9 +459,11 @@ impl Manifest {
         self,
         db: &Connection,
         entry: files::Entry<'_>,
-        location: &str,
+        relative: &str,
         retry: bool,
+        source: &Source,
     ) -> Fallible<Option<(u64, TrackMoves)>> {
+        let location = format!("{}:{}{relative}", entry.kind, source.scope);
         // Never fold case. Two entries which differ by case may both exist.
         // Match only a single filesystem object within this root and kind.
         let mut query = db.prepare_cached(
@@ -474,27 +485,50 @@ impl Manifest {
                 Ok((r.get::<_, String>(0)?, r.get::<_, Option<u64>>(1)?))
             })
             .optional()?;
-        let mut rows = query.query(params![entry.root, entry.kind, entry.base, self.token])?;
+        let mut lookup = |token: Option<&str>| {
+            let mut rows =
+                query.query_map(params![entry.root, entry.kind, entry.base, token], |row| {
+                    Ok((
+                        row.get::<_, u64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                    ))
+                })?;
+            Ok::<_, rusqlite::Error>((rows.next().transpose()?, rows.next().transpose()?.is_some()))
+        };
+        let (row, ambiguous) = lookup(self.token.as_deref())?;
+        #[cfg(windows)]
+        let fallback = if row.is_none() {
+            ntfs::moved_file(db, &entry, source.ntfs.as_deref())?
+        } else {
+            None
+        };
+        #[cfg(windows)]
+        let (row, ambiguous) = match fallback.as_deref() {
+            Some(token) => lookup(Some(token))?,
+            None => (row, ambiguous),
+        };
+        // A -> Z, B -> A can be complete before enumeration. Give the old A
+        // a chance to reclaim its ID at Z, then reject any remaining conflict.
+        if ambiguous && !retry {
+            return Ok(None);
+        }
         let mut moved = vec![];
         let mut renames = TrackMoves::default();
-        let id = if let Some(row) = rows.next()? {
-            let (work, id, old, tracks, previous_token) = (
-                row.get::<_, u64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, Option<String>>(4)?,
-            );
-            if rows.next()?.is_some() || matches!(&alias, Some((_, Some(owner))) if *owner != work)
-            {
+        let id = if let Some((work, id, old, tracks, previous_token)) = row {
+            if ambiguous || matches!(&alias, Some((_, Some(owner))) if *owner != work) {
                 return Err(WORK_CONFLICT.into());
             }
-            if !retry && previous_token.is_some() && previous_token != self.token {
+            // A different path can only match by a verified identity.
+            let same_work =
+                previous_token.is_some() && (old != entry.base || previous_token == self.token);
+            if !retry && previous_token.is_some() && !same_work {
                 return Ok(None);
             }
             // A vacated folder may have checkpoints even if it was never
             // renamed. Reopening the same path must not retire its history.
-            let same_work = previous_token.is_some() && previous_token == self.token;
             let former = match &alias {
                 Some((id, None)) => Some(id.as_str()),
                 _ => None,
@@ -508,6 +542,19 @@ impl Manifest {
             if let Some(tracks) = tracks {
                 let previous: Tracks = serde_json::from_str(&tracks)?;
                 let changed = previous != self.tracks;
+                #[cfg(windows)]
+                let previous = if same_work && changed {
+                    ntfs::match_tracks(
+                        db,
+                        &entry,
+                        work,
+                        source.ntfs.as_deref(),
+                        previous,
+                        &self.tracks,
+                    )?
+                } else {
+                    previous
+                };
                 if changed {
                     check_new_tracks(db, &entry, Some(&previous))?;
                 }
@@ -542,7 +589,6 @@ impl Manifest {
         } else {
             entry.id.to_owned()
         };
-        drop(rows);
         if id != entry.id {
             db.prepare_cached("INSERT INTO local_work_aliases(root_id,location,stable_id) VALUES(?,?,?)
                 ON CONFLICT(stable_id) DO UPDATE SET location=excluded.location WHERE location!=excluded.location")?

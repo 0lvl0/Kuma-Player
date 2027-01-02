@@ -767,7 +767,6 @@ impl Scanner<'_> {
             LazyLock::new(|| regex::Regex::new("(?i)RJ[0-9]+").unwrap());
         let kind = if single { "single_file" } else { "folder" };
         let relative = relative(&self.base, work)?;
-        let location = format!("{kind}:{}{relative}", self.source.scope);
         let id = format!(
             "local:root-{}:{kind}:{}{}",
             self.root,
@@ -811,7 +810,8 @@ impl Scanner<'_> {
         let (card, queued, moves, history_commit) = {
             let db = lock(&self.core.db)?;
             let tx = db.unchecked_transaction()?;
-            let Some((row, moves)) = manifest.store(&tx, entry, &location, retry)? else {
+            let Some((row, moves)) = manifest.store(&tx, entry, &relative, retry, &self.source)?
+            else {
                 self.replacements.push((work.to_owned(), single, files));
                 return Ok(());
             };

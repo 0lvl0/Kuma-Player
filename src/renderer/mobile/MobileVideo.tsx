@@ -70,15 +70,26 @@ export function MobileVideo(player: MobilePlayerProps) {
   const back = useEffectEvent(onBack);
   useEffect(() => {
     if (docked || panels.sheet) return;
-    function escape(event: KeyboardEvent) {
-      if (event.defaultPrevented || event.key !== "Escape" || event.isComposing || event.keyCode === 229
-        || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey || document.querySelector('[aria-modal="true"]')) return;
+    function playerKey(event: KeyboardEvent) {
+      if (event.defaultPrevented || (event.key !== "Escape" && event.key !== "Tab")
+        || event.isComposing || event.keyCode === 229 || event.metaKey || event.ctrlKey || event.altKey
+        || document.querySelector('[aria-modal="true"]')) return;
+      if (event.key === "Tab") {
+        // After auto-hide, Chromium can still start Tab navigation at the
+        // last tapped (now inert) button and skip the stage entirely.
+        if (!show && event.target === document.body && stage.current) {
+          stage.current.focus({ preventScroll: true });
+          if (document.activeElement === stage.current) event.preventDefault();
+        }
+        return;
+      }
+      if (event.shiftKey) return;
       event.preventDefault();
       back();
     }
-    document.addEventListener("keydown", escape);
-    return () => document.removeEventListener("keydown", escape);
-  }, [docked, panels.sheet]);
+    document.addEventListener("keydown", playerKey);
+    return () => document.removeEventListener("keydown", playerKey);
+  }, [docked, panels.sheet, show]);
 
   useEffect(() => {
     const media = window.matchMedia?.("(orientation: landscape)");

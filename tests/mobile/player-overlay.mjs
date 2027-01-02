@@ -72,6 +72,10 @@ try {
     const close = mobile ? ".mobile-player-head > button" : ".now-playing-toolbar > button";
     const player = page.locator(mobile ? ".mobile-player" : ".audio-now-playing");
     const audio = await page.waitForSelector("audio", { state: "attached" });
+    // A pending initial viewport resize legitimately finishes a sheet transition.
+    // Let it run before sampling the opening and closing animation frames.
+    await page.locator(open).waitFor();
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     const idle = () => page.waitForFunction(() => !document.querySelector("[data-player-motion], [data-preview], [data-pulling]"));
     for (const fallback of [false, true]) {
       if (fallback) await page.evaluate(() => { document.startViewTransition = undefined; });

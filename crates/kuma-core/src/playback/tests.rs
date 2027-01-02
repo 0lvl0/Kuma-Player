@@ -702,7 +702,8 @@ async fn namesakes_keep_the_background_track_after_a_partial_url_renewal() {
         track["occurrence"] = json!(n);
         track
     };
-    let renewed = json!(p.core.media.local(&p._tmp.path().join("music/02.mp3")));
+    let second = p._tmp.path().join("music").join("02.mp3");
+    let renewed = json!(p.core.media.local(&second));
     assert_ne!(renewed, p.tracks[1]["url"]);
     let a = |n| row(&p.tracks[0]["url"], n);
     let b = |n| row(&p.tracks[1]["url"], n);

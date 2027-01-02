@@ -549,6 +549,7 @@ mod tests {
     async fn missing_indexed_batch_needs_explicit_confirmation_and_a_fresh_check() {
         let (temp, core, dir) = imported();
         prepare(&core, &dir).await;
+        let indexed_song = scan::canonical(&dir.join("song.wav")).unwrap();
         let batch = dir.parent().unwrap();
         let saved = temp.path().join("saved");
         fs::rename(batch, &saved).unwrap();
@@ -575,7 +576,7 @@ mod tests {
                 .unwrap()
                 .query_row(
                     "SELECT position_ms FROM playback_positions WHERE file_path=?",
-                    [dir.join("song.wav").to_str()],
+                    [indexed_song.to_str().unwrap()],
                     |r| r.get::<_, u64>(0)
                 )
                 .unwrap(),

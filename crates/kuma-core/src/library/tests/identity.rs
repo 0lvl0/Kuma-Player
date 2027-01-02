@@ -232,7 +232,13 @@ async fn earlier_replacement_name_cannot_steal_a_renamed_track_in_one_scan_or_af
     let id = scan(&core, &path, 1).await["works"][0]["id"].clone();
     annotate(&core, &id).await;
     fs::rename(path.join("A.wav"), path.join("Z.wav")).unwrap();
-    fs::write(path.join("A.wav"), b"replacement").unwrap();
+    // A replacement can have both the same length and the same birth time.
+    fs::write(path.join("A.wav"), b"new data").unwrap();
+    #[cfg(windows)]
+    set_creation_time(
+        &path.join("A.wav"),
+        fs::metadata(path.join("Z.wav")).unwrap().created().unwrap(),
+    );
     for cleared in [false, true] {
         if cleared {
             invoke(&core, "library:clearRootIndex", json!({"rootId":1})).await;
@@ -473,6 +479,11 @@ async fn an_orphan_position_at_the_destination_never_overrides_the_moved_file() 
     let (_tmp, core, path) = fixture();
     fs::write(path.join("A.wav"), b"one").unwrap();
     fs::write(path.join("B.wav"), b"two").unwrap();
+    fs::write(path.join("C.wav"), b"unchanged").unwrap();
+    #[cfg(windows)]
+    let destination_time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+    #[cfg(windows)]
+    set_creation_time(&path.join("B.wav"), destination_time);
     let id = scan(&core, &path, 0).await["works"][0]["id"].clone();
     let files = invoke(&core, "library:workFiles", id.clone()).await;
     for (i, position) in [4000, 9000].into_iter().enumerate() {
@@ -495,6 +506,8 @@ async fn an_orphan_position_at_the_destination_never_overrides_the_moved_file() 
     fs::remove_file(path.join("B.wav")).unwrap();
     scan(&core, &path, 0).await;
     fs::rename(path.join("A.wav"), path.join("B.wav")).unwrap();
+    #[cfg(windows)]
+    set_creation_time(&path.join("B.wav"), destination_time);
     let result = scan(&core, &path, 0).await;
     assert_eq!(result["works"][0]["progress"], 0.4);
     assert_eq!(result["works"][0]["lastPlayedRelativePath"], "B.wav");
@@ -573,6 +586,17 @@ async fn a_replacement_arriving_during_scan_cannot_inherit_the_moved_files_histo
     assert_eq!(next["unclassifiedPaths"], first["unclassifiedPaths"]);
 }
 
+#[cfg(windows)]
+fn set_creation_time(path: &Path, time: std::time::SystemTime) {
+    use std::os::windows::fs::FileTimesExt;
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_created(time))
+        .unwrap();
+}
+
 async fn rescan_fixture(suffix: &str) -> (TempDir, Arc<Core>, PathBuf, Value) {
     let (tmp, core, path) = fixture();
     let root = scan::canonical(&path).unwrap();
@@ -582,7 +606,15 @@ async fn rescan_fixture(suffix: &str) -> (TempDir, Arc<Core>, PathBuf, Value) {
             fs::create_dir(&track).unwrap();
             track.push("track.wav");
         }
-        fs::write(track, name).unwrap();
+        fs::write(&track, name).unwrap();
+        #[cfg(windows)]
+        if suffix == ".wav" && name == "A" {
+            // Adjacent creates can share a timestamp and hide NTFS tunneling.
+            set_creation_time(
+                &track,
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000),
+            );
+        }
     }
     let before = scan(&core, &root, 1).await;
     annotate(&core, &before["works"][1]["id"]).await;
@@ -650,14 +682,51 @@ async fn check_move_during_rescan(
 #[tokio::test]
 async fn rescan_move_to_a_visited_name_keeps_both_identities() {
     for suffix in ["", ".wav"] {
+        let changed = std::sync::atomic::AtomicBool::new(false);
         check_move_during_rescan(suffix, "A", &["A", "F", "Z"], move |root, title| {
-            if title == "A" {
+            if title == "A" && !changed.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 let item = |name: &str| root.join(format!("{name}{suffix}"));
                 fs::rename(item("A"), item("Z")).unwrap();
                 fs::rename(item("B"), item("A")).unwrap();
             }
         })
         .await;
+    }
+}
+
+#[tokio::test]
+async fn a_move_completed_before_rescan_keeps_both_identities_after_restart() {
+    let (tmp, mut core, root, before) = rescan_fixture(".wav").await;
+    let a = root.join("A.wav");
+    let b = root.join("B.wav");
+    let z = root.join("Z.wav");
+    fs::rename(&a, &z).unwrap();
+    fs::rename(&b, &a).unwrap();
+    #[cfg(windows)]
+    {
+        // Also cover hosts where the system tunnel cache has been disabled.
+        let original = fs::metadata(&z).unwrap().created().unwrap();
+        set_creation_time(&a, original);
+    }
+    for restart in [false, true] {
+        if restart {
+            drop(core);
+            core = Core::open(tmp.path().join("state")).unwrap();
+        }
+        let result = scan(&core, &root, 1).await;
+        let cards = result["works"].as_array().unwrap();
+        assert_eq!(cards.len(), 3);
+        let by_path = |path: &Path| {
+            cards
+                .iter()
+                .find(|card| card["rootPaths"][0] == json!(path))
+                .unwrap()
+        };
+        assert_eq!(fs::read(&a).unwrap(), b"B");
+        assert_eq!(by_path(&z)["id"], before["works"][0]["id"]);
+        assert_eq!(by_path(&z)["progress"], 0.0);
+        retained(&core, by_path(&a), &before["works"][1]["id"]).await;
+        assert_eq!(by_path(&a)["lastPlayedRelativePath"], "A.wav");
     }
 }
 

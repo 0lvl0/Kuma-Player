@@ -71,6 +71,9 @@ try {
   const down = (x, y) => send("touchStart", x, y);
   const move = (x, y) => send("touchMove", x, y);
   const up = () => send("touchEnd");
+  // A fling can consume the next control tap. Stop these drags before lifting,
+  // while preserving fast releases for flick and gesture interruption tests.
+  const lift = async () => { await page.waitForTimeout(175); await up(); };
   const frame = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => resolve())));
   const phases = () => page.evaluate(() => window.events);
   const last = phase => page.waitForFunction(value => window.events.at(-1) === value, phase);
@@ -129,7 +132,7 @@ try {
   const icon = await locate.boundingBox();
   await down(icon.x + icon.width / 2, icon.y + icon.height / 2);
   await move(icon.x + icon.width / 2, icon.y + 130);
-  await up();
+  await lift();
   assert.deepEqual(await phases(), []);
   assert.equal(await locates(), 1);
   await locate.tap();
@@ -246,7 +249,7 @@ try {
   await down(tx, ty);
   await move(tx, ty + 60);
   await move(tx, ty + 410);
-  await up();
+  await lift();
   await last("commit");
   await frame();
   assert.ok(await top() >= 844);
@@ -256,22 +259,25 @@ try {
   await page.evaluate(() => { window.events = []; window.draw("video"); });
   const video = await page.waitForSelector("video");
   await page.getByRole("button", { name: "旋转视频" }).tap();
+  await page.locator('.now-playing-video-stage[data-video-turn="landscape"]').waitFor();
   const rotated = await slider.boundingBox();
+  assert.ok(rotated.height > rotated.width);
   const center = rotated.x + rotated.width / 2;
   await down(center, rotated.y + rotated.height * .25);
   await preview(10);
   await move(center, rotated.y + rotated.height * .75);
   await preview(70);
-  await up();
+  await lift();
   assert.deepEqual((await seeks()).map(Math.round), [22, 60, 70]);
   await page.getByRole("button", { name: "恢复屏幕方向" }).tap();
+  await page.locator(".now-playing-video-stage:not([data-video-turn])").waitFor();
   await checkTitle();
   await down(171, 246);
   await move(170, 312);
   await move(185, 645);
   await frame();
   assert.ok(Math.abs(await top() - 399) < 2);
-  await up();
+  await lift();
   await last("commit");
   assert.ok(await top() >= 844);
   await page.evaluate(() => window.draw("dock"));
@@ -306,7 +312,8 @@ try {
     await down(300, 206);
     await move(230, 223);
     await move(80, 268);
-    await up();
+    if (i === 11) await lift();
+    else await up();
   }
   await checkSlide(12);
   assert.equal(await page.locator(".mobile-reel").evaluate(reel => reel.scrollWidth), width);
@@ -331,7 +338,7 @@ try {
   assert.ok(Math.abs((await photo.boundingBox()).width - 1600) < 1);
   await down(580, 590);
   await move(170, 830);
-  await up();
+  await lift();
   await checkSlide(12);
   const dragged = await photo.boundingBox();
   assert.ok(dragged.x < -700 && dragged.y < -50, "pan stays within the painted edges of a letterboxed image");
@@ -353,14 +360,14 @@ try {
   const zoomed = await photo.boundingBox();
   await down(417, 590);
   await move(417, 320);
-  await up();
+  await lift();
   assert.ok((await photo.boundingBox()).y < zoomed.y - 100, "vertical drag pans the zoomed photo");
   await doubleTap();
   assert.deepEqual(await photo.boundingBox(), fit);
   await down(670, 590);
   await move(450, 590);
   await move(160, 590);
-  await up();
+  await lift();
   await checkSlide(13);
   await doubleTap();
   await page.getByRole("button", { name: "关闭图片查看" }).click();
@@ -387,7 +394,7 @@ try {
       const box = await photo.boundingBox();
       assert.ok(Math.abs(box.y - origin.y + (box.height - origin.height) / 2 - dy) < 3, "photo follows vertical movement");
       assert.ok(box.width < origin.width && box.width > origin.width * .7, "photo shrinks slightly during drag");
-      await up();
+      await lift();
       await backAtCover();
     }
   }
@@ -473,6 +480,20 @@ try {
   await page.waitForFunction(() => document.activeElement === document.body);
   await page.keyboard.press("Escape");
   assert.deepEqual(await phases(), ["back", "back"]);
+  // Only plain keyboard entry into the idle player should claim Tab.
+  await page.evaluate(() => {
+    const modal = document.createElement("div");
+    modal.setAttribute("aria-modal", "true");
+    document.body.append(modal);
+  });
+  const tabHandled = (ctrlKey = false) => page.evaluate(ctrlKey =>
+    !document.body.dispatchEvent(new KeyboardEvent("keydown", {
+      key: "Tab", bubbles: true, cancelable: true, ctrlKey,
+    })), ctrlKey);
+  assert.equal(await tabHandled(), false, "let a modal keep Tab navigation");
+  await page.locator('[aria-modal="true"]').evaluate(el => el.remove());
+  assert.equal(await tabHandled(true), false, "let the host keep Ctrl+Tab");
+  assert.equal(await stage.getAttribute("data-controls-visible"), "false");
   await page.keyboard.press("Tab");
   assert.ok(await back.evaluate(el => el === document.activeElement));
   for (const key of ["Tab", "Shift+Tab"]) {

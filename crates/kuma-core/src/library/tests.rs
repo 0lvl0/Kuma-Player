@@ -466,14 +466,22 @@ async fn vanished_top_level_work_does_not_abort_remaining_scan() {
     }
     let disappearing = path.join("b");
     let moved = tmp.path().join("moved");
+    // Recovery may emit the card for a again. The user only moved b once.
+    let move_once = std::sync::Once::new();
     core.events(move |channel, data| {
         if channel == "library:workFound" && data["title"] == "a" {
-            fs::rename(&disappearing, &moved).unwrap();
+            move_once.call_once(|| fs::rename(&disappearing, &moved).unwrap());
         }
     });
     let result = scan(&core, &path, 1).await;
-    assert_eq!(result["works"].as_array().unwrap().len(), 2);
-    assert_eq!(result["works"][1]["title"], "c");
+    let mut titles: Vec<_> = result["works"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|card| card["title"].as_str().unwrap())
+        .collect();
+    titles.sort_unstable();
+    assert_eq!(titles, ["a", "c"]);
     assert_eq!(
         result["unclassifiedPaths"],
         json!([scan::canonical(&path).unwrap().join("b")])

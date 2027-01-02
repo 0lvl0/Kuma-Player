@@ -547,6 +547,11 @@ fn cover_png() -> Bytes {
 
 #[tokio::test]
 async fn selective_offline_survives_restart_and_clear_without_server() {
+    // Keep the repeated dispatch futures off the Windows debug test stack.
+    async fn offline(core: &Arc<Core>, payload: Value) -> Result<Value, String> {
+        Box::pin(core.dispatch("library:offline", payload)).await
+    }
+
     let encoded = cover_png();
     let site = Site::new(move |req| match req.path.as_str() {
         "/api/health" => "OK".into_response(),
@@ -585,7 +590,6 @@ async fn selective_offline_survives_restart_and_clear_without_server() {
         json!({"op":"download","workId":stable,"upstreamId":"42","title":"雨夜",
             "creator":"User","rjCode":"RJ000042","coverPath":cover,"selected":selected})
     };
-    let channel = "library:offline";
     for input in [
         json!([]),
         json!([lyrics]),
@@ -593,19 +597,15 @@ async fn selective_offline_survives_restart_and_clear_without_server() {
         json!([select("media:42%2F1", "../changed.mp3")]),
         json!([select("media:42%2F4", "试播.mp4")]),
     ] {
-        assert!(core.dispatch(channel, download(input)).await.is_err());
+        assert!(offline(&core, download(input)).await.is_err());
     }
-    let res = core
-        .dispatch(channel, download(json!([music, lyrics])))
+    let res = offline(&core, download(json!([music, lyrics])))
         .await
         .unwrap();
     assert_eq!(res["added"], 2);
     assert_eq!(res["coverSaved"], true);
     let id = res["id"].clone();
-    let repeat = core
-        .dispatch(channel, download(json!([music])))
-        .await
-        .unwrap();
+    let repeat = offline(&core, download(json!([music]))).await.unwrap();
     assert_eq!(repeat["added"], 0);
     assert_eq!(repeat["coverSaved"], false);
     assert_eq!(
@@ -623,8 +623,7 @@ async fn selective_offline_survives_restart_and_clear_without_server() {
         1
     );
     assert!(!site.calls().iter().any(|r| r.path.ends_with("stream/42/3")));
-    let items = core
-        .dispatch(channel, json!({"op":"list","workId":stable}))
+    let items = offline(&core, json!({"op":"list","workId":stable}))
         .await
         .unwrap();
     assert_eq!(items["albums"][0]["files"].as_array().unwrap().len(), 2);
@@ -638,8 +637,7 @@ async fn selective_offline_survives_restart_and_clear_without_server() {
     assert_eq!(saved["coverBytes"], artwork.len());
     let total = artwork.len() + 8 + "[00:01.00]雨声".len();
     for verify in [false, true] {
-        let summary = core
-            .dispatch(channel, json!({"op":"summary","verify":verify}))
+        let summary = offline(&core, json!({"op":"summary","verify":verify}))
             .await
             .unwrap();
         assert_eq!(summary[0]["fileCount"], 2);
@@ -662,16 +660,13 @@ async fn selective_offline_survives_restart_and_clear_without_server() {
     let mut repair = download(json!([]));
     repair["coverOnly"] = json!(true);
     let prior = site.calls().len();
-    let repaired = core.dispatch(channel, repair).await.unwrap();
+    let repaired = offline(&core, repair).await.unwrap();
     assert_eq!(repaired["added"], 0);
     assert_eq!(repaired["coverSaved"], true);
     assert!(site.calls()[prior..]
         .iter()
         .all(|req| req.path == "/api/cover/42"));
-    let updated = core
-        .dispatch(channel, json!({"op":"summary"}))
-        .await
-        .unwrap();
+    let updated = offline(&core, json!({"op":"summary"})).await.unwrap();
     let path = core
         .durable_url(updated[0]["work"]["coverPath"].as_str().unwrap())
         .unwrap();
@@ -690,12 +685,12 @@ async fn selective_offline_survives_restart_and_clear_without_server() {
     core.dispatch("mediaCache:clear", Value::Null)
         .await
         .unwrap();
-    let album = core.dispatch(channel, json!({"op":"list"})).await.unwrap();
+    let album = offline(&core, json!({"op":"list"})).await.unwrap();
     assert_eq!(album["albums"][0]["work"]["title"], "雨夜");
-    let offline = album["albums"][0]["work"]["coverPath"].as_str().unwrap();
+    let cover_url = album["albums"][0]["work"]["coverPath"].as_str().unwrap();
     let bytes = core
         .http
-        .get(offline)
+        .get(cover_url)
         .send()
         .await
         .unwrap()
@@ -740,36 +735,26 @@ async fn selective_offline_survives_restart_and_clear_without_server() {
         .unwrap();
     assert_eq!(damaged["subtitleFiles"], json!([]));
     assert!(damaged["mediaFiles"][0]["matchedSubtitle"].is_null());
-    let album = core.dispatch(channel, json!({"op":"list"})).await.unwrap();
+    let album = offline(&core, json!({"op":"list"})).await.unwrap();
     assert_eq!(album["albums"][0]["work"]["hasSubtitles"], false);
     assert_eq!(album["albums"][0]["files"][1]["missing"], true);
     let remove = |path: &str| json!({"op":"remove","id":id,"paths":[path]});
-    assert!(core
-        .dispatch(channel, remove("../other.mp3"))
-        .await
-        .is_err());
-    core.dispatch(channel, remove("MP3 无SE/雨声.lrc"))
-        .await
-        .unwrap();
-    let partial = core
-        .dispatch(channel, json!({"op":"summary"}))
-        .await
-        .unwrap();
-    assert_eq!(partial[0]["work"]["coverPath"], offline);
+    assert!(offline(&core, remove("../other.mp3")).await.is_err());
+    offline(&core, remove("MP3 无SE/雨声.lrc")).await.unwrap();
+    let partial = offline(&core, json!({"op":"summary"})).await.unwrap();
+    assert_eq!(partial[0]["work"]["coverPath"], cover_url);
     assert_eq!(std::fs::read(&path).unwrap(), artwork);
     assert!(core
         .dispatch("library:workFiles", id.clone())
         .await
         .unwrap()["mediaFiles"][0]["matchedSubtitle"]
         .is_null());
-    core.dispatch(channel, remove("MP3 无SE/雨声.mp3"))
-        .await
-        .unwrap();
+    offline(&core, remove("MP3 无SE/雨声.mp3")).await.unwrap();
     assert!(!std::path::Path::new(track["path"].as_str().unwrap()).exists());
     assert!(!std::path::Path::new(&path).exists());
-    assert!(core.durable_url(offline).is_none());
+    assert!(core.durable_url(cover_url).is_none());
     assert_eq!(
-        core.dispatch(channel, json!({"op":"list"})).await.unwrap()["albums"],
+        offline(&core, json!({"op":"list"})).await.unwrap()["albums"],
         json!([])
     );
 }

@@ -77,6 +77,27 @@ function readSidebarCollapsed(): boolean {
   return readPreference(sidebarCollapsedKey) === "true";
 }
 
+// WebView2 sends wheel input to <html> while the crossfade covers the catalog.
+// Leave the snapshot in place to block clicks, and scroll only the list under the pointer.
+function scrollDuringSidebarTransition(workspace: HTMLElement, transition: ViewTransition) {
+  const wheel = (event: WheelEvent) => {
+    if (event.target !== document.documentElement || event.defaultPrevented || event.ctrlKey ||
+        event.shiftKey || event.altKey || event.metaKey || Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return;
+    for (const list of workspace.querySelectorAll<HTMLElement>(catalogScrollRoot)) {
+      if (list.closest("[inert], [hidden]")) continue;
+      const rect = list.getBoundingClientRect();
+      if (event.clientX < rect.left || event.clientX >= rect.right ||
+          event.clientY < rect.top || event.clientY >= rect.bottom) continue;
+      const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? list.clientHeight : 1;
+      list.scrollTop += event.deltaY * unit;
+      return;
+    }
+  };
+  window.addEventListener("wheel", wheel, { passive: true });
+  const stop = () => window.removeEventListener("wheel", wheel);
+  void transition.finished.then(stop, stop);
+}
+
 export function AppShell({
   showOffline,
   children,
@@ -154,7 +175,9 @@ export function AppShell({
     if (!document.startViewTransition || window.matchMedia?.("(prefers-reduced-motion: reduce)").matches
       || workspaceRef.current?.querySelector("video")) return toggle();
     const transition = document.startViewTransition(() => flushSync(toggle));
-    if (window.dlsitePlayer?.platform === "win32") transition.types?.add("sidebar");
+    if (window.dlsitePlayer?.platform === "win32" && workspaceRef.current) {
+      scrollDuringSidebarTransition(workspaceRef.current, transition);
+    }
     void transition.ready.catch(() => {}); // A second toggle can supersede the first.
   }, []);
 

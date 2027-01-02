@@ -448,6 +448,11 @@ async function resizeWithDraft(page, settle) {
 async function exercise(browser, name, width, height) {
   const mobile = name !== "desktop" && name !== "mac";
   const page = await browser.newPage({ viewport: { width, height }, isMobile: mobile, hasTouch: name !== "mac", colorScheme: "dark" });
+  // Chromium can still report the Windows host's touch hardware with hasTouch disabled.
+  // Only the Mac fixture represents a trackpad with no touch screen.
+  if (name === "mac") await page.addInitScript(() => {
+    Object.defineProperty(navigator, "maxTouchPoints", { get: () => 0 });
+  });
   page.setDefaultTimeout(4000);
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));

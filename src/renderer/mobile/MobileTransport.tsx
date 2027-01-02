@@ -171,7 +171,7 @@ type QueuePress = {
 
 // A smooth jump can be interrupted by rotation while the target is still at
 // the edge of the old viewport. Follow it until it reaches its actual center.
-function queueAnchor(box: HTMLElement, locating?: HTMLElement | null) {
+function queueAnchor(box: HTMLElement, locating?: HTMLElement | null): "current" | "end" | number | null {
   const { scrollTop, scrollHeight, clientHeight } = box;
   if (locating !== undefined) {
     if (!locating) return "current";
@@ -179,7 +179,20 @@ function queueAnchor(box: HTMLElement, locating?: HTMLElement | null) {
     const target = Math.max(0, Math.min(scrollHeight - clientHeight, center));
     if (Math.abs(scrollTop - target) > 2) return "current";
   }
-  return scrollTop > 0 && scrollHeight - clientHeight - scrollTop <= 2 ? "end" : "center";
+  if (scrollTop <= 0) return null;
+  if (scrollHeight - clientHeight - scrollTop <= 2) return "end";
+  // Resolve the visible row before a new width changes line wrapping. Only
+  // search mounted rows, including in virtual lists with gaps in their indices.
+  const center = scrollTop + clientHeight / 2;
+  let low = 0, high = box.children.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    const row = box.children[mid] as HTMLElement;
+    if (row.offsetTop > center) high = mid;
+    else if (row.offsetTop + row.offsetHeight <= center) low = mid + 1;
+    else return Number(row.dataset.index);
+  }
+  return null;
 }
 
 // Do not rebuild the queue when the media clock advances.
@@ -195,7 +208,7 @@ const QueueContents = memo(function QueueContents({ queue, queueIndex, queueActi
   const drop = useRef<number | null>(null);
   const pendingScroll = useRef<number | "active" | null>("active");
   const pendingFocus = useRef(false);
-  const rotation = useRef<"end" | "center" | "current" | null>(null);
+  const rotation = useRef<ReturnType<typeof queueAnchor>>(null);
   const endOffset = useRef<number | null>(null);
   const getItemKey = useCallback((i: number) => queueRowKey(queue[i]), [queue]);
   const rows = usePlayerRows(list, {
@@ -221,29 +234,28 @@ const QueueContents = memo(function QueueContents({ queue, queueIndex, queueActi
     if (!inline || !box || typeof ResizeObserver === "undefined") return;
     let height = box.clientHeight;
     let width = box.clientWidth;
-    let measuredTop = box.scrollTop;
     let beforeResize: { top: number; remaining: number } | undefined;
     // Android and WebKit can adjust scrollTop before resize is delivered.
     // Track the position only while the list has its measured dimensions.
     const remember = () => {
       if (height !== box.clientHeight || width !== box.clientWidth) return;
-      measuredTop = box.scrollTop;
       rotation.current = queueAnchor(box, rotation.current === "current" ? rowAt(queueIndex) : undefined);
     };
     const release = () => { rotation.current = null; endOffset.current = null; };
     const capture = () => {
-      beforeResize = height === box.clientHeight ? undefined
+      beforeResize = height === box.clientHeight && width === box.clientWidth ? undefined
         : { top: box.scrollTop, remaining: box.scrollHeight - box.scrollTop };
     };
     remember();
     const resize = new ResizeObserver(() => {
+      const changed = height !== box.clientHeight || width !== box.clientWidth;
       const previous = height;
       height = box.clientHeight;
       width = box.clientWidth;
       const moved = beforeResize && box.scrollTop < beforeResize.top - 2
         && box.scrollHeight - box.scrollTop > beforeResize.remaining + 2;
       beforeResize = undefined;
-      if (!previous || !height || previous === height || press.current || editing !== null || !rotation.current) return;
+      if (!changed || !previous || !height || press.current || editing !== null || rotation.current === null) return;
       if (moved && rotation.current !== "current") return remember();
       if (rotation.current === "end") {
         box.scrollTop = box.scrollHeight;
@@ -252,12 +264,7 @@ const QueueContents = memo(function QueueContents({ queue, queueIndex, queueActi
       }
       if (rotation.current === "current") return reveal(queueIndex, "center");
       if (box.scrollTop <= 2 || !box.closest(".mobile-player[data-tablet]")) return;
-      const center = measuredTop + previous / 2;
-      const row = Array.from(box.children).find(child => {
-        const item = child as HTMLElement;
-        return item.offsetTop <= center && item.offsetTop + item.offsetHeight >= center;
-      });
-      if (row) reveal(Number(row.getAttribute("data-index")), "center");
+      reveal(rotation.current, "center");
     });
     resize.observe(box);
     const events = new AbortController();

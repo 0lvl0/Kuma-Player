@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createNasServer } from "../../../server/app";
 import { scanVoiceComicLibrary } from "../../../server/voiceComics/catalog";
 import { assertSeparateVoiceComicData, persistentVoiceComicToken, readVoiceComicToken, standardApiToken } from "../../../server/voiceComics/config";
+import { requestHead } from "./requestHead";
 
 let root: string;
 let source: string;
@@ -124,7 +125,8 @@ describe("isolated voice comic service", () => {
       const media = work.mediaFiles[0];
       return { media: media.url + "?v=" + media.mediaVersion, cover: work.coverPath + "?v=" + work.coverVersion };
     };
-    const get = (route: string, method = "GET") => fetch(instance.url + route, { method, headers: { ...headers, range: "bytes=1-3" } });
+    const rangeHeaders = { ...headers, range: "bytes=1-3" };
+    const get = (route: string) => fetch(instance.url + route, { headers: rangeHeaders });
     try {
       const before = await read();
       expect(await (await get(before.media)).text()).toBe("irs");
@@ -134,9 +136,9 @@ describe("isolated voice comic service", () => {
       await fs.writeFile(video, "other");
       await fs.writeFile(cover, "photo");
       expect((await get(before.media)).status).toBe(404);
-      expect((await get(before.cover, "HEAD")).status).toBe(404);
+      expect(await requestHead(instance.url + before.cover, rangeHeaders)).toMatchObject({ status: 404, bytes: 0 });
       const after = await read();
-      expect((await get(before.media, "HEAD")).status).toBe(404);
+      expect(await requestHead(instance.url + before.media, rangeHeaders)).toMatchObject({ status: 404, bytes: 0 });
       expect((await get(before.cover)).status).toBe(404);
       expect(await (await get(after.media)).text()).toBe("the");
       expect(await (await get(after.cover)).text()).toBe("hot");
@@ -154,14 +156,15 @@ describe("isolated voice comic service", () => {
     const versioned = route + "?v=" + file.mediaVersion;
     delete file.mediaVersion;
     const instance = await start({ scanMediaLibrary: async () => index });
-    const get = (path: string, method = "GET") => fetch(instance.url + path, { method, headers: { ...headers, range: "bytes=0-1" } });
+    const rangeHeaders = { ...headers, range: "bytes=0-1" };
+    const get = (path: string) => fetch(instance.url + path, { headers: rangeHeaders });
     try {
       expect((await scan(instance.url)).lastError).toBeNull();
       expect(await (await get(versioned)).text()).toBe("fi");
       await fs.rename(video, path.join(root, "old.mp4"));
       await fs.writeFile(video, "other");
       expect((await get(versioned)).status).toBe(404);
-      expect((await get(versioned, "HEAD")).status).toBe(404);
+      expect(await requestHead(instance.url + versioned, rangeHeaders)).toMatchObject({ status: 404, bytes: 0 });
       expect(await (await get(route)).text()).toBe("ot");
     } finally { await instance.stop(); }
   });

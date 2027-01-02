@@ -139,7 +139,7 @@ async fn remount_refreshes_a_nested_roots_card_only_for_the_same_track() {
         let old = base.join("original");
         let next = base.join("current");
         let child = next.join("album");
-        let sibling = base.join("other/album");
+        let sibling = base.join("other").join("album");
         let scan = |path: &Path, depth: u8| {
             allow_scan(&core, path).unwrap();
             dispatch(
@@ -173,7 +173,9 @@ async fn remount_refreshes_a_nested_roots_card_only_for_the_same_track() {
         fs::rename(&next, &old).unwrap();
         let parent = scan(&old, depth).await.unwrap()["works"][0]["id"].clone();
         assert_eq!(
-            save(&old.join("album/track.wav"), 9000).await.unwrap()["ok"],
+            save(&old.join("album").join("track.wav"), 9000)
+                .await
+                .unwrap()["ok"],
             true
         );
         fs::rename(&old, &next).unwrap();

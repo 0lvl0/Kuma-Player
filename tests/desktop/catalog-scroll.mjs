@@ -438,11 +438,33 @@ try {
         const beforeWheel = await list.evaluate(el => el.scrollTop);
         await page.mouse.click(point.x + 50, point.y + 60);
         assert.equal(await page.locator("#back").count(), 0, "the snapshot must not open a covered work");
+        const ignored = await list.evaluate((el, { x, y }) => {
+          const send = (target, extra) => target.dispatchEvent(new WheelEvent("wheel", {
+            bubbles: true, clientX: x + 50, clientY: y + 60, deltaY: 60, ...extra,
+          }));
+          // Input over the sidebar, zoom, horizontal gestures and native list
+          // events must never be replayed onto the grid.
+          for (const options of [{ clientX: 10 }, { ctrlKey: true }, { deltaX: 100 }]) {
+            send(document.documentElement, options);
+          }
+          send(el, {});
+          return el.scrollTop;
+        }, point);
+        assert.equal(ignored, beforeWheel);
         await page.mouse.wheel(0, 240);
         await page.waitForFunction(y => document.querySelector(".fs-library-results")?.scrollTop > y,
           beforeWheel, { timeout: 3000 });
+        assert.equal(await list.evaluate(el => el.scrollTop), beforeWheel + 240, "apply the wheel delta only once");
         assert.ok(await page.evaluate(() => document.documentElement.matches(":active-view-transition")));
         await hold.evaluate(node => node.remove());
+        await page.waitForFunction(() => !document.documentElement.matches(":active-view-transition"));
+        assert.ok(await list.evaluate((el, { x, y }) => {
+          const top = el.scrollTop;
+          document.documentElement.dispatchEvent(new WheelEvent("wheel", {
+            bubbles: true, clientX: x + 50, clientY: y + 60, deltaY: 120,
+          }));
+          return el.scrollTop === top;
+        }, point), "the wheel fallback must end with the sidebar transition");
       }
     }
     await scroll(.5);

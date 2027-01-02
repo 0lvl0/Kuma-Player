@@ -253,8 +253,10 @@
     const preview = await wait('file preview',()=>el('.lightbox-content'));
     await wait('preview starts on selected file',()=>preview.scrollLeft===innerWidth
       && preview.querySelector('img[alt="frame.png"]')?.naturalWidth>0);
+    const shade = preview.parentElement.querySelector('.image-shade');
     check(preview.clientWidth===innerWidth && preview.clientHeight===innerHeight
-      && getComputedStyle(preview.parentElement).backgroundColor==='rgb(0, 0, 0)'
+      && shade?.clientWidth===innerWidth && shade.clientHeight===innerHeight
+      && getComputedStyle(shade).backgroundColor==='rgb(0, 0, 0)'
       && ![...preview.querySelectorAll('button')].some(b=>b.offsetWidth),
       'black file preview covers the full window without visible controls');
     preview.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowLeft',bubbles:true,cancelable:true}));
@@ -487,7 +489,7 @@
     check(audio===el('audio') && audio.paused && Math.abs(audio.currentTime-6)<.05,'appearance retains playback');
     el('.player-time').click();
     if (animated) check(playerInMotion(),'player collapses to bar');
-    await wait('return from cream player',()=>button('播放第一个视频 03.mp4'));
+    const videos = await wait('return from cream player',()=>el('#work-detail-videos-tab'));
     await wait('player collapse settled',()=>!playerInMotion());
     check(bar===el('.player-bar') && audio===el('audio') && audio.paused && Math.abs(audio.currentTime-6)<.05,
       'bar and playback survive both transitions');
@@ -497,7 +499,8 @@
     await invoke('subtitleWindow:update',{text:''});
     await wait('hide empty lyrics',async()=>!(await send('smoke:overlay'))?.shown);
     await invoke('subtitleWindow:hide');
-    button('播放第一个视频 03.mp4').click();
+    videos.click();
+    (await wait('open video list',()=>button('播放视频 03.mp4'))).click();
     const video=await wait('video',()=>{const v=el('video');return v&&!v.paused&&v.videoWidth>0&&v.currentTime>0.1&&v;});
     video.currentTime=15;
     await wait('video seek',()=>video.currentTime>15);
