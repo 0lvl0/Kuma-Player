@@ -45,7 +45,6 @@ const bundle = await build({
       </footer></main>;
     }
     window.showDetail = () => root.render(<Detail/>);
-    const collections = Array.from({length: 5}, (_, id) => ({ id, name: "列表 " + id, workIds: ["1"] }));
     function Fixture({mode, size, resetKey = "test", live}) {
       const feed = { resetKey, hasMore: false, loading: false, error: null };
       const position = useRef(null);
@@ -65,7 +64,7 @@ const bundle = await build({
         if (live) revealRetainedCatalog(position);
         open(null);
       }}>返回</button>;
-      return <AppShell activeView="recent" onNavigate={()=>{}} showLocalLibrary showVoiceComics collections={mode === "online" && size ? [...collections, { id: 9, name: "测试列表", workIds: [] }] : collections}
+      return <AppShell activeView="recent" onNavigate={()=>{}} showVoiceComics
         player={<footer className="player-bar" hidden={!!size}/>}>
         {!live ? <CatalogSnapshot.Provider value={snapshot}>{pane ?? catalog}</CatalogSnapshot.Provider>
           : window.dlsitePlayer.isMobile ? <MobilePages view="recent" catalog={catalog} detail={pane} />
@@ -576,9 +575,20 @@ try {
     const playing = await layout();
     assert.deepEqual(playing.boxes, idle.boxes, mode);
     assert.ok(playing.scroll && !playing.horizontal, mode);
-    if (mode === "online") assert.ok(!idle.side && playing.side);
     await page.locator(".player-bar").evaluate(bar => { bar.hidden = true; });
     assert.deepEqual(await layout(), idle, mode);
+    if (mode === "online") {
+      // Playlists now live in their own directory. Exercise the four fixed
+      // navigation rows at a height where the player makes them scroll.
+      await resize(width, 320);
+      const short = await layout();
+      await page.locator(".player-bar").evaluate(bar => { bar.hidden = false; });
+      const docked = await layout();
+      assert.ok(!short.side && docked.side && !docked.horizontal);
+      assert.deepEqual(docked.boxes, short.boxes);
+      await page.locator(".player-bar").evaluate(bar => { bar.hidden = true; });
+      assert.deepEqual(await layout(), short);
+    }
   }
 
   // The short video list only needs a scrollbar once the playback bar opens.

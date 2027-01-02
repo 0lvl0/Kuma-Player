@@ -1,7 +1,6 @@
 import { createContext, memo, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { DetailToolbarHost } from "../components/DetailToolbar";
 import { macTrackpad } from "../hooks/reelGesture";
-import { useLibrarySwitchMotion } from "./librarySwitchMotion";
 import "./pages.css";
 
 export const DismissPane = createContext<(close: () => void) => void>(close => close());
@@ -48,7 +47,7 @@ export const MobilePage = memo(function MobilePage({ name, covered, children, vi
   return <div className="mobile-page"
     onClickCapture={!window.dlsitePlayer?.isMobile && keepDesktopCatalog() ? event => {
       openedFrom.current = event.target instanceof Element
-        ? event.target.closest<HTMLElement>('[data-context-action="details"], .asmr-playlist-card') : null;
+        ? event.target.closest<HTMLElement>('[data-context-action="details"], .asmr-playlist-card, .mobile-list-open') : null;
     } : undefined}
     data-page={name} aria-hidden={covered || undefined} inert={covered}>
     {content}
@@ -107,8 +106,7 @@ export function MobilePages({ view, catalog, settings, asmr, lists, detail, stac
 }) {
   const home = view === "recent";
   const covered = !!detail || playerOpen || !!settings;
-  const switchMotion = useLibrarySwitchMotion();
-  return <div className="mobile-pages-stack" data-preview={preview || undefined} {...switchMotion}>
+  return <div className="mobile-pages-stack" data-preview={preview || undefined}>
     <MobilePage name="recent" covered={!home || covered}>{home && catalog}</MobilePage>
     {(view === "asmr" || view === "asmr-playlists") &&
       <MobilePage name="asmr" covered={view === "asmr-playlists" || covered}>{asmr}</MobilePage>}

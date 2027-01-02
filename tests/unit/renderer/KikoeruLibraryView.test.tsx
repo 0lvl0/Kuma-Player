@@ -364,32 +364,35 @@ describe("KikoeruLibraryView", () => {
     } finally { vi.unstubAllGlobals(); }
   });
 
-  it("统一旧的 ASMR.ONE 连接名称大小写，保留自定义节点名和实际域名", () => {
+  it("ASMR.ONE 只显示已连接，悬停可查看规范名称、自定义节点名或域名", () => {
     const node = { ...root, path: "https://api.asmr.one", name: "ASMR.one" };
     const { props, rerender } = renderView({ root: node, connectionStatus: "online" });
-    expect(screen.getByText("已连接到 ASMR.ONE")).toBeVisible();
+    expect(screen.getByText("已连接").closest('[role="status"]')).toHaveAttribute("title", "ASMR.ONE");
     for (const name of ["常用节点", "api.asmr.one"]) {
       rerender(<KikoeruLibraryView {...props} root={{ ...node, name }} />);
-      expect(screen.getByText(`已连接到 ${name}`)).toBeVisible();
+      expect(screen.getByText("已连接").closest('[role="status"]')).toHaveAttribute("title", name);
     }
   });
 
   it("exposes the ASMR title, account and playlists in the ASMR library", () => {
     const onOpenAsmrAccount = vi.fn();
     const onOpenAsmrPlaylists = vi.fn();
+    const onConfigureServer = vi.fn();
     const { props, rerender } = renderView({ root: { ...root, path: "https://api.asmr-200.com" },
-      onOpenAsmrAccount, onOpenAsmrPlaylists });
+      onOpenAsmrAccount, onOpenAsmrPlaylists, onConfigureServer });
     expect(screen.getByRole("heading", { name: "ASMR.ONE" })).toBeInTheDocument();
     expect(screen.queryByLabelText("资料来源")).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "登录 ASMR.ONE" }));
-    fireEvent.click(screen.getByRole("button", { name: "ASMR.ONE 列表" }));
+    fireEvent.click(screen.getByRole("button", { name: "登录" }));
+    fireEvent.click(screen.getByRole("button", { name: "在线列表" }));
+    fireEvent.click(screen.getByRole("button", { name: "设置" }));
+    expect(onConfigureServer).toHaveBeenCalledOnce();
     expect(onOpenAsmrAccount).toHaveBeenCalledOnce();
     expect(onOpenAsmrPlaylists).toHaveBeenCalledOnce();
     rerender(<KikoeruLibraryView {...props} asmrUsername="listener" />);
     expect(screen.getByRole("button", { name: "账号：listener" })).toBeTruthy();
     rerender(<KikoeruLibraryView {...props} root={root} />);
     expect(screen.queryByRole("button", { name: "账号：listener" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "ASMR.ONE 列表" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "在线列表" })).toBeNull();
   });
   it("offers an explicit first ASMR connection and shows errors in its own library", () => {
     const onRetry = vi.fn();

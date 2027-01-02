@@ -400,7 +400,7 @@ function ServerSettings({
             {serverName}{!isAsmrAccount && <span className="visually-hidden"> 服务器</span>}
           </h2>
           {onKikoeruVisibilityChange && (
-            <label className="settings-toggle-field" title={window.dlsitePlayer?.isMobile ? "显示 Kikoeru 入口" : "在侧栏显示 Kikoeru"}>
+            <label className="settings-toggle-field" title="在「在线库」中显示 Kikoeru">
               <input className="visually-hidden" aria-label="显示 Kikoeru 入口" type="checkbox" role="switch"
                 checked={showKikoeru} disabled={connectionBusy || !!removal}
                 onChange={event => {
@@ -420,7 +420,7 @@ function ServerSettings({
         </div>
         {!showKikoeru && !removal && <>
           <span className="settings-field-hint">
-            {!window.dlsitePlayer?.isMobile && "侧栏"}入口已隐藏{servers.size > 0 && "，连接设置已保留"}
+            {!window.dlsitePlayer?.isMobile && "在线库中的 Kikoeru "}入口已隐藏{servers.size > 0 && "，连接设置已保留"}
           </span>
           {removeAction}
         </>}

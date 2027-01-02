@@ -30,10 +30,13 @@ function index(value: LocalComicIndex) {
   return value;
 }
 
-export function useLocalComicFolders(enabled: boolean) {
+export function useLocalComicFolders(enabled: boolean, showCatalog: boolean) {
   const client = useQueryClient();
   const supported = window.dlsitePlayer?.supportsLocalComics === true;
   const [preferred, setPreferred] = useState(() => readPreference(sourceKey) === "local");
+  // An empty tab belongs to this visit. Keep the last usable library on disk.
+  const [previewLocal, setPreviewLocal] = useState<boolean>();
+  useEffect(() => { if (!showCatalog) setPreviewLocal(undefined); }, [showCatalog]);
   const [pending, setPending] = useState(false);
   const running = useRef(false);
   const [error, setError] = useState<string | null>(null);
@@ -52,9 +55,12 @@ export function useLocalComicFolders(enabled: boolean) {
     ...readable, enabled: supported, queryKey: [voiceComicMetadataKey],
     queryFn: async () => await api.invoke(channels.settingsGet, voiceComicMetadataKey) !== false,
   });
-  const select = useCallback((local: boolean) => {
-    setPreferred(local);
-    rememberPreference(sourceKey, local ? "local" : "nas");
+  const select = useCallback((local: boolean, preview = false) => {
+    setPreviewLocal(preview ? local : undefined);
+    if (!preview) {
+      setPreferred(local);
+      rememberPreference(sourceKey, local ? "local" : "nas");
+    }
     setError(null);
     setMessage(null);
   }, []);
@@ -120,7 +126,7 @@ export function useLocalComicFolders(enabled: boolean) {
     }
   };
   return {
-    supported, preferred, select, revision, pending, update, message, setMessage,
+    supported, preferred, previewLocal, select, revision, pending, update, message, setMessage,
     error: error ?? (roots.isError ? "无法读取本地音声漫画目录。" : metadata.isError ? "无法读取漫画资料补全设置。" : null),
     index: roots.data ?? empty, loading: roots.isLoading,
     onlineMetadata: metadata.data === true, setOnlineMetadata,

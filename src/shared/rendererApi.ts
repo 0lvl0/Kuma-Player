@@ -14,12 +14,14 @@ export type UpdateTarget = Pick<UpdateRelease, "version" | "build">;
 export type UpdateProgress = { downloaded: number; total: number | null };
 export interface AppUpdates {
   allowAutomaticCheck?: boolean;
+  onResume?(listener: () => void): () => void;
   currentVersion(): Promise<{ version: string; build: string }>;
   cancelCheck(channel: UpdateChannel): Promise<null>;
   hasBetaCode(): Promise<boolean>;
   check(channel: UpdateChannel, code?: string): Promise<UpdateRelease | null>;
   open(channel: UpdateChannel, target: UpdateTarget): Promise<null>;
-  installer: {
+  /** A null installer can only open a verified release page. */
+  installer: null | {
     kind: "desktop" | "android";
     download(channel: UpdateChannel, target: UpdateTarget): Promise<{ retained: boolean } | null>;
     cancel(channel: UpdateChannel): Promise<null>;

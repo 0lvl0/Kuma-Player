@@ -452,6 +452,15 @@ fn matches_choice(manifest: &Value, channel: &str, payload: &Value) -> bool {
         && manifest["build"] == payload["build"]
 }
 
+// iOS checks the same signed manifests but leaves installation to the user.
+fn supports_channel_op(platform: &str, op: &str) -> bool {
+    match platform {
+        "macos" | "windows" | "android" => true,
+        "ios" => matches!(op, "hasCode" | "check" | "cancelCheck" | "open"),
+        _ => false,
+    }
+}
+
 pub async fn handle<R: Runtime>(
     app: &AppHandle<R>,
     core: &Arc<Core>,
@@ -461,11 +470,11 @@ pub async fn handle<R: Runtime>(
         return Err("测试环境已停用软件更新。".into());
     }
     let op = payload["op"].as_str().ok_or(INVALID)?;
-    if !matches!(PLATFORM, "macos" | "windows" | "android") {
+    let browser = cfg!(target_os = "ios").then_some("inAppBrowser");
+    if !supports_channel_op(PLATFORM, op) {
         if op != "releases" {
             return Err("此设备不支持应用内更新。".into());
         }
-        let browser = cfg!(target_os = "ios").then_some("inAppBrowser");
         app.opener()
             .open_url(RELEASES, browser)
             .map_err(|_| "无法打开发布页。")?;
@@ -519,7 +528,7 @@ pub async fn handle<R: Runtime>(
     match op {
         "open" => {
             app.opener()
-                .open_url(&release.page, None::<&str>)
+                .open_url(&release.page, browser)
                 .map_err(|_| "无法打开下载页，请稍后重试。")?;
             Ok(Value::Null)
         }

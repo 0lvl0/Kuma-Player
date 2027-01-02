@@ -15,8 +15,8 @@ const button = (name: string) => screen.getByRole("button", { name });
 const click = (name: string) => act(async () => { fireEvent.click(button(name)); });
 const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
 
-function shell(settings = true) {
-  return <AppShell activeView={settings ? "settings" : "recent"} onNavigate={vi.fn()} player={null}>
+function shell(settings = true, onNavigate = vi.fn()) {
+  return <AppShell activeView={settings ? "settings" : "recent"} onNavigate={onNavigate} player={null}>
     {settings ? <SoftwareUpdates versionLabel="版本 0.3.0 · Build 8" /> : null}
   </AppShell>;
 }
@@ -45,10 +45,10 @@ function host(platform = "darwin", allowAutomaticCheck = true) {
   const isMobile = platform === "ios" || platform === "android";
   const { check, open, hasBetaCode, currentVersion, cancelCheck, ...installer } = updates;
   const appUpdates: AppUpdates = { check, open, hasBetaCode, currentVersion, cancelCheck,
-    allowAutomaticCheck, installer: { ...installer, kind: isMobile ? "android" : "desktop" } };
+    allowAutomaticCheck, installer: platform === "ios" ? null : { ...installer, kind: platform === "android" ? "android" : "desktop" } };
   const openReleases = vi.fn().mockResolvedValue(null);
   vi.stubGlobal("dlsitePlayer", { isTauri: true, platform, isMobile, openReleases,
-    appUpdates: platform === "ios" || platform === "linux" ? undefined : appUpdates });
+    appUpdates: platform === "linux" ? undefined : appUpdates });
   return { ...updates, openReleases, resume, progress: (value: UpdateProgress) => progress(value) };
 }
 
@@ -60,10 +60,10 @@ afterEach(() => {
 });
 
 describe("软件更新", () => {
-  it.each(["ios", "linux"])("%s 直接打开发布页，不检查更新、读取访问码或显示旧红点", async platform => {
+  it("Linux 直接打开发布页，不检查更新、读取访问码或显示旧红点", async () => {
     vi.useFakeTimers();
     localStorage.setItem("updates.channel", "beta");
-    const api = host(platform);
+    const api = host("linux");
     const view = render(shell(false));
     await advance(30_000);
     view.rerender(shell());
@@ -76,14 +76,145 @@ describe("软件更新", () => {
     expect(api.check).not.toHaveBeenCalled();
     const link = screen.getByRole("link", { name: "GitHub Releases" });
     expect(link).toHaveAttribute("href", "https://github.com/0lvl0/Kuma-Player/releases");
-    if (platform === "ios") expect(screen.getByText(/自签名后侧载安装/)).toHaveTextContent("IPA");
-    else expect(screen.queryByText(/Apple 账户/)).toBeNull();
+    expect(screen.queryByText(/Apple 账户/)).toBeNull();
     api.openReleases.mockRejectedValueOnce(new Error("failed"));
     await act(async () => { expect(fireEvent.click(link)).toBe(false); });
     expect(screen.getByRole("alert")).toHaveTextContent(link.getAttribute("href")!);
     await act(async () => { fireEvent.click(link); });
     expect(api.openReleases.mock.calls).toEqual([[], []]);
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("iOS 手动检查只在设置中显示结果和签名说明，保留发布页，确认后才打开对应版本下载页", async () => {
+    vi.useFakeTimers();
+    const api = host("ios");
+    const view = render(shell());
+    expect(automatic()).toBeChecked();
+    expect(channel()).toHaveValue("stable");
+    const link = screen.getByRole("link", { name: "GitHub Releases" });
+    expect(link).toHaveAttribute("href", "https://github.com/0lvl0/Kuma-Player/releases");
+    await act(async () => { expect(fireEvent.click(link)).toBe(false); });
+    expect(api.openReleases).toHaveBeenCalledOnce();
+    expect(api.check).not.toHaveBeenCalled();
+    await click("检查更新");
+    expect(api.check).toHaveBeenCalledExactlyOnceWith("stable");
+    expect(screen.getByText("正式版 0.3.1 · Build 1")).toBeVisible();
+    expect(screen.getByText(release.notes)).toBeVisible();
+    expect(screen.getByText(/自签名/)).toHaveTextContent("IPA");
+    expect(screen.queryByText(/保存播放位置|APK/)).toBeNull();
+    expect(screen.queryByRole("button", { name: /查看更新|仅下载|安装|重启/ })).toBeNull();
+    expect(screen.queryByRole("progressbar")).toBeNull();
+    expect(api.open).not.toHaveBeenCalled();
+    await click("前往下载页");
+    expect(api.open).toHaveBeenCalledExactlyOnceWith("stable", release);
+    expect(prepare).not.toHaveBeenCalled();
+    view.rerender(shell(false));
+    await advance(3_600_000);
+    expect(api.check).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole("button", { name: "查看更新" })).toBeNull();
+  });
+
+  it("iOS 启动 15 秒后自动检查，每小时复查，同一版本只提醒一次，点查看更新进入设置", async () => {
+    vi.useFakeTimers();
+    const api = host("ios");
+    const navigate = vi.fn();
+    const view = render(shell(false, navigate));
+    await advance(14_999);
+    expect(api.check).not.toHaveBeenCalled();
+    await advance(1);
+    expect(api.check).toHaveBeenCalledExactlyOnceWith("stable");
+    expect(button("设置")).toHaveAttribute("data-has-update", "true");
+    expect(screen.getByRole("status")).toHaveTextContent("0.3.1 · Build 1");
+    await click("查看更新");
+    expect(navigate).toHaveBeenCalledExactlyOnceWith("settings");
+    expect(api.open).not.toHaveBeenCalled();
+    view.rerender(shell());
+    expect(screen.getByText(release.notes)).toBeVisible();
+    view.unmount();
+    render(shell(false));
+    await advance(3_599_999);
+    expect(api.check).toHaveBeenCalledOnce();
+    await advance(1);
+    expect(api.check).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole("button", { name: "查看更新" })).toBeNull();
+    expect(button("设置")).toHaveAttribute("data-has-update", "true");
+    api.check.mockResolvedValueOnce({ ...release, build: 2 });
+    await advance(3_600_000);
+    expect(button("查看更新")).toBeVisible();
+    await advance(10_000);
+    expect(screen.queryByRole("button", { name: "查看更新" })).toBeNull();
+    expect(button("设置")).toHaveAttribute("data-has-update", "true");
+    api.check.mockResolvedValueOnce(null);
+    await advance(3_600_000);
+    expect(button("设置")).not.toHaveAttribute("data-has-update");
+    expect(screen.queryByRole("button", { name: "查看更新" })).toBeNull();
+  });
+
+  it("iOS 重启保留检查时间，后台或离线时到期，回到前台或恢复联网才补查", async () => {
+    vi.useFakeTimers();
+    const api = host("ios");
+    api.check.mockResolvedValue(null);
+    const first = render(shell(false));
+    await advance(15_000);
+    first.unmount();
+    render(shell(false));
+    await advance(15_000);
+    expect(api.check).toHaveBeenCalledOnce();
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+    const online = vi.spyOn(navigator, "onLine", "get");
+    try {
+      await advance(3_600_000);
+      expect(api.check).toHaveBeenCalledOnce();
+      hidden.mockReturnValue(false);
+      fireEvent(document, new Event("visibilitychange"));
+      await advance(500);
+      expect(api.check).toHaveBeenCalledTimes(2);
+      online.mockReturnValue(false);
+      await advance(3_600_000);
+      expect(api.check).toHaveBeenCalledTimes(2);
+      online.mockReturnValue(true);
+      fireEvent(window, new Event("online"));
+      await advance(500);
+      expect(api.check).toHaveBeenCalledTimes(3);
+      expect(button("设置")).not.toHaveAttribute("data-has-update");
+    } finally {
+      online.mockRestore();
+      hidden.mockRestore();
+    }
+  });
+
+  it("iOS 原生恢复事件补查到期更新，切到后台不会消耗提醒时间", async () => {
+    vi.useFakeTimers();
+    const api = host("ios");
+    api.check.mockResolvedValueOnce(null);
+    const unsubscribe = vi.fn();
+    let resume!: () => void;
+    window.dlsitePlayer.appUpdates!.onResume = listener => {
+      resume = listener;
+      return unsubscribe;
+    };
+    const view = render(shell(false));
+    await advance(15_000);
+    vi.setSystemTime(Date.now() + 3_600_000);
+    resume();
+    fireEvent(window, new Event("focus"));
+    await advance(500);
+    expect(api.check).toHaveBeenCalledTimes(2);
+    expect(button("查看更新")).toBeVisible();
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+    try {
+      fireEvent(document, new Event("visibilitychange"));
+      await advance(15_000);
+      hidden.mockReturnValue(false);
+      fireEvent(document, new Event("visibilitychange"));
+      expect(button("查看更新")).toBeVisible();
+      await advance(10_000);
+      expect(screen.queryByRole("button", { name: "查看更新" })).toBeNull();
+    } finally {
+      hidden.mockRestore();
+      view.unmount();
+    }
+    expect(unsubscribe).toHaveBeenCalledOnce();
   });
 
   it("Android 下载校验后请求安装授权，返回后无需重新下载即可打开系统安装器", async () => {
@@ -185,9 +316,9 @@ describe("软件更新", () => {
     expect(updates.check).toHaveBeenCalledTimes(2);
   });
 
-  it("宿主关闭自动检查时，冷启动和切换渠道都不请求，仍可手动检查", async () => {
+  it.each(["darwin", "ios"])("%s 宿主关闭自动检查时，冷启动和切换渠道都不请求，仍可手动检查", async platform => {
     vi.useFakeTimers();
-    const updates = host("darwin", false);
+    const updates = host(platform, false);
     render(shell());
     await advance(15000);
     await act(async () => { fireEvent.change(channel(), { target: { value: "beta" } }); });
@@ -197,15 +328,17 @@ describe("软件更新", () => {
     expect(updates.check).toHaveBeenCalledExactlyOnceWith("stable");
   });
 
-  it("自动检查失败不打扰用户，手动检查失败提供反馈并可再次检查", async () => {
+  it.each(["darwin", "ios"])("%s 自动检查失败不打扰用户，手动检查失败提供反馈并可再次检查", async platform => {
     vi.useFakeTimers();
-    const updates = host();
+    const updates = host(platform);
     const offline = new Error("无法连接更新服务器");
     updates.check.mockRejectedValueOnce(offline).mockRejectedValueOnce(offline).mockResolvedValueOnce(null);
     render(shell());
     await advance(15000);
     expect(screen.queryByRole("alert")).toBeNull();
-    expect(screen.getByTitle("设置")).toBeVisible();
+    if (platform === "darwin") expect(screen.getByTitle("设置")).toBeVisible();
+    else expect(button("设置")).not.toHaveAttribute("data-has-update");
+    expect(screen.queryByRole("button", { name: "查看更新" })).toBeNull();
     await click("检查更新");
     expect(screen.getByRole("alert")).toBeVisible();
     await click("检查更新");
@@ -249,8 +382,8 @@ describe("软件更新", () => {
     expect(updates.check).toHaveBeenCalledTimes(calls + 1);
   });
 
-  it("首次输入后点空白处只提示尚未保存，验证通过后清空输入并显示本机保存状态", async () => {
-    const updates = host();
+  it.each(["darwin", "ios"])("%s 首次输入后点空白处只提示尚未保存，验证通过后清空输入并显示本机保存状态", async platform => {
+    const updates = host(platform);
     updates.hasBetaCode.mockResolvedValueOnce(false);
     render(shell());
     const field = () => screen.queryByLabelText("测试版访问码");
@@ -580,7 +713,7 @@ describe("软件更新", () => {
 });
 
 describe("更新检查让位给用户操作", () => {
-  it.each(["win32", "darwin", "android"])("%s 可用同一请求手动接管慢检查，也能立即切换渠道", async platform => {
+  it.each(["win32", "darwin", "android", "ios"])("%s 可用同一请求手动接管慢检查，也能立即切换渠道", async platform => {
     vi.useFakeTimers();
     const api = host(platform);
     const slow = pending<typeof release>();
@@ -600,9 +733,9 @@ describe("更新检查让位给用户操作", () => {
     expect(screen.queryByText(release.notes)).toBeNull();
   });
 
-  it("关闭自动检查立即作废未完成的后台工作", async () => {
+  it.each(["darwin", "ios"])("%s 关闭自动检查立即作废未完成的后台工作", async platform => {
     vi.useFakeTimers();
-    const api = host();
+    const api = host(platform);
     const slow = pending<typeof release>();
     api.check.mockReturnValueOnce(slow.promise);
     render(shell());
@@ -640,9 +773,9 @@ describe("更新检查让位给用户操作", () => {
     expect(screen.queryByText(/上次检查的结果/)).toBeNull();
   });
 
-  it("历史提示不能跨已安装版本或直接授权打开另一个版本", async () => {
+  it.each([["android", "手动下载"], ["ios", "前往下载页"]])("%s 历史提示不能跨已安装版本或直接授权打开另一个版本", async (platform, open) => {
     vi.useFakeTimers();
-    const api = host("android");
+    const api = host(platform);
     const view = render(shell());
     await click("检查更新");
     view.unmount();
@@ -650,9 +783,12 @@ describe("更新检查让位给用户操作", () => {
     await advance(15000);
     expect(screen.getByText(release.notes)).toBeVisible();
     api.check.mockResolvedValueOnce({ ...release, build: 2, notes: "已替换版本" });
-    await click("手动下载");
+    await click(open);
+    expect(api.check).toHaveBeenCalledTimes(2);
     expect(api.open).not.toHaveBeenCalled();
     expect(screen.getByText("已替换版本")).toBeVisible();
+    await click(open);
+    expect(api.open).toHaveBeenCalledExactlyOnceWith("stable", { ...release, build: 2, notes: "已替换版本" });
     second.unmount();
     api.currentVersion.mockResolvedValueOnce({ version: "0.3.1", build: "2" });
     render(shell());

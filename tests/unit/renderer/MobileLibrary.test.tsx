@@ -112,10 +112,10 @@ it("本地和漫画可同时显示，隐藏 Kikoeru 不影响其他入口和播�
     showVoiceComics onNavigate={navigate}>{null}</AppShell>);
   const tabs = within(screen.getByRole("navigation", { name: "资料库导航" }));
   expect(tabs.getAllByRole("button").map(button => button.textContent))
-    .toEqual(["播放列表", "本地", "在线库", "漫画", "设置"]);
+    .toEqual(["播放列表", "本地", "在线库", "音声漫画", "设置"]);
   expect(tabs.getByRole("button", { name: "在线库" })).toHaveAttribute("aria-current", "page");
   fireEvent.click(tabs.getByRole("button", { name: "本地" }));
-  fireEvent.click(tabs.getByRole("button", { name: "漫画" }));
+  fireEvent.click(tabs.getByRole("button", { name: "音声漫画" }));
   expect(navigate.mock.calls).toEqual([["library"], ["voice-comic"]]);
 });
 

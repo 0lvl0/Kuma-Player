@@ -83,7 +83,9 @@ function topPanel(includeHome = false) {
   const panel = Array.from(document.querySelectorAll<HTMLElement>(".mobile-page"))
     .filter(node => !node.closest("[inert]") && node.dataset.page !== "index").at(-1);
   if (panel) return !includeHome && panel.dataset.page === "recent" ? undefined : panel;
-  return document.querySelector<HTMLElement>(".workspace > .detail-stack:not([inert])") ?? undefined;
+  return document.querySelector<HTMLElement>(".workspace > .detail-stack:not([inert])")
+    ?? document.querySelector<HTMLElement>('.mobile-page[data-page="index"]:not([inert]):has(> :is(.catalog-page, .mobile-lists) .library-switcher)')
+    ?? undefined;
 }
 
 function pageBackButton(panel?: HTMLElement) {
@@ -197,11 +199,11 @@ function startSwipe(panel: HTMLElement, target: Element, id: Swipe["id"], x: num
 // to the page's Back action when no local control can go further.
 function horizontalAction({ origin, panel, direction, y, scrollLeft, scrollRight }: Swipe, mobile: boolean, reduced: boolean): Action | undefined {
   if (direction === 1 ? scrollLeft : scrollRight) return;
-  if (mobile && panel.matches(".mobile-page")) {
+  if (panel.matches(".mobile-page")) {
     const group = panel.querySelector<HTMLElement>(".library-switcher");
     if (group) {
       const turn = librarySwipe(group, origin, direction, panel.clientWidth, reduced);
-      if (turn || group.contains(origin)) return turn;
+      if (turn || !mobile || group.contains(origin)) return turn;
     }
     // Recent has no underlying page to reveal.
     if (panel.dataset.page === "recent") return;

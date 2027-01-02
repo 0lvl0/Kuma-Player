@@ -6,6 +6,40 @@ fn release() -> Value {
 }
 
 #[test]
+fn ios_allows_checks_and_opening_pages_but_no_package_operations() {
+    for op in ["hasCode", "check", "cancelCheck", "open"] {
+        assert!(supports_channel_op("ios", op));
+        assert!(!supports_channel_op("linux", op));
+    }
+    for op in ["download", "cancel", "install"] {
+        assert!(!supports_channel_op("ios", op));
+        for platform in ["macos", "windows", "android"] {
+            assert!(supports_channel_op(platform, op));
+        }
+    }
+    // Releases always goes through the fixed, channel-independent fallback.
+    assert!(!supports_channel_op("ios", "releases"));
+    assert!(!supports_channel_op("ios", "unknown"));
+}
+
+#[test]
+fn ios_download_page_is_bound_to_the_checked_channel_version_and_build() {
+    for channel in ["stable", "beta"] {
+        let mut data = release();
+        data["channel"] = json!(channel);
+        data["url"] = json!("https://example.invalid/other/");
+        let selected = select(data, channel, "ios", &Version::new(0, 3, 0), 9)
+            .unwrap()
+            .unwrap();
+        let mut choice = json!({"op":"open","version":"0.3.0","build":10});
+        assert!(matches_choice(&selected.manifest, channel, &choice));
+        assert_eq!(selected.page, format!("{BASE}/{channel}/ios/0.3.0-10/"));
+        choice["build"] = json!(9);
+        assert!(!matches_choice(&selected.manifest, channel, &choice));
+    }
+}
+
+#[test]
 fn compares_build_numerically_and_resets_it_with_the_version() {
     let choose =
         |v: &str, b| select(release(), "beta", "ios", &Version::parse(v).unwrap(), b).unwrap();

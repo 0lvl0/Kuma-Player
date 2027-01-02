@@ -42,6 +42,7 @@ async function exercise(browser, platform, width, height, deviceScaleFactor = 1)
       subtitleFiles: Array.from({ length: 32 }, (_, i) => ({ path: i + ".lrc", relativePath: i + ".lrc", url })) };
     window.dlsitePlayer = { isTauri: true, isMobile: mobile, platform, supportsNasDownload: mobile, supportsMediaCache: mobile,
       on: () => () => {},
+      offline: { list: async () => ({ albums: [], availableBytes: 1e9 }), progress: async () => null },
       async invoke(channel) {
         if (channel === "library:listWorks") return [work];
         if (channel === "favorite:list") return [{ id: work.id, remote: null }];
@@ -255,9 +256,10 @@ async function exercise(browser, platform, width, height, deviceScaleFactor = 1)
     assert.ok(await settings.isVisible());
   }
   await drag("最近播放", true, await blank(true));
-  await navigate(mobile ? "本地" : "本地文件夹");
+  await navigate(mobile ? "本地" : "本地音声");
+  await page.getByRole("group", { name: "本地内容" }).getByRole("button", { name: "本机文件", pressed: true }).waitFor();
   await open();
-  await drag(mobile ? "本机文件" : "本地文件夹", true);
+  await drag("本机文件", true);
   await page.emulateMedia({ reducedMotion: "reduce" });
   if (mobile) {
     await page.locator(".work-card-main:visible").first().click();
@@ -273,7 +275,7 @@ async function exercise(browser, platform, width, height, deviceScaleFactor = 1)
     await page.locator(".work-detail-back:visible").waitFor();
     assert.equal(await page.locator(".work-detail h1:visible").innerText(), "潮声");
   } else {
-    assert.equal(await page.locator(".workspace h1:visible").innerText(), "本地文件夹");
+    assert.equal(await page.locator(".workspace h1:visible").innerText(), "本机文件");
     assert.equal(await page.locator(".work-detail").count(), 0);
   }
   assert.ok(await audio.evaluate(el => el.currentTime) > time);

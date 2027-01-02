@@ -26,19 +26,9 @@
   padding: 18px var(--library-page-inset) 32px;
 }
 
-.comic-manage-sources {
-  display: grid;
-  place-items: center;
-  width: 44px;
-  height: 44px;
-  padding: 0;
-  border: 0;
-  border-radius: var(--fs-radius-md);
-  color: var(--fs-text);
-  background: transparent;
-  cursor: pointer;
+.voice-comic-page .voice-comic-library:has(> .comic-source-start) {
+  padding-block: 22px clamp(36px, 8vh, 88px);
 }
-.voice-comic-page .voice-comic-library:has(> .comic-source-start) { padding-block: 16px clamp(62px, 9vh, 94px); }
 .comic-source-start {
   display: flex;
   flex-direction: column;
@@ -46,125 +36,54 @@
   justify-content: center;
   min-height: 100%;
   margin: auto;
-  width: min(444px, 100%);
+  width: min(420px, 100%);
+  text-align: center;
+  text-wrap: balance;
 }
-.comic-source-start > img { display: block; width: 169px; max-height: 122px; object-fit: contain; }
-.comic-source-start h2 { margin: 20px 0 22px; font-size: 24px; line-height: 1.38; text-align: center; }
-.comic-source-choices {
-  width: 100%;
-  overflow: hidden;
-  border: 1px solid var(--fs-border);
-  border-radius: 15px;
-  background: var(--fs-surface);
+.comic-source-start > img { width: clamp(156px, 25vh, 224px); max-width: 70%; }
+.comic-setup-body h2 { margin: 24px 0 14px; font-size: clamp(21px, 3vw, 25px); line-height: 1.35; }
+.comic-setup-body p {
+  margin: 4px 0;
+  color: var(--fs-text-muted);
+  font-size: 15px;
+  line-height: 1.7;
 }
-.comic-source-choices button {
-  position: relative;
-  display: flex;
-  align-items: center;
-  width: 100%;
-  gap: 15px;
-  padding: 18px;
-  border: 0;
-  color: var(--fs-text);
-  background: transparent;
-  font: inherit;
-  line-height: 1.45;
-  text-align: start;
-  cursor: pointer;
+.comic-setup-body .voice-comic-primary-button {
+  min-height: 46px;
+  padding-inline: 26px;
+  margin-top: 22px;
+  font-size: 15px;
+  border-radius: 12px;
 }
-.voice-comic-library .comic-source-choices button:focus-visible { outline-offset: -3px; }
-.comic-source-choices button + button::before {
-  content: "";
-  position: absolute;
-  inset: 0 18px auto 77px;
+.comic-setup-body .comic-metadata {
+  margin: 32px auto 0;
+  padding-top: 21px;
   border-top: 1px solid var(--fs-border);
+  text-wrap: wrap;
 }
-.comic-source-choices svg { flex: none; }
-.comic-source-choices svg:first-child {
-  width: 44px;
-  height: 44px;
-  padding: 10px;
-  border-radius: 13px;
-  color: var(--fs-accent);
-  background: var(--fs-accent-soft);
-}
-.comic-source-choices svg:last-child { margin-inline-start: auto; color: var(--fs-text-muted); }
-.comic-source-choices strong { font-size: 16px; }
-.comic-source-choices small { display: block; margin-top: 4px; color: var(--fs-text-muted); font-size: 13px; }
-.comic-source-bar {
-  display: flex;
-  flex: 1 1 100%;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
+.comic-setup-body .comic-metadata small { font-size: 13px; text-wrap: balance; }
+.comic-library-summary strong {
   min-width: 0;
-}
-.comic-source-switch {
-  display: flex;
-  flex: none;
-  gap: 2px;
-  padding: 3px;
-  border: 1px solid var(--fs-border);
-  border-radius: 11px;
-  background: color-mix(in srgb, var(--fs-border) 37%, transparent);
-}
-.comic-source-switch button, .comic-current-source button {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-height: 38px;
-  gap: 6px;
-  padding: 0 18px;
-  border: 0;
-  border-radius: 8px;
-  background: transparent;
-  color: var(--fs-text-muted);
-  font-size: 15px;
-  font-weight: 600;
-  white-space: nowrap;
-  cursor: pointer;
-}
-.comic-source-switch button[aria-pressed="true"] {
-  color: var(--fs-accent);
-  background: var(--fs-surface);
-  box-shadow: 0 0 0 1px var(--fs-border);
-}
-.comic-current-source {
-  display: flex;
-  min-width: 0;
-  align-items: center;
-  gap: 7px;
-  font-size: 15px;
-}
-.comic-current-source svg { flex: none; color: var(--fs-accent); }
-.comic-current-source strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.comic-current-source > span {
-  flex: none;
-  font-size: 13px;
-  font-variant-numeric: tabular-nums;
-  color: var(--fs-text-muted);
-}
-.comic-current-source button {
-  flex: none;
-  padding-inline: 8px;
-  margin-inline-start: auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--fs-text);
   font-size: 14px;
-  color: var(--fs-accent);
+  font-weight: 550;
 }
-.mobile-app [data-comic-sources]:not([data-mobile-source]) .library-header-heading { background: var(--fs-bg); }
 .mobile-app [data-mobile-source] .library-page-header {
   grid-auto-rows: max-content;
   align-content: start;
 }
 [data-mobile-source] .library-switcher button:disabled { opacity: .6; cursor: wait; }
-[data-mobile-source] .comic-library-summary,
+.library-header-meta .comic-library-summary,
 .comic-library-summary .fs-connection {
   display: inline-flex;
   align-items: center;
   gap: 5px;
   white-space: nowrap;
 }
-[data-mobile-source] .comic-library-summary { flex-wrap: wrap; gap: 2px 20px; overflow: hidden; }
+.library-header-meta .comic-library-summary { gap: 4px 18px; overflow: hidden; }
+[data-mobile-source] .comic-library-summary { flex-wrap: wrap; }
 .comic-library-summary > span { flex: none; }
 .comic-library-summary > span + span { position: relative; }
 /* A wrapped count starts flush left, with the divider outside the line. */
@@ -195,47 +114,32 @@
 @media (max-width: 600px) {
   [data-mobile-source] .library-switcher button { min-width: 0; padding-inline: 6px; }
 }
-:is(.comic-source-start, .comic-source-bar) button:disabled { cursor: wait; opacity: .6; }
-:where(html[data-mouse-hover]) :is(.comic-source-bar, .comic-source-choices) button:enabled:not([aria-pressed="true"]):hover,
-:where(html[data-mouse-hover]) .comic-manage-sources:hover { background: var(--fs-control-hover); }
+@container (max-width: 370px) {
+  .comic-setup-body p { font-size: 14px; }
+}
 @media (max-width: 960px) {
-  .comic-source-bar { flex-direction: column; gap: 7px; }
-  .comic-current-source { width: 100%; }
-  .comic-source-switch { width: min(400px, 100%); }
-  .comic-source-switch button { flex: 1; padding-inline: 4px; font-size: 14px; }
-}
-@media (max-width: 540px) {
-  .mobile-app .app-shell [data-comic-sources]:not([data-mobile-source]) .library-header-heading { min-height: 60px; padding-block: 7px; }
-  .mobile-app [data-comic-sources] h1 { font-size: 21px; }
-  .comic-source-start > img { width: 143px; }
-  .comic-source-start h2 { font-size: 21px; }
-  .comic-source-choices button { gap: 13px; padding: 18px 16px; }
-  .comic-source-choices button + button::before { inset-inline: 70px 16px; }
-  .comic-source-choices svg:first-child { width: 41px; height: 41px; padding: 8px; }
-}
-@media (max-width: 360px) {
-  .comic-source-choices button { gap: 9px; padding: 14px 12px; }
-  .comic-source-choices button + button::before { inset-inline: 62px 12px; }
-  .comic-current-source { gap: 5px; font-size: 14px; }
-  .comic-current-source button { padding-inline: 4px; font-size: 13px; }
+  [data-comic-sources]:not([data-mobile-source]) .comic-library-summary { flex-wrap: wrap; }
+  [data-comic-sources]:not([data-mobile-source]) .comic-library-summary strong { flex-basis: 100%; }
 }
 @media (max-height: 520px) and (max-width: 539px) {
   .mobile-app [data-comic-sources] .library-page-header { max-height: min(68dvh, 100% - 65px); }
 }
-@media (max-height: 520px) and (orientation: portrait) {
+@media (max-height: 630px) and (orientation: portrait) {
   .voice-comic-page .voice-comic-library:has(> .comic-source-start) { padding-block: 10px; }
   .comic-source-start > img { width: 110px; }
-  .comic-source-start h2 { margin: 8px 0 14px; }
+  .comic-setup-body h2 { margin: 12px 0 10px; }
+  .comic-setup-body .comic-metadata { padding-top: 12px; margin-top: 18px; }
+  .comic-setup-body .voice-comic-primary-button { margin-top: 14px; }
 }
 @media (max-height: 520px) and (orientation: landscape) {
   .voice-comic-page .voice-comic-library:has(> .comic-source-start) { padding-block: 8px; }
   .comic-source-start > img { display: none; }
   .comic-source-start h2 { margin: 4px 0 12px; font-size: 19px; }
-  .comic-source-choices button { padding-block: 9px; }
+  .comic-setup-body p { font-size: 13px; line-height: 1.45; }
+  .comic-setup-body .voice-comic-primary-button { margin-top: 8px; }
+  .comic-setup-body .comic-metadata { padding-top: 8px; margin-top: 10px; }
   .mobile-app .app-shell [data-comic-sources] .library-header-heading { min-height: 46px; padding-block: 0; }
   .mobile-app [data-comic-sources] .library-header-toolbar { padding-block: 4px; }
-  .comic-source-bar { gap: 10px; }
-  .comic-source-switch { width: min(280px, 100%); }
 }
 @media (orientation: landscape) and (min-width: 460px) and (max-height: 520px) {
   .comic-source-start {
@@ -251,9 +155,11 @@
   .mobile-app [data-comic-sources] .library-page-header:has(.mobile-filter[aria-expanded=true]) { max-height: min(70dvh, 100% - 65px); }
   .mobile-app [data-comic-sources] .mobile-filter ~ .library-header-controls .library-header-segments { width: auto; flex: 1; }
 }
-@media (orientation: landscape) and (max-height: 260px) {
+@media (orientation: landscape) and (max-height: 350px) {
   .comic-source-start h2 { margin: 0 0 6px; }
-  .comic-source-choices button { padding-block: 6px; }
+  .comic-setup-body .comic-metadata { padding-block: 6px 0; margin-top: 8px; }
+}
+@media (orientation: landscape) and (max-height: 260px) {
   .mobile-app .voice-comic-page:focus-within:has(.library-header-search) .comic-version-count { display: none; }
 }
 .voice-comic-page .library-header-notice { overflow-wrap: anywhere; }
@@ -287,7 +193,6 @@
   padding: 0 18px 10px;
 }
 .comic-source-content section { padding: 16px 0 8px; }
-.comic-source-content section + section { border-top: 1px solid var(--fs-border); }
 .comic-source-content h4 { margin: 0 0 5px; font-size: 16px; }
 .comic-source-panel .comic-source-content small { font-size: 13px; margin: 0; }
 .comic-source-action {

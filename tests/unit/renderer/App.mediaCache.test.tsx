@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "../../../src/renderer/App";
+import { openOnlineLibrary } from "./openOnlineLibrary";
 import { channels } from "../../../src/main/ipc/channels";
 import type { LibraryRootSummary, LibraryWorkSummary } from "../../../src/shared/types";
 import type { PlayerBarProps } from "../../../src/renderer/components/PlayerBar";
@@ -90,7 +91,7 @@ describe("App media cache feedback", () => {
     let fail!: (error: Error) => void;
     installBridge(() => new Promise<string>((_, reject) => { fail = reject; }), true);
     render(<App />);
-    fireEvent.click(screen.getByRole("button", { name: "Kikoeru" }));
+    openOnlineLibrary("Kikoeru");
     await screen.findByText(/服务器连接失败/, {}, { timeout: 2500 });
     await act(async () => { fail(new Error("缓存不可用")); });
     expect(screen.queryByText(warning)).toBeNull();

@@ -59,6 +59,7 @@ for (const file of ['MainActivity', 'KumaApplication', 'KumaAudio', 'KumaAudioSe
 }
 copy('kuma_network.xml', 'res/xml')
 copy('kuma_audio.xml', 'res/drawable')
+copy('kuma_requirements.xml', 'res/layout')
 copy('../icons/icon.png', 'res/drawable-nodpi', 'kuma_icon.png')
 
 const gradle = join(main, '..', '..', 'build.gradle.kts')

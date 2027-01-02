@@ -46,6 +46,23 @@
   text-overflow: ellipsis;
 }
 .fs-connection svg { flex: none; }
+.fs-connection > span { overflow: hidden; text-overflow: ellipsis; }
+/* Keep both status and count inside the height of the source tabs. */
+:root:not(.mobile-app) .fs-library-view .library-switcher + .library-header-identity .library-header-meta {
+  flex-wrap: wrap;
+  gap: 2px 19px;
+  overflow: hidden;
+}
+:root:not(.mobile-app) .fs-library-view .library-switcher + .library-header-identity .library-header-meta > span + span {
+  position: relative;
+}
+:root:not(.mobile-app) .fs-library-view .library-switcher + .library-header-identity .library-header-meta > span + span::before {
+  position: absolute;
+  left: -10px;
+}
+@media (max-width: 1050px) {
+  :root:not(.mobile-app) .library-switcher ~ .library-header-actions .library-account-name { max-width: 102px; }
+}
 .fs-connection.fs-online i {
   flex: none;
   width: 8px;
@@ -102,6 +119,7 @@
 }
 
 .fs-work-card {
+  --cover-action-inset: 2px;
   position: relative;
   min-width: 0;
   border-radius: var(--fs-radius-md);
@@ -136,20 +154,28 @@
 .fs-work-cover { transition: transform 260ms var(--fs-ease); }
 :where(html[data-mouse-hover]) .fs-work-card:hover .fs-work-cover { transform: scale(1.04); }
 
+/* Both corners have a 34px circle inside a 44px hit target. */
+.fs-work-card :is(.work-favorite, .fs-quick-play) {
+  top: var(--cover-action-inset);
+  width: 44px;
+  height: 44px;
+  border: 5px solid transparent;
+  background-clip: padding-box;
+}
+.fs-work-card .work-favorite {
+  left: var(--cover-action-inset);
+  box-shadow: none;
+}
+:where(.fs-work-card) .work-favorite { background-color: #191523c9; }
 .fs-quick-play {
   position: absolute;
   display: grid;
   place-items: center;
-  right: 9px;
-  top: 9px;
-  width: 34px;
-  min-height: 38px;
+  right: var(--cover-action-inset);
   padding: 0;
   border-radius: 50%;
-  border: none;
-  background: var(--fs-play);
+  background-color: var(--fs-play);
   color: var(--fs-on-play);
-  box-shadow: 0 3px 12px rgb(0 0 0 / 35%);
   opacity: 0;
   transform: translateY(5px);
   transition: transform 160ms var(--fs-ease), opacity 140ms, background-color 140ms;
@@ -183,14 +209,8 @@
 /* Keep both controls in place when a desktop alternates between touch and mouse. */
 @media (any-pointer: coarse) {
   :where(html:not(.mobile-app)) .fs-work-card .fs-quick-play {
-    top: 2px;
-    right: 2px;
-    width: 44px;
-    height: 44px;
-    border: 5px solid transparent;
-    background: #191523c9 padding-box;
+    background-color: #191523c9;
     color: white;
-    box-shadow: none;
     opacity: 1;
     transform: none;
     pointer-events: auto;
@@ -198,6 +218,8 @@
   :where(html:not(.mobile-app)) .fs-work-card:has(.fs-quick-play) .fs-caption-badge { right: 48px; }
 }
 @media not (any-pointer: coarse) {
+  :where(html:not(.mobile-app)) .fs-work-card { --cover-action-inset: 4px; }
+  :where(html:not(.mobile-app)) .fs-quick-play { filter: drop-shadow(0 3px 6px rgb(0 0 0 / 35%)); }
   :where(html[data-mouse-hover]:not(.mobile-app)) .fs-work-card:hover:has(.fs-quick-play) .fs-caption-badge,
   :where(html:not(.mobile-app)) .fs-work-card:has(:focus-visible):has(.fs-quick-play) .fs-caption-badge,
   :where(html:not(.mobile-app)) .fs-work-card:has(.fs-quick-play[aria-busy="true"]) .fs-caption-badge { opacity: 0; }

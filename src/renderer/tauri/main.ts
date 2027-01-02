@@ -33,14 +33,15 @@ function setVideoStatusBarHidden(hidden: boolean) {
 }
 const bridge: RendererApi = {
   openReleases: () => request("app:update", { op: "releases" }),
-  appUpdates: platform === "darwin" || platform === "win32" || platform === "android" ? {
+  appUpdates: platform === "darwin" || platform === "win32" || mobile ? {
     allowAutomaticCheck: import.meta.env.PROD,
+    onResume: platform === "ios" ? listener => subscribe("kuma:resumed", listener) : undefined,
     currentVersion: () => request("app:version"),
     cancelCheck: channel => request("app:update", { op: "cancelCheck", channel, id: checkId }),
     hasBetaCode: () => request("app:update", { op: "hasCode", channel: "beta" }),
     check: (channel, code) => request("app:update", { op: "check", channel, id: ++checkId, ...(channel === "beta" && code ? { code } : {}) }),
     open: (channel, { version, build }) => request("app:update", { op: "open", channel, version, build }),
-    installer: {
+    installer: platform === "ios" ? null : {
       kind: platform === "android" ? "android" : "desktop",
       download: (channel, { version, build }) => request("app:update", { op: "download", channel, version, build }),
       cancel: channel => request("app:update", { op: "cancel", channel }),

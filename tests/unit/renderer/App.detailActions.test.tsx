@@ -1,6 +1,8 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import App from "../../../src/renderer/App";
+import { openPlaylist } from "./openLibrarySection";
+import { openOnlineLibrary } from "./openOnlineLibrary";
 import { channels } from "../../../src/main/ipc/channels";
 import type { LibraryCollectionSummary } from "../../../src/shared/types";
 
@@ -26,6 +28,7 @@ function install(asmr = false, failFirst = false, delayed?: {
     metadataJson: {provider:"kikoeru", kikoeruWorkId: "42", durationMs: 156000, voiceActors:["小林"], extra: "do-not-copy"},
   };
   let lists: LibraryCollectionSummary[] = [{id: 2,name:"雨声",workIds:delayed?.member ? [work.id] : []}];
+  let indexed = !!delayed?.member;
   let listReads = 0;
   let workReads = 0;
   const invoke = vi.fn(async (channel: string, payload?: unknown) => {
@@ -38,10 +41,14 @@ function install(asmr = false, failFirst = false, delayed?: {
         if (listReads === delayed?.read) await delayed.lists;
         return snapshot;
       }
-      case channels.libraryListWorks:
+      case channels.libraryListWorks: {
+        // Opening 播放列表 reads the index before the user switches to 自建列表.
+        // Capture it before a delayed read so a later addition cannot alter that snapshot.
+        const snapshot = indexed ? [work] : [];
         if (++workReads === delayed?.read) await delayed.works;
         else if (delayed && workReads === delayed.read + 1) await delayed.nextWorks?.();
-        return delayed?.member ? [work] : [];
+        return snapshot;
+      }
       case channels.playbackRememberWork:
         if (delayed?.remember) await delayed.remember;
         return {ok: true, lastPlayedAt: "2026-12-30T10:20:00Z"};
@@ -74,6 +81,7 @@ function install(asmr = false, failFirst = false, delayed?: {
         if (failFirst) { failFirst = false; throw new Error("列表暂时不可用"); }
         const input = payload as {workId: string;collectionId?:number;newName?:string};
         const id = input.collectionId ?? 3;
+        indexed = true;
         if (input.newName) lists = [...lists, {id,name:input.newName,workIds:[]}];
         lists = lists.map(list => list.id === id ? {...list,workIds:[input.workId]} : list);
         return {ok:true, added:true, collectionId:id};
@@ -83,8 +91,7 @@ function install(asmr = false, failFirst = false, delayed?: {
   });
   window.dlsitePlayer = { isTauri:true, invoke:invoke as Window["dlsitePlayer"]["invoke"], on:()=>()=>{} };
   render(<App />);
-  fireEvent.click(screen.getByRole("button", { name: asmr ? "ASMR.ONE" : "Kikoeru" }));
-  return {invoke,work};
+  return {invoke,work, clearIndex: () => { indexed = false; }};
 }
 
 beforeEach(() => {
@@ -95,6 +102,7 @@ afterEach(() => { vi.restoreAllMocks(); localStorage.clear(); });
 
 it.each([true,false])("adds a never-played online work to a local collection, asmr=%s", async asmr => {
   const {invoke,work} = install(asmr);
+  openOnlineLibrary(asmr ? "ASMR.ONE" : "Kikoeru");
   const card = await screen.findByRole("button",{name:"选择作品 林间小路"});
   expect(card).not.toHaveAttribute("title");
   expect(card.querySelector(".fs-cover-frame [title]")).toBeNull();
@@ -117,15 +125,17 @@ it.each([true,false])("adds a never-played online work to a local collection, as
   const dialog = within(screen.getByRole("dialog",{name:"添加到 Kuma 播放列表"}));
   expect(dialog.getByRole("button",{name:"已加入 雨声"})).toBeDisabled();
   fireEvent.click(dialog.getByRole("button",{name:"关闭列表选择"}));
+  openPlaylist("自建列表");
   fireEvent.click(screen.getByRole("button",{name:"雨声"}));
   expect(await screen.findByRole("button",{name:"打开作品 林间小路"})).toBeVisible();
-  fireEvent.click(screen.getByRole("button",{name:"最近播放"}));
+  fireEvent.click(screen.getByRole("button",{name:"播放列表"}));
   await screen.findByRole("region", { name: "快速开始" });
   expect(screen.queryByRole("button",{name:"打开作品 林间小路"})).toBeNull();
 });
 
 it("keeps a failed create-and-add editable and commits a trimmed name without leaving details", async () => {
   const {invoke,work} = install(false,true);
+  openOnlineLibrary("Kikoeru");
   fireEvent.click(await screen.findByRole("button",{name:"选择作品 林间小路"}));
   fireEvent.click(await screen.findByRole("button",{name:"添加到 Kuma 播放列表"}));
   const field = screen.getByRole("textbox",{name:"新列表名称"});
@@ -136,30 +146,37 @@ it("keeps a failed create-and-add editable and commits a trimmed name without le
   expect(await screen.findByRole("alert")).toHaveTextContent("列表暂时不可用");
   expect(field).toHaveValue("  睡前听  ");
   fireEvent.click(save);
-  await screen.findByRole("button",{name:"睡前听"});
-  expect(screen.queryByRole("dialog")).toBeNull();
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   expect(screen.getByRole("region",{name:"作品详情"})).toBeVisible();
   expect(invoke).toHaveBeenCalledWith(channels.collectionAddWork, expect.objectContaining({workId:work.id,newName:"睡前听"}));
+  openPlaylist("自建列表");
+  expect(await screen.findByRole("button",{name:"睡前听"})).toBeVisible();
 });
 
 it.each(["lists", "works"] as const)("启动读取 %s 晚到时仍显示旧列表、新建列表及刚加入的未播放作品", async delayed => {
   const gate = holdRead();
-  const {invoke} = install(false, false, {read: 1, [delayed]: gate.promise});
+  const history = holdRead();
+  const {invoke} = install(false, false, {read: 1, [delayed]: gate.promise, nextWorks: () => history.promise});
+  openOnlineLibrary("Kikoeru");
   fireEvent.click(await screen.findByRole("button", {name: "选择作品 林间小路"}));
   fireEvent.click(await screen.findByRole("button", {name: "添加到 Kuma 播放列表"}));
   fireEvent.change(screen.getByRole("textbox", {name: "新列表名称"}), {target: {value: "睡前听"}});
   fireEvent.click(screen.getByRole("button", {name: "新建并添加"}));
-  await screen.findByRole("button", {name: "睡前听"});
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   await gate.release();
+  openPlaylist("自建列表");
   expect(screen.getByRole("button", {name: "雨声"})).toBeVisible();
   fireEvent.click(screen.getByRole("button", {name: "睡前听"}));
   expect(await screen.findByRole("button", {name: "打开作品 林间小路"})).toBeVisible();
+  await history.release();
+  expect(screen.getByRole("button", {name: "打开作品 林间小路"})).toBeVisible();
   expect(invoke.mock.calls.filter(([c]) => c === channels.collectionList)).toHaveLength(1);
 });
 
 it.each([false, true])("移除作品只看写入结果，迟到的刷新不能改写列表，移除失败 %s", async removeFails => {
   const gate = holdRead();
   const {invoke, work} = install(false, false, {read: 2, lists: gate.promise, member: true, removeFails});
+  openPlaylist("自建列表");
   fireEvent.click(await screen.findByRole("button", {name: "雨声"}));
   fireEvent.click(screen.getByTitle("刷新列表及作品资料"));
   fireEvent.click(await screen.findByRole("button", {name: "管理列表 林间小路"}));
@@ -173,18 +190,21 @@ it.each([false, true])("移除作品只看写入结果，迟到的刷新不能�
 
 it("刷新过程中加入已有列表的未播放作品不会被旧列表或旧索引覆盖", async () => {
   const gate = holdRead();
-  const {invoke} = install(false, false, {read: 2, lists: gate.promise, works: gate.promise});
+  const {invoke, clearIndex} = install(false, false, {read: 2, lists: gate.promise, works: gate.promise});
+  openPlaylist("自建列表");
   fireEvent.click(await screen.findByRole("button", {name: "雨声"}));
   fireEvent.click(screen.getByTitle("刷新列表及作品资料"));
-  fireEvent.click(screen.getByRole("button", {name: "Kikoeru"}));
+  openOnlineLibrary("Kikoeru");
   fireEvent.click(await screen.findByRole("button", {name: "选择作品 林间小路"}));
   fireEvent.click(await screen.findByRole("button", {name: "添加到 Kuma 播放列表"}));
   fireEvent.click(screen.getByRole("button", {name: "加入 雨声"}));
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   await gate.release();
+  openPlaylist("自建列表");
   fireEvent.click(screen.getByRole("button", {name: "雨声"}));
   expect(await screen.findByRole("button", {name: "打开作品 林间小路"})).toBeVisible();
   expect(invoke.mock.calls.filter(([c]) => c === channels.collectionList)).toHaveLength(2);
+  clearIndex();
   fireEvent.click(screen.getByTitle("刷新列表及作品资料"));
   await waitFor(() => expect(screen.queryByRole("button", {name: "打开作品 林间小路"})).toBeNull());
 });
@@ -192,10 +212,11 @@ it("刷新过程中加入已有列表的未播放作品不会被旧列表或旧�
 it.each(["重命名", "删除列表"])("手动刷新后%s，迟到的旧名称和已删列表不会重新出现", async action => {
   const gate = holdRead();
   install(false, false, {read: 2, lists: gate.promise});
-  const target = await screen.findByRole("button", {name: "雨声"});
-  fireEvent.click(target);
+  openPlaylist("自建列表");
+  fireEvent.click(await screen.findByRole("button", {name: "雨声"}));
   fireEvent.click(screen.getByTitle("刷新列表及作品资料"));
-  fireEvent.contextMenu(target);
+  fireEvent.click(screen.getByRole("button", {name: "返回自建列表"}));
+  fireEvent.contextMenu(screen.getByRole("button", {name: "雨声"}));
   fireEvent.click(screen.getByRole("menuitem", {name: action}));
   if (action === "重命名") {
     fireEvent.change(screen.getByLabelText("列表名称"), {target: {value: "夜雨"}});
@@ -212,11 +233,13 @@ it.each(["重命名", "删除列表"])("手动刷新后%s，迟到的旧名称�
 it("新建列表后手动刷新并删除原列表，启动读取晚到不会恢复已删列表", async () => {
   const gate = holdRead();
   install(false, false, {read: 1, lists: gate.promise});
+  openPlaylist("自建列表");
   fireEvent.click(screen.getByRole("button", {name: "新建列表"}));
-  fireEvent.change(screen.getByLabelText("列表名称"), {target: {value: "睡前听"}});
-  fireEvent.click(screen.getByRole("button", {name: "创建列表"}));
-  await screen.findByRole("button", {name: "睡前听"});
+  fireEvent.change(screen.getByLabelText("新列表名称"), {target: {value: "睡前听"}});
+  fireEvent.click(screen.getByRole("button", {name: "创建"}));
+  await screen.findByRole("heading", {name: "睡前听"});
   fireEvent.click(screen.getByTitle("刷新列表及作品资料"));
+  fireEvent.click(screen.getByRole("button", {name: "返回自建列表"}));
   fireEvent.contextMenu(await screen.findByRole("button", {name: "雨声"}));
   fireEvent.click(screen.getByRole("menuitem", {name: "删除列表"}));
   fireEvent.click(screen.getByRole("button", {name: "确认删除"}));
@@ -229,7 +252,7 @@ it("新建列表后手动刷新并删除原列表，启动读取晚到不会恢�
 it("启动时刷新最近播放失败会结束等待，后到的启动结果不会再次进入加载状态", async () => {
   const initial = holdRead();
   install(false, false, {read: 1, works: initial.promise, nextWorks: async () => { throw new Error("索引读取失败"); }});
-  fireEvent.click(screen.getByRole("button", {name: "最近播放"}));
+  fireEvent.click(screen.getByRole("button", {name: "播放列表"}));
   await screen.findByText("索引读取失败");
   expect(screen.queryByText("正在读取播放记录…")).toBeNull();
   await initial.release();
@@ -248,6 +271,7 @@ it.each(["新加入列表", "未收藏", "已在列表", "先存进度", "索引
   vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
   const {invoke} = install(false, false, {read: 1, works: initial.promise, nextWorks: () => next.promise,
     member: state === "已在列表", remember: remember?.promise});
+  openOnlineLibrary("Kikoeru");
   fireEvent.click(await screen.findByRole("button", {name: "选择作品 林间小路"}));
   if (state === "新加入列表") {
     fireEvent.click(await screen.findByRole("button", {name: "添加到 Kuma 播放列表"}));
@@ -264,7 +288,7 @@ it.each(["新加入列表", "未收藏", "已在列表", "先存进度", "索引
   if (state === "先存进度") await remember!.release();
   await initial.release();
   if (state === "索引先到") await remember!.release();
-  fireEvent.click(screen.getByRole("button", {name: "最近播放"}));
+  fireEvent.click(screen.getByRole("button", {name: "播放列表"}));
   expect(screen.getByRole("button", {name: "打开作品 林间小路"})).toHaveAccessibleDescription("播放进度 75%");
   await next.release();
   expect(screen.queryByRole("button", {name: "打开作品 林间小路"})).toBeNull();

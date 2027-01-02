@@ -73,7 +73,11 @@ try {
   });
   await page.addStyleTag({ content: bundle.outputFiles.find(f => f.path.endsWith(".css")).text });
   await page.addScriptTag({ content: bundle.outputFiles.find(f => f.path.endsWith(".js")).text });
-  for (const name of ["Kikoeru", "选择作品 海岸", "播放音轨 1.wav"]) {
+  await page.locator(".sidebar").getByRole("button", { name: "在线库", exact: true }).click();
+  const sources = page.getByRole("group", { name: "在线库来源" });
+  await sources.getByRole("button", { name: "ASMR.ONE", pressed: true }).waitFor();
+  await sources.getByRole("button", { name: "Kikoeru" }).click();
+  for (const name of ["选择作品 海岸", "播放音轨 1.wav"]) {
     await page.getByRole("button", { name, exact: true }).click();
   }
   const rounds = 24;

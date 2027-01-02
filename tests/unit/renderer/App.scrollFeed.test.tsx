@@ -2,6 +2,8 @@ import { onlineManager } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import App from "../../../src/renderer/App";
+import { openPlaylist } from "./openLibrarySection";
+import { openOnlineLibrary } from "./openOnlineLibrary";
 import { channels } from "../../../src/main/ipc/channels";
 import type { LibraryWorkSummary } from "../../../src/shared/types";
 import { readPageSize, savePageSize } from "../../../src/renderer/hooks/useLibraryPageSize";
@@ -186,7 +188,7 @@ it("searches unseen works and tags without consuming the normal cursor", async (
 
 it.each([false, true])("只恢复当前页最后一次筛选，已有索引时离线也能换条件（移动端 %s）", async mobile => {
   const { calls } = install({ mobile });
-  const tab = { name: mobile ? "漫画" : "音声漫画" };
+  const tab = { name: "音声漫画" };
   fireEvent.click(await screen.findByRole("button", tab));
   await screen.findByText("漫画作品1");
   try {
@@ -194,7 +196,7 @@ it.each([false, true])("只恢复当前页最后一次筛选，已有索引时�
     fireEvent.click(screen.getByRole("button", { name: "日文原版" }));
     fireEvent.click(screen.getByRole("button", { name: "汉化版" }));
     expect(screen.getByText("等待联网")).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: mobile ? "播放列表" : "最近播放" }));
+    fireEvent.click(screen.getByRole("button", { name: "播放列表" }));
     await act(async () => { fireEvent(window, new Event("online")); });
     expect(calls.map(row => row.mode)).toEqual(["page"]);
     fireEvent.click(screen.getByRole("button", tab));
@@ -223,6 +225,7 @@ it.each([12, 20, 40, 60])("keeps saved page size %i and skips a disabled comic s
 
 it("resolves a collection member outside the first batch", async () => {
   const {calls} = install({collected:true});
+  openPlaylist("自建列表");
   fireEvent.click(await screen.findByRole("button", {name:"未浏览收藏"}));
   await screen.findByText("漫画作品65");
   expect(calls.some(r => r.mode === "selection" && r.ids?.includes(works[64].id))).toBe(true);
@@ -230,6 +233,7 @@ it("resolves a collection member outside the first batch", async () => {
 
 it("does not mark an offline comic collection as successfully refreshed", async () => {
   install({collected:true, indexFailure:true});
+  openPlaylist("自建列表");
   fireEvent.click(await screen.findByRole("button", {name:"未浏览收藏"}));
   await screen.findByText(/漫画暂时无法读取/);
   fireEvent.click(screen.getByRole("button", {name:"刷新"}));
@@ -248,7 +252,7 @@ it("keeps a failed catalog request distinct from the ASMR latency measurement", 
 
 it.each([[1, "Kikoeru"], [2, "ASMR.ONE"]] as const)("来源 %i 打开详情时失去授权，收起旧详情并停止后台重读", async (expireOnOpen, name) => {
   const { remote } = install({ expireOnOpen });
-  fireEvent.click(await screen.findByRole("button", { name }));
+  openOnlineLibrary(name);
   fireEvent.click(await screen.findByRole("button", { name: "选择作品 上次可读的作品" }));
   const login = await screen.findByRole("button", { name: "重新登录" });
   expect(screen.queryByText("上次可读的作品")).toBeNull();
@@ -256,7 +260,7 @@ it.each([[1, "Kikoeru"], [2, "ASMR.ONE"]] as const)("来源 %i 打开详情时�
   fireEvent.click(login);
   if (name === "ASMR.ONE") await screen.findByLabelText("ASMR.ONE 服务器地址");
   else await screen.findByRole("button", { name: "编辑Kikoeru 服务器" });
-  fireEvent.click(screen.getByRole("button", { name }));
+  openOnlineLibrary(name);
   expect(await screen.findByRole("button", { name: "重新登录" })).toBeVisible();
   expect(remote.filter(args => args.rootId === expireOnOpen)).toHaveLength(1);
 });

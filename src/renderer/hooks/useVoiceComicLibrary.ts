@@ -76,11 +76,11 @@ export function useVoiceComicLibrary({ enabled, showCatalog, showRecent, showCon
     return collectionIds.filter((id) => !saved.has(id));
   }, [collectionIds, recent.data]);
   const needsCatalog = missingInHistory.length > 0 && recent.isFetched && !recent.isFetching;
-  const folders = useLocalComicFolders(enabled);
+  const folders = useLocalComicFolders(enabled, showCatalog);
   const supportsLocal = !!batchSize && folders.supported;
   const hasFolders = supportsLocal && folders.index.roots.length > 0;
   // A removed last folder must not leave a saved remote library hidden.
-  const preferLocal = supportsLocal && folders.preferred && (hasFolders || folders.loading);
+  const preferLocal = supportsLocal && (folders.previewLocal ?? (folders.preferred && (hasFolders || folders.loading)));
   const localMember = collectionIds.some(isLocalComicId);
   const lookupLocal = needsCatalog && missingInHistory.some(isLocalComicId);
   const lookupRemote = needsCatalog && missingInHistory.some(id => !isLocalComicId(id));
@@ -89,7 +89,8 @@ export function useVoiceComicLibrary({ enabled, showCatalog, showRecent, showCon
   const remote = usePagedVoiceComics(enabled, batchSize, collectionIds,
     (!preferLocal && (!window.dlsitePlayer?.isMobile || showCatalog)) || lookupRemote,
     detail, showCatalog && !preferLocal, lookupRemote ? missingInHistory : []);
-  const useLocal = supportsLocal && (!enabled || preferLocal || remote.unconfigured || (remote.failed && !remote.sourceId));
+  const useLocal = supportsLocal && (folders.previewLocal ??
+    (!enabled || preferLocal || remote.unconfigured || (remote.failed && !remote.sourceId)));
   const local = usePagedVoiceComics(enabled && hasFolders, batchSize, collectionIds,
     (useLocal && showCatalog) || lookupLocal || (localMember && !window.dlsitePlayer?.isMobile),
     detail, showCatalog && useLocal, lookupLocal ? missingInHistory : [], true);

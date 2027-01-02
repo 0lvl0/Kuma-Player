@@ -22,27 +22,31 @@ function UpdateTitle({ version }: { version: ReactNode }) {
 
 const releasesUrl = "https://github.com/0lvl0/Kuma-Player/releases";
 
-function ManualUpdates({ version }: { version: ReactNode }) {
+function ReleasesLink() {
   const [failed, setFailed] = useState(false);
-  const { platform, openReleases } = window.dlsitePlayer;
+  const { openReleases } = window.dlsitePlayer;
+  return <>
+    <a className="updates-link" href={releasesUrl} target="_blank" rel="noopener noreferrer"
+      onClick={event => {
+        if (!openReleases) return;
+        event.preventDefault();
+        setFailed(false);
+        void openReleases().catch(() => setFailed(true));
+      }}>
+      GitHub Releases <ArrowSquareOut size={17} aria-hidden="true" />
+    </a>
+    {failed && <p role="alert" className="settings-error">无法打开发布页，请复制链接到浏览器打开。<br />{releasesUrl}</p>}
+  </>;
+}
+
+function ManualUpdates({ version }: { version: ReactNode }) {
   return (
     <section className="settings-card settings-connection-card software-updates" aria-labelledby="updates-heading">
       <div className="updates-row">
         <UpdateTitle version={version} />
-        <a className="updates-link" href={releasesUrl} target="_blank" rel="noopener noreferrer"
-          onClick={event => {
-            if (!openReleases) return;
-            event.preventDefault();
-            setFailed(false);
-            void openReleases().catch(() => setFailed(true));
-          }}>
-          GitHub Releases <ArrowSquareOut size={17} aria-hidden="true" />
-        </a>
+        <ReleasesLink />
       </div>
-      <p className="settings-field-hint">{platform === "ios"
-        ? "下载 IPA，用自己的 Apple 账户自签名后侧载安装。覆盖更新时，请沿用原账户和应用标识。"
-        : "此平台不支持应用内更新，请在发布页查看可用的安装包和安装说明。"}</p>
-      {failed && <p role="alert" className="settings-error">无法打开发布页，请复制链接到浏览器打开。<br />{releasesUrl}</p>}
+      <p className="settings-field-hint">此平台不支持应用内更新，请在发布页查看可用的安装包和安装说明。</p>
     </section>
   );
 }
@@ -86,7 +90,7 @@ function CodeInput({ updates, replacing, saving }: { updates: Updates; replacing
 function UpdateCard({ updates, version }: { updates: Updates; version: ReactNode }) {
   const { automatic, channel, busy, checked, release, ready, androidPrompt, progress, restart, error, access, historical, retained, probing } =
     useSyncExternalStore(updates.subscribe, updates.read);
-  const { android } = updates;
+  const { android, manual } = updates;
   const beta = channel === "beta";
   const canCheck = !beta || access === "saved";
   useEffect(() => () => updates.editCode(false), [updates]);
@@ -109,8 +113,10 @@ function UpdateCard({ updates, version }: { updates: Updates; version: ReactNode
     : probing ? "正在后台检查更新，可随时切换渠道。"
     : historical && retained ? "上次已下载，继续前会核对版本及本机缓存。缓存最多保留 7 天。"
     : historical ? "这是上次检查的结果，继续前会重新确认版本。"
+    : release && manual ? ""
     : release && android ? "在应用内下载 APK 并校验，安装需在系统中确认。"
     : release ? "安装前会保存播放位置。如遇系统安全提示，请先核对来源和版本。"
+    : checked && manual ? (beta ? "测试版暂无更新。" : "正式版暂无更新。")
     : checked ? (beta ? "测试版暂无更新。" : "正式版暂无更新。测试版本请切换到「测试版」查看。")
     : "";
 
@@ -144,7 +150,8 @@ function UpdateCard({ updates, version }: { updates: Updates; version: ReactNode
             onClick={() => updates.editCode(true)}>更换访问码</button>}
         </div>
         : <CodeInput updates={updates} replacing={access === "editing"} saving={busy === "saving"} />)}
-      {canCheck && release && <div className="updates-notes">
+      {canCheck && release && <div className="updates-notes" aria-live="polite">
+        {manual && !historical && <span className="updates-available">有新版本</span>}
         <strong>{channel === "beta" ? "测试版" : "正式版"} {release.version} · Build {release.build}</strong>
         {release.notes && <p>{release.notes}</p>}
       </div>}
@@ -159,17 +166,21 @@ function UpdateCard({ updates, version }: { updates: Updates; version: ReactNode
         <button type="button" className="settings-secondary-button" onClick={() => void updates.cancel()}>取消下载</button>
       </div>}
       {canCheck && release && (!busy || busy === "opening") && <div className="updates-row updates-actions">
-        <button type="button" className="settings-secondary-button"
+        <button type="button" className={manual ? "settings-save-button" : "settings-secondary-button"}
           disabled={!!busy} onClick={() => void updates.open()}>
-          <ArrowSquareOut size={17} aria-hidden="true" />手动下载
+          <ArrowSquareOut size={17} aria-hidden="true" />{manual ? "前往下载页" : "手动下载"}
         </button>
-        {!android && !ready && !retained && <button type="button" className="settings-secondary-button" disabled={!!busy}
+        {!manual && !android && !ready && !retained && <button type="button" className="settings-secondary-button" disabled={!!busy}
           onClick={() => void updates.download(false)}>仅下载</button>}
-        <button type="button" className="settings-save-button" disabled={!!busy}
+        {!manual && <button type="button" className="settings-save-button" disabled={!!busy}
           onClick={() => void (ready ? updates.install() : updates.download(true))}>
           {android ? (ready ? "继续安装" : "下载并安装")
             : ready ? "重启并安装" : retained ? "核对并重启安装" : "更新并重启"}
-        </button>
+        </button>}
+      </div>}
+      {manual && <div className="updates-sideload">
+        <p className="settings-field-hint">下载 IPA 后，沿用原 Apple 账户和应用标识，自签名后侧载安装。</p>
+        <ReleasesLink />
       </div>}
     </section>
   );

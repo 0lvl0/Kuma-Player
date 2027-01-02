@@ -1,0 +1,37 @@
+/* The directory shares the touch layout. Keep desktop rows compact so the
+   count and edit action stay aligned even when a name fills the window. */
+:root:not(.mobile-app) .mobile-list-create input {
+  border-radius: var(--fs-radius-sm);
+  font-size: 14px;
+}
+:root:not(.mobile-app) .mobile-list-row {
+  gap: 8px;
+}
+:root:not(.mobile-app) .mobile-list-open {
+  padding-block: 10px;
+}
+:root:not(.mobile-app) .mobile-list-icon {
+  width: 40px;
+  height: 40px;
+  border-radius: var(--fs-radius-md);
+}
+:root:not(.mobile-app) .mobile-list-open strong {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 15px;
+}
+:root:not(.mobile-app) .mobile-list-edit {
+  min-width: 36px;
+  min-height: 36px;
+  border-radius: var(--fs-radius-sm);
+  color: var(--fs-text-muted);
+}
+:root:not(.mobile-app) .mobile-list-row button:focus-visible { outline-offset: -2px; }
+:root:not(.mobile-app)[data-mouse-hover] .mobile-list-open:hover,
+:root:not(.mobile-app) .mobile-list-row[data-menu-open] .mobile-list-open { color: var(--fs-accent); }
+:root:not(.mobile-app)[data-mouse-hover] .mobile-list-edit:hover {
+  background: var(--fs-accent-soft);
+  color: var(--fs-accent);
+}

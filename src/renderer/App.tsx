@@ -503,9 +503,14 @@ function AppContent() {
   const [scanMode, setScanMode] = useState<"waiting" | "running" | "paused" | "stoppingScan" | "stoppingImport">("waiting");
   const scanMessage = scanMode === "stoppingScan" ? "正在停止扫描…"
     : scanMode === "stoppingImport" ? "正在停止导入…" : statusMessage;
+  // A desktop import can fail outside the comic page. Leaving that page
+  // must not promote an error already shown there to a global notification.
+  const reportComicImportError = useEffectEvent((error: string) => {
+    if (activeView !== "voice-comic") setScanMessage(error);
+  });
   useEffect(() => {
-    if (activeView !== "voice-comic" && voiceComic.local?.error) setScanMessage(voiceComic.local.error);
-  }, [activeView, voiceComic.local?.error]);
+    if (voiceComic.local?.error) reportComicImportError(voiceComic.local.error);
+  }, [voiceComic.local?.error]);
   const [reconnectingRootId, setReconnectingRootId] = useState<number | null>(null);
   const [successNotice, setSuccessNotice] = useState<{ text: string; destination?: string } | null>(null);
   const [offlineError, setOfflineError] = useState<string | null>(null);
@@ -816,9 +821,6 @@ function AppContent() {
   const downloadRoot = showKikoeru && window.dlsitePlayer?.supportsNasDownload ? kikoeruRoot : null;
   const favoriteWorks = useMemo(() => showingFavorites ? resolveFavorites(favorites.entries, allWorks, asmrRoot) : [],
     [showingFavorites, favorites.entries, allWorks, asmrRoot]);
-  const favoriteCount = useMemo(() => favorites.entries.filter(entry =>
-    entry.remote || (isVoiceComicWork(entry) ? voiceComicEnabled : historyOnly || indexedIds.has(entry.id))
-  ).length, [indexedIds, favorites.entries, voiceComicEnabled, historyOnly]);
   const resolveWorkRoot = useCallback((work: WorkSummary) => {
     if (!isKikoeruWork(work)) return null;
     if (kikoeruRoot && isWorkFromKikoeruRoot(work, kikoeruRoot)) return kikoeruRoot;
@@ -2013,7 +2015,7 @@ function AppContent() {
     else if (activeView === "settings") handleNavigate(settingsReturn, settingsReturn === settingsSource && !!(selectedWork || downloads.album));
     else if (selectedWork || downloads.album) closeWork();
     else if (activeView === "asmr-playlists") handleNavigate("asmr");
-    else if (mobile && activeCollection) handleNavigate("collections");
+    else if (activeCollection) handleNavigate("collections");
     else if (activeView !== "recent") handleNavigate("recent");
     else if (recent.manager?.editing) recent.manager.setEditing(false);
     else return false;
@@ -2188,11 +2190,11 @@ function AppContent() {
       commitCollectionEdit((lists) => lists.filter((list) => list.id !== collectionId));
       const view = `collection:${collectionId}`;
       setSearchQueries((queries) => ({ ...queries, [view]: "" }));
-      const destination = mobile ? "collections" : "library";
+      const destination = "collections";
       setActiveView((current) => current === view ? destination : current);
       setSuccessNotice({ text: `已删除列表「${managedCollection.name}」`, destination });
     }
-  }, [managedCollection, mobile, commitCollectionEdit]);
+  }, [managedCollection, commitCollectionEdit]);
 
   const addCollectionItem = useCallback(async (target: CollectionTarget, work: WorkSummary) => {
     const remote = window.dlsitePlayer?.isTauri ? remoteWorkSnapshot(work) : null;
@@ -2283,7 +2285,7 @@ function AppContent() {
 
   const viewWorks = useMemo(() => {
     if (showingOffline) return downloads.works;
-    if (mobile && offline && activeView === "library") {
+    if (offline && activeView === "library") {
       return allWorks.filter(isImportedWork);
     }
     const byId = activeCollection ? new Map(allWorks.map((work) => [work.id, work])) : null;
@@ -2292,7 +2294,7 @@ function AppContent() {
         .map((id) => byId.get(id))
         .filter((w): w is WorkSummary => w !== undefined)
       : filterWorksByView(allWorks, activeView);
-  }, [allWorks, activeView, activeCollection, showingFavorites, favoriteWorks, showingOffline, downloads.works, mobile, offline]);
+  }, [allWorks, activeView, activeCollection, showingFavorites, favoriteWorks, showingOffline, downloads.works, offline]);
   const recent = useRecentPlayback(viewWorks, activeView === "recent",
     playbackStarted && playbackTransport.playing && !playback.session?.waitingForPlay ? playbackWork?.id : undefined,
     decoderEntry, setScanMessage);
@@ -2586,7 +2588,7 @@ function AppContent() {
   const remoteLibrary = (
     <KikoeruLibraryView
       key={remoteView}
-      switcher={mobile && showKikoeru && <LibrarySwitcher group="online" current={remoteView} onNavigate={handleNavigate} />}
+      switcher={showKikoeru && <LibrarySwitcher group="online" current={remoteView} onNavigate={handleNavigate} />}
       authRequired={remote.authRequired}
       scrollFeed={remote.scrollFeed}
       asmrUsername={asmrUsername}
@@ -2638,10 +2640,10 @@ function AppContent() {
   const asmrOperation = remoteBrowse.asmr.activeTags.length ? "标签筛选" : remoteBrowse.asmr.searchQuery.trim() ? "搜索" : "作品列表";
   // Native startup reads recent works only. Root counts include unplayed
   // imports and exclude the separate download store. Never use search results.
-  const hasLocal = useMemo(() => mobile
-    ? currentLibraryRoots.some(root => root.workCount > 0) || works.some(isImportedWork)
-    : currentLibraryRoots.length > 0, [mobile, currentLibraryRoots, works]);
-  const localDestination = !offline || hasLocal ? "library" : "offline";
+  const hasDeviceWorks = useMemo(() => currentLibraryRoots.some(root => root.workCount > 0) || works.some(isImportedWork),
+    [currentLibraryRoots, works]);
+  const hasLocal = mobile ? hasDeviceWorks : currentLibraryRoots.length > 0;
+  const localDestination = !offline || hasDeviceWorks ? "library" : "offline";
   const pendingLocal = useRef<number | null>(null);
   const openLocal = () => {
     if (offline && startupConnectionPending) pendingLocal.current = navigation.current;
@@ -2892,6 +2894,9 @@ function AppContent() {
         />
       </>
     ) : null;
+  const lists = <MobileLists creating={creatingList} collections={collections}
+    onNavigate={handleNavigate} onCreate={handleCreateCollection}
+    onManage={(collection, action) => setManagedCollection({ ...collection, confirmDelete: action === "delete" })} />;
   const catalog = settings || activeView === "collections" ? null : (activeView === "voice-comic" && (voiceComicEnabled || voiceComic.local) ? (
       <VoiceComicLibraryView
         local={voiceComic.local}
@@ -2920,7 +2925,9 @@ function AppContent() {
           : voiceComic.error ? "音声漫画资料库暂不可用" : "音声漫画资料库暂无作品"}
         emptyDescription={voiceComic.isPending ? "正在读取作品封面和视频版本。"
           : voiceComic.isUnconfigured ? "填写远程音声漫画的服务地址和访问密钥。"
-          : voiceComic.error ? "检查资料库服务和网络后，可以重新连接。" : voiceComic.scan?.scanUnavailable ? "请在漫画服务端扫描作品目录。" : "首次使用时，请点击「扫描远程目录」导入作品。"}
+          : voiceComic.error ? "检查资料库服务和网络后，可以重新连接。" : voiceComic.scan?.scanUnavailable ? "请在服务器上更新漫画目录。"
+          : mobile && voiceComic.local ? "在「来源设置」中点「更新作品目录」，查找服务器上的漫画。"
+          : "点「更新作品目录」，查找服务器上的漫画。"}
       />
     ) : activeView === "asmr-playlists" ? (
       <AsmrPlaylistsView
@@ -2944,14 +2951,13 @@ function AppContent() {
     ) : (
       <LibraryGrid
         positions={libraryPositions}
-        switcher={mobile && (activeView === "recent" || showingFavorites)
+        switcher={activeView === "recent" || showingFavorites
           ? <LibrarySwitcher group="playlists" current={activeView} onNavigate={handleNavigate} />
-          : !!(mobile && offline) && (showingOffline || activeView === "library")
+          : !!offline && (showingOffline || activeView === "library")
             && <LibrarySwitcher group="local" current={activeView} onNavigate={handleNavigate} />}
         loading={showingOffline ? downloads.index.isPending
           : (loadingHistory || showingFavorites && favorites.isPending) && !filteredWorks.length}
-        onBack={mobile && activeCollection
-          ? () => dismissPage(() => handleNavigate("collections")) : undefined}
+        onBack={activeCollection ? () => dismissPage(() => handleNavigate("collections")) : undefined}
         offline={showingOffline ? {
           summary: downloads.summary,
           footer: downloads.footer,
@@ -3072,21 +3078,15 @@ function AppContent() {
 
   const appShell = (
     <AppShell
-      creatingList={creatingList}
       onInteraction={noteInteraction}
       onEnqueue={enqueueFile}
-      showOffline={!!offline}
-      onManageCollection={(collection, action) => setManagedCollection({ ...collection, confirmDelete: action === "delete" })}
       showKikoeru={showKikoeru}
       onOpenLocal={openLocal}
       showVoiceComics={voiceComicEnabled || (activeView === "voice-comic" && !!voiceComic.local)}
       activeView={activeView}
-      favoriteCount={favoriteCount}
-      collections={collections}
       notice={shellNotice}
       onDismissNotice={shellNotice?.dismiss}
       onNavigate={handleNavigate}
-      onCreateCollection={(name) => void handleCreateCollection(name)}
       playerExpanded={playerOpen}
       playerPreview={preview}
       playerImmersive={nowPlayingOpen && Boolean(playbackWork) && currentMediaType === "video"}
@@ -3152,15 +3152,17 @@ function AppContent() {
     >
       {mobile ? <DismissPane.Provider value={dismissPage}>
         <MobilePages view={settings ? settingsReturn : activeView} settings={settings} catalog={catalog} asmr={remoteLibrary} detail={detail}
-          lists={<MobileLists creating={creatingList} collections={collections}
-            onNavigate={handleNavigate} onCreate={handleCreateCollection} onManage={setManagedCollection} />}
+          lists={lists}
           stacked={!!origin} playerOpen={playerOpen} preview={preview} />
       </DismissPane.Provider> : <DesktopPages detail={detail} stacked={!!origin} playerOpen={playerOpen} settings={settings}
         catalog={<CatalogSnapshot.Provider value={keepDesktopCatalog() ? null : catalogSnapshot}>
           {keepDesktopCatalog() && isAsmrView ? <>
             <MobilePage name="index" covered={activeView === "asmr-playlists"}>{remoteLibrary}</MobilePage>
             {activeView === "asmr-playlists" && <MobilePage name="asmr-playlists" covered={false}>{catalog}</MobilePage>}
-          </> : catalog}
+          </> : keepDesktopCatalog() && (activeView === "collections" || activeCollection) ? <>
+            <MobilePage name="index" covered={!!activeCollection}>{lists}</MobilePage>
+            {activeCollection && <MobilePage name="collection" covered={false}>{catalog}</MobilePage>}
+          </> : activeView === "collections" ? lists : catalog}
         </CatalogSnapshot.Provider>} />}
       {player}
     </AppShell>

@@ -11,6 +11,7 @@ type UpdateState = {
   access: "loading" | "missing" | "saved" | "editing" | "expired" | "unknown";
   release: UpdateRelease | null;
   checked: boolean;
+  announce: boolean;
   probing: boolean;
   historical: boolean;
   retained: boolean;
@@ -30,7 +31,7 @@ const expiredCode = {
   access: "expired", error: "已保存的访问码失效，请重新输入。",
 } as const;
 const reset = {
-  busy: null, release: null, ready: false, checked: false, progress: null,
+  busy: null, release: null, ready: false, checked: false, announce: false, progress: null,
   restart: false, error: "", probing: false, historical: false, retained: false, androidPrompt: null,
 };
 
@@ -42,7 +43,8 @@ function errorMessage(error: unknown, fallback: string) {
 // Only the settings card needs each progress event. The sidebar watches a boolean.
 function createUpdates(api: AppUpdates) {
   const { installer } = api;
-  const android = installer.kind === "android";
+  const android = installer?.kind === "android";
+  const manual = installer === null;
   let state: UpdateState = {
     ...reset,
     access: "loading",
@@ -68,13 +70,20 @@ function createUpdates(api: AppUpdates) {
   // latest result, including an explicit "no update", across channel switches.
   const sessionResults = new Map<UpdateChannel, LastUpdate>();
   let active: { automatic: boolean; result: Promise<boolean> } | undefined;
-  const day = 86_400_000;
+  const interval = manual ? 3_600_000 : 86_400_000;
+  const reminderKey = (channel: UpdateChannel) => "updates.announced." + channel;
+  const releaseId = (release: UpdateRelease) => release.version + "/" + release.build;
+  function dismissReminder() {
+    if (!state.announce || !state.release) return;
+    rememberPreference(reminderKey(state.channel), releaseId(state.release));
+    set({ announce: false });
+  }
 
   function restore(channel: UpdateChannel) {
     const previous = sessionResults.get(channel) ?? lastUpdate(channel, owner);
     lastSuccess = previous?.at ?? 0;
     set({ ...reset, channel, access: "loading", release: previous?.release ?? null,
-      historical: !!previous?.release, retained: previous?.retained ?? false });
+      historical: !!previous?.release, retained: !manual && (previous?.retained ?? false) });
   }
 
   function remember() {
@@ -95,12 +104,12 @@ function createUpdates(api: AppUpdates) {
   }
 
   // One startup timer, then one due date. A failed request never consumes the
-  // daily allowance. A suspended WebView checks the due date again on resume.
+  // check interval. A suspended WebView checks the due date again on resume.
   function schedule(delay = 0) {
     window.clearTimeout(timer);
     if (!started || !automaticAllowed() || state.ready) return;
     const now = Date.now();
-    const due = lastSuccess && now >= lastSuccess ? lastSuccess + day : 0;
+    const due = lastSuccess && now >= lastSuccess ? lastSuccess + interval : 0;
     timer = window.setTimeout(() => {
       if (document.hidden || navigator.onLine === false) return;
       // Checks reschedule themselves. A transfer or download page can
@@ -165,8 +174,10 @@ function createUpdates(api: AppUpdates) {
         if (channel === "beta") rememberExpiry(false);
         lastSuccess = Date.now();
         retryDelay = retryAt = 0;
-        const cached = !android && release?.cached === true;
-        set({ ...reset, checked: true, release, ready: cached, retained: cached, access: entered ? "saved" : access });
+        const cached = installer?.kind === "desktop" && release?.cached === true;
+        const announce = manual && request.automatic && !!release && readPreference(reminderKey(channel)) !== releaseId(release);
+        if (manual && !request.automatic && release) rememberPreference(reminderKey(channel), releaseId(release));
+        set({ ...reset, checked: true, release, announce, ready: cached, retained: cached, access: entered ? "saved" : access });
         remember();
         return true;
       } catch (error) {
@@ -184,7 +195,7 @@ function createUpdates(api: AppUpdates) {
       } finally {
         if (active === request) {
           active = undefined;
-          schedule(retryDelay || (state.checked ? 0 : day));
+          schedule(retryDelay || (state.checked ? 0 : interval));
         }
       }
     })();
@@ -214,7 +225,7 @@ function createUpdates(api: AppUpdates) {
   }
 
   async function install() {
-    if (state.busy || !state.ready || !state.release) return;
+    if (!installer || state.busy || !state.ready || !state.release) return;
     set({ busy: "installing", error: "", androidPrompt: null });
     let resume: (() => void) | undefined;
     try {
@@ -230,7 +241,7 @@ function createUpdates(api: AppUpdates) {
 
   let transfer = 0;
   async function download(restart: boolean) {
-    if (state.busy || state.ready || !state.release) return;
+    if (!installer || state.busy || state.ready || !state.release) return;
     const wasRetained = state.historical && state.retained;
     if ((state.historical || active) && !await confirmRelease()) return;
     if (state.ready) {
@@ -259,7 +270,7 @@ function createUpdates(api: AppUpdates) {
   }
 
   async function cancel() {
-    if (state.busy !== "downloading") return;
+    if (!installer || state.busy !== "downloading") return;
     // Revoke permission to restart immediately, even if native verification wins the race.
     ++transfer;
     set({ busy: "cancelling", restart: false });
@@ -286,7 +297,9 @@ function createUpdates(api: AppUpdates) {
 
   return {
     check, download, install, cancel, open,
-    android,
+    android, manual, dismissReminder,
+    reminder: () => state.announce && !state.historical && state.automatic && !state.busy
+      && (state.channel === "stable" || state.access === "saved") ? state.release : null,
     subscribe(listener: () => void) {
       listeners.add(listener);
       return () => { listeners.delete(listener); };
@@ -331,7 +344,7 @@ function createUpdates(api: AppUpdates) {
           const previous = lastUpdate(state.channel, owner);
           if (previous) {
             lastSuccess = previous.at;
-            set({ historical: !!previous.release, release: previous.release, retained: previous.retained });
+            set({ historical: !!previous.release, release: previous.release, retained: !manual && previous.retained });
             if (!active) schedule();
           }
         }
@@ -345,7 +358,8 @@ function createUpdates(api: AppUpdates) {
       document.addEventListener("visibilitychange", foreground);
       window.addEventListener("online", reconnected);
       window.addEventListener("focus", foreground);
-      const unsubscribe = installer.onProgress(progress => {
+      const stopResume = api.onResume?.(foreground);
+      const unsubscribe = installer?.onProgress(progress => {
         if (state.busy === "downloading") set({ progress });
       });
       return () => {
@@ -357,6 +371,7 @@ function createUpdates(api: AppUpdates) {
         document.removeEventListener("visibilitychange", foreground);
         window.removeEventListener("online", reconnected);
         window.removeEventListener("focus", foreground);
+        stopResume?.();
         unsubscribe?.();
         if (state.busy === "downloading") void cancel();
       };
@@ -367,6 +382,7 @@ function createUpdates(api: AppUpdates) {
 export const AppUpdateContext = createContext<ReturnType<typeof createUpdates> | null>(null);
 const inactive = () => () => {};
 const noUpdate = () => false;
+const noReminder = () => null;
 
 export function useAppUpdates() {
   const [updates] = useState(() => {
@@ -375,5 +391,6 @@ export function useAppUpdates() {
   });
   useEffect(() => updates?.start(), [updates]);
   const available = useSyncExternalStore(updates?.subscribe ?? inactive, updates?.hasRelease ?? noUpdate);
-  return { updates, available };
+  const reminder = useSyncExternalStore(updates?.subscribe ?? inactive, updates?.reminder ?? noReminder);
+  return { updates, available, reminder };
 }

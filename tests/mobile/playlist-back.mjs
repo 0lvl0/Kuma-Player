@@ -77,11 +77,11 @@ async function exercise(browser, platform, width, height, { wheel = false, conne
   assert.match(await page.title(), /Kuma Player/);
   assert.equal(await page.locator("vite-error-overlay").count(), 0);
   const catalog = button("选择作品 公共作品");
-  await button(mobile ? "在线库" : "ASMR.ONE").click();
+  await button("在线库").click();
   await catalog.waitFor();
-  if (connected || width < 500) await button("ASMR.ONE 列表").click();
+  if (connected || width < 500) await button("在线列表").click();
   if (!connected) {
-    await button("登录 ASMR.ONE").click();
+    await button(width < 500 ? "登录 ASMR.ONE" : "登录").click();
     await page.getByLabel("ASMR.ONE 用户名").fill("listener");
     await page.getByLabel("ASMR.ONE 密码").fill("fixture-only");
     await button("登录并连接 ASMR.ONE").click();
@@ -118,7 +118,7 @@ async function exercise(browser, platform, width, height, { wheel = false, conne
       console.log("Passed ASMR.ONE playlist back", platform, width, "saved login");
       return;
     }
-    await button("ASMR.ONE 列表").click();
+    await button("在线列表").click();
   }
   await playlist.waitFor();
   assert.match(await directory.evaluate(el => getComputedStyle(el).touchAction), /pan-y/);
@@ -166,7 +166,7 @@ async function exercise(browser, platform, width, height, { wheel = false, conne
     assert.equal(await source.isVisible(), false);
   };
   await swipe(playlist, catalog, false);
-  await button("ASMR.ONE 列表").click();
+  await button("在线列表").click();
   await playlist.waitFor();
   if (width === 820) {
     await directory.evaluate(el => el.scrollTop = el.scrollHeight);
@@ -174,7 +174,7 @@ async function exercise(browser, platform, width, height, { wheel = false, conne
   }
   await swipe(directory, catalog);
   assert.equal(await page.evaluate(() => window.playlistRequests), 0, "Swipes should never open a playlist");
-  await button("ASMR.ONE 列表").click();
+  await button("在线列表").click();
   await playlist.click();
   await swipe(button("选择作品 个人列表作品"), playlist);
   await swipe(playlist, catalog);

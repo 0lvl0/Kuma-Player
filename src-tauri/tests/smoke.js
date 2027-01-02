@@ -17,27 +17,36 @@
   };
   const el = s => document.querySelector(s);
   const button = a => el('button[aria-label="' + a + '"]');
+  const tab = (group, label) => [...document.querySelectorAll('[aria-label="' + group + '"] button')]
+    .find(item => item.textContent === label);
   const centeredInWindow = rect => Math.abs(rect.left + rect.width / 2 - window.innerWidth / 2) < 1;
   window.addEventListener('error', e => errors.push(String(e.message)));
   window.addEventListener('unhandledrejection', e => errors.push(String(e.reason)));
   async function run() {
     await wait('UI', () => window.dlsitePlayer && el('.local-library-page'));
-    await wait('first launch shows recent playback', () => button('最近播放')?.getAttribute('aria-current') === 'page'
+    await wait('first launch shows recent playback', () => button('播放列表')?.getAttribute('aria-current') === 'page'
+      && tab('播放列表分类','最近播放')?.getAttribute('aria-pressed') === 'true'
       && el('.recent-start img')?.naturalWidth > 0 && button('连接 Kikoeru'));
     (await wait('open comic library', () => button('打开音声漫画')?.matches(':enabled') && button('打开音声漫画'))).click();
-    await wait('local and remote comic choices', () => button('本地音声漫画') && button('远程音声漫画'));
-    button('远程音声漫画').click();
+    const comicTab = name => tab('音声漫画来源',name);
+    const comicSetup = () => el('.comic-source-start .voice-comic-primary-button');
+    await wait('local comic setup page', () => comicTab('本地音声漫画')?.getAttribute('aria-pressed')==='true'
+      && comicSetup()?.textContent==='添加文件夹');
+    comicTab('远程音声漫画').click();
+    await wait('remote comic setup page', () => comicTab('远程音声漫画')?.getAttribute('aria-pressed')==='true'
+      && comicSetup()?.textContent==='连接服务' && !el('.comic-remote-dialog'));
+    comicSetup().click();
     await wait('remote comic setup opens', () => el('.comic-remote-dialog input[name="serviceUrl"]') && el('.comic-remote-dialog input[name="token"]'));
     el('.comic-remote-dialog button[aria-label="关闭"]').click();
-    await wait('cancel keeps the comic source picker', () => !el('.comic-remote-dialog') && button('本地音声漫画'));
-    button('最近播放').click();
+    await wait('cancel keeps remote setup page', () => !el('.comic-remote-dialog') && comicSetup()?.textContent==='连接服务');
+    button('播放列表').click();
     await wait('back to quick start', () => button('连接 Kikoeru'));
     check(!button('设置自建库下载'), 'no download setup required at startup');
     button('偏好设置').click();
     (await wait('optional independent service', () => button('添加下载服务'))).click();
     await wait('independent setup opens', () => el('input[name="serviceUrl"]') && el('input[name="token"]'));
     check(!el('input[name="nasDownloadMode"]') && !el('input[aria-label="启用自建库下载"]'), 'native download is built in');
-    button('最近播放').click();
+    button('播放列表').click();
     await wait('quick start restored', () => button('连接 Kikoeru'));
     const {invoke} = window.dlsitePlayer;
     const { version, build } = await invoke('app:version');
@@ -84,11 +93,11 @@
     await wait('independent download settings ready',()=>button('添加下载服务')?.matches(':enabled'));
     const showKikoeru = el('input[aria-label="显示 Kikoeru 入口"]');
     showKikoeru.click();
-    await wait('hide Kikoeru only',()=>!button('Kikoeru') && !button('添加Kikoeru 服务器') && button('ASMR.ONE'));
+    await wait('hide Kikoeru only',()=>!button('添加Kikoeru 服务器') && button('在线库'));
     el('.settings-save-notice .notice-message').click();
     await wait('acknowledge save notice',()=>!el('.settings-save-notice'));
     showKikoeru.click();
-    await wait('restore Kikoeru',()=>button('Kikoeru') && button('添加Kikoeru 服务器'));
+    await wait('restore Kikoeru',()=>button('在线库') && button('添加Kikoeru 服务器'));
     button('添加Kikoeru 服务器').click();
     await wait('connection form',()=>el('.settings-view .settings-card-footer'));
     settings.scrollTop=settings.scrollHeight;
@@ -101,8 +110,10 @@
     check(notice.innerText==='已应用修改' && centeredInWindow(toast)
       && area.bottom-toast.bottom>0 && area.bottom-toast.bottom<40,'save confirmation centered in window near bottom');
     await wait('save confirmation disappears',()=>!notice.isConnected);
-    button('本地文件夹').click();
-    await wait('back to library',()=>el('.local-library-page'));
+    button('本地音声').click();
+    await wait('empty local library opens cached works',()=>tab('本地内容','已缓存')?.getAttribute('aria-pressed')==='true');
+    tab('本地内容','本机文件').click();
+    await wait('back to library',()=>tab('本地内容','本机文件')?.getAttribute('aria-pressed')==='true');
     const rootPath = await send('smoke:fixture');
     const scan = await invoke('library:scan', { rootPath,rootType:'local',workDirectoryDepth:0 });
     check(scan.works.length===1 && scan.works[0].filesDeferred && !scan.works[0].mediaFiles.length,'native scan');
@@ -278,8 +289,12 @@
     await wait('saved from detail', async()=>!el('.detail-collection-dialog')
       && (await invoke('collection:list')).some(row=>row.name==='睡前听'&&row.workIds.includes(card.id)));
     check(!(await invoke('library:listWorks'))[0].lastPlayedAt,'list addition keeps history empty');
-    check(!rightClick(button('我喜欢的')) && !el('[role="menu"]'),'built-in favorites cannot be deleted');
-    check(!rightClick(button('睡前听')),'custom collection intercepts menu');
+    button('播放列表').click();
+    const favorites = await wait('playlist categories',()=>tab('播放列表分类','我喜欢的'));
+    check(!rightClick(favorites) && !el('[role="menu"]'),'built-in favorites cannot be deleted');
+    tab('播放列表分类','自建列表').click();
+    const savedList = await wait('custom collection in directory',()=>button('睡前听'));
+    check(!rightClick(savedList),'custom collection intercepts menu');
     (await wait('collection delete command',()=>menuItem('删除列表'))).click();
     const dialog=await wait('delete confirmation',()=>el('#delete-collection-title'));
     check(dialog.textContent.includes('睡前听') && document.activeElement.textContent==='取消','confirm only intended list');
@@ -288,11 +303,13 @@
     rightClick(button('睡前听'));
     (await wait('repeat deletion',()=>menuItem('删除列表'))).click();
     (await wait('confirm deletion',()=>el('[role="alertdialog"] .danger-button'))).click();
-    await wait('sidebar and stored collections updated',async()=>!button('睡前听')
+    await wait('directory and stored collections updated',async()=>!button('睡前听')
       && !(await invoke('collection:list')).some(row=>row.name==='睡前听'));
-    check((await invoke('library:listWorks')).some(item=>item.id===card.id) && button('播放音轨 01.wav'),
-      'delete keeps work and current detail');
+    check((await invoke('library:listWorks')).some(item=>item.id===card.id),'delete keeps work');
     el('.app-notice .notice-message')?.click();
+    button('本地音声').click();
+    (await wait('imported work opens under local files',()=>el('.work-card-main'))).click();
+    await wait('work detail still playable',()=>button('播放音轨 01.wav'));
     rightClick(button('播放音轨 01.wav'));
     (await wait('play from track menu',()=>menuItem('播放'))).click();
     const audio=await wait('audio',()=>{const a=el('audio');return a && !a.paused && a.currentTime>0.1 && a;});

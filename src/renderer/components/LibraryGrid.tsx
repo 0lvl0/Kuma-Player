@@ -375,7 +375,7 @@ export function LibraryGrid({
   };
 
   const activeCollection = collections.find((collection) => collection.id === activeCollectionId);
-  const title = activeCollection?.name ?? (mobile && mode === "library" ? "本机文件" : pageTitles[mode]);
+  const title = activeCollection?.name ?? ((switcher || mobile) && mode === "library" ? "本机文件" : pageTitles[mode]);
   const hasFilter = Boolean(searchQuery.trim() || selectedPath || metadataFilter !== "all");
   const pending = (((mobile || offline) && loading) || searchingFiles) && !works.length;
   const firstImport = mode === "library" && !activeCollection && !hasFilter && !isScanning
@@ -586,7 +586,7 @@ export function LibraryGrid({
               </>
             ) : <EmptyIcon aria-hidden="true" size={40} weight="duotone" />}
             <p>{emptyMessage}</p>
-            {activeCollection && !hasFilter && !collectionMessage && <small>在{mobile ? "" : "本地文件夹或"}最近播放中，点击作品旁的列表图标即可添加。</small>}
+            {activeCollection && !hasFilter && !collectionMessage && <small>在{mobile ? "" : "本机文件或"}最近播放中，点击作品旁的列表图标即可添加。</small>}
             {!isTimeline && !activeCollection && !hasFilter && onAddLibrary && (
               <button type="button" onClick={onAddLibrary} disabled={isClearingPendingMetadata || reconnectingRootId !== null}>
                 <FolderOpen aria-hidden="true" size={18} />{mobile ? "导入" : "添加文件夹"}

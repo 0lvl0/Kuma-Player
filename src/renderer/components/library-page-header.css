@@ -387,7 +387,7 @@
   .library-pull-action > span { transition: none; }
 }
 
-/* Grouped phone tabs share one header. Keep the source selector available
+/* Grouped libraries share one header. Keep the source selector available
    even on an empty or disconnected library, independently of search. */
 .library-switcher {
   display: flex;
@@ -435,4 +435,36 @@
     padding-block: 9px 3px;
   }
   .library-switcher { flex-basis: 100%; order: -1; }
+}
+
+:root:not(.mobile-app) .library-switcher {
+  flex: none;
+  border: 1px solid var(--fs-border);
+  background: color-mix(in srgb, var(--fs-border) 37%, transparent);
+}
+:root:not(.mobile-app) .library-switcher button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 38px;
+  gap: 6px;
+  padding: 0 18px;
+}
+:root:not(.mobile-app) .library-switcher-marker {
+  background: var(--fs-surface);
+  box-shadow: 0 0 0 1px var(--fs-border);
+}
+:root:not(.mobile-app) .library-header-heading:has(.library-switcher) {
+  flex-wrap: nowrap;
+  gap: 14px;
+  padding-block: 12px;
+}
+:root:not(.mobile-app) .library-switcher + .library-header-identity { flex-basis: 0; }
+:root:not(.mobile-app) .library-switcher ~ .library-header-actions { flex: none; }
+:root:not(.mobile-app) .library-page-header:has(.library-switcher) .library-header-search { max-width: none; }
+:root:not(.mobile-app) .library-switcher button:disabled { cursor: wait; opacity: .6; }
+:where(html[data-mouse-hover]) .library-switcher button:enabled[aria-pressed="false"]:hover { background: var(--fs-control-hover); }
+@media (max-width: 1120px) {
+  :root:not(.mobile-app) .library-switcher button { padding-inline: 10px; font-size: 14px; }
+  :root:not(.mobile-app) .library-header-heading:has(.library-switcher) { gap: 9px; }
 }

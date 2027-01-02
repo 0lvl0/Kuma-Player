@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import App from "../../../src/renderer/App";
+import { openLocalLibrary, openPlaylist } from "./openLibrarySection";
 import { channels } from "../../../src/main/ipc/channels";
 import type { LibraryWorkSummary } from "../../../src/shared/types";
 
@@ -82,13 +83,13 @@ describe.each([false, true])("跨字段搜索，移动端 %s", mobile => {
     }
     await check(["A 海风", "C 星夜", "D 微雨"]);
     expect(invoke).toHaveBeenCalledWith(channels.librarySearchMedia, { terms: ["小白", "助眠", "蓝屋", "海风"] });
-    fireEvent.click(button(/^我喜欢的/));
+    openPlaylist("我喜欢的");
     await screen.findByRole("button", { name: "打开作品 C 星夜" });
     await check(["A 海风", "C 星夜"]);
-    if (mobile) fireEvent.click(button("自建列表"));
+    openPlaylist("自建列表");
     fireEvent.click(button(/^睡前/));
     await check(["C 星夜", "D 微雨"]);
-    fireEvent.click(button(mobile ? "本地" : "本地文件夹"));
+    openLocalLibrary("本机文件");
     await check(["A 海风", "C 星夜", "D 微雨"]);
     expect(invoke.mock.calls.some(([channel]) => channel === channels.libraryWorkFiles)).toBe(false);
   });
@@ -110,14 +111,16 @@ describe.each([false, true])("跨字段搜索，移动端 %s", mobile => {
 it("本地路径筛选不影响自建列表已保存的搜索结果", async () => {
   mount(false, () => [], true);
   await screen.findByText("C 星夜");
+  openPlaylist("自建列表");
   fireEvent.click(button(/^睡前/));
   searchFor("小白");
   const matches = titles();
   expect(matches).toHaveLength(3);
-  fireEvent.click(button("本地文件夹"));
+  openLocalLibrary("本机文件");
   fireEvent.click(button("筛选目录 A"));
   expect(titles()).toHaveLength(2);
-  fireEvent.click(button(/^睡前/));
+  openPlaylist("自建列表");
+  fireEvent.click(await screen.findByRole("button", { name: /^睡前/ }));
   expect(screen.queryByRole("tree", { name: "本地路径筛选" })).toBeNull();
   expect(screen.getByRole("searchbox", { name: "搜索作品" })).toHaveValue("小白");
   expect(titles()).toEqual(matches);
@@ -147,7 +150,7 @@ it("忽略迟到的索引结果，检索期间不提前报空，失败时保留�
 it("本机搜索默认按相关度，临时重新排序不会覆盖资料库偏好", async () => {
   mount(false, () => []);
   await screen.findByText("C 星夜");
-  fireEvent.click(button("本地文件夹"));
+  openLocalLibrary("本机文件");
   const sort = screen.getByLabelText("排序");
   fireEvent.change(sort, { target: { value: "media-desc" } });
   searchFor("RJ123456");

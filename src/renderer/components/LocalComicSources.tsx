@@ -1,8 +1,9 @@
-import { ArrowsClockwise, CaretRight, FolderOpen, HardDrives, Plus, X } from "@phosphor-icons/react";
+import { ArrowsClockwise, FolderOpen, HardDrives, Plus, X } from "@phosphor-icons/react";
 import { type ReactNode, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { LocalComicRoot } from "../../shared/voiceComics";
-import libraryArt from "../assets/kuma-cloud-library.webp";
+import cloudArt from "../assets/kuma-cloud-library.webp";
+import libraryArt from "../assets/kuma-library.webp";
 import { ModalDialog } from "./ModalDialog";
 import type { VoiceComicLibraryViewProps } from "./VoiceComicLibraryView";
 
@@ -16,7 +17,7 @@ export interface LocalComicControls {
   pending: boolean;
   message?: string | null;
   error?: string | null;
-  select: (local: boolean) => void;
+  select: (local: boolean, preview?: boolean) => void;
   add: () => void;
   refresh: () => void;
   remove: (id: number) => void;
@@ -46,66 +47,43 @@ export function LocalComicMetadata({ local }: { local: LocalComicControls }) {
   </label>;
 }
 
-export function ComicSourceChooser({ local, onOpenSettings }: SourcesProps) {
-  const id = useId();
+export function ComicSourceSetup({ local, onOpenSettings }: SourcesProps) {
+  const mobile = local.mobile ?? window.dlsitePlayer?.isMobile;
+  const description = useId();
   return <div className="comic-source-start">
-    <img src={libraryArt} alt="" />
-    <h2 id={id}>已部署音声漫画服务吗？</h2>
-    <div role="group" aria-labelledby={id} className="comic-source-choices">
-      <button type="button" aria-label="本地音声漫画" aria-describedby={`${id}-local`}
-        disabled={local.pending} onClick={local.add}>
-        <FolderOpen size={24} aria-hidden="true" />
-        <span><strong>本地音声漫画</strong><small id={`${id}-local`}>没有，直接选择文件夹</small></span>
-        <CaretRight size={18} aria-hidden="true" />
+    <img src={local.active ? libraryArt : cloudArt} alt="" draggable={false} />
+    <div className="comic-setup-body">
+      <h2>{local.active ? "从文件夹添加漫画" : "连接音声漫画服务"}</h2>
+      <p id={description}>{local.active
+        ? "选择一部作品的文件夹，或多部作品的上级文件夹。"
+        : "使用电脑或 NAS 上的音声漫画服务，在不同设备上浏览同一个漫画库。"}</p>
+      <p>{local.active ? mobile ? "Kuma 会将视频复制到本机，保留原文件。" : "Kuma 直接读取原文件夹，不会复制或移动视频。"
+        : "连接前，请准备好服务地址和访问密钥。"}</p>
+      <button type="button" className="voice-comic-primary-button" aria-describedby={description}
+        disabled={local.pending || (!local.active && !onOpenSettings)} onClick={local.active ? local.add : onOpenSettings}>
+        {local.active ? <><FolderOpen size={20} aria-hidden="true" />添加文件夹</>
+          : <><HardDrives size={20} aria-hidden="true" />连接服务</>}
       </button>
-      <button type="button" aria-label="远程音声漫画" aria-describedby={`${id}-remote`}
-        disabled={local.pending || !onOpenSettings} onClick={onOpenSettings}>
-        <HardDrives size={24} aria-hidden="true" />
-        <span><strong>远程音声漫画</strong><small id={`${id}-remote`}>有，填写服务地址和密钥</small></span>
-        <CaretRight size={18} aria-hidden="true" />
-      </button>
+      {local.active && <LocalComicMetadata local={local} />}
     </div>
   </div>;
 }
 
-export function ComicSourceSwitcher({ local, onOpenSettings, mobile }: SourcesProps & { mobile?: boolean }) {
+export function ComicSourceSwitcher({ local, mobile }: { local: LocalComicControls; mobile?: boolean }) {
   const { roots, active, pending } = local;
-  // Adding a source selects it only once the picker or connection succeeds.
-  return <div className={mobile ? "library-switcher" : "comic-source-switch"} data-group={mobile ? "comics" : undefined}
+  return <div className="library-switcher"
+    data-group="comics"
     role="group" aria-label="音声漫画来源">
     <button type="button" aria-pressed={active} disabled={pending}
-      data-requires-setup={mobile && !roots.length || undefined}
-      onClick={() => !active && (roots.length ? local.select(true) : local.add())}>
-      {mobile && active && <span className="library-switcher-marker" aria-hidden="true" />}
+      onClick={() => !active && local.select(true, !roots.length)}>
+      {active && <span className="library-switcher-marker" aria-hidden="true" />}
       {!mobile && <FolderOpen size={18} aria-hidden="true" />}本地音声漫画
     </button>
-    <button type="button" aria-pressed={!active} disabled={pending || (!local.hasServer && !onOpenSettings)}
-      data-requires-setup={mobile && !local.hasServer || undefined}
-      onClick={() => active && (local.hasServer ? local.select(false) : onOpenSettings?.())}>
-      {mobile && !active && <span className="library-switcher-marker" aria-hidden="true" />}
+    <button type="button" aria-pressed={!active} disabled={pending}
+      onClick={() => active && local.select(false, !local.hasServer)}>
+      {!active && <span className="library-switcher-marker" aria-hidden="true" />}
       {!mobile && <HardDrives size={18} aria-hidden="true" />}远程音声漫画
     </button>
-  </div>;
-}
-
-export function LocalComicSources({ local, onOpenSettings, onManage, count }: SourcesProps & {
-  onManage: () => void;
-  count: ReactNode;
-}) {
-  const { roots, active, pending } = local;
-  const Icon = active ? FolderOpen : HardDrives;
-  const name = active ? (roots.length === 1 ? roots[0].name : `${roots.length} 个文件夹`)
-    : local.serverName || "远程音声漫画";
-  return <div className="comic-source-bar">
-    <ComicSourceSwitcher local={local} onOpenSettings={onOpenSettings} />
-    <div className="comic-current-source">
-      <Icon size={20} aria-hidden="true" />
-      <strong title={name}>{name}</strong>
-      {count}
-      {active ? <button type="button" aria-haspopup="dialog" onClick={onManage}>
-        {roots.length === 1 ? "更换文件夹" : "管理文件夹"}
-      </button> : onOpenSettings && <button type="button" disabled={pending} onClick={onOpenSettings}>更换服务</button>}
-    </div>
   </div>;
 }
 
@@ -171,20 +149,18 @@ function ComicFolders({ local, onOpenSettings, onClose, scan, onReconnect }: Man
   </>;
 
   if (mobile) {
-    const remoteSettings = (onOpenSettings || scan || onReconnect) && <section key="remote">
+    const remoteSettings = <section key="remote">
       <h4>远程音声漫画</h4>
-      {local.hasServer && local.serverName && <small>当前服务 · {local.serverName}</small>}
+      {local.hasServer && local.serverName && <small>当前入口 · {local.serverName}</small>}
       {onReconnect && <SourceAction label="重新连接" onClick={() => run(onReconnect)}>
         使用当前服务地址重试，不修改已保存的连接。
       </SourceAction>}
-      {onOpenSettings && <SourceAction label={local.hasServer ? "更换服务" : "连接服务"}
+      {onOpenSettings && <SourceAction label={local.hasServer ? "切换入口" : "连接服务"}
         disabled={local.pending} onClick={() => run(onOpenSettings)}>
-        {local.hasServer ? "切换已保存的服务，或添加新连接。" : "填写服务地址和访问密钥，浏览远程作品。"}
+        {local.hasServer ? "选择已保存的地址，或添加新入口。" : "填写服务地址和访问密钥，浏览远程作品。"}
       </SourceAction>}
-      {scan && <SourceAction label="扫描远程目录" disabled={scan.disabled || scan.scanUnavailable} onClick={() => run(scan.start)}>
-        {scan.scanUnavailable ? "当前服务未开放扫描，请联系管理员。"
-          : scan.disabled && scan.message ? scan.message
-          : "扫描服务器上的文件，更新所有设备共用的漫画目录。"}
+      {scan && !scan.scanUnavailable && <SourceAction label="更新作品目录" disabled={scan.disabled} onClick={() => run(scan.start)}>
+        {scan.disabled && scan.message ? scan.message : "扫描服务器上的文件，更新所有设备共用的漫画目录。"}
       </SourceAction>}
     </section>;
     const localSettings = <section key="local">
@@ -211,14 +187,13 @@ function ComicFolders({ local, onOpenSettings, onClose, scan, onReconnect }: Man
       </div>
       <div className="comic-source-content">
         {local.active ? localSettings : remoteSettings}
-        {local.active ? remoteSettings : localSettings}
       </div>
     </ModalDialog>;
   }
 
   return <ModalDialog key="folders" className="comic-folders" titleId={id} initialFocusRef={done} onClose={onClose}>
     <div className="comic-folder-heading">
-      <h3 id={id}>管理来源</h3>
+      <h3 id={id}>管理文件夹</h3>
       <button ref={done} type="button" onClick={onClose}>完成</button>
     </div>
     <div className="comic-folder-heading comic-folder-section">
@@ -238,11 +213,5 @@ function ComicFolders({ local, onOpenSettings, onClose, scan, onReconnect }: Man
       </div>
     </>}
     {metadata}
-    {onOpenSettings && <div className="comic-folder-heading comic-folder-section">
-      <h4><HardDrives size={18} aria-hidden="true" />远程音声漫画</h4>
-      <button type="button" disabled={local.pending} onClick={() => run(onOpenSettings)}>
-        {local.hasServer ? "更换服务" : "连接服务"}<CaretRight size={15} aria-hidden="true" />
-      </button>
-    </div>}
   </ModalDialog>;
 }

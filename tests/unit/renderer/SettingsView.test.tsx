@@ -158,6 +158,17 @@ describe("SettingsView", () => {
     expect(props.onConnectKikoeru).not.toHaveBeenCalled();
   });
 
+  it("桌面端隐藏 Kikoeru 时说明在线库中的入口已隐藏，仍可重新开启", () => {
+    const change = vi.fn();
+    render(<SettingsView showKikoeru={false} onKikoeruVisibilityChange={change}
+      onConnectKikoeru={vi.fn()} kikoeruServerUrl="https://nas.example" />);
+    expect(screen.getByText("在线库中的 Kikoeru 入口已隐藏，连接设置已保留")).toBeVisible();
+    const toggle = screen.getByRole("switch", { name: "显示 Kikoeru 入口" });
+    expect(toggle).not.toBeChecked();
+    fireEvent.click(toggle);
+    expect(change).toHaveBeenCalledWith(true);
+  });
+
   it("移动端隐藏入口时可以直接移除最后一条访客连接，无需重新开启或连接", async () => {
     window.dlsitePlayer.isMobile = true;
     const current = "http://localhost:8080";

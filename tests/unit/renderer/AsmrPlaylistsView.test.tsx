@@ -784,7 +784,7 @@ describe("AsmrPlaylistsView", () => {
     const shortcut = () => fireEvent.keyDown(document, { key: "k", metaKey: true });
     render(<QueryClientProvider client={new QueryClient()}><Workspace /></QueryClientProvider>);
     const catalog = screen.getByRole("searchbox");
-    fireEvent.click(screen.getByRole("button", { name: "ASMR.ONE 列表" }));
+    fireEvent.click(screen.getByRole("button", { name: "在线列表" }));
     const playlist = await screen.findByRole("button", { name: /雨声合集/ });
     const directory = screen.getByRole("searchbox", { name: "搜索播放列表" });
     shortcut();

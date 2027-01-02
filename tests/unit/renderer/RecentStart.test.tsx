@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@t
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { channels } from "../../../src/main/ipc/channels";
 import App from "../../../src/renderer/App";
+import { openPlaylist } from "./openLibrarySection";
 import { openOnlineLibrary } from "./openOnlineLibrary";
 import { serviceAddress } from "../../../src/renderer/components/ServiceAddress";
 import { useRecentPlayback } from "../../../src/renderer/hooks/useRecentPlayback";
@@ -74,7 +75,7 @@ it.each([false, true])("批量移除后重启仍生效，自建列表保留全�
   await button("打开作品 夜雨");
   expect(screen.queryByText("海风")).toBeNull();
   expect(screen.queryByText("晚霞")).toBeNull();
-  if (mobile) fireEvent.click(await button("自建列表"));
+  openPlaylist("自建列表");
   fireEvent.click(await screen.findByRole("button", { name: /^睡前/ }));
   for (const work of works) expect(await button("打开作品 " + work.title)).toBeVisible();
 });
@@ -98,7 +99,7 @@ it("取消或改变搜索范围会取消勾选，移除漫画后刷新和搜索�
   expect(await button("移除")).toBeDisabled();
   fireEvent.click(checkbox("夜空"));
   fireEvent.click(await button("移除"));
-  await act(async () => { fireEvent.click(await button("最近播放")); });
+  await act(async () => { fireEvent.click(await button("播放列表")); });
   expect(screen.getByText("没有匹配的作品。")).toBeVisible();
   fireEvent.click(await button("清除筛选"));
   expect(await button("打开作品 夜雨")).toBeVisible();
@@ -160,10 +161,10 @@ it("刷新失败保留已有记录，再次读取成功只消除播放记录错�
   const read = vi.fn().mockResolvedValueOnce([card]).mockRejectedValueOnce(new Error("刷新中断")).mockResolvedValue([card]);
   start({ [channels.libraryListWorks]: read });
   await button("打开作品 夜雨");
-  fireEvent.click(await button("最近播放"));
+  fireEvent.click(await button("播放列表"));
   expect(await screen.findByText(/最近播放刷新失败.*刷新中断/)).toBeVisible();
   expect(await button("打开作品 夜雨")).toBeVisible();
-  fireEvent.click(await button("最近播放"));
+  fireEvent.click(await button("播放列表"));
   await waitFor(() => expect(screen.queryByText(/刷新中断/)).toBeNull());
   expect(read).toHaveBeenCalledTimes(3);
 });
@@ -210,7 +211,7 @@ it("读取历史时不闪现引导，迟到的启动结果不会覆盖手动刷�
   const list = vi.fn().mockReturnValueOnce(initial).mockResolvedValue([card]);
   start({ [channels.libraryListWorks]: list });
   expect(screen.getByText("正在读取播放记录…")).toBeVisible();
-  fireEvent.click(await button("最近播放"));
+  fireEvent.click(await button("播放列表"));
   await button("打开作品 夜雨");
   await act(async () => finish([]));
   expect(screen.queryByRole("region", { name: "快速开始" })).toBeNull();
@@ -246,7 +247,8 @@ it("初次启动不连接服务，点击在线浏览后仅连接一次", async (
   fireEvent.click(online);
   await waitFor(() => expect(invoke).toHaveBeenCalledWith(channels.kikoeruConnect, {serverUrl:"https://api.asmr-200.com"}));
   expect(invoke.mock.calls.filter(([name]) => name === channels.kikoeruConnect)).toHaveLength(1);
-  expect(await button("ASMR.ONE")).toHaveAttribute("aria-current", "page");
+  expect(await button("在线库")).toHaveAttribute("aria-current", "page");
+  expect(await button("ASMR.ONE")).toHaveAttribute("aria-pressed", "true");
 });
 
 it("漫画验证失败后保持关闭，成功后直接打开资料库且不替用户发起扫描", async () => {

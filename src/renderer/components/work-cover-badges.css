@@ -17,11 +17,10 @@
   box-shadow: 0 1px 5px rgb(0 0 0 / 22%);
   cursor: pointer;
 }
-:where(html[data-mouse-hover]) .work-favorite:hover { background: rgb(12 15 18 / 90%); color: #ffb2bf; }
-.work-favorite[aria-pressed="true"] { color: #ff8199; background: #301823e6; }
+:where(html[data-mouse-hover]) .work-favorite:hover { background-color: rgb(12 15 18 / 90%); color: #ffb2bf; }
+.work-favorite[aria-pressed="true"] { color: #ff8199; background-color: #301823e6; }
 .work-favorite:focus-visible { outline: 2px solid white; outline-offset: 2px; }
 .work-favorite:disabled { cursor: wait; }
-.favorites-nav-item .nav-icon { color: var(--fs-heart); }
 
 .work-cover-badge {
   min-width: 0;

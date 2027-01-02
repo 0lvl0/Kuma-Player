@@ -296,12 +296,34 @@ async function exercise(browser, platform, width, height, reduced = false) {
   assert.equal(await focused(), false);
   await list.evaluate(el => el.scrollTop = 0);
   for (const [name, term] of [["ASMR.ONE", "海风与夏夜"], ["Kikoeru", "雨中的电车"],
-    [mobile ? "漫画" : "音声漫画", "星河探险"], [mobile ? "本地" : "本地文件夹", "海边的日落"]]) {
-    if (mobile && (name === "ASMR.ONE" || name === "Kikoeru")) {
+    ["音声漫画", "星河探险"], [mobile ? "本地" : "本地音声", "海边的日落"]]) {
+    const online = name === "ASMR.ONE" || name === "Kikoeru";
+    if (online) {
       if (name === "ASMR.ONE") await nav.getByRole("button", { name: "在线库", exact: true }).click();
       await page.getByRole("group", { name: "在线库来源" }).getByRole("button", { name, exact: true }).click();
     } else await nav.getByRole("button", { name, exact: true }).click();
     await list.getByText(term + " · 1", { exact: true }).first().waitFor();
+    if (online) {
+      const card = list.locator(".fs-work-card").first();
+      const favorite = card.locator(".work-favorite");
+      for (const liked of [false, true]) {
+        await card.locator(`.work-favorite[aria-pressed="${liked}"]`).waitFor();
+        // The transparent border increases the hit area without enlarging the painted circle.
+        const [heart, play] = await card.evaluate(el => [".work-favorite", ".fs-quick-play"].map((selector, i) => {
+          const button = el.querySelector(selector);
+          const style = getComputedStyle(button);
+          return { top: style.top, inset: i ? style.right : style.left, hit: [button.offsetWidth, button.offsetHeight],
+            clip: style.backgroundClip, circle: [button.clientWidth, button.clientHeight], icon: button.querySelector("svg").clientWidth };
+        }));
+        assert.deepEqual(heart, play);
+        assert.deepEqual(heart.hit, [44, 44]);
+        assert.equal(heart.clip, "padding-box");
+        assert.deepEqual(heart.circle, [34, 34]);
+        if (mobile) await favorite.tap();
+        else await favorite.click();
+      }
+      await card.locator('.work-favorite[aria-pressed="false"]').waitFor();
+    }
     if (term === "星河探险") {
       const card = list.getByRole("button", { name: "查看作品 星河探险 · 1", exact: true });
       await card.locator('img[data-ready=true]').waitFor();

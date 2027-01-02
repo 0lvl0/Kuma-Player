@@ -206,9 +206,9 @@ async function exercise(browser, platform, width, height, wheel = false) {
     await recentVideoToAudio(page);
     const tabs = page.locator(".mobile-tabs");
     assert.deepEqual(await tabs.getByRole("button").allTextContents(),
-      ["播放列表", "本地", "在线库", "漫画", "设置"]);
+      ["播放列表", "本地", "在线库", "音声漫画", "设置"]);
   }
-  await page.getByRole("button", { name: mobile ? "漫画" : "音声漫画", exact: true }).click();
+  await page.getByRole("button", { name: "音声漫画", exact: true }).click();
   const list = page.locator(".voice-comic-library");
   await list.locator(".voice-comic-card").first().waitFor();
   await list.evaluate(el => el.scrollTop = el.scrollHeight);

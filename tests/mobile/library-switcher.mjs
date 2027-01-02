@@ -11,11 +11,14 @@ const bundle = await build({
   stdin: { resolveDir: fileURLToPath(new URL("../../", import.meta.url)), loader: "tsx", contents: `
     import "./src/renderer/main";
     import "./src/renderer/tauri/mobile.css";
+    import { gallerySwipeRouter } from "./src/renderer/hooks/reelGesture";
+    window.routeSwipe = gallerySwipeRouter();
   ` },
 });
 
-async function run(browser, platform, width, height) {
-  const page = await browser.newPage({ viewport: { width, height }, isMobile: true, hasTouch: true });
+async function run(browser, platform, width, height, comics = "both") {
+  const mobile = platform === "ios" || platform === "android";
+  const page = await browser.newPage({ viewport: { width, height }, isMobile: mobile, hasTouch: mobile });
   page.setDefaultTimeout(4000);
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
@@ -25,25 +28,30 @@ async function run(browser, platform, width, height) {
     body: '<!doctype html><html class="mobile-app"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Kuma Player</title><body><div id="root"></div></body></html>',
   }) : route.abort());
   await page.goto("https://player.invalid/");
-  await page.evaluate(platform => {
+  await page.evaluate(({ platform, comics, mobile }) => {
+    document.documentElement.classList.toggle("mobile-app", mobile);
+    window.setupCalls = [];
     const roots = ["https://api.asmr-200.com", "https://catalog.invalid"].map((path, i) =>
       ({ id: i + 1, path, type: "kikoeru", name: "测试", workDirectoryDepth: 1, workCount: 0, status: "available" }));
-    window.dlsitePlayer = { platform, isMobile: true, isTauri: true, supportsLocalComics: true, supportsVoiceComics: true,
+    window.dlsitePlayer = { platform, isMobile: mobile, isTauri: true, supportsLocalComics: true, supportsVoiceComics: true,
       on: () => () => {}, offline: { list: async () => ({ albums: [], availableBytes: 1e9 }), progress: async () => null },
       async invoke(channel, payload) {
         if (channel === "settings:get") return payload === "voiceComic.enabled" ? true : null;
         if (channel === "library:listRoots") return roots;
         if (channel === "kikoeru:listWorks") return { items: [], totalCount: 0, currentPage: 1, totalPages: 1, pageSize: 50 };
-        if (channel === "voiceComic:getConfig") return { configured: true, sourceId: "test" };
+        if (channel === "voiceComic:getConfig") return comics === "local" ? { configured: false } : { configured: true, sourceId: "test" };
         if (channel === "voiceComic:getScanStatus") return { running: false };
-        if (channel === "voiceComic:localRoots") return { roots: [{ id: 1, name: "测试", workCount: 0, imported: true }], workCount: 0 };
+        if (channel === "voiceComic:localRoots") return {
+          roots: comics === "remote" ? [] : [{ id: 1, name: "测试", workCount: 0, imported: true }], workCount: 0,
+        };
+        if (channel === "voiceComic:addLocalFolder" || channel === "voiceComic:getConnection") window.setupCalls.push(channel);
         if (channel === "voiceComic:listWorks" || channel === "voiceComic:localList") {
           return payload.mode === "page" ? { items: [], totalCount: 0, nextCursor: null } : [];
         }
         return [];
       },
     };
-  }, platform);
+  }, { platform, comics, mobile });
   await page.addStyleTag({ content: bundle.outputFiles.find(item => item.path.endsWith(".css")).text });
   await page.addScriptTag({ content: bundle.outputFiles.find(item => item.path.endsWith(".js")).text });
   assert.equal(page.url(), "https://player.invalid/");
@@ -64,6 +72,54 @@ async function run(browser, platform, width, height) {
     assert.deepEqual(await box(), await selected.boundingBox());
     assert.equal(await page.locator("[data-departing], [data-revealed]").count(), 0);
   };
+  if (!mobile) {
+    await page.getByLabel("资料库导航").getByRole("button", { name: "音声漫画" }).click();
+    await settled("远程音声漫画");
+    const pan = async distance => {
+      if (platform === "darwin") {
+        await page.evaluate(distance => {
+          for (const [delta, phase] of [[distance / 3, "start"], [distance, "move"], [distance, "end"]]) {
+            window.routeSwipe([innerWidth / 2, innerHeight / 2, delta, phase]);
+          }
+        }, distance);
+      } else {
+        await page.mouse.move(width / 2, height / 2);
+        await page.mouse.wheel(distance, 0);
+      }
+    };
+    await pan(-170);
+    await settled("本地音声漫画");
+    await page.getByRole("button", { name: "添加文件夹", exact: true }).waitFor();
+    await pan(170);
+    await settled("远程音声漫画");
+    const nav = page.getByLabel("资料库导航");
+    const open = name => nav.getByRole("button", { name, exact: true }).click();
+    await open("在线库");
+    await settled("ASMR.ONE");
+    await pan(170);
+    await settled("Kikoeru");
+    await open("本地音声");
+    await settled("已缓存");
+    await pan(-170);
+    await settled("本机文件");
+    await open("播放列表");
+    await settled("最近播放");
+    await pan(170);
+    await settled("我喜欢的");
+    await pan(170);
+    await settled("自建列表");
+    await pan(-170);
+    await settled("我喜欢的");
+    await open("在线库");
+    await settled("Kikoeru");
+    await pan(-170);
+    await settled("ASMR.ONE");
+    assert.deepEqual(await page.evaluate(() => window.setupCalls), []);
+    assert.deepEqual(errors, []);
+    await page.close();
+    console.log("Passed library trackpad", platform, width, height);
+    return;
+  }
   const cdp = await page.context().newCDPSession(page);
   const touch = (type, x, y) => cdp.send("Input.dispatchTouchEvent", {
     type, touchPoints: x === undefined ? [] : [{ x, y, id: 1 }],
@@ -72,10 +128,11 @@ async function run(browser, platform, width, height) {
   const move = (dx, dy = 0) => touch("touchMove", width / 2 + dx, height * .55 + dy);
   const end = () => touch("touchEnd");
   for (const [tab, left, right] of [["播放列表", "最近播放", "我喜欢的"], ["本地", "本机文件", "已缓存"],
-    ["在线库", "ASMR.ONE", "Kikoeru"], ["漫画", "本地音声漫画", "远程音声漫画"]]) {
+    ["在线库", "ASMR.ONE", "Kikoeru"], ["音声漫画", "本地音声漫画", "远程音声漫画"]]) {
     await tabs.getByRole("button", { name: tab, exact: true }).tap();
     await tap(left);
     await settled(left);
+    if (tab === "音声漫画" && comics === "remote") await page.getByRole("button", { name: "添加文件夹", exact: true }).waitFor();
     const before = await box();
     const target = await group.getByRole("button", { name: right }).boundingBox();
     await tap(right);
@@ -129,7 +186,10 @@ async function run(browser, platform, width, height) {
     await touch("touchMove", x + before.width * .8, y);
     await end();
     await settled(right);
+    if (tab === "音声漫画" && comics === "local") await page.getByRole("button", { name: "连接服务", exact: true }).waitFor();
   }
+  assert.deepEqual(await page.evaluate(() => window.setupCalls), []);
+  assert.equal(await page.getByRole("dialog").count(), 0);
   await tabs.getByRole("button", { name: "播放列表", exact: true }).tap();
   await settled("最近播放");
   const home = await box();
@@ -171,7 +231,10 @@ async function run(browser, platform, width, height) {
 
 const browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH });
 try {
-  await run(browser, "ios", 820, 1180);
+  await run(browser, "darwin", 1280, 800, "remote");
+  await run(browser, "win32", 1024, 768, "remote");
+  await run(browser, "ios", 393, 852, "remote");
+  await run(browser, "ios", 820, 1180, "local");
   await run(browser, "ios", 1180, 820);
   await run(browser, "android", 412, 915);
 } finally { await browser.close(); }

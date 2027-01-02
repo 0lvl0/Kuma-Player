@@ -341,7 +341,6 @@
   color: var(--fs-danger);
   background: var(--fs-error-bg);
 }
-.collection-nav-item[data-menu-open]:not(.active) { background: var(--fs-control-hover); }
 .app-shell .context-menu button:disabled { color: var(--fs-text-faint); opacity: .6; cursor: default; }
 .app-shell .player-queue-list button { min-height: 40px; border: 0; }
 .app-shell .player-queue-list button:focus-visible { outline-offset: -2px; }

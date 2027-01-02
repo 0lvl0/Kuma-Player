@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { channels } from "../../../src/main/ipc/channels";
 import App from "../../../src/renderer/App";
+import { openPlaylist } from "./openLibrarySection";
 import type { LibraryWorkSummary } from "../../../src/shared/types";
 
 const edition = (key: string, name: string) => {
@@ -83,8 +84,8 @@ afterEach(async () => {
 const button = (name: string | RegExp) => screen.findByRole("button", { name });
 const card = () => button("打开作品 山间来信");
 
-async function openList(mobile: boolean, name: string) {
-  if (mobile && name !== "我喜欢的") fireEvent.click(await button("自建列表"));
+async function openList(name: string) {
+  if (name !== "我喜欢的") openPlaylist("自建列表");
   fireEvent.click(await button(new RegExp("^" + name)));
 }
 
@@ -99,7 +100,7 @@ it.each([false, true])("从最近播放移除本地漫画，重启后在列表�
   await screen.findByText(/暂无最近播放/);
   expect(screen.queryByText("山间来信")).toBeNull();
 
-  await openList(mobile, "周末看");
+  await openList("周末看");
   fireEvent.click(await card());
   const video = await screen.findByLabelText("正在播放视频") as HTMLVideoElement;
   expect(video).toHaveAttribute("src", translated.url);
@@ -109,7 +110,7 @@ it.each([false, true])("从最近播放移除本地漫画，重启后在列表�
   fireEvent.loadedMetadata(video);
   await waitFor(() => expect(video.currentTime).toBe(42));
   fireEvent.click(await button("返回"));
-  fireEvent.click(within(screen.getByLabelText("资料库导航")).getByRole("button", { name: mobile ? "播放列表" : "最近播放" }));
+  fireEvent.click(within(screen.getByLabelText("资料库导航")).getByRole("button", { name: "播放列表" }));
   const recent = within(await screen.findByRole("region", { name: "最近播放" }));
   expect(await recent.findByRole("button", { name: "打开作品 山间来信" })).toBeVisible();
   expect(invoke.mock.calls.some(([channel]) => channel === channels.voiceComicListWorks)).toBe(false);
@@ -120,7 +121,7 @@ it.each([
   { name: "周末看", mobile: false }, { name: "周末看", mobile: true },
 ])("离线冷启动从「$name」刷新并播放未看过的本地漫画，移动端 $mobile", async ({ name, mobile }) => {
   const { invoke } = start(mobile);
-  await openList(mobile, name);
+  await openList(name);
   expect(await card()).toBeVisible();
   fireEvent.click(await button("刷新"));
   expect(await screen.findByText("列表已刷新。")).toBeVisible();

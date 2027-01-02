@@ -267,18 +267,12 @@
 .mobile-app .fs-work-card .fs-quick-play {
   opacity: 1;
   color: white;
-  background: #191523c9 padding-box;
-  border: 5px solid transparent;
-  width: 44px;
-  height: 44px;
-  top: 2px;
-  right: 2px;
+  background-color: #191523c9;
   transform: none;
-  box-shadow: none;
   pointer-events: auto;
 }
 .mobile-app .work-collection-trigger { width: 40px; height: 44px; margin-block: -3px; }
-.mobile-app .work-favorite::after { content: ""; position: absolute; inset: -7px; }
+.mobile-app :not(.fs-work-card) > .work-favorite::after { content: ""; position: absolute; inset: -7px; }
 .mobile-app .asmr-card-add { width: 44px; height: 44px; }
 .mobile-app .fs-cover-frame .fs-caption-badge { right: 7px; top: auto; bottom: 7px; }
 .mobile-app .fs-work-card-button .fs-work-card-copy { padding: 8px 1px 0; }

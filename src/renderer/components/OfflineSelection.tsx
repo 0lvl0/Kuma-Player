@@ -166,7 +166,7 @@ function FileSelection({ work, saved, availableBytes, busy, blockSubmit, sizes, 
     {message && <p className="offline-caption" role="status">{message}</p>}
     <div className="offline-selection">
     <fieldset disabled={busy} className="nas-selection-fieldset">
-      {conflict && <p className="offline-caption">同一路径存在不同版本。要换成新版，请先到「本地缓存」管理并移除旧文件。</p>}
+      {conflict && <p className="offline-caption">同一路径存在不同版本。要换成新版，请先到「已缓存」管理并移除旧文件。</p>}
       <div className="nas-selection-toolbar" data-matched={matched.size > 0 || undefined}>
         <span>{downloaded.size && toSave ? `还可补充 ${toSave} 项` : "勾选要下载的文件夹或文件"}</span>
         <div className="nas-download-actions">

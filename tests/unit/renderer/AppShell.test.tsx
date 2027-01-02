@@ -16,13 +16,13 @@ describe("AppShell", () => {
       const onNavigate = vi.fn();
       const openLocal = vi.fn();
       const shell = (activeView: string) =>
-        <AppShell activeView={activeView} onNavigate={onNavigate} showOffline onOpenLocal={openLocal}
+        <AppShell activeView={activeView} onNavigate={onNavigate} onOpenLocal={openLocal}
           showVoiceComics player={null}><div /></AppShell>;
       const app = render(shell("offline"));
       const nav = within(screen.getByRole("navigation", { name: "资料库导航" }));
       const current = () => nav.getByRole("button", { current: "page" });
       expect(nav.getAllByRole("button").map(button => button.textContent))
-        .toEqual(["播放列表", "本地", "在线库", "漫画", "设置"]);
+        .toEqual(["播放列表", "本地", "在线库", "音声漫画", "设置"]);
       expect(current()).toHaveTextContent("本地");
       app.rerender(shell("library"));
       expect(current()).toHaveTextContent("本地");
@@ -34,15 +34,20 @@ describe("AppShell", () => {
       expect(current()).toHaveTextContent("在线库");
       app.rerender(shell("favorites"));
       expect(current()).toHaveTextContent("播放列表");
+      app.rerender(shell("voice-comic"));
+      expect(current()).toHaveAccessibleName("音声漫画");
     } finally { vi.unstubAllGlobals(); }
   });
 
-  it("移动端在线库默认进 ASMR.ONE，重启保留 Kikoeru，隐藏 Kikoeru 后恢复 ASMR.ONE", () => {
-    vi.stubGlobal("dlsitePlayer", { isTauri: true, isMobile: true });
+  it.each([true, false])("在线库默认进 ASMR.ONE，重启保留 Kikoeru，隐藏后恢复 ASMR.ONE，移动端 %s", mobile => {
+    vi.stubGlobal("dlsitePlayer", { isTauri: true, isMobile: mobile });
     vi.stubGlobal("matchMedia", (query: string) => ({
-      matches: query.includes("max-width"), addEventListener() {}, removeEventListener() {},
+      matches: mobile && query.includes("max-width"), addEventListener() {}, removeEventListener() {},
     }));
     try {
+      const key = mobile ? "mobile.lastOnlineLibrary" : "desktop.lastOnlineLibrary";
+      const otherKey = mobile ? "desktop.lastOnlineLibrary" : "mobile.lastOnlineLibrary";
+      localStorage.setItem(otherKey, "kikoeru");
       const onNavigate = vi.fn();
       const shell = (activeView: string, showKikoeru = true) =>
         <AppShell activeView={activeView} showKikoeru={showKikoeru} onNavigate={onNavigate} player={null}>
@@ -50,11 +55,13 @@ describe("AppShell", () => {
         </AppShell>;
       const enter = () => fireEvent.click(screen.getByRole("button", { name: "在线库" }));
       const app = render(shell("recent"));
-      expect(screen.getByRole("button", { name: "本地" })).toBeVisible();
-      expect(screen.queryByRole("button", { name: "漫画" })).toBeNull();
+      expect(screen.getByRole("button", { name: mobile ? "本地" : "本地音声" })).toBeVisible();
+      expect(screen.queryByRole("button", { name: "音声漫画" })).toBeNull();
       enter();
       expect(onNavigate).toHaveBeenLastCalledWith("asmr");
       app.rerender(shell("kikoeru"));
+      expect(screen.getByRole("button", { current: "page" })).toHaveAccessibleName("在线库");
+      expect(localStorage.getItem(key)).toBe("kikoeru");
       app.unmount();
       const restarted = render(shell("recent"));
       enter();
@@ -65,6 +72,8 @@ describe("AppShell", () => {
       restarted.rerender(shell("recent"));
       enter();
       expect(onNavigate).toHaveBeenLastCalledWith("asmr");
+      expect(localStorage.getItem(key)).toBe("asmr");
+      expect(localStorage.getItem(otherKey)).toBe("kikoeru");
     } finally { vi.unstubAllGlobals(); }
   });
 
@@ -101,7 +110,7 @@ describe("AppShell", () => {
         <div onContextMenu={event => event.preventDefault()}>内部菜单</div>
       </AppShell>);
       for (const target of [document.body, screen.getByRole("main"), screen.getByText("内部菜单"),
-        screen.getByRole("button", { name: "我喜欢的" }), screen.getByRole("button", { name: "设置" })]) {
+        screen.getByRole("button", { name: "播放列表" }), screen.getByRole("button", { name: "设置" })]) {
         expect(fireEvent.contextMenu(target)).toBe(false);
         expect(screen.queryByRole("menu")).toBeNull();
       }
@@ -154,17 +163,46 @@ describe("AppShell", () => {
     expect(onNavigate).toHaveBeenCalledWith("settings");
   });
 
-  it("places recent playback first and removes the all-works entry", () => {
+  it("桌面侧栏只列出四个主入口，播放列表默认进入最近播放，本地音声默认进入本机文件", () => {
     const onNavigate = vi.fn();
-    render(<AppShell activeView="recent" onNavigate={onNavigate} player={<div />}><div /></AppShell>);
-    const navigation = screen.getByRole("navigation");
-    const recent = within(navigation).getByRole("button", { name: "最近播放" });
-    expect(within(navigation).getAllByRole("button")[0]).toBe(recent);
-    expect(within(navigation).getAllByRole("button", { name: "最近播放" })).toHaveLength(1);
-    expect(recent).toHaveAttribute("aria-current", "page");
-    expect(screen.queryByRole("button", { name: "全部作品" })).not.toBeInTheDocument();
-    fireEvent.click(recent);
+    render(<AppShell activeView="recent" onNavigate={onNavigate} showVoiceComics player={null}><div /></AppShell>);
+    const nav = within(screen.getByRole("navigation"));
+    expect(nav.getAllByRole("button").map(button => button.textContent))
+      .toEqual(["播放列表", "本地音声", "在线库", "音声漫画"]);
+    expect(nav.getByRole("button", { current: "page" })).toHaveAccessibleName("播放列表");
+    expect(screen.queryByRole("button", { name: "新建列表" })).toBeNull();
+    expect(screen.queryByText("Kuma 播放列表")).toBeNull();
+    fireEvent.click(nav.getByRole("button", { name: "播放列表" }));
     expect(onNavigate).toHaveBeenLastCalledWith("recent");
+    fireEvent.click(nav.getByRole("button", { name: "本地音声" }));
+    expect(onNavigate).toHaveBeenLastCalledWith("library");
+  });
+
+  it("桌面端各子页只高亮所属的主入口，本地音声优先交给 onOpenLocal 打开", () => {
+    const onNavigate = vi.fn();
+    const openLocal = vi.fn();
+    const shell = (activeView: string) =>
+      <AppShell activeView={activeView} onNavigate={onNavigate} onOpenLocal={openLocal} player={null}>
+        <div />
+      </AppShell>;
+    const app = render(shell("recent"));
+    const nav = within(screen.getByRole("navigation"));
+    const current = () => nav.getByRole("button", { current: "page" });
+    for (const page of ["favorites", "collections", "collection:1"]) {
+      app.rerender(shell(page));
+      expect(current()).toHaveAccessibleName("播放列表");
+    }
+    for (const page of ["asmr", "kikoeru"]) {
+      app.rerender(shell(page));
+      expect(current()).toHaveAccessibleName("在线库");
+    }
+    for (const page of ["library", "offline"]) {
+      app.rerender(shell(page));
+      expect(current()).toHaveAccessibleName("本地音声");
+    }
+    fireEvent.click(current());
+    expect(openLocal).toHaveBeenCalledOnce();
+    expect(onNavigate).not.toHaveBeenCalled();
   });
 
   it("marks only the video detail shell as immersive while keeping the player mounted", () => {
@@ -186,7 +224,7 @@ describe("AppShell", () => {
 
   it("collapses sidebar when toggle button is clicked", () => {
     render(
-      <AppShell activeView="library" onNavigate={vi.fn()} player={<div />}>
+      <AppShell activeView="library" showVoiceComics onNavigate={vi.fn()} player={<div />}>
         <div />
       </AppShell>,
     );
@@ -198,104 +236,36 @@ describe("AppShell", () => {
     expect(screen.getByRole("button", { name: "展开侧边栏" })).toHaveAttribute("aria-expanded", "false");
     expect(localStorage.getItem("sidebar.collapsed")).toBe("true");
     expect(within(screen.getByRole("button", { name: "设置" })).getByAltText("Kuma Player")).toBeInTheDocument();
-    expect(screen.getByTitle("本地文件夹")).toBeTruthy();
+    for (const name of ["播放列表", "本地音声", "在线库", "音声漫画"]) {
+      expect(screen.getByRole("button", { name })).toHaveAttribute("title", name);
+    }
+    expect(screen.getByRole("button", { current: "page" })).toHaveAccessibleName("本地音声");
   });
 
-  it("keeps Kikoeru as the only entry for its library", () => {
+  it("音声漫画独立于在线库，点击各入口进入相应页面", () => {
     const onNavigate = vi.fn();
-    render(
-      <AppShell activeView="library" collections={[]} onCreateCollection={vi.fn()} onNavigate={onNavigate} player={<div />}>
-        <div />
-      </AppShell>,
-    );
-
-    fireEvent.click(screen.getByRole("button", { name: "Kikoeru" }));
-    expect(onNavigate).toHaveBeenCalledWith("kikoeru");
-
-    expect(screen.queryByRole("button", { name: "有字幕" })).not.toBeInTheDocument();
-  });
-
-  it("does not expose the retired legacy NAS navigation entry", () => {
-    render(
-      <AppShell activeView="library" onNavigate={vi.fn()} player={<div />}>
-        <div />
-      </AppShell>,
-    );
-
-    expect(screen.queryByRole("button", { name: "旧版 NAS" })).toBeNull();
-    expect(screen.getByRole("button", { name: "本地文件夹" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "最近播放" })).toBeTruthy();
-  });
-
-  it("exposes voice comics as an independent entry and keeps Kikoeru navigation separate", () => {
-    const onNavigate = vi.fn();
-    render(<AppShell showVoiceComics activeView="voice-comic" onNavigate={onNavigate} player={<div />}><div /></AppShell>);
-
-    const comics = screen.getByRole("button", { name: "音声漫画" });
-    expect(comics).toHaveAttribute("aria-current", "page");
-    expect(within(screen.getByRole("group", { name: "Kikoeru 资料库" })).queryByRole("button", { name: "音声漫画" })).toBeNull();
+    render(<AppShell showVoiceComics activeView="voice-comic" onNavigate={onNavigate} player={null}><div /></AppShell>);
+    const nav = within(screen.getByRole("navigation"));
+    const comics = nav.getByRole("button", { name: "音声漫画" });
+    expect(nav.getByRole("button", { current: "page" })).toBe(comics);
     fireEvent.click(comics);
     expect(onNavigate).toHaveBeenLastCalledWith("voice-comic");
-    fireEvent.click(screen.getByRole("button", { name: "Kikoeru" }));
-    expect(onNavigate).toHaveBeenLastCalledWith("kikoeru");
-  });
-
-  it("keeps ASMR.ONE highlighted in playlists without a second sidebar entry", () => {
-    const onNavigate = vi.fn();
-    render(
-      <AppShell activeView="asmr-playlists" onNavigate={onNavigate} player={<div />}>
-        <div />
-      </AppShell>,
-    );
-
-    const asmr = within(screen.getByRole("group", { name: "ASMR.ONE 资料库" }));
-    expect(screen.queryByRole("button", { name: "ASMR.ONE 列表" })).not.toBeInTheDocument();
-    expect(asmr.getByRole("button", { name: "ASMR.ONE" })).toHaveAttribute("aria-current", "page");
-    fireEvent.click(screen.getByRole("button", { name: "收起侧边栏" }));
-    expect(asmr.getByRole("button", { name: "ASMR.ONE" })).toHaveClass("active");
-    fireEvent.click(asmr.getByRole("button", { name: "ASMR.ONE" }));
+    fireEvent.click(nav.getByRole("button", { name: "在线库" }));
     expect(onNavigate).toHaveBeenLastCalledWith("asmr");
   });
 
-  it("新建列表时先让输入法取消候选，再按 Esc 才放弃名称", () => {
-    const onCreateCollection = vi.fn();
-    render(<AppShell activeView="recent" onNavigate={vi.fn()} onCreateCollection={onCreateCollection} player={null}>
-      <div />
-    </AppShell>);
-    fireEvent.click(screen.getByRole("button", { name: "新建列表" }));
-    const input = screen.getByLabelText("列表名称");
-    fireEvent.change(input, { target: { value: "通勤听" } });
-    expect(fireEvent.keyDown(input, { key: "Escape", isComposing: true })).toBe(true);
-    expect(fireEvent.keyDown(input, { key: "Escape", keyCode: 229 })).toBe(true);
-    expect(input).toHaveFocus();
-    expect(input).toHaveValue("通勤听");
-    fireEvent.keyDown(input, { key: "Escape" });
-    expect(input).not.toBeInTheDocument();
-    expect(onCreateCollection).not.toHaveBeenCalled();
-  });
-
-  it("renders custom collections and can request a new collection", () => {
+  it("直接进入 ASMR.ONE 歌单后更新在线库记忆，侧栏折叠后仍高亮并可返回 ASMR.ONE", () => {
+    localStorage.setItem("desktop.lastOnlineLibrary", "kikoeru");
     const onNavigate = vi.fn();
-    const onCreateCollection = vi.fn();
-    render(
-      <AppShell
-        activeView="collection:1"
-        collections={[{ id: 1, name: "睡前听", workIds: ["generic_folder:work-one"] }]}
-        onCreateCollection={onCreateCollection}
-        onNavigate={onNavigate}
-        player={<div />}
-      >
-        <div />
-      </AppShell>,
-    );
-
-    expect(screen.getByText("Kuma 播放列表")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "睡前听" }));
-    fireEvent.click(screen.getByRole("button", { name: "新建列表" }));
-    fireEvent.change(screen.getByLabelText("列表名称"), { target: { value: "通勤听" } });
-    fireEvent.click(screen.getByRole("button", { name: "创建列表" }));
-
-    expect(onNavigate).toHaveBeenCalledWith("collection:1");
-    expect(onCreateCollection).toHaveBeenCalledWith("通勤听");
+    render(<AppShell activeView="asmr-playlists" onNavigate={onNavigate} player={null}><div /></AppShell>);
+    const nav = within(screen.getByRole("navigation"));
+    const online = () => nav.getByRole("button", { name: "在线库" });
+    expect(nav.getByRole("button", { current: "page" })).toBe(online());
+    expect(localStorage.getItem("desktop.lastOnlineLibrary")).toBe("asmr");
+    fireEvent.click(screen.getByRole("button", { name: "收起侧边栏" }));
+    expect(online()).toHaveClass("active");
+    expect(online()).toHaveAttribute("aria-current", "page");
+    fireEvent.click(online());
+    expect(onNavigate).toHaveBeenLastCalledWith("asmr");
   });
 });

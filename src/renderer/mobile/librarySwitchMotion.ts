@@ -32,12 +32,12 @@ function slide(marker: HTMLElement, from: Box, speed?: number) {
 // one. Measure the moving highlight before navigation and rebase it on the
 // newly selected button before the next paint.
 export function useLibrarySwitchMotion() {
-  const stack = useRef<HTMLDivElement>(null);
+  const stack = useRef<HTMLElement>(null);
   const pending = useRef<{ group: string; from: Box; speed?: number } | null>(null);
   const capture = (event: MouseEvent) => {
     if (!(event.target instanceof Element)) return;
     const button = event.target.closest<HTMLButtonElement>('.library-switcher button[aria-pressed="false"]');
-    if (!button || button.disabled || button.hasAttribute("data-requires-setup")) return;
+    if (!button || button.disabled) return;
     const group = button.parentElement;
     const marker = group?.querySelector<HTMLElement>(markerSelector);
     if (!group?.dataset.group || !marker) return;
@@ -48,7 +48,7 @@ export function useLibrarySwitchMotion() {
     const request = pending.current;
     if (!request) return;
     pending.current = null;
-    const marker = stack.current?.querySelector<HTMLElement>(`.mobile-page:not([inert]) ${markerSelector}`);
+    const marker = stack.current?.querySelector<HTMLElement>(`${markerSelector}:not([inert] *)`);
     if (marker?.closest<HTMLElement>(".library-switcher")?.dataset.group === request.group) {
       slide(marker, request.from, request.speed);
     }
@@ -57,7 +57,7 @@ export function useLibrarySwitchMotion() {
 }
 
 function available(button: Element | null): button is HTMLButtonElement {
-  return button instanceof HTMLButtonElement && !button.disabled && !button.hasAttribute("data-requires-setup");
+  return button instanceof HTMLButtonElement && !button.disabled;
 }
 
 // Dragging the selected segment moves it directly. Swiping the list moves

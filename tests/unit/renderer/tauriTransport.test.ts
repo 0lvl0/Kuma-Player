@@ -81,6 +81,41 @@ it.each([
   }
 });
 
+it("iOS 更新桥接只检查、取消和打开下载页，不暴露下载或安装接口", async () => {
+  vi.resetModules();
+  vi.mocked(listen).mockResolvedValue(vi.fn());
+  vi.stubGlobal("navigator", { platform: "MacIntel" });
+  vi.stubGlobal("document", document.implementation.createHTMLDocument());
+  vi.stubGlobal("__KUMA_PLATFORM__", "ios");
+  vi.stubGlobal("dlsitePlayer", undefined);
+  try {
+    await import("../../../src/renderer/tauri/main");
+    const api = window.dlsitePlayer.appUpdates!;
+    expect(api).toMatchObject({ allowAutomaticCheck: import.meta.env.PROD, installer: null });
+    expect(api).not.toHaveProperty("download");
+    expect(api).not.toHaveProperty("install");
+    await api.hasBetaCode();
+    await api.check("beta", "sample-code");
+    await api.cancelCheck("beta");
+    await api.check("stable", "ignored");
+    await api.open("stable", { version: "0.3.1", build: 2 });
+    await window.dlsitePlayer.openReleases!();
+    const updates = vi.mocked(invoke).mock.calls.flatMap(([, args]) =>
+      args && "channel" in args && args.channel === "app:update" ? [args.payload] : []);
+    expect(updates).toEqual([
+      { op: "hasCode", channel: "beta" },
+      { op: "check", channel: "beta", id: expect.any(Number), code: "sample-code" },
+      { op: "cancelCheck", channel: "beta", id: expect.any(Number) },
+      { op: "check", channel: "stable", id: expect.any(Number) },
+      { op: "open", channel: "stable", version: "0.3.1", build: 2 },
+      { op: "releases" },
+    ]);
+    const [, beta, cancel, stable] = updates as { id: number }[];
+    expect(cancel.id).toBe(beta.id);
+    expect(stable.id).toBeGreaterThan(beta.id);
+  } finally { vi.unstubAllGlobals(); }
+});
+
 it("取消选择、本地编辑和零变更不打断正在读取的在线字幕或清空图片池", async () => {
   clearCoverPool();
   clearRemoteSubtitles();

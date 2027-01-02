@@ -143,7 +143,7 @@ export function KikoeruLibraryView({
   const compact = useCompactMobileLayout();
   const isAsmrLibrary = sourceScope === "asmr" || isAsmrServerUrl(root?.path ?? "");
   const error = scrollFeed && isAsmrLibrary && /HTTP 522\b/.test(serverError ?? "")
-    ? `ASMR.ONE ${activeTags.length ? "标签筛选" : "作品列表"}请求超时（HTTP 522）。请稍后重试，或在服务器设置中更换节点。`
+    ? `ASMR.ONE ${activeTags.length ? "标签筛选" : "作品列表"}请求超时（HTTP 522）。请稍后重试，或在顶部的「设置」中更换节点。`
     : serverError;
   const sourceName = isAsmrLibrary ? "ASMR.ONE" : "Kikoeru";
   const libraryTitle = title ?? sourceName;
@@ -254,18 +254,18 @@ export function KikoeruLibraryView({
             <button className="library-header-action asmr-user-action" type="button" onClick={onOpenAsmrAccount}>
               <User aria-hidden="true" size={16} />
               <span className="library-account-name" title={asmrUsername ?? undefined}>
-                {asmrUsername ? `账号：${asmrUsername}` : "登录 ASMR.ONE"}
+                {asmrUsername ? `账号：${asmrUsername}` : "登录"}
               </span>
             </button>
           )}
           {showPlaylists && (
             <button className="library-header-action asmr-user-action" type="button" onClick={onOpenAsmrPlaylists}>
-              <Playlist aria-hidden="true" size={16} />ASMR.ONE 列表
+              <Playlist aria-hidden="true" size={16} />在线列表
             </button>
           )}
           {onConfigureServer && (
             <button className="library-header-action" type="button" onClick={onConfigureServer}>
-              <SlidersHorizontal aria-hidden="true" size={16} />服务器设置
+              <SlidersHorizontal aria-hidden="true" size={16} />{isAsmrLibrary ? "设置" : "服务器设置"}
             </button>
           )}
         </>}
@@ -427,7 +427,7 @@ function ConnectionStatus({
     return (
       <span className="fs-connection fs-checking" title={name} role="status">
         <SpinnerGap aria-hidden="true" className="fs-spin" size={15} weight="bold" />
-        正在连接{!compact && ` ${name}`}
+        <span>正在连接{!compact && ` ${name}`}</span>
       </span>
     );
   }
@@ -436,7 +436,7 @@ function ConnectionStatus({
     return (
       <span className="fs-connection fs-offline" role="status" title={error ?? root?.lastError ?? undefined}>
         <WifiSlash aria-hidden="true" size={15} weight="bold" />
-        {compact ? root ? "离线" : "尚未连接" : root ? `${name} 离线` : `尚未连接 ${name}`}
+        <span>{compact ? root ? "离线" : "尚未连接" : root ? `${name} 离线` : `尚未连接 ${name}`}</span>
       </span>
     );
   }
@@ -444,7 +444,7 @@ function ConnectionStatus({
   return (
     <span className="fs-connection fs-online" title={name} role="status">
       <i aria-hidden="true" />
-      {compact ? "已连接" : `已连接到 ${name}`}
+      <span>{compact || fallbackName === "ASMR.ONE" ? "已连接" : `已连接到 ${name}`}</span>
     </span>
   );
 }

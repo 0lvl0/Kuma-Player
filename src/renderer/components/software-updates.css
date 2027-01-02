@@ -48,9 +48,17 @@
   overflow-wrap: anywhere;
 }
 .updates-notes p { margin: 6px 0 0; white-space: pre-wrap; user-select: text; -webkit-user-select: text; }
+.updates-available { color: var(--settings-accent); font-weight: 600; margin-right: 10px; }
 .updates-progress { font-size: 13px; font-variant-numeric: tabular-nums; }
 .software-updates .updates-progress progress { flex: 1 1 70px; min-width: 0; }
 .updates-actions { justify-content: end; }
+.updates-sideload { border-top: 1px solid var(--settings-border); padding-top: 12px; }
+.updates-sideload .updates-link { font-size: 13px; }
+.app-shell .app-notice.update-reminder {
+  max-width: calc(100% - 32px);
+  padding: 6px 8px 6px 14px;
+}
+.update-reminder .notice-retry { min-height: 44px; padding-inline: 13px; font-size: 14px; }
 .updates-actions .settings-secondary-button:first-child { margin-inline-end: auto; }
 .mobile-app .software-updates :is(.settings-save-button, select) { min-height: 44px; }
 @container (max-width: 430px) {
