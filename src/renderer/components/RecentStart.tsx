@@ -47,7 +47,7 @@ export function RecentStart({ pending, error, onRetry, hasLocal, mobile, showKik
     <div className={onOpenComics ? "recent-start-actions with-comics" : "recent-start-actions"}>
       {onLocal && <button type="button" onClick={onLocal}>
         <FolderOpen size={20} aria-hidden="true" />
-        {hasLocal ? (mobile ? "浏览本机文件" : "浏览本地文件夹") : (mobile ? "导入文件" : "添加文件夹")}
+        {hasLocal ? (mobile ? "浏览本机文件" : "浏览本地文件夹") : (mobile ? "导入本机作品" : "添加文件夹")}
       </button>}
       <button type="button" onClick={onOnline} disabled={connecting}>
         <Waveform size={20} aria-hidden="true" />{connecting ? "正在连接…" : "浏览 ASMR.ONE"}

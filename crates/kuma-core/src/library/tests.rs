@@ -576,6 +576,7 @@ async fn mobile_import_pauses_mid_file_and_stop_discards_only_its_own_batch() {
         import_files(
             &owner,
             vec![input],
+            None,
             |_| Ok("album.wav".into()),
             |file, _| Ok(Some(fs::File::open(file).unwrap())),
         )
@@ -659,6 +660,7 @@ async fn mobile_import_resumes_and_keeps_its_batch_through_indexing() {
     let result = import_files(
         &core,
         vec![source.clone()],
+        None,
         |_| Ok("track.mp3".into()),
         |file, _| Ok(Some(fs::File::open(file).unwrap())),
     )
@@ -692,6 +694,7 @@ async fn mobile_import_stop_at_index_start_rolls_back_the_new_empty_root() {
     let result = import_files(
         &core,
         vec![source],
+        None,
         |_| Ok("file.mp3".into()),
         |file, _| Ok(Some(fs::File::open(file).unwrap())),
     )
@@ -720,6 +723,7 @@ async fn mobile_import_copy_error_keeps_unselected_entries_and_rejects_duplicate
     let result = import_files(
         &core,
         vec![1, 2],
+        None,
         |_| Ok("file.mp3".into()),
         |_, _| panic!("duplicated names must be rejected before copying"),
     )
@@ -728,6 +732,7 @@ async fn mobile_import_copy_error_keeps_unselected_entries_and_rejects_duplicate
     let result = import_files(
         &core,
         vec![1, 2],
+        None,
         |n| Ok(format!("{n}.mp3").into()),
         |_, path| {
             fs::write(path.with_file_name("2.mp3"), b"unrelated").unwrap();
@@ -765,10 +770,10 @@ async fn failed_mobile_import_never_discards_a_committed_work_or_an_external_pat
     .unwrap();
     core.set_setting("library.rootPath", &json!(registered))
         .unwrap();
-    discard_failed_import(&core, &path, &selected, &previous).unwrap();
+    discard_failed_import(&core, &path, &selected, &[], &previous).unwrap();
     assert_eq!(core.setting("library.rootPath"), previous);
     assert!(!path.exists());
-    assert!(discard_failed_import(&core, &library, &selected, &previous).is_err());
+    assert!(discard_failed_import(&core, &library, &selected, &[], &previous).is_err());
     assert!(library.exists());
     let other = storage.join("2".repeat(32)).join("album");
     fs::create_dir_all(&other).unwrap();
@@ -776,17 +781,22 @@ async fn failed_mobile_import_never_discards_a_committed_work_or_an_external_pat
     fs::write(&sibling, b"keep").unwrap();
     fs::write(other.join("a.wav"), b"partial").unwrap();
     fs::write(other.join("b.wav"), b"keep").unwrap();
-    assert!(
-        discard_failed_import(&core, &other, &[PathBuf::from("../user.txt")], &previous).is_err()
-    );
-    discard_failed_import(&core, &other, &selected, &previous).unwrap();
+    assert!(discard_failed_import(
+        &core,
+        &other,
+        &[PathBuf::from("../user.txt")],
+        &[],
+        &previous
+    )
+    .is_err());
+    discard_failed_import(&core, &other, &selected, &[], &previous).unwrap();
     assert!(!other.join("a.wav").exists());
     assert_eq!(fs::read(sibling).unwrap(), b"keep");
     assert_eq!(fs::read(other.join("b.wav")).unwrap(), b"keep");
     fs::create_dir_all(&path).unwrap();
     fs::write(path.join("a.wav"), b"sound").unwrap();
     scan(&core, &path, 0).await;
-    discard_failed_import(&core, &path, &selected, &previous).unwrap();
+    discard_failed_import(&core, &path, &selected, &[], &previous).unwrap();
     assert_eq!(fs::read(path.join("a.wav")).unwrap(), b"sound");
 }
 

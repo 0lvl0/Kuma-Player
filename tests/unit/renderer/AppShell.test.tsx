@@ -14,27 +14,21 @@ describe("AppShell", () => {
     }));
     try {
       const onNavigate = vi.fn();
-      const shell = (activeView: string, showLocalLibrary = true, showOffline = true) =>
-        <AppShell activeView={activeView} onNavigate={onNavigate} showOffline={showOffline}
-          showVoiceComics showLocalLibrary={showLocalLibrary} player={null}><div /></AppShell>;
+      const openLocal = vi.fn();
+      const shell = (activeView: string) =>
+        <AppShell activeView={activeView} onNavigate={onNavigate} showOffline onOpenLocal={openLocal}
+          showVoiceComics player={null}><div /></AppShell>;
       const app = render(shell("offline"));
       const nav = within(screen.getByRole("navigation", { name: "资料库导航" }));
       const current = () => nav.getByRole("button", { current: "page" });
       expect(nav.getAllByRole("button").map(button => button.textContent)).toEqual(compact
         ? ["播放列表", "本地", "在线库", "漫画", "设置"]
-        : ["播放列表", "已缓存", "ASMR.ONE", "Kikoeru", "漫画", "本机", "设置"]);
-      expect(current()).toHaveTextContent(compact ? "本地" : "已缓存");
+        : ["播放列表", "本地", "ASMR.ONE", "Kikoeru", "漫画", "设置"]);
+      expect(current()).toHaveTextContent("本地");
       app.rerender(shell("library"));
-      expect(current()).toHaveTextContent(compact ? "本地" : "本机");
-      fireEvent.click(current());
-      expect(onNavigate).toHaveBeenLastCalledWith(compact ? "offline" : "library");
-      app.rerender(shell("library", false));
       expect(current()).toHaveTextContent("本地");
       fireEvent.click(current());
-      expect(onNavigate).toHaveBeenLastCalledWith("offline");
-      app.rerender(shell("library", true, false));
-      fireEvent.click(current());
-      expect(onNavigate).toHaveBeenLastCalledWith("library");
+      expect(openLocal).toHaveBeenCalledOnce();
       app.rerender(shell("kikoeru"));
       expect(current()).toHaveTextContent(compact ? "在线库" : "Kikoeru");
       app.rerender(shell("asmr-playlists"));
@@ -57,7 +51,7 @@ describe("AppShell", () => {
         </AppShell>;
       const enter = () => fireEvent.click(screen.getByRole("button", { name: "在线库" }));
       const app = render(shell("recent"));
-      expect(screen.queryByRole("button", { name: "本地" })).toBeNull();
+      expect(screen.getByRole("button", { name: "本地" })).toBeVisible();
       expect(screen.queryByRole("button", { name: "漫画" })).toBeNull();
       enter();
       expect(onNavigate).toHaveBeenLastCalledWith("asmr");

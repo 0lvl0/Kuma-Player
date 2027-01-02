@@ -33,6 +33,7 @@ import { WindowsTitleBar } from "./components/WindowsTitleBar";
 import { RecentStart, type SetupService } from "./components/RecentStart";
 import { createLibraryPositions, LibraryGrid } from "./components/LibraryGrid";
 import { MediaViewer } from "./components/MediaViewer";
+import { MobileImportDialog } from "./mobile/MobileImportDialog";
 import { ClearPendingMetadataWorksDialog, ClearRootIndexDialog, LibraryDepthDialog, ManageCollectionDialog, ManageImportDialog, UrlInputDialog, type CollectionChange } from "./components/Dialogs";
 import { NowPlayingView } from "./components/NowPlayingView";
 import {
@@ -95,7 +96,6 @@ import { samePlaybackMedia } from "./samePlaybackMedia";
 const libraryRootSettingKey = "library.rootPath";
 const subtitleFontScaleStorageKey = "subtitle.fontScale";
 const showKikoeruStorageKey = "sidebar.showKikoeru";
-const showLocalLibraryStorageKey = "mobile.showLocalLibrary";
 const defaultAsmrServerUrl = "https://asmr.one";
 
 type RemoteLibraryView = "kikoeru" | "asmr";
@@ -146,8 +146,15 @@ function filterWorksByView(works: WorkSummary[], view: string): WorkSummary[] {
       .filter((work) => Boolean(work.lastPlayedAt?.trim()) || work.progress > 0)
       .sort((a, b) => lastPlayedTimestamp(b) - lastPlayedTimestamp(a));
   }
-  const localWorks = works.filter((work) => !isRemoteNasWork(work) && !isKikoeruWork(work) && !isVoiceComicWork(work));
-  return localWorks;
+  return works.filter(isLocalWork);
+}
+
+function isLocalWork(work: WorkSummary) {
+  return !isRemoteNasWork(work) && !isKikoeruWork(work) && !isVoiceComicWork(work);
+}
+
+function isImportedWork(work: WorkSummary) {
+  return !isOfflineWorkId(work.id) && isLocalWork(work);
 }
 
 function lastPlayedTimestamp(work: WorkSummary): number {
@@ -365,8 +372,6 @@ function AppContent() {
   });
   const voiceComicEnabled = supportsVoiceComics && comicPreference.data === true;
   const [showKikoeru, setShowKikoeru] = useState(readShowKikoeru);
-  const [showLocalLibrary, setShowLocalLibrary] = useState(() =>
-    !mobile || readPreference(showLocalLibraryStorageKey) === "true");
   const [activeView, setActiveView] = useState("recent");
   // A completed write still updates its data after navigation. It only owns
   // the destination until the next deliberate interaction, including edits
@@ -461,8 +466,6 @@ function AppContent() {
   const offline = window.dlsitePlayer?.offline;
   const showingOffline = !!offline && activeView === "offline";
   const compact = useCompactMobileLayout();
-  const groupLocal = mobile && offline && (compact || !showLocalLibrary);
-  const localAvailable = showLocalLibrary || !!groupLocal;
   const [location, setLocation] = useState<{
     workId: string; fromFiles: boolean; sequence: number;
     origin?: { work: WorkSummary; media: LibraryMediaItem | null; loadingFiles: boolean };
@@ -859,15 +862,6 @@ function AppContent() {
   }, [mobile, activeView, loadingHistory, selectedWork, nowPlayingOpen, showKikoeru, kikoeru.pageData,
     asmrLibrary.pageData, voiceComicEnabled, voiceComic.displayWorks]);
   const remoteDetail = kikoeru.detailQuery.data ?? asmrLibrary.detailQuery.data;
-  useEffect(() => {
-    if (!remoteDetail) return;
-    // 详情和文件目录并行加载，较晚返回的简介不能清掉已加载的音轨。
-    setSelectedWork(current => current?.id === remoteDetail.id ? {
-      ...current, metadataJson: remoteDetail.metadataJson ?? current.metadataJson,
-      title: remoteDetail.title ?? current.title, creator: remoteDetail.creator ?? current.creator,
-      coverPath: remoteDetail.coverPath ?? current.coverPath,
-    } : current);
-  }, [remoteDetail]);
   const asmr = useAsmrServers();
   const asmrUsername = kikoeru.accounts.find((account) => account.serverUrl === asmrRoot?.path)?.username ?? null;
 
@@ -985,8 +979,36 @@ function AppContent() {
   }, (id, paths) => {
     const removed = new Set(paths);
     playback.detachSource((work, track) => work.id === id && removed.has(track.relativePath));
+  }, apply => {
+    setWorks(current => current.map(apply));
+    setSelectedWork(current => current && apply(current));
   });
   const { setManaging: setOfflineManager, setSource: setDownloadSource } = downloads;
+  useEffect(() => {
+    if (!remoteDetail) return;
+    // Tracks and details load in parallel. A late detail also belongs to an
+    // open picker, but must not replace its directory or selected files.
+    const apply = (current: WorkSummary | null) => {
+      if (current?.id !== remoteDetail.id) return current;
+      const incoming = remoteDetail.metadataJson;
+      const metadataJson = incoming ? { ...current.metadataJson, ...incoming } : current.metadataJson;
+      if (metadataJson && incoming && current.metadataJson) {
+        for (const key of ["genres", "voiceActors", "circle", "release", "durationMs", "totalDurationMs"]) {
+          const value = incoming[key];
+          if ((!value || (Array.isArray(value) && !value.length)) && current.metadataJson[key]) {
+            metadataJson[key] = current.metadataJson[key];
+          }
+        }
+      }
+      return {
+        ...current, metadataJson, title: remoteDetail.title ?? current.title,
+        language: incoming?.language || current.language === "unknown" ? remoteDetail.language : current.language,
+        creator: remoteDetail.creator ?? current.creator, coverPath: remoteDetail.coverPath ?? current.coverPath,
+      };
+    };
+    setSelectedWork(apply);
+    setDownloadSource(apply);
+  }, [remoteDetail, setDownloadSource]);
   const offlineScope = JSON.stringify([downloads.revision, kikoeruRoot?.id, kikoeruRoot?.path, asmrRoot?.id,
     asmrRoot?.path, asmrUsername, kikoeru.accounts.find(a => a.serverUrl === kikoeruRoot?.path)?.username]);
   // Share the picker's verified list. The original work remains the queue and
@@ -1983,8 +2005,7 @@ function AppContent() {
     setNowPlayingVisible(false);
   };
   // The destination can disappear while editing the visible services.
-  const settingsReturn = (settingsSource === "library" && !localAvailable) ||
-    (settingsSource === "kikoeru" && !showKikoeru) || (settingsSource === "voice-comic" && !voiceComicEnabled) ||
+  const settingsReturn = (settingsSource === "kikoeru" && !showKikoeru) || (settingsSource === "voice-comic" && !voiceComicEnabled) ||
     (settingsSource === "offline" && !offline) ||
     (settingsSource.startsWith("collection:") && !storedCollections.some(list => settingsSource === `collection:${list.id}`))
     ? "recent" : settingsSource;
@@ -2107,7 +2128,7 @@ function AppContent() {
     } else {
       catalogReturn.current = null;
       const view = activeView === "recent" || activeView === "favorites" || activeView === "offline" || activeCollection
-        ? activeView : localAvailable ? "library" : "recent";
+        ? activeView : "library";
       setSearchQueries((current) => ({ ...current, [view]: query }));
       setActiveView(view);
     }
@@ -2265,7 +2286,7 @@ function AppContent() {
   const viewWorks = useMemo(() => {
     if (showingOffline) return downloads.works;
     if (mobile && offline && activeView === "library") {
-      return filterWorksByView(allWorks, activeView).filter(work => !isOfflineWorkId(work.id));
+      return allWorks.filter(isImportedWork);
     }
     const byId = activeCollection ? new Map(allWorks.map((work) => [work.id, work])) : null;
     return showingFavorites ? favoriteWorks : activeCollection && byId
@@ -2617,7 +2638,25 @@ function AppContent() {
 
   const asmrIssue = asmrLibrary.scrollFeed?.error ?? asmrLibrary.listQuery.error;
   const asmrOperation = remoteBrowse.asmr.activeTags.length ? "标签筛选" : remoteBrowse.asmr.searchQuery.trim() ? "搜索" : "作品列表";
-  const hasLocal = currentLibraryRoots.length > 0;
+  // Native startup reads recent works only. Root counts include unplayed
+  // imports and exclude the separate download store. Never use search results.
+  const hasLocal = useMemo(() => mobile
+    ? currentLibraryRoots.some(root => root.workCount > 0) || works.some(isImportedWork)
+    : currentLibraryRoots.length > 0, [mobile, currentLibraryRoots, works]);
+  const localDestination = !offline || hasLocal ? "library" : "offline";
+  const pendingLocal = useRef<number | null>(null);
+  const openLocal = () => {
+    if (offline && startupConnectionPending) pendingLocal.current = navigation.current;
+    else handleNavigate(localDestination);
+  };
+  // Resolve a very early tap once. Later changes, such as hiding the last
+  // import, must not pull the user away from a manually selected category.
+  useEffect(() => {
+    if (startupConnectionPending || pendingLocal.current === null) return;
+    const visit = pendingLocal.current;
+    pendingLocal.current = null;
+    if (visit === navigation.current) handleNavigate(localDestination);
+  }, [startupConnectionPending, handleNavigate, localDestination]);
   const hasComics = voiceComicEnabled && !voiceComic.isUnconfigured;
   const openComics = voiceComic.local ? () => handleNavigate("voice-comic") : undefined;
   const setupVoiceComic = async (input: VoiceComicSetupInput) => {
@@ -2639,8 +2678,7 @@ function AppContent() {
       handleNavigate("voice-comic");
     }
   } : undefined;
-  const addLibrary = () => mobile ? void scanLibrary([{ rootType: "local", workDirectoryDepth: 0 }])
-    : setLibraryDepthDialog({ rootType: "local" });
+  const addLibrary = () => setLibraryDepthDialog({ rootType: "local" });
   const startHere = activeView === "recent" && !viewWorks.length && !searchQuery.trim() ? (
     <RecentStart mobile={mobile}
       error={historyError}
@@ -2653,10 +2691,10 @@ function AppContent() {
       onOpenComics={openComics}
       localComicsBusy={voiceComic.local?.pending || toggleComics.isPending}
       connecting={!asmrRoot && (startupAsmrPending || asmrLibrary.isConnecting)}
-      onLocal={localAvailable ? () => {
+      onLocal={() => {
         handleNavigate("library");
         if (!hasLocal) addLibrary();
-      } : undefined}
+      }}
       onOnline={() => {
         handleNavigate("asmr");
         if (!asmrRoot) void connectKikoeruLibrary(defaultAsmrServerUrl).catch(() => {});
@@ -2696,11 +2734,6 @@ function AppContent() {
         nextNode={nextNode}
         onSelectAsmrServer={switchNode}
         kikoeruAccounts={kikoeru.accounts}
-        showLocalLibrary={showLocalLibrary}
-        onLocalLibraryVisibilityChange={visible => {
-          localStorage.setItem(showLocalLibraryStorageKey, String(visible));
-          setShowLocalLibrary(visible);
-        }}
         showKikoeru={showKikoeru}
         onKikoeruVisibilityChange={visible => {
           localStorage.setItem(showKikoeruStorageKey, String(visible));
@@ -2915,12 +2948,12 @@ function AppContent() {
         positions={libraryPositions}
         switcher={mobile && (activeView === "recent" || showingFavorites)
           ? <LibrarySwitcher group="playlists" current={activeView} onNavigate={handleNavigate} />
-          : groupLocal && (showingOffline || activeView === "library")
+          : !!(mobile && offline) && (showingOffline || activeView === "library")
             && <LibrarySwitcher group="local" current={activeView} onNavigate={handleNavigate} />}
         loading={showingOffline ? downloads.index.isPending
           : (loadingHistory || showingFavorites && favorites.isPending) && !filteredWorks.length}
-        onBack={mobile && (showingOffline || activeCollection)
-          ? () => dismissPage(() => handleNavigate(activeCollection ? "collections" : "recent")) : undefined}
+        onBack={mobile && activeCollection
+          ? () => dismissPage(() => handleNavigate("collections")) : undefined}
         offline={showingOffline ? {
           summary: downloads.summary,
           footer: downloads.footer,
@@ -3047,7 +3080,7 @@ function AppContent() {
       showOffline={!!offline}
       onManageCollection={(collection, action) => setManagedCollection({ ...collection, confirmDelete: action === "delete" })}
       showKikoeru={showKikoeru}
-      showLocalLibrary={showLocalLibrary}
+      onOpenLocal={openLocal}
       showVoiceComics={voiceComicEnabled || (activeView === "voice-comic" && !!voiceComic.local)}
       activeView={activeView}
       favoriteCount={favoriteCount}
@@ -3155,7 +3188,8 @@ function AppContent() {
           </SleepTimerContext.Provider>
         </FavoriteContext.Provider>
       </AsmrPlaylistEditor>
-      {downloads.source && <OfflineDownloadPicker source={downloads.source} downloads={downloads} />}
+      {downloads.source && <OfflineDownloadPicker source={downloads.source} downloads={downloads}
+        metadataPending={remoteDetail?.id !== downloads.source.id} />}
       {managedCollection ? (
         <ManageCollectionDialog
           name={managedCollection.name}
@@ -3192,7 +3226,12 @@ function AppContent() {
           onClose={() => setComicRemoteOpen(false)}
         />
       )}
-      {libraryDepthDialog ? (
+      {libraryDepthDialog && mobile ? (
+        <MobileImportDialog onClose={() => setLibraryDepthDialog(null)} onPick={(importMode, importTitle) => {
+          setLibraryDepthDialog(null);
+          void scanLibrary([{ rootType: "local", workDirectoryDepth: 0, importMode, importTitle }]);
+        }} />
+      ) : libraryDepthDialog ? (
         <LibraryDepthDialog
           onCancel={() => setLibraryDepthDialog(null)}
           onComicFolder={addLocalComics && !voiceComic.local?.pending ? () => {

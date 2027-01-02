@@ -40,7 +40,6 @@ async function exercise(browser, platform, width, height, deviceScaleFactor = 1)
       language: "zh", audioCount: 1, imageCount: 0, videoCount: 0, lastPlayedAt: new Date().toISOString(),
       mediaFiles: [{ type: "audio", path: "海岸.wav", relativePath: "海岸.wav", durationMs: seconds * 1000, url }],
       subtitleFiles: Array.from({ length: 32 }, (_, i) => ({ path: i + ".lrc", relativePath: i + ".lrc", url })) };
-    localStorage.setItem("mobile.showLocalLibrary", "true");
     window.dlsitePlayer = { isTauri: true, isMobile: mobile, platform, supportsNasDownload: mobile, supportsMediaCache: mobile,
       on: () => () => {},
       async invoke(channel) {
@@ -199,17 +198,16 @@ async function exercise(browser, platform, width, height, deviceScaleFactor = 1)
   await protectedArea(player);
   if (mobile) {
     await protectedArea(nav);
-    const toggle = settings.locator(".mobile-settings-local label");
-    await protectedArea(toggle);
-    // A touch just outside the switch can still be dispatched to its label.
-    const gap = await toggle.evaluate(el => {
+    const services = settings.locator(".mobile-settings-services");
+    // A swipe in the gap after the service list should still go back.
+    const gap = await services.evaluate(el => {
       const x = innerWidth * 192 / 1080, y = el.getBoundingClientRect().bottom + 4;
-      if (!document.elementFromPoint(x, y)?.matches(".settings-page-shell")) throw Error("Missing gap below switch");
+      if (!document.elementFromPoint(x, y)?.matches(".settings-page-shell")) throw Error("Missing gap below services");
       return { x, y };
     });
     await drag("最近播放", true, gap);
     await open();
-    assert.ok(await toggle.locator("input").isChecked());
+    assert.equal(await settings.locator(".mobile-settings-local").count(), 0);
   }
   await protectedArea(settings.locator("input[type=number]").first());
   if (width < 500) {
@@ -257,7 +255,7 @@ async function exercise(browser, platform, width, height, deviceScaleFactor = 1)
     assert.ok(await settings.isVisible());
   }
   await drag("最近播放", true, await blank(true));
-  await navigate(mobile ? (width <= 740 ? "本地" : "本机") : "本地文件夹");
+  await navigate(mobile ? "本地" : "本地文件夹");
   await open();
   await drag(mobile ? "本机文件" : "本地文件夹", true);
   await page.emulateMedia({ reducedMotion: "reduce" });
@@ -266,14 +264,18 @@ async function exercise(browser, platform, width, height, deviceScaleFactor = 1)
     await page.locator(".work-detail-back:visible").waitFor();
   }
   await open();
-  if (mobile) await settings.locator(".mobile-settings-local label").click();
   const release = await stroke(await blank(), 175);
   assert.equal(await page.locator("[data-departing],[data-revealed]").count(), 0);
   await release();
   await settings.waitFor({ state: "hidden" });
   await rest();
-  assert.equal(await page.locator(".workspace h1:visible").innerText(), mobile ? "最近播放" : "本地文件夹");
-  assert.equal(await page.locator(".work-detail").count(), 0);
+  if (mobile) {
+    await page.locator(".work-detail-back:visible").waitFor();
+    assert.equal(await page.locator(".work-detail h1:visible").innerText(), "潮声");
+  } else {
+    assert.equal(await page.locator(".workspace h1:visible").innerText(), "本地文件夹");
+    assert.equal(await page.locator(".work-detail").count(), 0);
+  }
   assert.ok(await audio.evaluate(el => el.currentTime) > time);
   await page.close();
   console.log("Passed settings gestures on", platform, width);

@@ -21,15 +21,23 @@ pub(super) async fn add(
 ) -> Result<serde_json::Value, String> {
     use tauri::Manager;
     // Never overlap pickers (including Android while returning from SAF).
-    static PICKER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _guard = PICKER.try_lock().map_err(|_| "请等待上一次导入完成。")?;
+    let _guard = super::mobile::PICKER
+        .try_lock()
+        .map_err(|_| "请等待上一次导入完成。")?;
     #[cfg(not(feature = "smoke"))]
     let data = window.path().app_data_dir().map_err(super::message)?;
     #[cfg(feature = "smoke")]
     let data = window.state::<tempfile::TempDir>().path().join("profile");
 
     #[cfg(target_os = "ios")]
-    let imported = super::ios::pick_comic_folder(window, storage(&data)?).await?;
+    let imported = {
+        let store = storage(&data)?;
+        super::ios::pick_folder(window, Some(&store), {
+            let store = store.clone();
+            move |path| stage_folder(&store, path)
+        })
+        .await?
+    };
     #[cfg(target_os = "android")]
     let imported = tokio::task::spawn_blocking(move || {
         let Some(folder) = crate::android::pick_comic_folder()? else {
@@ -50,6 +58,60 @@ pub(super) async fn add(
     tokio::spawn(copy.index(core))
         .await
         .map_err(super::message)?
+}
+
+// Audio and comic imports use the same provider grants and read-only
+// document handles, but have separate file filters, storage and indexing.
+#[cfg(mobile)]
+pub(super) async fn pick_audio_folder(
+    _window: &tauri::WebviewWindow,
+    core: std::sync::Arc<kuma_core::Core>,
+) -> Result<Option<kuma_core::library::PreparedImport>, String> {
+    #[cfg(target_os = "ios")]
+    return super::ios::pick_folder(_window, None, move |source| {
+        let storage = kuma_core::library::canonical(&core.data_dir).map_err(|_| INVALID)?;
+        let source = checked_source(&storage, source)?;
+        let title = source
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or(INVALID)?
+            .to_owned();
+        prepare_audio(&core, &title, source)
+    })
+    .await;
+    #[cfg(target_os = "android")]
+    tokio::task::spawn_blocking(move || {
+        let Some(folder) = crate::android::pick_comic_folder()? else {
+            return Ok(None);
+        };
+        let title = crate::android::display_name(&folder)?
+            .into_string()
+            .map_err(|_| INVALID)?;
+        prepare_audio(&core, &title, folder).map(Some)
+    })
+    .await
+    .map_err(super::message)?
+}
+
+#[cfg(mobile)]
+fn prepare_audio<T: Document>(
+    core: &std::sync::Arc<kuma_core::Core>,
+    title: &str,
+    root: T,
+) -> Result<kuma_core::library::PreparedImport, String> {
+    kuma_core::library::prepare_folder(
+        core,
+        title,
+        root,
+        |dir| {
+            Ok(dir
+                .children()?
+                .into_iter()
+                .map(|e| (e.name, e.directory, e.source, e.size))
+                .collect())
+        },
+        Document::open,
+    )
 }
 
 fn storage(data: &Path) -> Result<PathBuf, String> {
@@ -134,7 +196,7 @@ impl Document for tauri_plugin_dialog::FilePath {
 }
 
 #[cfg(any(target_os = "ios", test))]
-pub(super) fn stage_folder(storage: &Path, source: &Path) -> Result<Pending, String> {
+fn checked_source(storage: &Path, source: &Path) -> Result<PathBuf, String> {
     if !fs::symlink_metadata(source).is_ok_and(|m| m.is_dir()) {
         return Err(INVALID.into());
     }
@@ -142,6 +204,12 @@ pub(super) fn stage_folder(storage: &Path, source: &Path) -> Result<Pending, Str
     if source.starts_with(storage) || storage.starts_with(&source) {
         return Err(INVALID.into());
     }
+    Ok(source)
+}
+
+#[cfg(any(target_os = "ios", test))]
+pub(super) fn stage_folder(storage: &Path, source: &Path) -> Result<Pending, String> {
+    let source = checked_source(storage, source)?;
     let name = source.file_name().and_then(|n| n.to_str()).ok_or(INVALID)?;
     stage(storage, name, &source)
 }

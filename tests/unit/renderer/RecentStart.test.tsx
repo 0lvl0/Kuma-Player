@@ -167,19 +167,17 @@ it("刷新失败保留已有记录，再次读取成功只消除播放记录错�
   expect(read).toHaveBeenCalledTimes(3);
 });
 
-it("手机首次使用时优先显示在线播放，开启本机后才提供导入", async () => {
+it("手机快速开始可以直接打开本机导入，设置里没有独立入口开关", async () => {
   start({}, true);
   expect(await button("浏览 ASMR.ONE")).toBeVisible();
-  expect(screen.queryByRole("button", { name: "导入文件" })).toBeNull();
+  fireEvent.click(await button("导入本机作品"));
+  expect(await button("导入文件夹")).toBeVisible();
+  fireEvent.click(await button("取消导入"));
   fireEvent.click(await button("设置"));
-  const localSwitch = screen.getByRole("switch", { name: "宽屏底栏单独显示「本机」" });
-  expect(localSwitch).toHaveAccessibleDescription(/本地 → 本机文件.*宽屏/);
-  fireEvent.click(localSwitch);
-  fireEvent.click(await button("播放列表"));
-  expect(await button("导入文件")).toBeVisible();
+  expect(screen.queryByRole("switch", { name: /单独显示.*本机/ })).toBeNull();
 });
 
-it("手机隐藏本机后仍显示已有文件的播放记录，删除当前列表后回到自建列表", async () => {
+it("手机统一入口仍显示已有文件的播放记录，删除当前列表后回到自建列表", async () => {
   const list = { id: 1, name: "睡前听", workIds: [] };
   const getLists = vi.fn().mockResolvedValueOnce([]).mockResolvedValue([list]);
   const invoke = start({

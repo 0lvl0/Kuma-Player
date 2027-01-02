@@ -264,7 +264,7 @@ async fn player(
         #[cfg(mobile)]
         "library:scan" => {
             let result = if p["rootPath"].is_null() {
-                mobile::import(app, &core).await
+                mobile::import(&window, &core, &p).await
             } else {
                 core.dispatch(action, p).await
             };

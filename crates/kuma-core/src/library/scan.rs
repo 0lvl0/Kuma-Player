@@ -94,6 +94,7 @@ pub fn discard_failed_import(
     core: &Core,
     work: &Path,
     files: &[PathBuf],
+    directories: &[PathBuf],
     previous: &Value,
 ) -> Result<(), String> {
     let failure = "无法核对导入目录。";
@@ -116,10 +117,17 @@ pub fn discard_failed_import(
     let canonical = storage
         .join(batch.file_name().ok_or(failure)?)
         .join(work.file_name().ok_or(failure)?);
+    // Only remove reserved files and empty parents we created. Validate
+    // the full relative manifest before touching the catalog or the copy.
     if !is_bound_path(&canonical)
-        || files
-            .iter()
-            .any(|name| name.file_name() != Some(name.as_os_str()) || classify(name).is_none())
+        || files.iter().any(|file| classify(file).is_none())
+        || files.iter().chain(directories).any(|name| {
+            name.as_os_str().is_empty()
+                || name
+                    .components()
+                    .any(|part| !matches!(part, std::path::Component::Normal(_)))
+                || !is_bound_path(canonical.join(name).parent().unwrap())
+        })
     {
         return Err(failure.into());
     }
@@ -142,8 +150,7 @@ pub fn discard_failed_import(
     if registered {
         return Ok(());
     }
-    tx.execute("DELETE FROM directory_cache WHERE path=?", [path])
-        .map_err(|_| failure)?;
+    imports::clear_cache(&tx, &canonical).map_err(|_| failure)?;
     tx.commit().map_err(|_| failure)?;
     if core.setting("library.rootPath") == path {
         core.set_setting("library.rootPath", previous)?;
@@ -154,8 +161,7 @@ pub fn discard_failed_import(
     }
     drop(control);
     drop(db);
-    // A picker only imports direct children. Preserve every unselected entry,
-    // including another directory that appeared after the copy completed.
+    // Preserve every unselected entry, including files added during copying.
     for file in files {
         if let Err(error) = fs::remove_file(canonical.join(file)) {
             if error.kind() != io::ErrorKind::NotFound {
@@ -163,7 +169,12 @@ pub fn discard_failed_import(
             }
         }
     }
-    for dir in [canonical.as_path(), batch] {
+    for dir in directories
+        .iter()
+        .rev()
+        .map(|p| canonical.join(p))
+        .chain([canonical.clone(), batch.to_owned()])
+    {
         if let Err(error) = fs::remove_dir(dir) {
             if !matches!(
                 error.kind(),

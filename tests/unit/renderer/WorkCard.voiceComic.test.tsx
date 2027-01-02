@@ -46,11 +46,35 @@ describe("最近播放来源与媒体类型", () => {
     const local = { ...work, id: "local:root-1:abc", sourceType: "local" as const, videoCount: 0 };
     const { rerender } = render(<WorkCard work={local} recent onSelect={vi.fn()} />);
     expect(screen.getByRole("article")).toHaveAttribute("data-recent-source", "local");
+    expect(screen.queryByRole("img", { name: "已缓存到本地" })).toBeNull();
     expect(screen.queryByText(/^(音声|视频|音视频)$/)).toBeNull();
     rerender(<WorkCard work={{ ...local, id: "local:offline:abc", audioCount: 1 }} recent onSelect={vi.fn()} />);
     expect(screen.getByRole("article")).toHaveAttribute("data-recent-source", "offline");
     expect(screen.getByText("音声")).toBeVisible();
-    expect(screen.getByText("离线").closest("small")).toHaveTextContent("离线 · 未知语言");
+    const check = screen.getByRole("img", { name: "已缓存到本地" });
+    expect(check.closest("small")?.textContent).toBe("");
+    rerender(<WorkCard work={{ ...local, id: "local:offline:abc", creator: "听风社" }} onSelect={vi.fn()} />);
+    expect(screen.getByText("听风社")).toContainElement(screen.getByRole("img", { name: "已缓存到本地" }));
+  });
+
+  it("按音轨搜索时，已缓存作品只在音轨名前显示一个绿勾", () => {
+    const offline = { ...work, id: "local:offline:test", sourceType: "local" as const };
+    render(<WorkCard work={offline} matchedAudio="雨声.wav" compactTrack onSelect={vi.fn()} />);
+    const check = screen.getByRole("img", { name: "已缓存到本地" });
+    expect(check.closest("small")).toHaveTextContent(/^雨声\.wav$/);
+  });
+
+  it.each([
+    [1, 0, "SOU", "音声"], [0, 1, "MNG", "漫画"], [0, 1, null, "视频"], [1, 1, null, "音视频"],
+  ] as const)("已缓存卡片按作品类型显示小标和总时长 %s %s %s", (audioCount, videoCount, workType, label) => {
+    const offline = { ...work, id: "local:offline:test", sourceType: "local" as const,
+      language: "zh", audioCount, videoCount, lastPlayedRelativePath: "01.mp3", hasSubtitles: true,
+      metadataJson: { workType, genres: ["日常"], durationMs: 654000, circle: "听风社" } };
+    render(<WorkCard work={offline} onSelect={vi.fn()} />);
+    expect(screen.getByText(label)).toBeVisible();
+    expect(screen.getByLabelText("作品总时长 10:54")).toBeVisible();
+    expect(screen.getByText("中文 · 听风社")).toContainElement(screen.getByRole("img", { name: "已缓存到本地" }));
+    expect(screen.getByRole("button", { name: "按标签筛选 日常" })).toBeVisible();
   });
 });
 

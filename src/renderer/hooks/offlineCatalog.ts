@@ -8,6 +8,31 @@ export const offlineFiles = (id: string) => [...offlineDetails, id] as const;
 export const localRead = { networkMode: "always", retry: false } as const;
 
 type Detail = { album?: OfflineAlbum; availableBytes: number | null };
+type Work = OfflineAlbum["work"];
+
+// Backfill can finish while the user is playing, managing or editing a work.
+// Patch display fields only, including previously opened file pickers.
+export async function repairMetadata(client: QueryClient, store: OfflineStore,
+  onRepair?: (apply: (work: Work) => Work) => void) {
+  const updates = new Map((await store.repairMetadata!()).map(item => [item.id, item]));
+  if (!updates.size) return 0;
+  const apply = (work: Work) => {
+    const patch = updates.get(work.id);
+    if (!patch || work.metadataJson?.offlineMetadata) return work;
+    return { ...work, language: patch.language, metadataJson: {
+      ...work.metadataJson, ...patch.metadataJson,
+      ...(work.metadataJson?.localGenresOverride ? { genres: work.metadataJson.genres } : {}),
+    } };
+  };
+  client.setQueriesData<Detail>({ queryKey: offlineDetails }, data => {
+    if (!data?.album || !updates.has(data.album.work.id)) return data;
+    return { ...data, album: { ...data.album, work: apply(data.album.work) } };
+  });
+  client.setQueryData<OfflineSummary[]>(offlineIndex, cards => cards?.map(card =>
+    updates.has(card.work.id) ? { ...card, work: apply(card.work) } : card));
+  onRepair?.(apply);
+  return updates.size;
+}
 
 export function summarize({ work, files, coverBytes = 0 }: OfflineAlbum): OfflineSummary {
   return {

@@ -46,7 +46,7 @@ import { KikoeruSourceHint, type KikoeruSource } from "./KikoeruSourceHint";
 import { KikoeruDeleteButton, type KikoeruDeleteResult, type KikoeruDeleteTarget } from "./KikoeruDeleteButton";
 import { formatTrackDuration, formatTrackTitle } from "./PlaybackControls";
 import { OfflineProgressBar } from "./OfflineProgressBar";
-import { CachedAudioBadge, cachedAudioDescription, downloadedDescription } from "./CachedAudioBadge";
+import { CachedAudioBadge, CachedWorkCheck, cachedAudioDescription, downloadedDescription } from "./CachedAudioBadge";
 import { loadPlayback, resumeTarget } from "../playbackHistory";
 import { useDetailPager } from "../hooks/useDetailPager";
 import type { EditField, WorkDrafts, WorkEdit } from "../hooks/useWorkEdits";
@@ -604,7 +604,8 @@ function WorkDetailContent({
   const metadata = normalizeWorkMetadata(work);
   const { durationMs, releaseDate } = getWorkTiming(work);
   const circle = metadata.circle ?? work.creator;
-  const source = getSourceLabel(work.sourceType);
+  const offline = isOfflineWorkId(work.id);
+  const source = offline ? null : getSourceLabel(work.sourceType);
   const language = getLanguageLabel(work.language);
   const dlsitePage = getDlsiteProductPage(displayCode);
   const [copyFeedback, setCopyFeedback] = useState<{ code: string; message: string } | null>(null);
@@ -1009,6 +1010,7 @@ function WorkDetailContent({
             {!editingTitle && titleDraft?.error && <EditFailure label="标题" error={titleDraft.error}
               onRetry={() => handleSaveTitle(titleDraft.value)} onDiscard={() => onDiscardEdit?.("title")} />}
             <div className="work-detail-byline">
+              {offline && <CachedWorkCheck />}
               {editingCreator ? (
                 <span className="edit-field-inline work-detail-edit-inline">
                   <DetailEditInput label="作品作者" initialValue={creatorDraft?.value ?? circle ?? ""}
@@ -1612,6 +1614,7 @@ function getLanguageLabel(language: string): string | null {
   if (normalized === "ja" || normalized === "jp") return "日语";
   if (normalized === "zh" || normalized.startsWith("zh-")) return "中文";
   if (normalized === "en" || normalized.startsWith("en-")) return "英语";
+  if (normalized === "ko" || normalized.startsWith("ko-")) return "韩语";
   if (normalized === "mixed") return "多语言";
   if (normalized === "unknown") return null;
   return language;

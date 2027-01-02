@@ -194,7 +194,7 @@ function startSwipe(panel: HTMLElement, target: Element, id: Swipe["id"], x: num
 
 // Lock one action for the entire stroke. A right swipe only falls back
 // to the page's Back action when no local control can go further.
-function horizontalAction({ origin, panel, direction, y, scrollLeft, scrollRight }: Swipe, mirrored: boolean): Action | undefined {
+function horizontalAction({ origin, panel, direction, y, scrollLeft, scrollRight }: Swipe): Action | undefined {
   if (direction === 1 ? scrollLeft : scrollRight) return;
   const library = panel.querySelector<HTMLElement>(".work-detail-library");
   if (library) {
@@ -216,7 +216,7 @@ function horizontalAction({ origin, panel, direction, y, scrollLeft, scrollRight
       select: () => button.click(),
     };
   }
-  if (direction === 1 || (mirrored && !library)) return "back";
+  if (direction === 1) return "back";
 }
 
 // Navigation lives in React. Only the interactive displacement runs outside
@@ -461,7 +461,7 @@ export function useMobileBack(mobile: boolean, onBack: () => boolean, preview?: 
     const ios = window.dlsitePlayer?.platform === "ios";
     const begin = (contact: Swipe, delta: number) => {
       contact.direction = delta > 0 ? 1 : -1;
-      const action = horizontalAction(contact, ios && contact.x >= window.innerWidth - 24);
+      const action = horizontalAction(contact);
       if (!action) return false;
       contact.action = action;
       if (action === "back") contact.layer = prepare(contact.panel, contact.direction);
@@ -497,7 +497,7 @@ export function useMobileBack(mobile: boolean, onBack: () => boolean, preview?: 
         if (row) watchDetailPress(touch, trackHold(row, touch, false));
       }
       if (panel.matches('[aria-modal="true"]')) {
-        if (!ios || (touch.clientX > 24 && touch.clientX < window.innerWidth - 24)) return;
+        if (!ios || touch.clientX > 24) return;
       } else if (!panel.contains(origin)) return;
       swipe = startSwipe(panel, origin, touch.identifier, touch.clientX, touch.clientY, e.timeStamp);
       if (!swipe) return;

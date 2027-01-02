@@ -208,7 +208,7 @@ pub type ComicChild = (String, bool, FilePath, Option<u64>);
 
 pub fn comic_children(folder: &FilePath) -> Result<Vec<ComicChild>, String> {
     let parent = uri(folder)?;
-    const ERROR: &str = "无法完整读取漫画文件夹，请检查文件是否已下载并重新选择。";
+    const ERROR: &str = "无法完整读取所选文件夹，请检查文件是否已下载并重新选择。";
     let rows: String = application(ERROR, |env, app| {
         let argument = env.new_string(parent)?;
         let value = env

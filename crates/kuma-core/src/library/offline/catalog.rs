@@ -331,6 +331,14 @@ fn index(
             f.kind == "image" && (publishing == Some(f.path.as_str()) || present(&f.path, f.size))
         })
         .map(|f| f.path.as_str());
+    // Reordering or removing individual files must not reset the language.
+    let language: Option<String> = db
+        .query_row(
+            "SELECT language FROM works WHERE stable_id=? AND root_id=?",
+            params![stable, root],
+            |row| row.get(0),
+        )
+        .optional()?;
     let row = files::store(
         db,
         files::Entry {
@@ -339,7 +347,7 @@ fn index(
             base,
             title: work["title"].as_str(),
             kind: "folder",
-            language: "unknown",
+            language: language.as_deref().unwrap_or("unknown"),
             rj: work["rjCode"].as_str().filter(|s| metadata::valid(s)),
             cover,
             remote: None,
@@ -356,6 +364,9 @@ fn index(
             row
         ],
     )?;
+    if work["metadataJson"].is_object() {
+        details::save(db, row, &work["language"], &work["metadataJson"])?;
+    }
     Ok(())
 }
 

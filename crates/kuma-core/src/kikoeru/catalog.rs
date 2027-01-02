@@ -478,9 +478,26 @@ impl<'a> Grants<'a> {
         work["circle"] = json!(circle);
         work["durationMs"] = json!(durations);
         work["totalDurationMs"] = json!(durations);
+        // Older Kikoeru catalogs use Japanese by default. Prefer an explicit
+        // language when the source supplies one, including regional variants.
+        let language = match clean(&work["language"])
+            .unwrap_or("ja")
+            .split(['-', '_'])
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "zh" | "chi" | "zho" | "中文" => "zh",
+            "en" | "eng" | "英文" => "en",
+            "ja" | "jp" | "jpn" | "日文" => "ja",
+            "ko" | "kor" => "ko",
+            "mixed" => "mixed",
+            _ => "unknown",
+        };
         let mut result = json!({
             "id":key,"sourceType":"kikoeru","externalId":rj.as_ref().unwrap_or(&id),"rjCode":rj,
-            "workKind":"folder","language":"ja","creator":circle,"title":title,"coverPath":cover_url,
+            "workKind":"folder","language":language,"creator":circle,"title":title,"coverPath":cover_url,
             "rootPaths":[base],"audioCount":audio_count,"imageCount":0,"videoCount":video_count,
             "mediaCountsKnown":audio_count+video_count>0,"hasSubtitles":has_subtitles,"progress":0,
             "mediaFiles":[],"subtitleFiles":[]

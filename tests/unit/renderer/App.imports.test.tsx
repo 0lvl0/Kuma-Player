@@ -26,14 +26,14 @@ async function startImport(platform: string, rejectStop = false) {
       return () => {};
     },
   });
-  localStorage.setItem("mobile.showLocalLibrary", "true");
   render(<App />);
   const click = async (name: string) => {
     const button = await screen.findByRole("button", { name });
     await act(async () => { fireEvent.click(button); });
   };
-  await click("本机");
-  await click("导入文件");
+  await click("本地");
+  await click("导入");
+  await click("导入文件夹");
   const report = (phase: string, batch = 32) => act(() => {
     progress({
       phase, batch, visitedDirectories: 0, visitedFiles: 0, worksFound: 0, unclassifiedPaths: 0,
@@ -42,6 +42,42 @@ async function startImport(platform: string, rejectStop = false) {
   });
   return { invoke, click, report, complete: (result: unknown) => act(async () => { finish(result); }) };
 }
+
+it.each(["ios", "android"])("%s 文件夹由系统授权，文件多选支持自定标题和留空，取消不提交", async platform => {
+  const { invoke, click, complete } = await startImport(platform);
+  const scans = () => invoke.mock.calls.filter(([channel]) => channel === channels.libraryScan).map(([, arg]) => arg);
+  const cancel = () => complete({ cancelled: true, rootPath: null, works: [] });
+  const local = { rootType: "local", workDirectoryDepth: 0 };
+  expect(scans()).toEqual([{ ...local, importMode: "folder" }]);
+  await cancel();
+  await click("导入");
+  await click("导入文件");
+  const input = () => screen.getByRole("textbox", { name: "作品名" });
+  const change = (value: string) => fireEvent.change(input(), { target: { value } });
+  for (const invalid of ["..", "A/B", "a\\b", "雨".repeat(90)]) {
+    change(invalid);
+    expect(screen.getByRole("button", { name: "选择文件" })).toBeDisabled();
+    expect(input()).toHaveAttribute("aria-invalid", "true");
+  }
+  change("  雨中的森林  ");
+  fireEvent.keyDown(input(), { key: "Enter", isComposing: true });
+  await click("返回");
+  await click("取消导入");
+  expect(scans()).toHaveLength(1);
+  await click("导入");
+  await click("导入文件");
+  expect(input()).toHaveValue("");
+  change("  雨中的森林  ");
+  await click("选择文件");
+  expect(scans()[1]).toEqual({ ...local, importMode: "files", importTitle: "雨中的森林" });
+  await cancel();
+  await click("导入");
+  await click("导入文件");
+  await click("选择文件");
+  expect(scans()[2]).toEqual({ ...local, importMode: "files" });
+  await cancel();
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
 
 it.each(["ios", "android"])("%s 选取时不提供暂停停止，复制可控，停止以实际结果为准", async platform => {
   const { invoke, click, report, complete } = await startImport(platform);
@@ -71,7 +107,8 @@ it.each(["ios", "android"])("%s 选取时不提供暂停停止，复制可控，
   report("started");
   expect(screen.getByText("导入已停止，本次没有新增作品。")).toBeVisible();
   expect(invoke.mock.calls.filter(([channel]) => channel === channels.libraryListWorks)).toHaveLength(before);
-  await click("导入文件");
+  await click("导入");
+  await click("导入文件夹");
   report("copying");
   expect(screen.queryByRole("button", { name: /^(暂停|停止)$/ })).toBeNull();
   await complete({ cancelled: true, rootPath: null, works: [] });
@@ -110,14 +147,18 @@ async function openImportManager(platform: string, legacy?: "missing" | "intact"
     return [];
   });
   vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
-  vi.stubGlobal("dlsitePlayer", { invoke, on: () => () => {}, isMobile: true, isTauri: true, manageImport, platform });
-  localStorage.setItem("mobile.showLocalLibrary", "true");
+  vi.stubGlobal("dlsitePlayer", { invoke, on: () => () => {}, isMobile: true, isTauri: true, manageImport, platform,
+    offline: { list: async () => ({ albums: [], availableBytes: 1e9 }), progress: async () => null } });
   render(<App />);
   const click = async (name: string | RegExp) => {
     const button = await screen.findByRole("button", { name });
     await act(async () => { fireEvent.click(button); });
   };
-  await click("本机");
+  await click("本地");
+  if (legacy) {
+    expect(await screen.findByRole("button", { name: "已缓存", pressed: true })).toBeVisible();
+    await click("本机文件");
+  }
   const show = async (name: string) => {
     await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
     await click(/^来源/);
@@ -134,8 +175,18 @@ it.each(["ios", "android"])("%s 隐藏最后一份导入后仍能在来源中恢
     await click("隐藏作品");
   };
   await hide();
+  await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+  expect(screen.getByRole("button", { name: "本机文件", pressed: true })).toBeVisible();
+  await click("播放列表");
+  await click("本地");
+  expect(screen.getByRole("button", { name: "已缓存", pressed: true })).toBeVisible();
+  await click("本机文件");
   await show("管理副本 雨声");
   await click("恢复作品");
+  await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+  await click("已缓存");
+  await click("本地");
+  expect(screen.getByRole("button", { name: "本机文件", pressed: true })).toBeVisible();
   await hide();
   await show("管理副本 雨声");
   await click("删除副本");

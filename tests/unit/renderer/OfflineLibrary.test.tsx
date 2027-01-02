@@ -6,7 +6,7 @@ import {
   OfflineDownloadPicker, OfflineFileManager, useOfflineDownloads,
 } from "../../../src/renderer/components/OfflineLibrary";
 import { offlineFiles, offlineIndex, summarize } from "../../../src/renderer/hooks/offlineCatalog";
-import type { OfflineAlbum, OfflineStore } from "../../../src/shared/offline";
+import type { OfflineAlbum, OfflineMetadata, OfflineStore } from "../../../src/shared/offline";
 import type { LibraryWorkSummary } from "../../../src/shared/types";
 
 const selected = [1, 2].map(i => ({ id: "track" + i, relativePath: i + ".mp3" }));
@@ -34,9 +34,10 @@ const pressure = () => act(() => {
   window.dispatchEvent(new CustomEvent("kuma:audio-session", { detail: "memory-warning" }));
 });
 
-function mount(visible = true, online = source) {
+function mount(visible = true, online = source, repairMetadata?: OfflineStore["repairMetadata"]) {
   const client = new QueryClient();
   const store = {
+    repairMetadata,
     summary: vi.fn<NonNullable<OfflineStore["summary"]>>(async () => [first, second].map(summarize)),
     list: vi.fn<OfflineStore["list"]>(async id => detail(byId(id))),
     progress: vi.fn(async () => null),
@@ -209,8 +210,26 @@ it("取消且没有新增时只反馈结果，不刷新摘要、明细或更改�
   expect(screen.getByRole("checkbox", { name: "选择 1.mp3" })).toBeChecked();
 });
 
-it("下载时传入原封面，只有封面新增也更新离线卡片和作品信息", async () => {
-  const online = { ...source, coverPath: "https://example.test/cover.jpg?type=main" };
+it("旧缓存直接展示，补齐资料后同时更新列表和管理页，保留文件和播放进度", async () => {
+  let finish!: (updates: OfflineMetadata[]) => void;
+  const repair = vi.fn(() => new Promise<OfflineMetadata[]>(resolve => { finish = resolve; }));
+  const { client } = mount(true, source, repair);
+  await screen.findByText("雨夜");
+  click("管理离线文件 雨夜");
+  await screen.findByRole("checkbox");
+  const metadataJson = { genres: ["雨声"], offlineMetadata: true };
+  await act(async () => finish([{ id: first.work.id, language: "zh", metadataJson }]));
+  expect(repair).toHaveBeenCalledOnce();
+  const work = { ...first.work, language: "zh", metadataJson };
+  expect(client.getQueryData(offlineIndex)).toEqual([{ ...summarize(first), work }, summarize(second)]);
+  expect(client.getQueryData(offlineFiles(work.id))).toEqual({ album: { ...first, work }, availableBytes: 2 ** 30 });
+});
+
+it("下载时只传入作品展示资料和原封面，只有封面新增也更新离线卡片和作品信息", async () => {
+  const online = { ...source, coverPath: "https://example.test/cover.jpg?type=main", metadataJson: {
+    genres: ["环境音"], vas: [{ name: "小雨" }], circle: "听风社", release: "2026-12-31",
+    memo: { totalDuration: 123 }, work_type: "SOU", internalUrl: "private",
+  } };
   const { store, client, onChange } = mount(true, online);
   await screen.findByText("雨夜");
   const saved = { ...first, work: { ...first.work, coverPath: "local-cover.jpg" }, coverBytes: 100 };
@@ -222,6 +241,8 @@ it("下载时传入原封面，只有封面新增也更新离线卡片和作品�
   await screen.findByText("已保存离线封面");
   expect(store.download).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
     coverPath: online.coverPath, selected: [selected[0]],
+    language: "ja", metadataJson: { circle: "听风社", genres: ["环境音"], voiceActors: ["小雨"],
+      release: "2026-12-31", durationMs: 123000, workType: "SOU" },
   }));
   expect(onChange).toHaveBeenCalledWith("「雨声」已保存离线封面", false, first.work.id, saved.work);
   expect(client.getQueryData(offlineIndex)).toEqual([summarize(saved), summarize(second)]);

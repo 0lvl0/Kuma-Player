@@ -41,8 +41,25 @@ fn selected_source(
     )
 }
 
-pub async fn import(app: &AppHandle, core: &Arc<Core>) -> Result<Value, String> {
-    let picker = app
+// A second picker must not replace the first callback on either platform.
+pub(super) static PICKER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+pub async fn import(
+    window: &WebviewWindow,
+    core: &Arc<Core>,
+    payload: &Value,
+) -> Result<Value, String> {
+    let _guard = PICKER.try_lock().map_err(|_| "请等待上一次导入完成。")?;
+    let cancelled = || json!({"cancelled":true,"rootPath":null,"works":[],"unclassifiedPaths":[]});
+    if payload["importMode"] == "folder" {
+        let Some(copy) = comic_import::pick_audio_folder(window, core.clone()).await? else {
+            return Ok(cancelled());
+        };
+        return tokio::spawn(copy.finish()).await.map_err(message)?;
+    }
+    let title = payload["importTitle"].as_str().map(str::to_owned);
+    let picker = window
+        .app_handle()
         .dialog()
         .file()
         .set_picker_mode(PickerMode::Document)
@@ -53,7 +70,7 @@ pub async fn import(app: &AppHandle, core: &Arc<Core>) -> Result<Value, String> 
         .await
         .map_err(message)?;
     let Some(files) = chosen.filter(|files| !files.is_empty()) else {
-        return Ok(json!({"cancelled":true,"rootPath":null,"works":[],"unclassifiedPaths":[]}));
+        return Ok(cancelled());
     };
-    library::import_files(core, files, selected_name, selected_source).await
+    library::import_files(core, files, title, selected_name, selected_source).await
 }

@@ -455,44 +455,51 @@ describe("移动端资料库导航", () => {
   }
 
   const tabs = () => within(screen.getByRole("navigation", { name: "资料库导航" }));
-  const localTab = () => tabs().queryByRole("button", { name: "本机" });
-  const localSwitch = () => {
-    fireEvent.click(tabs().getByRole("button", { name: "设置" }));
-    return screen.getByRole("switch", { name: "宽屏底栏单独显示「本机」" });
-  };
+  const localTab = () => tabs().getByRole("button", { name: "本地" });
+  const openSettings = () => fireEvent.click(tabs().getByRole("button", { name: "设置" }));
 
-  it("本机默认隐藏，切换后立即更新底栏，进入本机时才读取完整索引", async () => {
+  it("没有缓存服务时直接打开本机文件，进入本机时才读取完整索引", async () => {
     const invoke = installMobileBridge();
     render(<App />);
     await screen.findByText("NAS 作品", {}, { timeout: 3000 });
-    expect(localTab()).toBeNull();
-    const toggle = localSwitch();
-    expect(toggle).not.toBeChecked();
-    fireEvent.click(toggle);
-    expect(toggle).toBeChecked();
     const history = () => invoke.mock.calls.filter(([channel]) => channel === channels.libraryListWorks);
     expect(history()).toEqual([[channels.libraryListWorks, { recentOnly: true }]]);
-    fireEvent.click(tabs().getByRole("button", { name: "本机" }));
+    fireEvent.click(localTab());
     await waitFor(() => expect(history()).toHaveLength(2));
     expect(history()[1][1]).toBeUndefined();
   });
 
-  it("重启后保留上次开启或关闭本机入口的选择", async () => {
-    installMobileBridge();
-    const app = render(<App />);
+  it.each(["true", "false"])("冷启动时按未播放作品数量打开本机，忽略旧开关 %s", async old => {
+    localStorage.setItem("mobile.showLocalLibrary", old);
+    const invoke = installMobileBridge();
+    let resolve!: (roots: LibraryRootSummary[]) => void;
+    const pending = new Promise<LibraryRootSummary[]>(done => { resolve = done; });
+    const original = invoke.getMockImplementation()!;
+    const local = { ...work("local:root-7:folder:.", "夏夜", "audio", "file:///夏夜"), sourceType: "local",
+      metadataJson: {}, lastPlayedAt: null };
+    const list = vi.fn(async () => ({ albums: [], availableBytes: 1e9 }));
+    Object.assign(window.dlsitePlayer, {
+      offline: { list, progress: async () => null },
+      invoke: async (channel: string, payload?: unknown) => {
+        if (channel === channels.libraryListRoots) return pending;
+        if (channel === channels.libraryListWorks && !payload) return [local];
+        return original(channel, payload);
+      },
+    });
+    render(<App />);
     await screen.findByText("NAS 作品");
-    fireEvent.click(localSwitch());
-    app.rerender(<App key="enabled" />);
-    await screen.findByText("NAS 作品");
-    expect(localTab()).toBeVisible();
-    const toggle = localSwitch();
-    expect(toggle).toBeChecked();
-    fireEvent.click(toggle);
-    expect(localTab()).toBeNull();
-    app.rerender(<App key="disabled" />);
-    await screen.findByText("NAS 作品");
-    expect(localTab()).toBeNull();
-    expect(localSwitch()).not.toBeChecked();
+    fireEvent.click(localTab());
+    await act(async () => resolve([{ ...root(7, "/imports/7/夏夜"), type: "local", imported: true, workDirectoryDepth: 0 }]));
+    expect(await screen.findByRole("button", { name: "打开作品 夏夜" })).toBeVisible();
+    const group = () => within(screen.getByRole("group", { name: "本地内容" }));
+    expect(group().getAllByRole("button").map(b => b.textContent)).toEqual(["本机文件", "已缓存"]);
+    fireEvent.click(group().getByRole("button", { name: "已缓存" }));
+    expect(await screen.findByRole("region", { name: "本地缓存" })).toBeVisible();
+    fireEvent.click(tabs().getByRole("button", { name: "播放列表" }));
+    fireEvent.click(localTab());
+    expect(group().getByRole("button", { name: "本机文件" })).toHaveAttribute("aria-pressed", "true");
+    openSettings();
+    expect(screen.queryByRole("switch", { name: /单独显示.*本机/ })).toBeNull();
   });
 
   it("手机播放列表默认显示最近播放，收藏直达，自建列表逐层返回并保留目录位置", async () => {
@@ -529,16 +536,17 @@ describe("移动端资料库导航", () => {
     expect(screen.getByRole("region", { name: "最近播放" })).toBeVisible();
   });
 
-  it("从服务设置重按设置标签直接返回开关所在的概览", async () => {
+  it("从服务设置重按设置标签直接返回概览", async () => {
     installMobileBridge();
     render(<App />);
     await screen.findByText("NAS 作品");
-    localSwitch();
+    openSettings();
     const services = within(screen.getByRole("navigation", { name: "服务和存储" }));
     fireEvent.click(services.getByRole("button", { name: "Kikoeru" }));
     expect(screen.getByRole("switch", { name: "显示 Kikoeru 入口" })).toBeVisible();
     expect(tabs().getByRole("button", { current: "page" })).toHaveTextContent("设置");
-    expect(localSwitch()).not.toBeChecked();
+    openSettings();
+    expect(screen.getByRole("navigation", { name: "服务和存储" })).toBeVisible();
     expect(screen.queryByRole("button", { name: "返回设置" })).toBeNull();
   });
 
@@ -892,13 +900,12 @@ async function openOfflinePage(mobile: boolean) {
   expect(nav.getByRole("button", { current: "page" })).toHaveTextContent(name);
   const page = within(await screen.findByRole("region", { name: "本地缓存" }));
   expect(page.getByRole("heading", { level: 1, name: "本地缓存" })).toBeVisible();
-  if (mobile) expect(page.getByRole("button", { name: "返回最近播放" })).toHaveTextContent("返回");
-  else expect(page.queryByRole("button", { name: "返回最近播放" })).toBeNull();
+  expect(page.queryByRole("button", { name: /返回/ })).toBeNull();
   expect(screen.queryByRole("dialog")).toBeNull();
   return page;
 }
 
-it("手机播放列表的三栏不再重复显示本地缓存，底栏本地仍可返回最近播放", async () => {
+it("手机本地的两个分类都没有页头返回按钮，点底栏播放列表回到最近播放", async () => {
   renderOfflineApp(true, true);
   fireEvent.click(await screen.findByRole("button", { name: "自建列表" }));
   expect(screen.queryByRole("button", { name: "本地缓存" })).toBeNull();
@@ -908,7 +915,14 @@ it("手机播放列表的三栏不再重复显示本地缓存，底栏本地仍�
   const nav = within(screen.getByLabelText("资料库导航"));
   expect(nav.getByRole("button", { current: "page" })).toHaveTextContent("本地");
   expect(await page.findByRole("button", { name: "打开作品 离线副本" })).toBeVisible();
-  fireEvent.click(page.getByRole("button", { name: "返回最近播放" }));
+  expect(page.queryByRole("button", { name: /返回/ })).toBeNull();
+  fireEvent.click(page.getByRole("button", { name: "本机文件" }));
+  const local = within(await screen.findByRole("group", { name: "本地内容" }));
+  expect(local.getByRole("button", { name: "本机文件" })).toHaveAttribute("aria-pressed", "true");
+  expect(screen.queryByRole("button", { name: /返回/ })).toBeNull();
+  fireEvent.click(local.getByRole("button", { name: "已缓存" }));
+  expect(await screen.findByRole("region", { name: "本地缓存" })).toBeVisible();
+  fireEvent.click(nav.getByRole("button", { name: "播放列表" }));
   expect(await screen.findByRole("region", { name: "最近播放" })).toBeVisible();
   expect(nav.getByRole("button", { current: "page" })).toHaveTextContent("播放列表");
 });
@@ -940,7 +954,8 @@ it.each([
   expect(await offline.findByRole("button", { name: action })).toBeVisible();
   expect(screen.queryByRole("region", { name: section })).toBeNull();
   expect(screen.queryByRole("region", { name: "最近播放" })).toBeNull();
-  back(offline.getByRole("button", { name: "返回最近播放" }), offline.getByRole("heading", { level: 1 }));
+  back(within(screen.getByLabelText("资料库导航")).getByRole("button", { name: "播放列表" }),
+    offline.getByRole("heading", { level: 1 }));
   expect(await screen.findByRole("region", { name: "最近播放" })).toBeVisible();
   expect(screen.queryByRole("region", { name: "本地缓存" })).toBeNull();
   expect(store.remove).not.toHaveBeenCalled();
@@ -953,8 +968,7 @@ it.each([false, true])("本地缓存空态可直接切换回最近播放，移�
   expect(await page.findByText("暂无离线作品")).toBeVisible();
   expect(page.queryByRole("button", { name: /打开作品/ })).toBeNull();
   const nav = within(screen.getByLabelText("资料库导航"));
-  fireEvent.click(mobile ? page.getByRole("button", { name: "返回最近播放" })
-    : nav.getByRole("button", { name: "最近播放" }));
+  fireEvent.click(nav.getByRole("button", { name: mobile ? "播放列表" : "最近播放" }));
   expect(await screen.findByRole("button", { name: "打开作品 NAS 作品" })).toBeVisible();
   expect(screen.queryByRole("region", { name: "本地缓存" })).toBeNull();
   expect(store.download).not.toHaveBeenCalled();
@@ -989,6 +1003,33 @@ it.each([false, true])("本地缓存从详情、文件管理返回保留搜索�
   expect(store.remove).not.toHaveBeenCalled();
   fireEvent.click(returned.getByRole("button", { name: "清空搜索" }));
   expect(await returned.findByRole("button", { name: "打开作品 雨夜" })).toBeVisible();
+});
+
+it("打开缓存选择器后才收到的详情保留原目录与勾选，并补回列表上已有的标签", async () => {
+  const { bridge, nasWork, sourceFile, store } = renderOfflineApp(true);
+  nasWork.metadataJson = { ...nasWork.metadataJson, genres: ["睡前"] };
+  const respond = bridge.getMockImplementation()!;
+  let finish!: () => void;
+  bridge.mockImplementation((channel, payload) => channel !== channels.kikoeruGetWork
+    ? respond(channel, payload) : new Promise(resolve => {
+      finish = () => resolve({ ...nasWork, language: "zh", mediaFiles: [], metadataJson: {
+        ...nasWork.metadataJson, language: "zh-CN", genres: [], voiceActors: ["晴"], totalDurationMs: 75000,
+      } });
+    }));
+  const click = async (name: string) => fireEvent.click(await screen.findByRole("button", { name }));
+  await click("打开作品 NAS 作品");
+  await click("缓存到本地");
+  const selected = await screen.findByRole("checkbox", { name: "选择 " + sourceFile.relativePath });
+  fireEvent.click(selected);
+  await act(async () => finish());
+  await waitFor(() => expect(document.querySelector(".work-detail-metadata")).toHaveTextContent("晴"));
+  expect(selected).toBeChecked();
+  await click("下载所选文件");
+  await waitFor(() => expect(store.download).toHaveBeenCalledWith(expect.objectContaining({
+    language: "zh", metadataPending: false,
+    metadataJson: expect.objectContaining({ genres: ["睡前"], voiceActors: ["晴"], durationMs: 75000 }),
+    selected: [{ id: sourceFile.id, relativePath: sourceFile.relativePath }],
+  })));
 });
 
 it.each([false, true])("从原在线作品分批缓存，完成后变为勾选状态且不再重复显示缓存入口，移动端 %s", async mobile => {

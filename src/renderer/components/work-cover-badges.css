@@ -90,6 +90,8 @@
 [data-recent-source="comic"] { --recent-color: var(--fs-heart); }
 [data-recent-source="offline"] { --recent-color: #84d7fb; }
 :root[data-theme="light"] [data-recent-source="offline"] { --recent-color: #05618b; }
+[data-recent-source="offline"] .work-duration-badge { opacity: 1; }
+.mobile-app [data-recent-source="offline"] .work-cover-facts { display: grid; }
 
 .recent-source,
 .recent-media-badge {

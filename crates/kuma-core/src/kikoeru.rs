@@ -692,6 +692,27 @@ pub async fn dispatch(core: &Arc<Core>, channel: &str, payload: Value) -> Result
     }
 }
 
+// Metadata enrichment must use the original account, and a failed optional
+// lookup must not mark a working playback source as unreachable.
+pub(crate) async fn offline_detail(
+    core: &Arc<Core>,
+    root_id: u64,
+    scope: &str,
+    work: &str,
+) -> Option<Value> {
+    let root = core
+        .blocking(move |core| Root::from_db(&*database(core)?, root_id))
+        .await
+        .ok()?;
+    if root.scope() != scope {
+        return None;
+    }
+    let id = work.strip_prefix(&format!("kikoeru:root-{root_id}:"))?;
+    let request = catalog::Request::Work(identifier(&json!(id)).ok()?);
+    let result = catalog::request(core, &root, request).await.ok()?;
+    (result["id"] == work).then_some(result)
+}
+
 async fn request_catalog(
     core: &Arc<Core>,
     root: Root,

@@ -67,10 +67,15 @@
   padding-inline: clamp(5px, 2.6vw, 16px);
 }
 @media (max-width: 539px) {
-  .mobile-app .library-switcher[data-group="playlists"] + .library-header-identity:has(.library-header-meta) {
-    min-height: 44px;
+  /* Keep the count row aligned even when an empty library has no actions. */
+  .mobile-app .local-library-page .library-switcher + .library-header-identity {
+    min-height: var(--library-control-height);
     justify-content: center;
   }
+}
+/* Split tablet tabs replace the switcher with a title. Reserve its 3px padding on both sides. */
+.mobile-app :is([data-page="offline"], [data-page="library"]) .library-header-identity:first-child {
+  min-height: calc(var(--library-control-height) + 6px);
 }
 .mobile-lists .mobile-list-new, .mobile-list-create button, .mobile-list-row button {
   display: flex;
@@ -142,6 +147,30 @@
 .mobile-app .import-dialog .dialog-actions { gap: 8px; }
 .mobile-app .import-dialog button { padding-inline: 8px; }
 .mobile-app .import-dialog [role="alert"] { color: var(--fs-danger); }
+.mobile-app .mobile-import header { display: flex; align-items: center; justify-content: space-between; margin: -9px -9px 10px 0; }
+.mobile-app .mobile-import h3 { margin: 0; font-size: 18px; }
+.mobile-app .mobile-import header button {
+  display: grid; place-items: center; width: 44px; height: 44px;
+  color: var(--fs-text-muted); background: none; border: 0;
+}
+.mobile-app .mobile-import .mobile-import-option {
+  display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 12px;
+  width: 100%; padding: 14px 12px; text-align: left; color: var(--fs-text);
+  border: 1px solid var(--fs-border); border-radius: var(--fs-radius-md); background: var(--fs-control);
+}
+.mobile-import-option + .mobile-import-option { margin-top: 10px; }
+@media (max-width: 350px) {
+  .mobile-app .mobile-import .mobile-import-option { gap: 8px; padding-inline: 9px; }
+}
+.mobile-app .mobile-import .mobile-import-option:active { background: var(--fs-accent-soft); }
+.mobile-import-option svg:first-child { color: var(--fs-accent); }
+.mobile-import-option svg:last-child { color: var(--fs-text-muted); }
+.mobile-import-option strong { font-size: 16px; font-weight: 600; }
+.mobile-import-option small { display: block; margin-top: 3px; color: var(--fs-text-muted); font-size: 13px; line-height: 1.5; }
+.mobile-app .mobile-import .dialog-description { margin-top: 0; line-height: 1.5; }
+.mobile-app .mobile-import input { min-height: 44px; border-radius: var(--fs-radius-sm); }
+.mobile-app .mobile-import [role="alert"] { margin: 8px 0 0; font-size: 13px; }
+.mobile-app .mobile-import .dialog-actions button { flex: 1; }
 .mobile-app .mobile-menu { width: min(100%, 470px); max-height: min(88dvh, 100%); padding: 8px 20px 16px; }
 .mobile-menu :is(header, div) { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .mobile-menu h2 { font-size: 21px; margin: 0; }
@@ -323,22 +352,12 @@
 .mobile-app .settings-page-shell .settings-card { padding: 14px; overflow-wrap: anywhere; }
 .mobile-app .settings-page-shell :is(.settings-secondary-button, .settings-card-footer button, .settings-toggle-field) { min-height: 44px; }
 .mobile-app .settings-inline-controls { flex-wrap: wrap; gap: 10px; }
-.mobile-settings-services, .mobile-settings-local {
+.mobile-settings-services {
   background: var(--fs-surface);
   border: 1px solid var(--fs-border);
   border-radius: var(--fs-radius-lg);
   overflow: hidden;
 }
-.mobile-app .mobile-settings-local .settings-toggle-field {
-  padding: 8px 14px;
-  gap: 12px;
-  min-height: 54px;
-  font-size: 16px;
-  font-weight: 400;
-}
-.mobile-settings-local svg { flex: none; color: var(--fs-accent); }
-.mobile-settings-local .settings-toggle-state { margin-inline-start: auto; }
-.mobile-settings-local .settings-error { padding: 0 14px 10px; }
 .mobile-settings-services button { width: 100%; color: var(--fs-text); padding: 8px 14px; min-height: 54px; }
 .mobile-settings-services button + button { border-top: 1px solid var(--fs-border); }
 .mobile-app .app-shell :is(.detail-stack, .detail-toolbar-slot) { --detail-toolbar-height: 57px; }

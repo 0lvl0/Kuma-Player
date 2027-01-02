@@ -36,6 +36,7 @@ try {
       audioCount: 1, videoCount: 0, imageCount: 0, coverPath: null, subtitleFiles: [], mediaFiles: [], progress: 0,
     }));
     window.dlsitePlayer = { isMobile: true, isTauri: true, platform: "android", on: () => () => {},
+      offline: { list: async () => ({ albums: [], availableBytes: 1e9 }), progress: async () => null },
       async invoke(channel, payload) {
         if (channel === "settings:get") return null;
         if (channel === "library:listRoots") return [root];
@@ -85,6 +86,29 @@ try {
     });
     assert.ok(result.visible >= result.maximum - 1, "Returned offscreen: " + JSON.stringify({ id, ...result }));
     if (!rotate) assert.equal(result.top, before, "Unrotated return moved the catalog");
+  }
+  // An empty device library has no header actions. Its divider and switcher
+  // must still stay in place when switching from the cache and back.
+  const tabs = page.locator(".mobile-tabs");
+  const heading = page.locator(".mobile-page:not([inert]) .library-header-heading");
+  const divider = () => heading.evaluate(el => el.getBoundingClientRect().bottom);
+  const local = page.getByRole("group", { name: "本地内容" });
+  for (const viewport of [portrait, { width: 820, height: 1180 }, { width: 1180, height: 820 }]) {
+    await page.setViewportSize(viewport);
+    await tabs.getByRole("button", { name: "播放列表" }).tap();
+    await page.getByRole("button", { name: "自建列表", exact: true }).tap();
+    const reference = await divider();
+    await tabs.getByRole("button", { name: "本地", exact: true }).tap();
+    await page.getByText("暂无离线作品", { exact: true }).waitFor();
+    const position = await local.boundingBox();
+    for (const name of ["已缓存", "本机文件", "已缓存"]) {
+      await local.getByRole("button", { name }).tap();
+      await local.getByRole("button", { name, pressed: true }).waitFor();
+      await settle();
+      assert.equal(await divider(), reference, name + " divider moved at " + viewport.width);
+      assert.deepEqual(await local.boundingBox(), position, name + " switcher moved at " + viewport.width);
+      assert.equal(await heading.locator("[data-page-back]").count(), 0);
+    }
   }
   assert.deepEqual(errors, []);
   console.log("Passed Android catalog return with and without rotation");

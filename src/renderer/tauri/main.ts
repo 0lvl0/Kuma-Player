@@ -51,6 +51,7 @@ const bridge: RendererApi = {
   queueHistory: queueHistoryTransport(),
   offline: {
     matches: workIds => request("library:offline", { op: "matches", workIds }),
+    repairMetadata: () => request("library:offline", { op: "repairMetadata" }),
     summary: verify => request("library:offline", { op: "summary", verify }),
     list: workId => request("library:offline", { op: "list", workId }),
     sizes: async (input, signal) => {

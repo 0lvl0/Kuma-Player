@@ -164,7 +164,7 @@ function BackToTop({ listRef }: { listRef: RefObject<HTMLElement | null> }) {
 
 const libraries = {
   playlists: [["recent", "最近播放"], ["favorites", "我喜欢的"], ["collections", "自建列表"]],
-  local: [["offline", "已缓存"], ["library", "本机文件"]],
+  local: [["library", "本机文件"], ["offline", "已缓存"]],
   online: [["asmr", "ASMR.ONE"], ["kikoeru", "Kikoeru"]],
 } as const;
 

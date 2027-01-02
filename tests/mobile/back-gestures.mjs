@@ -1,5 +1,5 @@
 // node tests/mobile/back-gestures.mjs. Real touch arbitration and animation
-// playback are required for this test, including the mirrored transition.
+// playback are required for this test, including edge gestures.
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
@@ -127,7 +127,8 @@ try {
     await wait(expected);
   };
   await mount("ios");
-  for (const direction of [1, -1]) {
+  {
+    const direction = 1;
     await go("detail");
     const move = await start(direction);
     const drag = async distance => {
@@ -172,14 +173,22 @@ try {
   }
   await go("dialog");
   for (const state of ["queue", "player", "detail", "offline"]) {
+    const before = await page.evaluate(() => window.state);
     await swipe(-1);
+    await untouched(before);
+    await swipe(1);
     await wait(state);
   }
-  await go("preference");
   await swipe(-1);
+  await untouched("offline");
+  await go("preference");
+  await page.locator('[data-page="preference"]').evaluate(el => Promise.all(el.getAnimations().map(a => a.finished)));
+  await swipe(-1);
+  await untouched("preference");
+  await swipe(1);
   await wait("settings");
   await go("detail");
-  const reverse = await start(-1);
+  const reverse = await start(1);
   await reverse(180);
   await reverse(28);
   await touch("touchEnd");
@@ -196,12 +205,12 @@ try {
     await untouched("offline");
   }
   await go("detail");
-  const interrupted = await start(-1);
+  const interrupted = await start(1);
   await interrupted(180);
   await page.evaluate(() => window.dispatchEvent(new Event("resize")));
   await touch("touchEnd");
   await wait("detail");
-  const stale = await start(-1);
+  const stale = await start(1);
   await stale(180);
   await page.evaluate(() => window.go("dialog"));
   await page.locator('[role="dialog"]').waitFor();
@@ -238,7 +247,7 @@ try {
       }
       document.body.appendChild(node);
     }, kind);
-    await swipe(-1);
+    await swipe(1);
     await untouched("offline");
     await page.locator("#probe").evaluate(node => node.remove());
   }
@@ -252,7 +261,9 @@ try {
   await page.emulateMedia({reducedMotion: "reduce"});
   await page.waitForFunction(() => window.reducedReady);
   await go("detail");
-  const reduced = await start(-1);
+  await swipe(-1);
+  await untouched("detail");
+  const reduced = await start(1);
   await reduced(168);
   assert.equal(await page.locator("[data-departing], [data-revealed]").count(), 0);
   await touch("touchEnd");
@@ -264,6 +275,8 @@ try {
   const press = () => page.evaluate(() => window.dispatchEvent(new Event("kuma:android-back", {cancelable:true})));
   for (const state of ["offline", "recent"]) {
     assert.equal(await press(), false);
+    assert.ok(await page.evaluate(() => document.querySelector("[data-departing]").getAnimations()
+      .some(a => parseFloat(a.effect.getKeyframes().at(-1).translate) > 0)), "Android system Back exits to the right");
     await wait(state);
   }
   assert.equal(await press(), true);

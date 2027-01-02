@@ -36,16 +36,17 @@ private final class ComicFolderPicker: NSObject, UIDocumentPickerDelegate, UIAda
 
     private init(_ request: UInt64) { self.request = request }
 
-    static func present(on host: UIViewController, request: UInt64, storage: URL) {
+    static func present(on host: UIViewController, request: UInt64, storage: URL?) {
         guard active == nil, host.viewIfLoaded?.window != nil, host.presentedViewController == nil else {
             comicFolderResult(request, nil, false)
             return
         }
         do {
-            var folder = storage
-            var values = URLResourceValues()
-            values.isExcludedFromBackup = true
-            try folder.setResourceValues(values)
+            if var folder = storage {
+                var values = URLResourceValues()
+                values.isExcludedFromBackup = true
+                try folder.setResourceValues(values)
+            }
         } catch {
             comicFolderResult(request, nil, false)
             return
@@ -202,7 +203,8 @@ registerComicPicker { pointer, request, directory in
     }
     MainActor.assumeIsolated {
         let host = Unmanaged<UIViewController>.fromOpaque(pointer).takeUnretainedValue()
-        let storage = URL(fileURLWithPath: String(cString: directory), isDirectory: true)
+        let path = String(cString: directory)
+        let storage = path.isEmpty ? nil : URL(fileURLWithPath: path, isDirectory: true)
         ComicFolderPicker.present(on: host, request: request, storage: storage)
     }
 }

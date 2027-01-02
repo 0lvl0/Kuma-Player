@@ -100,16 +100,16 @@ it("手机底栏将在线来源合并为在线库，点击设置直接进入", (
   render(<AppShell activeView="recent" player={null} onNavigate={navigate}>{null}</AppShell>);
   const tabs = within(screen.getByRole("navigation", { name: "资料库导航" }));
   expect(tabs.getAllByRole("button").map(button => button.textContent))
-    .toEqual(["播放列表", "在线库", "设置"]);
+    .toEqual(["播放列表", "本地", "在线库", "设置"]);
   fireEvent.click(tabs.getByRole("button", { name: "设置" }));
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(navigate).toHaveBeenCalledWith("settings");
 });
 
-it("本机和漫画可同时显示，隐藏 Kikoeru 不影响其他入口和播放列表高亮", () => {
+it("本地和漫画可同时显示，隐藏 Kikoeru 不影响其他入口和播放列表高亮", () => {
   const navigate = vi.fn();
   render(<AppShell activeView="asmr-playlists" player={null} showKikoeru={false}
-    showLocalLibrary showVoiceComics onNavigate={navigate}>{null}</AppShell>);
+    showVoiceComics onNavigate={navigate}>{null}</AppShell>);
   const tabs = within(screen.getByRole("navigation", { name: "资料库导航" }));
   expect(tabs.getAllByRole("button").map(button => button.textContent))
     .toEqual(["播放列表", "本地", "在线库", "漫画", "设置"]);
@@ -124,13 +124,13 @@ it.each(["recent", "favorites", "collections", "collection:42"])("手机打开 %
   expect(screen.getByRole("button", { current: "page" })).toHaveAccessibleName("播放列表");
 });
 
-it("读取本机索引时不闪现导入按钮，读取完毕后直接导入文件", () => {
+it("读取本机索引时不闪现导入按钮，读取完毕后提供导入入口", () => {
   const props = { works: [], searchQuery: "", onSearchQueryChange: vi.fn(), onSelectWork: vi.fn(), onAddLibrary: vi.fn() };
   const view = render(<LibraryGrid {...props} loading />);
   expect(screen.getByRole("status")).toHaveTextContent("正在读取作品");
-  expect(screen.queryByRole("button", { name: "导入文件" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "导入" })).toBeNull();
   view.rerender(<LibraryGrid {...props} loading={false} />);
-  fireEvent.click(screen.getByRole("button", { name: "导入文件" }));
+  fireEvent.click(screen.getByRole("button", { name: "导入" }));
   expect(props.onAddLibrary).toHaveBeenCalledOnce();
 });
 

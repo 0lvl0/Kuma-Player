@@ -8,6 +8,7 @@ import type { WorkSummary } from "./types";
 import type { CollectionSummary } from "./types";
 import { isWorkMetadataPending, normalizeWorkMetadata } from "./workMetadata";
 import { WorkCoverBadges } from "./WorkCoverBadges";
+import { CachedWorkCheck } from "./CachedAudioBadge";
 import { OfflineCardBadge, useOfflineCard } from "./OfflineCardBadge";
 import { isVoiceComicWork } from "../voiceComicAppCatalog";
 import { isLocalComicId } from "../../shared/voiceComics";
@@ -46,8 +47,8 @@ function normalizeProgress(value: number): number {
   return Math.min(100, value <= 1 ? value * 100 : value);
 }
 
-function recentMedia(work: WorkSummary) {
-  const path = work.lastPlayedRelativePath;
+function cardMedia(work: WorkSummary, recent: boolean) {
+  const path = recent && work.lastPlayedRelativePath;
   if (path) {
     const file = work.mediaFiles.find(item => item.relativePath === path);
     if (file?.type === "audio" || file?.type === "video") return file.type;
@@ -142,12 +143,18 @@ export const WorkCard = memo(function WorkCard({
   }, [anchor, hasCollections, activeCollectionId]);
   const voiceComic = isVoiceComicWork(work);
   const asmr = work.sourceType === "kikoeru" && work.rootPaths?.some(isAsmrServerUrl);
-  const comicEdition = voiceComic ? voiceComicEditionLabel(work) : null;
-  const offline = recent && isOfflineWorkId(work.id);
+  const offline = isOfflineWorkId(work.id);
   const sourceKey = voiceComic ? "comic" : asmr ? "asmr" : offline ? "offline" : work.sourceType;
   const source = isLocalComicId(work.id) ? "本地音声漫画" : sourceTypeLabel(sourceKey);
-  const sourceLabel = recent ? <b className="recent-source">{source}</b> : source;
-  const media = recent && (voiceComic ? "comic" : recentMedia(work));
+  const sourceLabel = offline ? <CachedWorkCheck /> : recent ? <b className="recent-source">{source}</b> : source;
+  const language = voiceComic ? voiceComicEditionLabel(work)
+    : offline && work.language === "unknown" ? null : languageLabel(work.language);
+  const byline = [language, circle].filter(Boolean).join(" · ");
+  const separator = offline ? " " : " · ";
+  const meta = work.metadataJson;
+  const comic = voiceComic || (offline && [meta?.workType, meta?.work_type, meta?.work_type_string, ...metadata.genres]
+    .some(value => typeof value === "string" && /^(?:MNG|comic|voice-comic|音声漫画|漫画|マンガ)$/i.test(value.trim())));
+  const media = (recent || offline) && (comic ? "comic" : cardMedia(work, !!recent));
   const badge = media && mediaBadges[media];
   const MediaIcon = badge ? badge.icon : MusicNotes;
   const actionTitle = distinguishSource ? `${title} · ${source}` : title;
@@ -157,7 +164,7 @@ export const WorkCard = memo(function WorkCard({
       // Keep compact search results in place between input blur and the
       // click on a title or cache badge outside the cover button.
       tabIndex={window.dlsitePlayer?.isMobile ? -1 : undefined}
-      data-recent-source={recent ? sourceKey : undefined}
+      data-recent-source={recent || offline ? sourceKey : undefined}
       style={mac ? { contain: "layout style" } : undefined}
       className="work-card" data-context-menu="作品操作" data-context-copy={title} data-context-copy-label="复制标题"
       onClick={(event) => {
@@ -203,11 +210,9 @@ export const WorkCard = memo(function WorkCard({
           )}
         </div>
         {matchedAudio ? <small title={matchedAudio}>
-          <span>{sourceLabel} · </span>{!compactTrack && "音轨 · "}{matchedAudio}
+          <span>{sourceLabel}{separator}</span>{!compactTrack && "音轨 · "}{matchedAudio}
         </small> : <small>
-          {sourceLabel}
-          {voiceComic ? comicEdition ? ` · ${comicEdition}` : "" : ` · ${languageLabel(work.language)}`}
-          {circle ? ` · ${circle}` : ""}
+          {sourceLabel}{byline && separator}{byline}
         </small>}
         {footer}
         {isWorkMetadataPending(work) ? (
@@ -295,7 +300,7 @@ function sourceTypeLabel(sourceType: WorkSummary["sourceType"] | "comic" | "asmr
   const labels = {
     comic: "远程音声漫画",
     asmr: "ASMR.ONE",
-    offline: "离线",
+    offline: "已缓存",
     local: "本地",
     dlsite: "DLsite",
     kikoeru: "Kikoeru",
@@ -311,6 +316,7 @@ function languageLabel(language: string): string {
     ja: "日文",
     zh: "中文",
     en: "英文",
+    ko: "韩文",
     mixed: "多语言",
     unknown: "未知语言",
   };

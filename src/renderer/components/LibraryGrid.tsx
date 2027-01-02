@@ -423,7 +423,7 @@ export function LibraryGrid({
           </button>
         ) : (
           <>
-            {mobile && !activeCollection && !firstImport && <button type="button" className="library-header-action" aria-label="导入文件"
+            {mobile && !activeCollection && !firstImport && <button type="button" className="library-header-action" aria-label="导入"
               onClick={onAddLibrary} disabled={isScanning || isClearingPendingMetadata || reconnectingRootId !== null}>
               <Plus aria-hidden="true" size={20} />导入
             </button>}
@@ -589,7 +589,7 @@ export function LibraryGrid({
             {activeCollection && !hasFilter && !collectionMessage && <small>在{mobile ? "" : "本地文件夹或"}最近播放中，点击作品旁的列表图标即可添加。</small>}
             {!isTimeline && !activeCollection && !hasFilter && onAddLibrary && (
               <button type="button" onClick={onAddLibrary} disabled={isClearingPendingMetadata || reconnectingRootId !== null}>
-                <FolderOpen aria-hidden="true" size={18} />{mobile ? "导入文件" : "添加文件夹"}
+                <FolderOpen aria-hidden="true" size={18} />{mobile ? "导入" : "添加文件夹"}
               </button>
             )}
             {hasFilter && <button type="button" onClick={() => {

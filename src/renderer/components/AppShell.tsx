@@ -38,7 +38,7 @@ interface AppShellProps {
   onEnqueue?: EnqueueFile;
   children: ReactNode;
   showKikoeru?: boolean;
-  showLocalLibrary?: boolean;
+  onOpenLocal?: () => void;
   showVoiceComics?: boolean;
   player: ReactNode;
   onManageCollection?: (collection: CollectionSummary, action: "rename" | "delete") => void;
@@ -104,7 +104,7 @@ export function AppShell({
   children,
   onEnqueue,
   showKikoeru = true,
-  showLocalLibrary = false,
+  onOpenLocal,
   showVoiceComics = false,
   player,
   onManageCollection,
@@ -200,7 +200,6 @@ export function AppShell({
   }, [collectionName, onCreateCollection]);
 
   const compact = useCompactMobileLayout();
-  const groupLocal = compact || (showOffline && !showLocalLibrary);
   const currentTab = activeView === "asmr-playlists" ? "asmr"
     : activeView === "favorites" || activeView === "collections" || activeView.startsWith("collection:") ? "recent" : activeView;
   const online = currentTab === "asmr" || currentTab === "kikoeru";
@@ -237,13 +236,10 @@ export function AppShell({
       {mobile ? (
         <nav inert={playerExpanded} aria-hidden={playerExpanded || undefined} className="mobile-tabs" aria-label="资料库导航">
           {tab({ id: "recent", label: "播放列表", icon: Playlist })}
-          {groupLocal
-            ? (showOffline || showLocalLibrary) && tab({ id: showOffline ? "offline" : "library", label: "本地", icon: Folder }, local)
-            : showOffline && tab({ id: "offline", label: "已缓存", icon: DownloadSimple })}
+          {tab({ id: "library", label: "本地", icon: Folder }, local, onOpenLocal)}
           {compact ? tab({ id: "online", label: "在线库", icon: Waveform }, online, openOnline)
             : <>{tab(asmr)}{showKikoeru && tab(kikoeru)}</>}
           {showVoiceComics && tab({ id: "voice-comic", label: "漫画", icon: FilmStrip })}
-          {!groupLocal && showLocalLibrary && tab({ id: "library", label: "本机", icon: Folder })}
           {tab({ id: "settings", label: "设置", icon: Gear })}
         </nav>
       ) : <aside className="sidebar" aria-label="资料库导航">

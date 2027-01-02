@@ -32,7 +32,7 @@ pub use files::match_subtitle;
 pub(crate) use files::SubtitleIndex;
 pub(crate) use metadata::repair_downloaded_covers;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
-pub use mobile_import::import_files;
+pub use mobile_import::{import_files, prepare_folder, PreparedImport};
 pub(crate) use playback::refresh_track_links;
 pub(crate) use roots::rebind;
 pub use roots::{mark_remote, remote_roots, update_remote, upsert_remote};

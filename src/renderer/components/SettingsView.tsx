@@ -8,7 +8,6 @@ import {
   HardDrive,
   Database,
   FilmStrip,
-  Folder,
   Headphones,
   SlidersHorizontal,
   Trash,
@@ -86,8 +85,6 @@ interface SettingsViewProps extends AsmrSettingsOptions, KikoeruVisibility {
   mobileSection?: MobileSettingsSection;
   downloadJob?: string;
   onMobileSectionChange?: (section?: MobileSettingsSection) => void;
-  showLocalLibrary?: boolean;
-  onLocalLibraryVisibilityChange?: (visible: boolean) => void;
   kikoeruServerUrl?: string;
   kikoeruRootId?: number;
   kikoeruAccounts?: KikoeruAccountSummary[];
@@ -620,8 +617,6 @@ function ServerSettings({
 
 export function SettingsView({
   sleepTimer,
-  showLocalLibrary = false,
-  onLocalLibraryVisibilityChange,
   showKikoeru = true,
   onKikoeruVisibilityChange,
   kikoeruServerUrl = "",
@@ -655,7 +650,6 @@ export function SettingsView({
   const [versionLabel, setVersionLabel] = useState("");
   const [pageSize, setPageSize] = useState(() => String(readPageSize()));
   const [pageSizeError, setPageSizeError] = useState(false);
-  const [localTabError, setLocalTabError] = useState(false);
   const mobile = window.dlsitePlayer?.isMobile;
   const dismiss = useContext(DismissPane);
   const showSection = (id?: typeof section) => !mobile || section === id;
@@ -838,28 +832,6 @@ export function SettingsView({
           <AppearancePicker onSaved={showSaved} />
         </header>
         {sleepTimer && <SleepTimerSettings {...sleepTimer} />}
-        {mobile && onLocalLibraryVisibilityChange && <div className="mobile-settings-local">
-          <label className="settings-toggle-field">
-            <Folder size={23} weight="duotone" aria-hidden="true" />
-            <span>
-              <span id="local-tab-label">宽屏底栏单独显示「本机」</span>
-              <span id="local-tab-hint" className="settings-field-hint">手机从「本地 → 本机文件」导入或浏览，宽屏可将「本机」单独放到底栏。</span>
-            </span>
-            <input className="visually-hidden" role="switch" type="checkbox" checked={showLocalLibrary}
-              aria-labelledby="local-tab-label" aria-describedby="local-tab-hint"
-              onChange={event => {
-                try {
-                  onLocalLibraryVisibilityChange(event.target.checked);
-                  setLocalTabError(false);
-                  showSaved();
-                } catch {
-                  setLocalTabError(true);
-                }
-              }} />
-            <span className="settings-toggle-state" aria-hidden="true" />
-          </label>
-          {localTabError && <p className="settings-error" role="alert">本机入口设置保存失败，请重试。</p>}
-        </div>}
         {mobile && <nav className="mobile-settings-services" aria-label="服务和存储">
           {([
             { id: "asmr", label: "ASMR.ONE", icon: Waveform, enabled: onConnectKikoeru },

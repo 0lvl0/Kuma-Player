@@ -556,6 +556,9 @@ async fn selective_offline_survives_restart_and_clear_without_server() {
     let site = Site::new(move |req| match req.path.as_str() {
         "/api/health" => "OK".into_response(),
         path if path.starts_with("/api/works") => Json(json!({"works":[{"id":42,"title":"雨夜"}]})).into_response(),
+        "/api/work/42" => Json(json!({"id":42,"title":"雨夜","language":"zh-CN","circle":{"name":"雨音社"},
+            "tags":[{"name":"自然音"},{"name":"睡前"}],"vas":[{"name":"小雨"}],"release":"2026-12-31",
+            "memo":{"totalDuration":72.5},"work_type":"SOU","mainCoverUrl":"https://example.org/private"})).into_response(),
         "/api/cover/42" => ([(header::CONTENT_TYPE,"image/png")], encoded.clone()).into_response(),
         "/api/tracks/42" => Json(json!([
             {"type":"folder","title":"MP3 无SE","children":[
@@ -588,6 +591,7 @@ async fn selective_offline_survives_restart_and_clear_without_server() {
     let lyrics = select("subtitle:42%2F2", "MP3 无SE/雨声.lrc");
     let download = |selected: Value| {
         json!({"op":"download","workId":stable,"upstreamId":"42","title":"雨夜",
+            "metadataPending":true,"metadataJson":{"workType":"SOU"},
             "creator":"User","rjCode":"RJ000042","coverPath":cover,"selected":selected})
     };
     for input in [
@@ -630,6 +634,16 @@ async fn selective_offline_survives_restart_and_clear_without_server() {
     assert_eq!(items["albums"][0]["work"]["id"], id);
     let saved = &items["albums"][0];
     assert_eq!(saved["work"]["imageCount"], 0);
+    assert_eq!(saved["work"]["language"], "zh");
+    assert_eq!(saved["work"]["sourceType"], "local");
+    let metadata = &saved["work"]["metadataJson"];
+    assert_eq!(metadata["circle"], "雨音社");
+    assert_eq!(metadata["genres"], json!(["自然音", "睡前"]));
+    assert_eq!(metadata["voiceActors"], json!(["小雨"]));
+    assert_eq!(metadata["release"], "2026-12-31");
+    assert_eq!(metadata["durationMs"], 72500);
+    assert_eq!(metadata["work_type"], "SOU");
+    assert!(!metadata.to_string().contains("example.org"));
     let path = core
         .durable_url(saved["work"]["coverPath"].as_str().unwrap())
         .unwrap();
@@ -687,6 +701,7 @@ async fn selective_offline_survives_restart_and_clear_without_server() {
         .unwrap();
     let album = offline(&core, json!({"op":"list"})).await.unwrap();
     assert_eq!(album["albums"][0]["work"]["title"], "雨夜");
+    assert_eq!(&album["albums"][0]["work"]["metadataJson"], metadata);
     let cover_url = album["albums"][0]["work"]["coverPath"].as_str().unwrap();
     let bytes = core
         .http
@@ -743,6 +758,8 @@ async fn selective_offline_survives_restart_and_clear_without_server() {
     offline(&core, remove("MP3 无SE/雨声.lrc")).await.unwrap();
     let partial = offline(&core, json!({"op":"summary"})).await.unwrap();
     assert_eq!(partial[0]["work"]["coverPath"], cover_url);
+    assert_eq!(partial[0]["work"]["language"], "zh");
+    assert_eq!(&partial[0]["work"]["metadataJson"], metadata);
     assert_eq!(std::fs::read(&path).unwrap(), artwork);
     assert!(core
         .dispatch("library:workFiles", id.clone())
@@ -757,6 +774,80 @@ async fn selective_offline_survives_restart_and_clear_without_server() {
         offline(&core, json!({"op":"list"})).await.unwrap()["albums"],
         json!([])
     );
+}
+
+#[tokio::test]
+async fn offline_metadata_repairs_only_the_original_account_and_preserves_local_edits() {
+    let site = Site::new(|req| match req.path.as_str() {
+        "/api/health" => "OK".into_response(),
+        "/api/work/7" => Json(json!({"id":7,"language":"en","tags":[{"name":"在线标签"}],
+            "vas":[{"name":"配音"}],"duration":6})).into_response(),
+        "/api/tracks/7" => Json(json!([
+            {"type":"audio","title":"1.mp3","hash":"a","duration":2,"mediaStreamUrl":"/api/media/one"},
+            {"type":"audio","title":"2.mp3","hash":"b","duration":4,"mediaStreamUrl":"/api/media/two"}
+        ])).into_response(),
+        "/api/media/one" => "done".into_response(),
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }).await;
+    let dir = tempdir().unwrap();
+    let core = Core::open(dir.path().into()).unwrap();
+    core.start_media().await.unwrap();
+    let root = library::upsert_remote(&database(&core).unwrap(), &site.base, "NAS", false).unwrap();
+    let prefix = format!("kikoeru:root-{}:", root["id"]);
+    let call = |payload| core.dispatch("library:offline", payload);
+    let result = call(
+        json!({"op":"download","workId":format!("{prefix}7"),"upstreamId":"7",
+        "title":"原名","language":"zh","metadataJson":{"genres":["睡前"],"localTitleOverride":true,
+            "mediaStreamUrl":"private","workType":"MNG"},
+        "selected":[{"id":format!("{prefix}media:a"),"relativePath":"1.mp3"}]}),
+    )
+    .await
+    .unwrap();
+    let id = &result["id"];
+    let cards = call(json!({"op":"summary"})).await.unwrap();
+    let work = &cards[0]["work"];
+    assert_eq!(work["language"], "zh");
+    assert_eq!(work["audioCount"], 1);
+    assert_eq!(
+        work["metadataJson"],
+        json!({"genres":["睡前"],"workType":"MNG",
+        "durationMs":6000,"offlineMetadata":true})
+    );
+    assert!(!site.calls().iter().any(|r| r.path == "/api/work/7"));
+    {
+        let db = database(&core).unwrap();
+        db.execute("UPDATE works SET language='unknown',title='我的标题',metadata_json=? WHERE stable_id=?",
+            params![json!({"localTitleOverride":true,"localGenresOverride":true,"genres":["我的标签"]}).to_string(),id.as_str()]).unwrap();
+        db.execute(
+            "INSERT INTO kikoeru_accounts VALUES (?1,'other',x'01')",
+            [&site.base],
+        )
+        .unwrap();
+    }
+    let repair = json!({"op":"repairMetadata"});
+    assert_eq!(call(repair.clone()).await.unwrap(), json!([]));
+    let before = site.calls().len();
+    database(&core)
+        .unwrap()
+        .execute("DELETE FROM kikoeru_accounts", [])
+        .unwrap();
+    let updates = call(repair.clone()).await.unwrap();
+    assert_eq!(&updates[0]["id"], id);
+    assert_eq!(updates[0]["language"], "en");
+    assert_eq!(updates[0]["metadataJson"]["voiceActors"], json!(["配音"]));
+    assert_eq!(updates[0]["metadataJson"]["durationMs"], 6000);
+    assert_eq!(updates[0]["metadataJson"]["genres"], json!(["我的标签"]));
+    assert_eq!(call(repair).await.unwrap(), json!([]));
+    assert_eq!(
+        site.calls()[before..]
+            .iter()
+            .map(|r| r.path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["/api/work/7"]
+    );
+    let cards = call(json!({"op":"summary","verify":true})).await.unwrap();
+    assert_eq!(cards[0]["work"]["title"], "我的标题");
+    assert_eq!(cards[0]["work"]["metadataJson"], updates[0]["metadataJson"]);
 }
 
 #[tokio::test]

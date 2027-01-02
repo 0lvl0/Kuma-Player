@@ -4,11 +4,11 @@ import { isCancelledError, useMutation, useQuery, useQueryClient } from "@tansta
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { OfflineAlbum, OfflineStore, OfflineSummary, OfflineTransferFile } from "../../shared/offline";
 import type { WorkSummary } from "./types";
-import { getWorkDisplayCode } from "./workMetadata";
+import { getWorkDisplayCode, getWorkTiming, normalizeWorkMetadata } from "./workMetadata";
 import { upstreamWorkId } from "../hooks/useKikoeruLibrary";
 import {
   fileQuery, localRead, offlineDetails, offlineIndex, readIndex, reconcileAlbum, summarize,
-  updateCard, watchOfflineFiles, type OfflineOperation,
+  repairMetadata, updateCard, watchOfflineFiles, type OfflineOperation,
 } from "../hooks/offlineCatalog";
 import { ModalDialog } from "./ModalDialog";
 import { OfflineTransferView } from "./OfflineProgressBar";
@@ -88,7 +88,8 @@ function ReadIssue({ stale, retrying, retry }: { stale: boolean; retrying: boole
 // and their completion callbacks alive in the main application.
 export function useOfflineDownloads(store: OfflineStore | undefined, visible: boolean,
   onChange: (message: string, failed: boolean, affectedId?: string, updatedWork?: WorkSummary | null) => void,
-  onRemoved: (id: string, paths: string[]) => void) {
+  onRemoved: (id: string, paths: string[]) => void,
+  onRepair?: (apply: (work: WorkSummary) => WorkSummary) => void) {
   const [source, setSource] = useState<WorkSummary | null>(null);
   const [managing, setManaging] = useState("");
   const [revision, setRevision] = useState(0);
@@ -98,12 +99,18 @@ export function useOfflineDownloads(store: OfflineStore | undefined, visible: bo
     ...localRead, queryKey: offlineIndex, queryFn: ({ signal }) => readIndex(client, store!, false, signal),
     enabled: !!store && visible, staleTime: 60_000,
   });
+  const needsMetadata = useMemo(() => !!index.data?.some(card => !card.work.metadataJson?.offlineMetadata), [index.data]);
+  const repair = useQuery({
+    queryKey: ["offline", "metadata"], queryFn: () => repairMetadata(client, store!, onRepair),
+    enabled: visible && !!store?.repairMetadata && needsMetadata, staleTime: 60_000, retry: false,
+  });
   const refresh = async () => {
     try {
       await client.fetchQuery({
         ...localRead, queryKey: offlineIndex, queryFn: ({ signal }) => readIndex(client, store!, true, signal), staleTime: 0,
       });
       await client.invalidateQueries({ queryKey: offlineDetails, refetchType: "none" });
+      if (store?.repairMetadata && needsMetadata) void repair.refetch({ cancelRefetch: false });
       setRevision(n => n + 1);
       return { isError: false };
     } catch (error) {
@@ -182,17 +189,22 @@ export function useOfflineDownloads(store: OfflineStore | undefined, visible: bo
   const active = activity.data;
   const busy = change.isPending || !!active;
   const blockSubmit = busy || detail.isError || detail.isFetching;
-  function download(work: WorkSummary, selected: Selection | "cover") {
+  function download(work: WorkSummary, selected: Selection | "cover", metadataPending = false) {
     if (blockSubmit || submitting.current) return;
     submitting.current = true;
     // Closing the picker evicts its remote query before a transfer may settle.
     const saved = detail.data?.album;
+    const meta = work.metadataJson;
+    const { durationMs, releaseDate } = getWorkTiming(work);
     change.mutate({
       files: selected === "cover" ? undefined : selected.map(({ relativePath, sizeBytes }) => ({ relativePath, sizeBytes })),
       previous: saved && { id: saved.work.id, missingCover: saved.coverBytes === 0 },
       download: {
         workId: work.id, upstreamId: upstreamWorkId(work), title: work.title || getWorkDisplayCode(work) || "未命名作品",
         creator: work.creator, rjCode: getWorkDisplayCode(work), coverPath: work.coverPath,
+        language: work.language, metadataPending,
+        metadataJson: meta && { ...normalizeWorkMetadata(work), durationMs, release: releaseDate,
+          workType: meta.workType ?? meta.work_type ?? meta.work_type_string },
         ...(selected === "cover" ? { coverOnly: true, selected: [] }
           : { selected: selected.map(({ relativePath, id }) => ({ relativePath, id })) }),
       },
@@ -285,8 +297,8 @@ export function OfflineFileManager({ downloads, album, playing, onBack }: {
 
 // Only the explicit file picker is modal. The offline collection and file
 // management are ordinary navigable pages, independent of this chooser.
-export function OfflineDownloadPicker({ source, downloads }: {
-  source: WorkSummary; downloads: Downloads;
+export function OfflineDownloadPicker({ source, downloads, metadataPending }: {
+  source: WorkSummary; downloads: Downloads; metadataPending?: boolean;
 }) {
   const title = useId();
   const { closePicker, detail, issue, message, status } = downloads;
@@ -309,7 +321,7 @@ export function OfflineDownloadPicker({ source, downloads }: {
           onClick={() => downloads.download(source, "cover")}>补存封面</button>}
       <OfflineSelection key={source.id} work={source} saved={files} availableBytes={detail.data.availableBytes}
         busy={downloads.savingSelection} blockSubmit={downloads.blockSubmit} sizes={downloads.sizes} message={message}
-        onDownload={selected => downloads.download(source, selected)} />
+        onDownload={selected => downloads.download(source, selected, metadataPending)} />
     </div>}
   </ModalDialog>;
 }

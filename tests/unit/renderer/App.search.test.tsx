@@ -35,7 +35,6 @@ function mount(mobile: boolean, search: (terms: string[]) => unknown, withFolder
   vi.stubGlobal("dlsitePlayer", {
     invoke, on: () => () => {}, isTauri: true, isMobile: mobile, platform: mobile ? "ios" : "darwin",
   });
-  localStorage.setItem("mobile.showLocalLibrary", "true");
   render(<App />);
   return invoke;
 }
@@ -89,7 +88,7 @@ describe.each([false, true])("跨字段搜索，移动端 %s", mobile => {
     if (mobile) fireEvent.click(button("自建列表"));
     fireEvent.click(button(/^睡前/));
     await check(["C 星夜", "D 微雨"]);
-    fireEvent.click(button(mobile ? "本机" : "本地文件夹"));
+    fireEvent.click(button(mobile ? "本地" : "本地文件夹"));
     await check(["A 海风", "C 星夜", "D 微雨"]);
     expect(invoke.mock.calls.some(([channel]) => channel === channels.libraryWorkFiles)).toBe(false);
   });

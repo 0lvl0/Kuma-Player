@@ -80,6 +80,9 @@ export type LibraryRootType = "local" | "dlsite" | "remote" | "kikoeru";
 export type LibraryWorkDirectoryDepth = 0 | 1;
 
 export interface LibraryScanPayload {
+  /** Only used for a new mobile selection. Paths come from the native picker. */
+  importMode?: "folder" | "files";
+  importTitle?: string;
   rootPath?: string;
   rootType?: LibraryRootType;
   workDirectoryDepth?: LibraryWorkDirectoryDepth;

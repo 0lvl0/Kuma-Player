@@ -601,6 +601,13 @@ describe("WorkDetail", () => {
     expect(screen.queryByText("Kikoeru")).toBeNull();
   });
 
+  it("本地缓存详情用绿勾表示缓存状态，社团和语言之间只留一个分隔点", () => {
+    render(<WorkDetail onBack={vi.fn()} onSelectMedia={vi.fn()} onSelectSubtitle={vi.fn()}
+      work={{ ...work, id: "local:offline:test", sourceType: "local", metadataJson: {} }} />);
+    const check = screen.getByRole("img", { name: "已缓存到本地" });
+    expect(check.closest(".work-detail-byline")).toHaveTextContent(/^サンプルサークル·日语$/);
+  });
+
   it("omits unknown metadata while retaining the local author editor", () => {
     const props = { onBack: vi.fn(), onSelectMedia: vi.fn(), onSelectSubtitle: vi.fn(), onUpdateWork: vi.fn() };
     const item = { ...work, creator: null, metadataJson: null, language: "unknown" };

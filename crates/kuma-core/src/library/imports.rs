@@ -1,4 +1,4 @@
-//! The mobile picker owns one flat folder per import. Keep the existing root
+//! The mobile picker owns one private folder per import. Keep the existing root
 //! and its file identities when hiding it. Never operate on a renderer path.
 use super::*;
 use std::{collections::HashSet, fs};
@@ -129,7 +129,7 @@ fn update(
         if cleared as u64 != count {
             return Err(INVALID.into());
         }
-        tx.execute("DELETE FROM directory_cache WHERE path=?", [&raw])?;
+        clear_cache(&tx, dir)?;
         tx.execute("DELETE FROM library_roots WHERE id=?", [id])?;
         tx.commit()?;
         if core.setting("library.rootPath") == raw {
@@ -192,16 +192,30 @@ fn can_forget(dir: &Path, present: bool, count: u64) -> Fallible<bool> {
     }
 }
 
+pub(super) fn clear_cache(db: &Connection, dir: &Path) -> Fallible<()> {
+    db.execute(
+        "DELETE FROM directory_cache WHERE path=?1 OR (path>=?1||?2 AND path<?1||char(unicode(?2)+1))",
+        params![dir.to_str(), std::path::MAIN_SEPARATOR_STR],
+    )?;
+    Ok(())
+}
+
 fn unindexed_media(dir: &Path) -> Fallible<bool> {
-    // A picker import needs at least one direct, nonempty media file.
-    for item in fs::read_dir(dir)? {
-        let item = item?;
-        if matches!(classify(&item.path()), Some("audio" | "video")) {
-            let info = item.metadata()?;
-            if !info.is_file() {
+    let mut pending = vec![dir.to_owned()];
+    while let Some(folder) = pending.pop() {
+        if !checked_directory(&folder)? {
+            return Err(INVALID.into());
+        }
+        for item in fs::read_dir(folder)? {
+            let item = item?;
+            let kind = item.file_type()?;
+            if kind.is_dir() {
+                pending.push(item.path());
+            } else if !kind.is_file() {
                 return Err(INVALID.into());
-            }
-            if info.len() > 0 {
+            } else if matches!(classify(&item.path()), Some("audio" | "video"))
+                && item.metadata()?.len() > 0
+            {
                 return Ok(true);
             }
         }
@@ -215,7 +229,7 @@ pub(super) fn verify_rescan(core: &Core, dir: &Path, files: &[files::IndexedFile
     if !files.iter().any(|f| {
         matches!(f.kind.as_str(), "audio" | "video")
             && f.size > 0
-            && Path::new(&f.path).parent() == Some(dir)
+            && Path::new(&f.path).starts_with(dir)
     }) && batch(dir, &scan::canonical(&core.data_dir)?.join("imports"))
     {
         return Err("未找到完整的音视频副本，无法恢复。".into());
@@ -233,7 +247,8 @@ fn has_media(db: &Connection, id: u64, dir: &Path) -> Fallible<bool> {
         let path = PathBuf::from(row.get::<_, String>(0)?);
         let size = row.get::<_, u64>(1)?;
         if size > 0
-            && path.parent() == Some(dir)
+            && path.starts_with(dir)
+            && is_bound_path(&path)
             && fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == size)
         {
             return Ok(true);
@@ -249,27 +264,58 @@ fn delete_copy(db: &Connection, id: u64, dir: &Path) -> Fallible<()> {
     let files = query
         .query_map([id], |r| r.get::<_, String>(0).map(PathBuf::from))?
         .collect::<rusqlite::Result<HashSet<_>>>()?;
-    if files.is_empty()
-        || files
-            .iter()
-            .any(|p| p.parent() != Some(dir) || classify(p).is_none())
-    {
-        return Err("请先恢复这份导入并核对文件，再移除副本。".into());
+    let mut expected_dirs = HashSet::new();
+    if files.is_empty() {
+        return Err(INVALID.into());
     }
-    // Preflight the whole directory. Never recursively remove a batch or
-    // follow links. A retry can finish after a partial filesystem failure.
+    for path in &files {
+        let relative = path.strip_prefix(dir).map_err(|_| INVALID)?;
+        if classify(relative).is_none()
+            || relative
+                .components()
+                .any(|part| !matches!(part, std::path::Component::Normal(_)))
+        {
+            return Err("请先恢复这份导入并核对文件，再移除副本。".into());
+        }
+        expected_dirs.extend(path.ancestors().skip(1).take_while(|p| *p != dir));
+    }
+    // Check every entry before deleting any. Only indexed files and their
+    // empty parents belong to this operation, even on a retry.
     let mut present = Vec::new();
-    for item in fs::read_dir(dir)? {
-        let item = item?;
-        if !files.contains(&item.path()) || !item.file_type()?.is_file() {
+    let mut directories = vec![dir.to_owned()];
+    let mut index = 0;
+    while index < directories.len() {
+        let folder = &directories[index];
+        if !checked_directory(folder)? {
             return Err(INVALID.into());
         }
-        present.push(item.path());
+        for item in fs::read_dir(folder)? {
+            let item = item?;
+            let path = item.path();
+            let kind = item.file_type()?;
+            if kind.is_dir() && expected_dirs.contains(path.as_path()) {
+                directories.push(path);
+            } else if kind.is_file() && files.contains(&path) {
+                present.push(path);
+            } else {
+                return Err(INVALID.into());
+            }
+        }
+        index += 1;
     }
     for path in present {
+        if !is_bound_path(&path) {
+            return Err(INVALID.into());
+        }
         fs::remove_file(path).map_err(|_| "副本未能全部删除，请重试。")?;
     }
-    db.execute("DELETE FROM directory_cache WHERE path=?", [dir.to_str()])?;
+    for path in directories.iter().skip(1).rev() {
+        if !is_bound_path(path) {
+            return Err(INVALID.into());
+        }
+        fs::remove_dir(path).map_err(|_| "副本未能全部删除，请重试。")?;
+    }
+    clear_cache(db, dir)?;
     db.execute("DELETE FROM work_favorites WHERE work_stable_id IN (SELECT stable_id FROM works WHERE root_id=?)", [id])?;
     db.execute("DELETE FROM collection_items WHERE work_stable_id IN (SELECT stable_id FROM works WHERE root_id=?)", [id])?;
     db.execute("DELETE FROM works WHERE root_id=?", [id])?;

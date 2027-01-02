@@ -60,7 +60,6 @@ async function exercise(browser, platform, width, height, reduced = false) {
       voiceComicLastPlayedMediaId: translated };
     const local = works.filter(w => w.sourceType !== "manual");
     local.push({ ...local[2], id: "local:new", progress: 0, lastPlayedAt: null, title: "海边的日落 · 未播放" });
-    localStorage.setItem("mobile.showLocalLibrary", "true");
     window.dlsitePlayer = { isMobile: mobile, isTauri: true, platform, supportsVoiceComics: true, on: () => () => {},
       async invoke(channel, payload) {
         if (channel === "settings:get") return payload === "voiceComic.enabled" ? true : null;
@@ -297,13 +296,11 @@ async function exercise(browser, platform, width, height, reduced = false) {
   assert.equal(await focused(), false);
   await list.evaluate(el => el.scrollTop = 0);
   for (const [name, term] of [["ASMR.ONE", "海风与夏夜"], ["Kikoeru", "雨中的电车"],
-    [mobile ? "漫画" : "音声漫画", "星河探险"], [mobile ? "本机" : "本地文件夹", "海边的日落"]]) {
+    [mobile ? "漫画" : "音声漫画", "星河探险"], [mobile ? "本地" : "本地文件夹", "海边的日落"]]) {
     const online = nav.getByRole("button", { name: "在线库", exact: true });
     if ((name === "ASMR.ONE" || name === "Kikoeru") && await online.isVisible()) {
       if (name === "ASMR.ONE") await online.click();
       await page.getByRole("group", { name: "在线库来源" }).getByRole("button", { name, exact: true }).click();
-    } else if (name === "本机" && await nav.getByRole("button", { name: "本地", exact: true }).isVisible()) {
-      await nav.getByRole("button", { name: "本地", exact: true }).click();
     } else await nav.getByRole("button", { name, exact: true }).click();
     await list.getByText(term + " · 1", { exact: true }).first().waitFor();
     if (term === "星河探险") {

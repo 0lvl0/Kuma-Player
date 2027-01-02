@@ -103,7 +103,7 @@ it.each(["ios", "android"])("%s 提交中返回不播放退场，失败后不重
   expect(props.dismiss).toHaveBeenCalledOnce();
 });
 
-it.each(["ios", "android"])("%s 页面中间可右滑，纵向或斜向起手、轮播和底栏不会返回", platform => {
+it.each(["ios", "android"])("%s 页面中间可右滑返回，右缘左滑、纵向或斜向起手、轮播和底栏不会返回", platform => {
   vi.stubGlobal("dlsitePlayer", { platform });
   const back = vi.fn(() => true);
   const { container } = render(<Page back={back} />);
@@ -112,6 +112,7 @@ it.each(["ios", "android"])("%s 页面中间可右滑，纵向或斜向起手、
   swipe(panel, 300, 500, 330, 24);
   swipe(panel, 300, 500, 480, 135);
   swipe(panel, 300, 100);
+  swipe(panel, window.innerWidth - 4, window.innerWidth - 155);
   swipe(container, 300, 500);
   for (const name of ["mobile-reel", "mobile-mini", "mobile-tabs", "mobile-scrub"]) {
     const child = panel.appendChild(document.createElement("div"));
@@ -123,8 +124,6 @@ it.each(["ios", "android"])("%s 页面中间可右滑，纵向或斜向起手、
   expect(back).toHaveBeenCalledOnce();
   swipe(panel, 4, 155);
   expect(back).toHaveBeenCalledTimes(2);
-  swipe(panel, window.innerWidth - 4, window.innerWidth - 155);
-  expect(back).toHaveBeenCalledTimes(platform === "ios" ? 3 : 2);
 });
 
 it("横向列表优先滚动，到达起点后需要再右滑一次才返回", () => {

@@ -10,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 mod artwork;
 mod catalog;
+mod details;
 mod lookup;
 mod sizes;
 #[cfg(test)]
@@ -152,6 +153,7 @@ pub(super) async fn dispatch(core: &Arc<Core>, p: Value) -> Fallible<Value> {
         Some("matches") => {
             with_catalog(core, move |_, db| lookup::matches(db, &p["workIds"])).await
         }
+        Some("repairMetadata") => Box::pin(details::repair(core)).await,
         Some("summary") if p["verify"] != true => with_catalog(core, catalog::summary).await,
         Some("list" | "summary") => {
             let summary = p["op"] == "summary";
@@ -189,7 +191,9 @@ pub(super) async fn dispatch(core: &Arc<Core>, p: Value) -> Fallible<Value> {
                 return with_catalog(core, move |core, db| catalog::remove(core, db, &p)).await;
             }
             let _reset = Reset(state);
-            download(core, p).await
+            // Keep the parallel catalog and manifest requests off the stack
+            // of every caller of the shared command dispatcher.
+            Box::pin(download(core, p)).await
         }
         _ => Err("未知离线操作。".into()),
     }
@@ -333,10 +337,43 @@ async fn download(core: &Arc<Core>, p: Value) -> Fallible<Value> {
         let saved = artwork::publish(core, &stable, pending, Some(&cancel)).await?;
         return Ok(json!({"id":stable,"added":0,"cancelled":false,"coverSaved":saved}));
     }
-    let manifest = tokio::select! {
-        _ = cancel.cancelled() => return Ok(cancelled()),
-        value = kikoeru::dispatch(core,"kikoeru:getTracks",json!({"rootId":root,"workId":upstream,"download":true})) => value?,
+    // Reuse the detail already loaded by the picker. Older clients and a
+    // sparse catalog entry can reach the transfer before that read finishes.
+    let mut fields = json!({});
+    details::merge(&mut fields, &p);
+    let extra = async {
+        Ok(if fields["offlineMetadata"] == true {
+            None
+        } else {
+            details::fetch(core, root, &scope, work).await
+        })
     };
+    let tracks = kikoeru::dispatch(
+        core,
+        "kikoeru:getTracks",
+        json!({
+            "rootId":root, "workId":upstream, "download":true
+        }),
+    );
+    let (manifest, fetched) = tokio::select! {
+        _ = cancel.cancelled() => return Ok(cancelled()),
+        value = async { tokio::try_join!(tracks, extra) } => value?,
+    };
+    let mut language = p["language"].clone();
+    if let Some(detail) = fetched {
+        details::merge(&mut fields, &detail);
+        if detail["metadataJson"]["language"].is_string()
+            || !language.is_string()
+            || language == "unknown"
+        {
+            language = detail["language"].clone();
+        }
+    }
+    if fields["durationMs"].is_null() {
+        if let Some(duration) = details::duration(&manifest) {
+            fields["durationMs"] = json!(duration);
+        }
+    }
     let (dir, mut saved, missing) = tokio::task::spawn_blocking({
         let (core, key, cancel) = (core.clone(), stable.clone(), cancel.clone());
         move || catalog::prepare(&core, &key, &cancel)
@@ -407,13 +444,17 @@ async fn download(core: &Arc<Core>, p: Value) -> Fallible<Value> {
                 size,
                 ..Default::default()
             };
-            let (key, body, account, link) = (
+            let (key, mut body, account, link) = (
                 stable.clone(),
                 json!({"title":title, "creator":p["creator"],"append":added>0,
                 "rjCode":p["rjCode"],"workId":work}),
                 scope.clone(),
                 track["path"].clone(),
             );
+            if added == 0 {
+                body["language"] = language.clone();
+                body["metadataJson"] = fields.take();
+            }
             let order = order.clone();
             saved = with_catalog(core, move |core, db| {
                 if !kikoeru::playback_grant(

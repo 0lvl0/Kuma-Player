@@ -164,7 +164,6 @@ async function exercise(browser, platform, width, height, wheel = false) {
       subtitleFiles: [], mediaFiles: Array.from({ length: 30 }, (_, i) => ({ type: "audio", id: "a" + i,
         path: i + ".wav", relativePath: i + ".wav", url: root.path + "/" + i + ".wav" })) };
     if (ios) {
-      localStorage.setItem("mobile.showLocalLibrary", "true");
       // Exercise the real video element with a silent, in-memory clip.
       const canvas = document.createElement("canvas");
       const context = canvas.getContext("2d");
@@ -209,7 +208,7 @@ async function exercise(browser, platform, width, height, wheel = false) {
     const tabs = page.locator(".mobile-tabs");
     assert.deepEqual(await tabs.getByRole("button").allTextContents(), compact
       ? ["播放列表", "本地", "在线库", "漫画", "设置"]
-      : ["播放列表", "已缓存", "ASMR.ONE", "Kikoeru", "漫画", "本机", "设置"]);
+      : ["播放列表", "本地", "ASMR.ONE", "Kikoeru", "漫画", "设置"]);
   }
   await page.getByRole("button", { name: mobile ? "漫画" : "音声漫画", exact: true }).click();
   const list = page.locator(".voice-comic-library");
