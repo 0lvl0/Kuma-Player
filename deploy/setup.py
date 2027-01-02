@@ -143,8 +143,8 @@ def main():
         print(f"漫画目录 {path} 只读挂载。请确认容器用户 UID 1000 可读。")
     service = "设置 → 独立下载服务" if download else "音声漫画 → 远程音声漫画"
     print(f"在播放器的「{service}」中填写 http://{ip}:{port}。只生成配置，不启动容器。")
-    legacy = "NAS 下载" if download else "音声漫画"
-    print(f"使用 0.3.2 时，请在「设置 → {legacy}」中连接服务。")
+    print("服务启动后，点「添加」，填入地址和下载服务的 API 令牌，再点「保存下载设置」。" if download else
+          "服务启动后，点「连接服务」，填入地址和漫画服务的访问密钥。已有连接时，电脑点「切换入口 → 添加」，手机和平板点「来源设置 → 切换入口 → 添加」。")
     if input("确认生成？[y/N] ").strip().lower() != "y":
         return
     if download:

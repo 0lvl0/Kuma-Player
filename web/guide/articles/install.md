@@ -1,38 +1,48 @@
-# 安装指南
+# 安装与更新
 
-按设备选择安装包，核对文件，完成安装和个人签名。
+下载 Kuma Player 0.3.3，核对文件后安装。iPhone 和 iPad 需要用自己的 Apple 账户签名。
 
-在 [GitHub Releases](https://github.com/0lvl0/Kuma-Player/releases) 选择版本，展开 Assets，按下表下载安装包。请用同一版本、同一平台的 SHA-256 校验值核对文件。标为 Source code 的压缩包供开发者使用。
+## 选择安装包 {#download}
 
-| 设备 | 安装文件 | 系统与签名 |
+下面的文件来自 [Kuma Player 0.3.3 正式版](https://github.com/0lvl0/Kuma-Player/releases/tag/v0.3.3)。点设备名称看安装步骤，点文件类型直接下载。
+
+| 设备 | 下载 | 系统与签名 |
 | --- | --- | --- |
-| [macOS](#mac) | `.dmg` | macOS 12 及以上，支持 Apple 芯片和 Intel。应用带本地临时签名，未经 Apple 公证 |
-| [Windows](#windows) | `.exe` | x64，需要 WebView2 |
-| [iPhone 和 iPad](#ios) | `.ipa` | iOS 或 iPadOS 16 及以上，需要用自己的 Apple 账户签名 |
-| [Android](#android) | `.apk` | ARM64，使用发行证书签名 |
+| [macOS](#mac) | [DMG Build 5](https://github.com/0lvl0/Kuma-Player/releases/download/v0.3.3/KumaPlayer-0.3.3-5-Tauri-macOS-universal.dmg) | macOS 12 及以上，支持 Apple 芯片和 Intel。应用带本地临时签名，未经 Apple 公证 |
+| [Windows](#windows) | [EXE Build 5](https://github.com/0lvl0/Kuma-Player/releases/download/v0.3.3/KumaPlayer-0.3.3-5-Tauri-Windows-x64-setup.exe) | x64，需要 WebView2。安装程序未签名 |
+| [iPhone 和 iPad](#ios) | [IPA Build 5](https://github.com/0lvl0/Kuma-Player/releases/download/v0.3.3/KumaPlayer-0.3.3-5-Tauri-unsigned.ipa) | iOS 或 iPadOS 16 及以上。需个人签名后侧载 |
+| [Android](#android) | [APK Build 6](https://github.com/0lvl0/Kuma-Player/releases/download/v0.3.3/KumaPlayer-0.3.3-6-Tauri-Android-arm64-release.apk) | Android 7.0 及以上，ARM64，WebView 105 及以上。已用发行证书签名 |
 
-> 安装前核对文件来源、版本和架构。若有 SHA-256 校验值，请先比对。来源不明、校验不符或系统提示文件损坏、含有恶意软件时，停止安装。也可以[请 Agent 协助检查和安装](#agent)。
+在发布页手动下载时请展开 **Assets**。**Source code** 是项目源码。要自建远程漫画库，请另行下载[音声漫画服务包](comics.md#folder)。
 
 ### 核对安装包 {#checksum}
 
-将下载文件的 SHA-256 与发布页上同名文件的校验值逐字比对。可在文件所在目录打开终端，将示例中的文件名换成实际文件名。
+下载同一发布页的 [SHA256SUMS](https://github.com/0lvl0/Kuma-Player/releases/download/v0.3.3/SHA256SUMS)，用文本编辑器打开，按**完整文件名**找到对应行。把以下命令中的文件名换成实际文件名，在下载目录运行，确认输出的 SHA-256 与该行一致。
 
 - macOS 终端执行 `shasum -a 256 "安装包.dmg"`。
 - Windows PowerShell 执行 `Get-FileHash -Algorithm SHA256 "安装包.exe"`。
-- IPA 和 APK 也可以先在电脑上核对，再传到设备安装。
+- IPA 请在签名前核对。APK 和音声漫画服务包也可以用同样的方法检查。
+
+> 来源不明、校验不符或系统提示文件损坏、含有恶意软件时，请停止安装。也可以[请 Agent 协助检查和安装](#agent)。
 
 ## 软件更新 {#software-updates}
 
-在「设置 → 软件更新」查看当前版本和构建号（Build）。点「检查更新」可立即查询。默认检查正式版，首次检查测试版需验证访问码。同一版本只提示构建号更高的更新。
+在「设置 → 软件更新」查看当前版本和构建号（Build）。点「检查更新」可立即查询。默认检查正式版，首次检查测试版需验证访问码。
+
+播放器先比较版本号。版本相同时，只提示当前平台 Build 更高的更新。各平台分别打包，Build 可以不同，例如本次 Android 是 Build 6，其他平台是 Build 5。
 
 「自动检查更新」默认开启，关闭后仍可手动检查。断网时会保留上次查到的更新说明。检查时只请求对应系统和渠道的版本清单，不上传播放记录。
 
-- **iPhone 和 iPad 开发版**　首次打开应用或距上次成功检查已满一小时，播放器会在启动 15 秒后检查。应用在前台时每小时检查一次。回到前台或恢复联网时，若已到检查时间，会补查一次。有新版时会显示红点和应用内提醒，点「查看更新」阅读说明。应用不会发送后台推送。
+- **iPhone 和 iPad**　首次打开或距上次成功检查已满一小时，播放器会在启动 15 秒后检查。在前台时每小时检查一次。回到前台或恢复联网时，若已到检查时间，会补查一次。自动检查发现新版后，设置入口会显示红点，点应用内提醒的「查看更新」可阅读说明。应用不会发送后台推送。
 - **Windows、Mac 和 Android**　检查成功后，24 小时内不会重复自动检查。
+
+![iPhone 上的「软件更新」可以手动检查、切换渠道或调整自动检查设置](../assets/updates-ios.webp)
+
+### 下载和安装更新 {#install-update}
 
 | 想做什么 | 操作 |
 | --- | --- |
-| iPhone 或 iPad 更新 | 点「前往下载页」获取 IPA，也可直接打开 [GitHub Releases](https://github.com/0lvl0/Kuma-Player/releases)。部分旧版只提供该链接。下载后用自己的 Apple 账户[自签名并侧载安装](#ios)，覆盖更新时沿用原账户和应用标识 |
+| iPhone 或 iPad 更新 | 点「前往下载页」获取 IPA，也可直接打开 [GitHub Releases](https://github.com/0lvl0/Kuma-Player/releases)。下载后用自己的 Apple 账户[自签名并侧载安装](#ios)，覆盖更新时沿用原账户和应用标识 |
 | Windows 或 Mac 立即更新 | 点「更新并重启」。播放器会在安装前暂停并保存进度，系统可能要求确认 |
 | 电脑上继续听，稍后安装 | 点「仅下载」。更新包验证通过后，方便时再点「重启并安装」 |
 | 电脑重开应用后使用已下载的包 | 点「核对并重启安装」。播放器会联网核对版本，并验证本机更新包的签名 |
@@ -74,13 +84,15 @@ codesign --verify --strict --all-architectures --verbose=2 "Kuma Player.app"
 
 ## iPhone 和 iPad {#ios}
 
-可直接使用下载的未签名 IPA，无需在本机编译。安装前先用自己的 Apple 账户签名。以下以电脑端工具 [Sideloadly](https://sideloadly.io/) 为例。
+iPhone 和 iPad 共用一个未签名 IPA。用电脑上的 [Sideloadly](https://sideloadly.io/) 给自己的设备签名安装，无需自行编译。
+
+**覆盖更新前**，保留设备上的应用，核对上次使用的 Apple 账户和应用标识（Bundle ID）。沿用这两项再安装，避免生成另一个应用。
 
 1. 在电脑上从工具官网核对系统要求并安装工具。连接并解锁自己的设备，核对信任提示中的电脑。
 2. 把 IPA 拖入工具，选对目标设备，填写自己的 Apple 账户，点「Start」。确认接受第三方工具的登录方式后，亲自完成登录和双重认证。不要把密码或验证码发给他人或 Agent。
 3. 若系统要求启用开发者模式，请先阅读 [Apple 的风险与启用说明](https://developer.apple.com/documentation/xcode/enabling-developer-mode-on-a-device)。接受风险后，在「设置 → 隐私与安全性 → 开发者模式」按提示重启并确认。设备需要先完成相关配对才可能出现这个选项。
 4. 如果系统提示开发者不受信任，在「设置 → 通用 → VPN 与设备管理」核对是否为自己的签名身份。仅确认自己的身份后再打开应用。
-5. 打开「最近播放」。需要导入手机文件时，先[显示本机入口](local.md#mobile)。接入自建服务时按需允许访问本地网络。
+5. 打开「设置 → 软件更新」核对版本和 Build。需要导入文件时，点「本地 → 本机文件 → [导入](local.md#mobile)」。接入自建服务时按需允许访问本地网络。
 
 免费账号通过 Sideloadly 签名通常有效 7 天。提前检查工具的自动续签状态，过期时优先用同一账号和应用标识重新签名安装，保留原应用。详情见 [Sideloadly 常见问题](https://sideloadly.io/faq.html)。
 
@@ -103,13 +115,15 @@ iPhone 或 iPad 请协助我用 Sideloadly 选对设备和 IPA，提示我亲自
 
 ## Android {#android}
 
-请使用适合设备的 APK 安装。AAB 不能直接在手机上安装。
+请使用 ARM64 版 APK。此版本的 Android 系统升级码 `versionCode` 为 32，与播放器显示的 Build 分开计数。
 
 1. 核对设备是否支持该包的 ARM64 架构。将 APK 传到设备，在文件管理器中打开。
 2. 如果系统要求允许该来源安装应用，先核实来源和签名。只对本次使用的文件管理器按需授权，安装后可以关闭该授权。不同厂商菜单名称有差异，参阅 [Android 安装说明](https://support.google.com/android/answer/9457058?hl=zh-Hans)。
 3. 启动应用并试播一条音轨。使用系统媒体控件或访问局域网时，根据设备实际提示授权。
 
-遇到签名冲突或版本过低，保留原应用，向提供者索取签名一致且升级版本号更高的包。
+看到「当前 WebView 版本过低」时，点「关闭应用」，在应用商店更新 Android System WebView 或升级手机系统，再重新打开播放器。需要 WebView 105 或更高版本。
+
+遇到签名冲突或版本过低，请保留原应用，确认新包和原包的签名一致且 `versionCode` 更高。
 
 ## 更新前的检查 {#upgrade}
 

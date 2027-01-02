@@ -1,10 +1,10 @@
 import { readFileSync } from 'node:fs'
 
 export const groups = [
-  ['开始使用', 'rocket-launch', { start: '快速开始', install: '安装指南' }],
+  ['开始使用', 'rocket-launch', { start: '快速开始', install: '安装与更新' }],
   ['播放与管理', 'headphones', {
     local: '本地文件', asmr: 'ASMR.ONE', kikoeru: 'Kikoeru', comics: '音声漫画', playback: '播放与字幕',
-    lists: '收藏与列表', cache: '媒体缓存',
+    lists: '播放列表与收藏', cache: '缓存与离线播放',
   }],
   ['自建服务', 'database', { nas: '自建库下载', deploy: '部署下载服务' }],
   ['帮助', 'question', { faq: '常见问题', diagnostics: '播放诊断' }],
@@ -33,7 +33,7 @@ function outline(current, prefix = '') {
     </div>`).join('')
 }
 
-function shell({ id, title, description, body, base }) {
+function shell({ id, title, description, body, base, version }) {
   const current = id === 'faq' ? 'wiki/faq.html' : 'index.html'
   const brand = `<a class="brand" href="${base}index.html"><img width="46" height="46" alt="" src="${base}assets/kuma.png">Kuma Player</a>`
   const nav = links.map(([path, label]) => `<a href="${base}${path}"${current === path ? ' aria-current="page"' : ''}>${label}</a>`).join('')
@@ -46,7 +46,7 @@ function shell({ id, title, description, body, base }) {
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="description" content="${escape(description)}">
 <meta name="referrer" content="no-referrer">
-<title>${id === 'index' ? 'Kuma Player 使用文档' : escape(title) + ' · Kuma Player 使用文档'}</title>
+<title>${id === 'index' ? '' : escape(title) + ' · '}Kuma Player ${version} 使用文档</title>
 <link rel="icon" href="${base}assets/kuma.png">
 <script>try { if (localStorage.getItem('kuma.guide.theme') === 'dark') document.documentElement.dataset.theme = 'dark' } catch {}</script>
 <link rel="stylesheet" href="${base}site.css">
@@ -81,7 +81,7 @@ ${body}
 </body></html>`
 }
 
-export function article({id, title, description, toc, html, base}) {
+export function article({id, title, description, toc, html, base, version}) {
   const group = groups.find(g => id in g[2])?.[0]
   const idx = ids.indexOf(id)
   const prev = ids[idx - 1]
@@ -89,13 +89,13 @@ export function article({id, title, description, toc, html, base}) {
   const right = `<nav class="toc-links" aria-label="本页目录">${toc.map(([anchor, text]) =>
     `<a href="#${anchor}">${text}</a>`).join('')}</nav>`
   const share = `<button class="share">${icon('link')}<span>复制本页链接</span></button>`
-  return shell({id, title, description, base, body: `
+  return shell({id, title, description, base, version, body: `
   <main id="main" class="wrap reading">
     <aside class="left"><nav aria-label="文档目录">${outline(id, base + 'wiki/')}</nav></aside>
     <article>
       ${group ? `<div class="crumb"><a href="${base}index.html">使用文档</a><span>/</span>${group}</div>` : ''}
-      <h1>${title}</h1>
-      <p class="intro">${description}</p>
+      <h1>${escape(title)}</h1>
+      <p class="intro">${escape(description)}</p>
       <details class="local-toc"><summary>本页目录 ${icon('caret-down')}</summary>${right}${share}</details>
       <div class="content">${html}</div>
       <nav class="pager" aria-label="相邻文章">

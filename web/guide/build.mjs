@@ -5,7 +5,16 @@ import { article, escape, groups, icon, titles } from './layout.mjs'
 
 process.chdir(import.meta.dirname)
 const read = name => readFileSync(name, 'utf8')
-const assets = ['kuma.png', ...'start player folder phone phone-comic save native config status select kikoeru offline'.split(' ').map(name => name + '.webp')]
+const version = '0.3.3'
+const project = 'https://github.com/0lvl0/Kuma-Player'
+const download = project + '/releases/download/'
+const packages = [
+  ['DMG', 5, 'macOS-universal.dmg'],
+  ['EXE', 5, 'Windows-x64-setup.exe'],
+  ['IPA', 5, 'unsigned.ipa'],
+  ['APK', 6, 'Android-arm64-release.apk'],
+]
+const assets = ['kuma.png', ...'start player folder phone phone-import phone-comic updates-ios save native config status select kikoeru offline'.split(' ').map(name => name + '.webp')]
 const search = []
 const files = new Map()
 const plain = html => html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()
@@ -14,7 +23,7 @@ function render(id, source, path = `wiki/${id}.html`) {
   const base = path === 'index.html' ? '' : '../'
   const [header, description, ...rest] = source.trim().split(/\n\s*\n/)
   if (!header.startsWith('# ') || !description || description.includes('\n')) throw Error('缺少标题或摘要 ' + id)
-  const title = escape(header.slice(2))
+  const title = header.slice(2)
   const toc = []
   const sections = []
   const md = new Marked({
@@ -51,7 +60,7 @@ function render(id, source, path = `wiki/${id}.html`) {
     .replace(/<a href="https:\/\//g, '<a target="_blank" rel="noopener noreferrer" href="https://')
   if (!toc.length) throw Error('缺少目录 ' + id)
   if (id !== 'index') search.push({id, name: titles[id], title, description, sections})
-  files.set(path, article({id, title, description: escape(description), toc, html, base}))
+  files.set(path, article({id, title, description, toc, html, base, version}))
 }
 
 for (const id of Object.keys(titles)) render(id, read(`articles/${id}.md`))
@@ -60,11 +69,19 @@ const directory = groups.map(([heading, , entries], i) =>
     const {title, description} = search.find(entry => entry.id === key)
     return `**[${title}](${key}.md)**　${description}`
   }).join('\n\n')).join('\n\n')
-const contents = `# 使用文档\n\n从「快速开始」选择播放方式，或搜索按钮名称、设备和提示信息。\n\n${directory}`
+const contents = `# 使用文档\n\n本指南适用于 Kuma Player ${version}。从「快速开始」选择播放方式，或搜索按钮名称、设备和提示信息。\n\n${directory}`
 render('index', contents, 'index.html')
 render('index', contents)
 
 // Check the final output, including anchors in generated navigation, before replacing a preview.
+const expected = new Map([
+  ...packages.map(([type, build, file]) => [
+    `${download}v${version}/KumaPlayer-${version}-${build}-Tauri-${file}`, `${type} Build ${build}`,
+  ]),
+  [`${download}v${version}/Kuma-Voice-Comic-${version}.zip`, `Kuma-Voice-Comic-${version}.zip`],
+  [`${download}v${version}/SHA256SUMS`, 'SHA256SUMS'],
+])
+const seen = new Set()
 const ids = new Map()
 for (const [path, page] of files) {
   const all = [...page.matchAll(/\bid="([^"]+)"/g)].map(m => m[1])
@@ -72,6 +89,11 @@ for (const [path, page] of files) {
   ids.set(path, new Set(all))
 }
 for (const [path, page] of files) {
+  for (const [, url, label] of page.matchAll(/<a [^>]*href="([^"]+)"[^>]*>(.*?)<\/a>/gs)) {
+    if (!url.startsWith(download)) continue
+    if (expected.get(url) !== plain(label)) throw Error(`请核对 ${path} 的下载地址和显示名称 ${url}`)
+    seen.add(url)
+  }
   for (const [, url] of page.matchAll(/(?:href|src)="([^"]+)"/g)) {
     if (url.startsWith('https://')) continue
     const [file, anchor] = url.split('#')
@@ -80,6 +102,7 @@ for (const [path, page] of files) {
       || (anchor && !ids.get(target)?.has(anchor))) throw Error(`失效链接 ${path} → ${url}`)
   }
 }
+for (const url of expected.keys()) if (!seen.has(url)) throw Error('缺少下载链接 ' + url)
 for (const name of assets) if (!existsSync('assets/' + name)) throw Error('缺少图片 ' + name)
 rmSync('dist', {recursive:true, force:true})
 mkdirSync('dist/wiki', {recursive:true})
@@ -91,4 +114,4 @@ copyFileSync(fonts + '/files/nunito-latin-wght-normal.woff2', 'dist/assets/nunit
 copyFileSync(fonts + '/LICENSE', 'dist/assets/nunito-license.txt')
 copyFileSync('node_modules/@phosphor-icons/core/LICENSE', 'dist/assets/phosphor-license.txt')
 writeFileSync('dist/search-index.js', `window.guideIndex = ${JSON.stringify(search)};\n`)
-console.log(`已构建 ${files.size} 个页面，${search.length} 篇文章，${search.reduce((sum, row) => sum + row.sections.length, 0)} 个小节。站内链接与锚点检查通过。`)
+console.log(`已构建 ${files.size} 个页面，${search.length} 篇文章，${search.reduce((sum, row) => sum + row.sections.length, 0)} 个小节。站内链接、锚点与 ${seen.size} 个 ${version} 附件链接的名称检查通过。`)
